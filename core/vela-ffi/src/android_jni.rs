@@ -418,6 +418,20 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSe
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSetPaused(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    paused: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
+    h.client.set_paused(paused != JNI_FALSE);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbDisconnect(
     _env: JNIEnv,
     _cls: JClass,

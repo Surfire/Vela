@@ -1389,21 +1389,21 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             context = ctx,
             onComposingChanged = { c -> mainHandler.post { composingPreview = c } },
             onCommitText = { text ->
-                if (rfbConnected) {
+                if (rfbConnected && showRfbUnlockUi) {
                     rfbClient.sendText(text)
                 } else {
                     client.sendTextCommit(text, bracketedPasteIfMultiline = true)
                 }
             },
             onBackspace = { count ->
-                if (rfbConnected) {
+                if (rfbConnected && showRfbUnlockUi) {
                     repeat(count) { rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_BACKSPACE) }
                 } else {
                     repeat(count) { client.sendKeyTap(51 /* Mac Delete/Backspace */) }
                 }
             },
             onEnter = {
-                if (rfbConnected) {
+                if (rfbConnected && showRfbUnlockUi) {
                     rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_RETURN)
                 } else {
                     client.sendKeyTap(36 /* Mac Return */)
@@ -1746,11 +1746,24 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         if (locked) {
                             isMacLocked = true
                             showRfbUnlockUi = true
+                            if (rfbConnected) {
+                                // Resume RFB live lock-screen view if the idle keepalive socket is already open
+                                rfbClient.setPaused(false)
+                            }
                         } else {
-                            val wasLocked = isMacLocked || rfbConnected || showRfbUnlockUi
+                            val wasLocked = isMacLocked || showRfbUnlockUi
                             isMacLocked = false
                             if (wasLocked) {
-                                stopRfbUnlock(hideUi = true)
+                                // CRITICAL: Keep the RFB TCP :5900 session silently alive in 0-CPU paused hold!
+                                // Closing screensharingd immediately after unlocking a locked Mac causes macOS
+                                // screensharingd to auto-relock the screen on disconnect. Closing happens cleanly
+                                // when the user disconnects Vela (re-locking the unattended Mac safely).
+                                if (rfbConnected) {
+                                    rfbClient.setPaused(true)
+                                }
+                                rfbFrameBitmap = null
+                                rfbError = ""
+                                showRfbUnlockUi = false
                                 showToast("Mac 已解锁", 1800L)
                             }
                         }
@@ -1788,13 +1801,13 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 }
 
                 override fun onRfbFrame(width: Int, height: Int, rgba: ByteArray) {
-                    if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
+                    if (!showRfbUnlockUi || width <= 0 || height <= 0 || rgba.size < width * height * 4) return
                     try {
                         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                         bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
                         val img = bmp.asImageBitmap()
                         mainHandler.post {
-                            if (rfbConnected) {
+                            if (rfbConnected && showRfbUnlockUi) {
                                 rfbFrameBitmap = img
                             }
                         }

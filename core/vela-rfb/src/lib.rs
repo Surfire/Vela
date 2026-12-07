@@ -77,6 +77,8 @@ enum RfbCommand {
     RequestUpdate {
         incremental: bool,
     },
+    RequestKeepalivePixel,
+    SetPaused(bool),
     Close,
 }
 
@@ -84,6 +86,7 @@ enum RfbCommand {
 pub struct RfbClientHandle {
     cmd_tx: mpsc::UnboundedSender<RfbCommand>,
     closed: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl RfbClientHandle {
@@ -107,6 +110,23 @@ impl RfbClientHandle {
         if !self.closed.load(Ordering::Relaxed) && !password.is_empty() {
             let _ = self.cmd_tx.send(RfbCommand::TypeUnlockPassword { password });
         }
+    }
+
+    /// Pauses framebuffer rendering & drops pixel buffers while keeping the TCP :5900
+    /// session silently alive so macOS `screensharingd` does not immediately re-lock the Mac
+    /// after remote unlock; unpausing resumes full-screen updates immediately.
+    pub fn set_paused(&self, paused: bool) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let prev = self.paused.swap(paused, Ordering::SeqCst);
+        if prev != paused {
+            let _ = self.cmd_tx.send(RfbCommand::SetPaused(paused));
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn close(&self) {
@@ -362,9 +382,11 @@ where
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RfbCommand>();
     let closed = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let handle = RfbClientHandle {
         cmd_tx: cmd_tx.clone(),
         closed: closed.clone(),
+        paused: paused.clone(),
     };
 
     if auto_type_unlock && !password.is_empty() {
@@ -444,6 +466,23 @@ where
                         break;
                     }
                 }
+                RfbCommand::RequestKeepalivePixel => {
+                    // 1x1 incremental keepalive request (<10 bytes every 25s) prevents TCP idle timeout
+                    // without transferring any desktop frames while QUIC virtual display is active.
+                    if send_fb_update_request(&mut writer, true, 1, 1).await.is_err() {
+                        break;
+                    }
+                }
+                RfbCommand::SetPaused(is_paused) => {
+                    if !is_paused {
+                        let packed = writer_dims.load(Ordering::Relaxed);
+                        let w = (packed >> 16) as u16;
+                        let h = (packed & 0xFFFF) as u16;
+                        if send_fb_update_request(&mut writer, false, w, h).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 RfbCommand::Close => {
                     let _ = writer.shutdown().await;
                     break;
@@ -453,8 +492,28 @@ where
         writer_closed.store(true, Ordering::SeqCst);
     });
 
+    // Lightweight 25s keepalive task active ONLY while paused (holds screensharingd session open
+    // with ~10 bytes / 25s so Mac stays unlocked until Vela session disconnects).
+    let ka_closed = closed.clone();
+    let ka_paused = paused.clone();
+    let ka_tx = cmd_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(25));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if ka_closed.load(Ordering::Relaxed) {
+                break;
+            }
+            if ka_paused.load(Ordering::Relaxed) {
+                let _ = ka_tx.send(RfbCommand::RequestKeepalivePixel);
+            }
+        }
+    });
+
     // Reader task
     let reader_closed = closed.clone();
+    let reader_paused = paused.clone();
     let reader_cmd_tx = cmd_tx;
     tokio::spawn(async move {
         let mut fb_w = init_w as usize;
@@ -628,7 +687,7 @@ where
                         break;
                     }
 
-                    if had_pixels && fb_w > 0 && fb_h > 0 {
+                    if had_pixels && fb_w > 0 && fb_h > 0 && !reader_paused.load(Ordering::Relaxed) {
                         let (ow, oh, rgba) = downscale_rgba(&fb, fb_w, fb_h, MAX_OUTPUT_DIMENSION);
                         cb(RfbEvent::Frame {
                             width: ow as u16,
@@ -637,8 +696,12 @@ where
                         });
                     }
 
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    let _ = reader_cmd_tx.send(RfbCommand::RequestUpdate { incremental: true });
+                    if !reader_paused.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        if !reader_paused.load(Ordering::Relaxed) {
+                            let _ = reader_cmd_tx.send(RfbCommand::RequestUpdate { incremental: true });
+                        }
+                    }
                 }
                 1 => {
                     // SetColourMapEntries

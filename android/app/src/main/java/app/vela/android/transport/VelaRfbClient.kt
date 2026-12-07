@@ -73,6 +73,12 @@ class VelaRfbClient {
         }
     }
 
+    fun setPaused(paused: Boolean) {
+        val h = handle
+        if (h == 0L) return
+        nativeRfbSetPaused(h, paused)
+    }
+
     fun disconnect() {
         val h = handle
         handle = 0L
@@ -135,6 +141,9 @@ class VelaRfbClient {
 
         @JvmStatic
         private external fun nativeRfbSendKey(handle: Long, keysym: Int, down: Boolean)
+
+        @JvmStatic
+        private external fun nativeRfbSetPaused(handle: Long, paused: Boolean)
 
         @JvmStatic
         private external fun nativeRfbDisconnect(handle: Long)
