@@ -29,6 +29,10 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/VelaHost"
 chmod +x "$APP_DIR/Contents/MacOS/VelaHost"
 
+if [[ -f "$ROOT/docs/brand/Vela.icns" ]]; then
+    cp "$ROOT/docs/brand/Vela.icns" "$APP_DIR/Contents/Resources/Vela.icns"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,6 +44,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <string>Vela Host</string>
     <key>CFBundleExecutable</key>
     <string>VelaHost</string>
+    <key>CFBundleIconFile</key>
+    <string>Vela</string>
     <key>CFBundleIdentifier</key>
     <string>app.vela.host</string>
     <key>CFBundleInfoDictionaryVersion</key>

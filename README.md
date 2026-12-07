@@ -1,4 +1,8 @@
-# Vela ⛵
+<p align="left">
+  <img src="docs/brand/vela-favicon.svg" alt="Vela" width="56" height="56" />
+</p>
+
+# Vela
 
 **非侵入式 Android → Mac 原生远程桌面：不黑屏、不锁屏、横竖屏自适应、国产输入法零吞字、无外设依然丝滑。**
 

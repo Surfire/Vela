@@ -127,7 +127,12 @@ private struct VelaMenuBarPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(nsImage: VelaMenuBarIcon.templateImage())
+                    .renderingMode(.template)
+                    .resizable()
+                    .frame(width: 16, height: 16)
+                    .foregroundStyle(.primary)
                 Text("Vela Host")
                     .font(.system(size: 15, weight: .semibold))
                 Spacer(minLength: 4)
@@ -309,12 +314,10 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            if let symbol = NSImage(systemSymbolName: "display.2", accessibilityDescription: "Vela Host") {
-                symbol.isTemplate = true
-                button.image = symbol
-            } else {
-                button.title = "Vela"
-            }
+            let icon = VelaMenuBarIcon.templateImage()
+            button.image = icon
+            button.imagePosition = .imageOnly
+            button.toolTip = "Vela Host"
             button.target = self
             button.action = #selector(togglePopover(_:))
         }
@@ -339,6 +342,42 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApplication.shared.activate()
         }
+    }
+}
+
+@MainActor
+enum VelaMenuBarIcon {
+    /// Crisp 18pt macOS menu bar template icon matching `docs/brand/vela-menubar-template.svg`.
+    static func templateImage() -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            NSColor.black.setFill()
+
+            let sail = NSBezierPath()
+            sail.move(to: NSPoint(x: 6.81, y: 1.30))
+            sail.line(to: NSPoint(x: 11.56, y: 5.40))
+            sail.line(to: NSPoint(x: 14.59, y: 9.64))
+            sail.line(to: NSPoint(x: 12.17, y: 12.81))
+            sail.line(to: NSPoint(x: 8.39, y: 11.97))
+            sail.line(to: NSPoint(x: 4.81, y: 11.64))
+            sail.line(to: NSPoint(x: 6.44, y: 5.91))
+            sail.close()
+            sail.fill()
+
+            let hull = NSBezierPath()
+            hull.move(to: NSPoint(x: 2.25, y: 13.88))
+            hull.line(to: NSPoint(x: 9.47, y: 14.11))
+            hull.line(to: NSPoint(x: 15.75, y: 13.13))
+            hull.line(to: NSPoint(x: 13.47, y: 15.41))
+            hull.line(to: NSPoint(x: 10.54, y: 16.11))
+            hull.line(to: NSPoint(x: 5.13, y: 16.30))
+            hull.close()
+            hull.fill()
+
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = "Vela Host"
+        return img
     }
 }
 
