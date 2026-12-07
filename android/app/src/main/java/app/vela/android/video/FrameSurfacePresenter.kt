@@ -96,7 +96,8 @@ class FrameSurfacePresenter(
     private val stillOverlayView: ImageView,
     private val onStatsUpdate: (fps: Int, width: Int, height: Int, stillActive: Boolean) -> Unit,
     private val onRequestKeyframe: () -> Unit,
-    private val onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> }
+    private val onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
+    private val onPreviewBitmapReady: ((Bitmap) -> Unit)? = null
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeThread = HandlerThread("vela-decode").apply { start() }
@@ -117,6 +118,7 @@ class FrameSurfacePresenter(
 
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
+    private var lastPreviewSavedMs = 0L
     @Volatile
     private var currentFps = 0
 
@@ -247,6 +249,14 @@ class FrameSurfacePresenter(
             }
             val bmp: Bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return@post
             if (currentVideoGeneration.get() != genSnapshot) return@post
+            val nowMs = System.currentTimeMillis()
+            if (onPreviewBitmapReady != null && nowMs - lastPreviewSavedMs >= 15_000L) {
+                lastPreviewSavedMs = nowMs
+                try {
+                    onPreviewBitmapReady.invoke(bmp)
+                } catch (_: Throwable) {
+                }
+            }
             mainHandler.post {
                 if (currentVideoGeneration.get() != genSnapshot) return@post
                 stillOverlayView.setImageBitmap(bmp)

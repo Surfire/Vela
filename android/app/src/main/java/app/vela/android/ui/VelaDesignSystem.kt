@@ -1,0 +1,380 @@
+package app.vela.android.ui
+
+import android.app.Activity
+import android.os.Build
+import android.view.WindowManager
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+
+object VelaColors {
+    val OledBlack = Color(0xFF000000)
+    val CardSurface = Color(0xFF141416)
+    val ElevatedSurface = Color(0xFF1C1C1F)
+    val SheetSurface = Color(0xFF16171B)
+    val GlassPill = Color(0xD917191E)
+    val GlassPillHigh = Color(0xEB1A1C22)
+    val PrimaryPillButton = Color(0xFF2C2C2E)
+    val CircleButton = Color(0xFF1E1E22)
+    val ActiveChip = Color(0x33FFFFFF)
+    val Hairline = Color(0x28FFFFFF)
+    val HairlineStrong = Color(0x3DFFFFFF)
+    val Divider = Color(0x26FFFFFF)
+    val AccentBlue = Color(0xFF0A84FF)
+    val ConnectedGreen = Color(0xFF30D158)
+    val DestructiveRed = Color(0xFFFF453A)
+    val TextPrimary = Color(0xFFF5F5F7)
+    val TextSecondary = Color(0xFF8E8E93)
+    val TextTertiary = Color(0xFF636366)
+}
+
+private val VelaDarkScheme = darkColorScheme(
+    primary = VelaColors.AccentBlue,
+    onPrimary = Color.White,
+    background = VelaColors.OledBlack,
+    onBackground = VelaColors.TextPrimary,
+    surface = VelaColors.CardSurface,
+    onSurface = VelaColors.TextPrimary,
+    surfaceVariant = VelaColors.ElevatedSurface,
+    onSurfaceVariant = VelaColors.TextSecondary,
+    outline = VelaColors.HairlineStrong,
+    error = VelaColors.DestructiveRed
+)
+
+@Composable
+fun VelaTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = VelaDarkScheme, content = content)
+}
+
+/** Edge-to-edge pure OLED chrome for Home screen (dark icons off, transparent system bars). */
+fun Activity.applyVelaEdgeToEdge() {
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    @Suppress("DEPRECATION")
+    window.statusBarColor = android.graphics.Color.TRANSPARENT
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = android.graphics.Color.TRANSPARENT
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.isAppearanceLightStatusBars = false
+    controller.isAppearanceLightNavigationBars = false
+}
+
+/** True immersive OLED mode for Session screen: hides both status bar and navigation bar. */
+fun Activity.applyVelaImmersiveFullscreen() {
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val lp = window.attributes
+        lp.layoutInDisplayCutoutMode =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        window.attributes = lp
+    }
+    @Suppress("DEPRECATION")
+    window.statusBarColor = android.graphics.Color.BLACK
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = android.graphics.Color.BLACK
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.isAppearanceLightStatusBars = false
+    controller.isAppearanceLightNavigationBars = false
+    controller.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller.hide(WindowInsetsCompat.Type.systemBars())
+}
+
+/**
+ * Lightweight bespoke monochrome SF-inspired vector icons (zero material-icons-extended APK bloat).
+ */
+object VelaIcons {
+    private val stroke = SolidColor(Color.White)
+
+    private fun icon(name: String, builder: ImageVector.Builder.() -> Unit): ImageVector =
+        ImageVector.Builder(
+            name = name,
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply(builder).build()
+
+    val Settings: ImageVector by lazy {
+        icon("Settings") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Center ring
+                moveTo(15f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 9f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 15f, 12f)
+            }
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(19.4f, 15f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 19.73f, 16.82f)
+                lineTo(19.79f, 16.88f)
+                arcTo(2f, 2f, 0f, true, true, 16.96f, 19.71f)
+                lineTo(16.9f, 19.65f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 15.08f, 19.32f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 14.08f, 20.83f)
+                lineTo(14.08f, 21f)
+                arcTo(2f, 2f, 0f, true, true, 10.08f, 21f)
+                lineTo(10.08f, 20.91f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 9f, 19.4f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 7.18f, 19.73f)
+                lineTo(7.12f, 19.79f)
+                arcTo(2f, 2f, 0f, true, true, 4.29f, 16.96f)
+                lineTo(4.35f, 16.9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 4.68f, 15.08f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 3.17f, 14.08f)
+                lineTo(3f, 14.08f)
+                arcTo(2f, 2f, 0f, true, true, 3f, 10.08f)
+                lineTo(3.09f, 10.08f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 4.6f, 9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 4.27f, 7.18f)
+                lineTo(4.21f, 7.12f)
+                arcTo(2f, 2f, 0f, true, true, 7.04f, 4.29f)
+                lineTo(7.1f, 4.35f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 8.92f, 4.68f)
+                horizontalLineTo(9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 10f, 3.17f)
+                verticalLineTo(3f)
+                arcTo(2f, 2f, 0f, true, true, 14f, 3f)
+                verticalLineTo(3.09f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 15f, 4.6f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 16.82f, 4.27f)
+                lineTo(16.88f, 4.21f)
+                arcTo(2f, 2f, 0f, true, true, 19.71f, 7.04f)
+                lineTo(19.65f, 7.1f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 19.32f, 8.92f)
+                verticalLineTo(9f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 20.83f, 10f)
+                horizontalLineTo(21f)
+                arcTo(2f, 2f, 0f, true, true, 21f, 14f)
+                horizontalLineTo(20.91f)
+                arcTo(1.65f, 1.65f, 0f, false, false, 19.4f, 15f)
+                close()
+            }
+        }
+    }
+
+    val Plus: ImageVector by lazy {
+        icon("Plus") {
+            path(stroke = stroke, strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round) {
+                moveTo(12f, 5f); lineTo(12f, 19f)
+                moveTo(5f, 12f); lineTo(19f, 12f)
+            }
+        }
+    }
+
+    val MoreHorizontal: ImageVector by lazy {
+        icon("MoreHorizontal") {
+            for (cx in listOf(6f, 12f, 18f)) {
+                path(fill = stroke) {
+                    moveTo(cx + 1.55f, 12f)
+                    arcTo(1.55f, 1.55f, 0f, true, true, cx - 1.55f, 12f)
+                    arcTo(1.55f, 1.55f, 0f, true, true, cx + 1.55f, 12f)
+                    close()
+                }
+            }
+        }
+    }
+
+    val MacMonitor: ImageVector by lazy {
+        icon("MacMonitor") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 5f); lineTo(20f, 5f)
+                quadTo(21.5f, 5f, 21.5f, 6.5f)
+                lineTo(21.5f, 15.5f)
+                quadTo(21.5f, 17f, 20f, 17f)
+                lineTo(4f, 17f)
+                quadTo(2.5f, 17f, 2.5f, 15.5f)
+                lineTo(2.5f, 6.5f)
+                quadTo(2.5f, 5f, 4f, 5f)
+                close()
+                moveTo(12f, 17f); lineTo(12f, 20.5f)
+                moveTo(8.5f, 20.5f); lineTo(15.5f, 20.5f)
+            }
+        }
+    }
+
+    val WifiSignal: ImageVector by lazy {
+        icon("WifiSignal") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round) {
+                moveTo(3.5f, 9.5f); quadTo(12f, 2.5f, 20.5f, 9.5f)
+                moveTo(6.8f, 13f); quadTo(12f, 8.2f, 17.2f, 13f)
+                moveTo(10f, 16.5f); quadTo(12f, 14.5f, 14f, 16.5f)
+            }
+            path(fill = stroke) {
+                moveTo(13.2f, 19.3f)
+                arcTo(1.2f, 1.2f, 0f, true, true, 10.8f, 19.3f)
+                arcTo(1.2f, 1.2f, 0f, true, true, 13.2f, 19.3f)
+                close()
+            }
+        }
+    }
+
+    val PointerArrow: ImageVector by lazy {
+        icon("PointerArrow") {
+            path(fill = stroke, pathFillType = PathFillType.NonZero) {
+                moveTo(6.2f, 3.6f)
+                lineTo(6.2f, 19.4f)
+                lineTo(10.3f, 15.5f)
+                lineTo(13.1f, 20.8f)
+                lineTo(15.3f, 19.6f)
+                lineTo(12.5f, 14.4f)
+                lineTo(18.2f, 14.1f)
+                close()
+            }
+        }
+    }
+
+    val DirectTouch: ImageVector by lazy {
+        icon("DirectTouch") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round) {
+                moveTo(12f, 4f); arcTo(8f, 8f, 0f, true, true, 11.99f, 4f)
+            }
+            path(fill = stroke) {
+                moveTo(15f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 9f, 12f)
+                arcTo(3f, 3f, 0f, true, true, 15f, 12f)
+                close()
+            }
+        }
+    }
+
+    val Keyboard: ImageVector by lazy {
+        icon("Keyboard") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 6f); lineTo(20f, 6f)
+                quadTo(21.5f, 6f, 21.5f, 7.5f)
+                lineTo(21.5f, 16.5f)
+                quadTo(21.5f, 18f, 20f, 18f)
+                lineTo(4f, 18f)
+                quadTo(2.5f, 18f, 2.5f, 16.5f)
+                lineTo(2.5f, 7.5f)
+                quadTo(2.5f, 6f, 4f, 6f)
+                close()
+                // Keycaps row 1
+                moveTo(6.5f, 10f); lineTo(7.5f, 10f)
+                moveTo(10.2f, 10f); lineTo(11.2f, 10f)
+                moveTo(13.8f, 10f); lineTo(14.8f, 10f)
+                moveTo(17.2f, 10f); lineTo(17.8f, 10f)
+                // Spacebar
+                moveTo(8f, 14.3f); lineTo(16f, 14.3f)
+            }
+        }
+    }
+
+    val Waveform: ImageVector by lazy {
+        icon("Waveform") {
+            path(stroke = stroke, strokeLineWidth = 1.95f, strokeLineCap = StrokeCap.Round) {
+                moveTo(4.5f, 10f); lineTo(4.5f, 14f)
+                moveTo(8.25f, 7f); lineTo(8.25f, 17f)
+                moveTo(12f, 4.5f); lineTo(12f, 19.5f)
+                moveTo(15.75f, 7.5f); lineTo(15.75f, 16.5f)
+                moveTo(19.5f, 10.2f); lineTo(19.5f, 13.8f)
+            }
+        }
+    }
+
+    val WindowStack: ImageVector by lazy {
+        icon("WindowStack") {
+            path(stroke = stroke, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Front window card
+                moveTo(5f, 7.5f); lineTo(15.5f, 7.5f)
+                quadTo(17f, 7.5f, 17f, 9f)
+                lineTo(17f, 18.5f)
+                quadTo(17f, 20f, 15.5f, 20f)
+                lineTo(5f, 20f)
+                quadTo(3.5f, 20f, 3.5f, 18.5f)
+                lineTo(3.5f, 9f)
+                quadTo(3.5f, 7.5f, 5f, 7.5f)
+                close()
+                // Back stacked card peeking top-right
+                moveTo(7.5f, 7.5f); lineTo(7.5f, 5.5f)
+                quadTo(7.5f, 4f, 9f, 4f)
+                lineTo(19f, 4f)
+                quadTo(20.5f, 4f, 20.5f, 5.5f)
+                lineTo(20.5f, 15f)
+                quadTo(20.5f, 16.5f, 19f, 16.5f)
+                lineTo(17f, 16.5f)
+            }
+        }
+    }
+
+    val CommandKey: ImageVector by lazy {
+        icon("CommandKey") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Classic macOS ⌘ cloverleaf
+                moveTo(9f, 9f); lineTo(15f, 9f); lineTo(15f, 15f); lineTo(9f, 15f); close()
+                moveTo(9f, 9f); lineTo(6.8f, 9f); arcTo(2.3f, 2.3f, 0f, true, true, 9f, 6.8f); lineTo(9f, 9f)
+                moveTo(15f, 9f); lineTo(15f, 6.8f); arcTo(2.3f, 2.3f, 0f, true, true, 17.2f, 9f); lineTo(15f, 9f)
+                moveTo(15f, 15f); lineTo(17.2f, 15f); arcTo(2.3f, 2.3f, 0f, true, true, 15f, 17.2f); lineTo(15f, 15f)
+                moveTo(9f, 15f); lineTo(9f, 17.2f); arcTo(2.3f, 2.3f, 0f, true, true, 6.8f, 15f); lineTo(9f, 15f)
+            }
+        }
+    }
+
+    val ChevronRight: ImageVector by lazy {
+        icon("ChevronRight") {
+            path(stroke = stroke, strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(9.5f, 6f); lineTo(15.5f, 12f); lineTo(9.5f, 18f)
+            }
+        }
+    }
+
+    val ChevronLeft: ImageVector by lazy {
+        icon("ChevronLeft") {
+            path(stroke = stroke, strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(14.5f, 6f); lineTo(8.5f, 12f); lineTo(14.5f, 18f)
+            }
+        }
+    }
+
+    val Lock: ImageVector by lazy {
+        icon("Lock") {
+            path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(7f, 11f); lineTo(17f, 11f)
+                quadTo(18.5f, 11f, 18.5f, 12.5f)
+                lineTo(18.5f, 19f)
+                quadTo(18.5f, 20.5f, 17f, 20.5f)
+                lineTo(7f, 20.5f)
+                quadTo(5.5f, 20.5f, 5.5f, 19f)
+                lineTo(5.5f, 12.5f)
+                quadTo(5.5f, 11f, 7f, 11f)
+                close()
+                moveTo(8.5f, 11f); lineTo(8.5f, 8f)
+                arcTo(3.5f, 3.5f, 0f, false, true, 15.5f, 8f)
+                lineTo(15.5f, 11f)
+            }
+        }
+    }
+
+    val Refresh: ImageVector by lazy {
+        icon("Refresh") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(19.5f, 12f)
+                arcTo(7.5f, 7.5f, 0f, true, true, 17.3f, 6.7f)
+                moveTo(19.5f, 4.5f); lineTo(19.5f, 8.5f); lineTo(15.5f, 8.5f)
+            }
+        }
+    }
+
+    val CloseX: ImageVector by lazy {
+        icon("CloseX") {
+            path(stroke = stroke, strokeLineWidth = 1.95f, strokeLineCap = StrokeCap.Round) {
+                moveTo(6.5f, 6.5f); lineTo(17.5f, 17.5f)
+                moveTo(17.5f, 6.5f); lineTo(6.5f, 17.5f)
+            }
+        }
+    }
+}
