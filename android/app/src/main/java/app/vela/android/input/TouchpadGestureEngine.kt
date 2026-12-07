@@ -3,6 +3,7 @@ package app.vela.android.input
 import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
+import app.vela.android.video.VideoViewportRect
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -15,7 +16,7 @@ import kotlin.math.hypot
  */
 class TouchpadGestureEngine(
     private val isDirectMode: () -> Boolean,
-    private val getViewSize: () -> Pair<Int, Int>,
+    private val getViewportRect: () -> VideoViewportRect,
     private val onMoveDelta: (dx: Float, dy: Float) -> Unit,
     private val onMoveAbsolute: (xNorm: Float, yNorm: Float) -> Unit,
     private val onButton: (xNorm: Float, yNorm: Float, button: String, down: Boolean, useCurrentPos: Boolean) -> Unit,
@@ -41,8 +42,8 @@ class TouchpadGestureEngine(
     private var longPressRunnable: Runnable? = null
 
     fun onTouchEvent(event: MotionEvent): Boolean {
-        val (vw, vh) = getViewSize()
-        if (vw <= 0 || vh <= 0) return false
+        val viewport = getViewportRect()
+        if (!viewport.isValid) return false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -56,8 +57,7 @@ class TouchpadGestureEngine(
                 movedBeyondSlop = false
                 isDragging = false
 
-                val nx = (event.x / vw).coerceIn(0f, 1f)
-                val ny = (event.y / vh).coerceIn(0f, 1f)
+                val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
 
                 longPressRunnable = Runnable {
                     if (!movedBeyondSlop && maxPointerCount == 1) {
@@ -94,8 +94,7 @@ class TouchpadGestureEngine(
                     val dt = (event.eventTime - lastScrollTimeMs).coerceAtLeast(1L)
                     if (hypot(dx.toDouble(), dy.toDouble()) > 3.0) {
                         movedBeyondSlop = true
-                        val nx = (cx / vw).coerceIn(0f, 1f)
-                        val ny = (cy / vh).coerceIn(0f, 1f)
+                        val (nx, ny) = viewport.mapTouchToNormalized(cx, cy)
                         onScroll(nx, ny, dx * 1.4f, dy * 1.4f, "Changed")
                         scrollVelX = (dx * 16f) / dt
                         scrollVelY = (dy * 16f) / dt
@@ -116,7 +115,8 @@ class TouchpadGestureEngine(
                     }
                     if (movedBeyondSlop) {
                         if (isDirectMode()) {
-                            onMoveAbsolute((event.x / vw).coerceIn(0f, 1f), (event.y / vh).coerceIn(0f, 1f))
+                            val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
+                            onMoveAbsolute(nx, ny)
                         } else {
                             // Subtle velocity acceleration curve for silky thumb trackpad feel
                             val speed = hypot(dx.toDouble(), dy.toDouble()).toFloat()
@@ -132,8 +132,7 @@ class TouchpadGestureEngine(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 cancelLongPress()
-                val nx = (event.x / vw).coerceIn(0f, 1f)
-                val ny = (event.y / vh).coerceIn(0f, 1f)
+                val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
                 val elapsed = event.eventTime - downTimeMs
 
                 if (isDragging) {

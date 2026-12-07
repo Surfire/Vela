@@ -39,6 +39,7 @@ import app.vela.android.input.VelaImeProxyView
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.video.FrameSurfacePresenter
+import app.vela.android.video.VideoViewportRect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -58,6 +59,12 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var gestureEngine: TouchpadGestureEngine? = null
     private var imeProxyView: VelaImeProxyView? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var videoRootContainer: FrameLayout? = null
+    private var videoSurfaceView: SurfaceView? = null
+    private var videoStillOverlay: ImageView? = null
+    private var remoteVideoWidth: Int = 0
+    private var remoteVideoHeight: Int = 0
+    private var currentViewportRect: VideoViewportRect = VideoViewportRect(0, 0, 0, 0)
 
     private var statusText by mutableStateOf("正在通过 QUIC 并发连接…")
     private var connectedAddr by mutableStateOf("")
@@ -130,11 +137,47 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         // 500ms debounce so accidental phone tilts don't flap Mac VirtualDisplay orientation.
         orientationDebounce?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
-            val dm = resources.displayMetrics
-            client.sendOrientation(nowPortrait, dm.widthPixels, dm.heightPixels, 2)
+            val (targetW, targetH) = currentTargetDisplaySize()
+            client.sendOrientation(nowPortrait, targetW, targetH, 2)
         }
         orientationDebounce = task
         mainHandler.postDelayed(task, 500L)
+    }
+
+    private fun currentTargetDisplaySize(): Pair<Int, Int> {
+        val root = videoRootContainer
+        if (root != null && root.width > 0 && root.height > 0) {
+            return root.width to root.height
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun updateRemoteVideoSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        if (width == remoteVideoWidth && height == remoteVideoHeight) return
+        remoteVideoWidth = width
+        remoteVideoHeight = height
+        relayoutVideoViews()
+    }
+
+    private fun relayoutVideoViews() {
+        val root = videoRootContainer ?: return
+        val cw = root.width
+        val ch = root.height
+        if (cw <= 0 || ch <= 0) return
+        val rect = VideoViewportRect.computeFitRect(cw, ch, remoteVideoWidth, remoteVideoHeight)
+        currentViewportRect = rect
+        applyViewportLayout(videoSurfaceView, rect)
+        applyViewportLayout(videoStillOverlay, rect)
+    }
+
+    private fun applyViewportLayout(view: View?, rect: VideoViewportRect) {
+        val v = view ?: return
+        val lp = v.layoutParams as? FrameLayout.LayoutParams
+        if (lp == null || lp.width != rect.width || lp.height != rect.height || lp.gravity != Gravity.CENTER) {
+            v.layoutParams = FrameLayout.LayoutParams(rect.width, rect.height, Gravity.CENTER)
+        }
     }
 
     @Composable
@@ -396,6 +439,20 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
         }
+        this.videoRootContainer = root
+        this.videoSurfaceView = surfaceView
+        this.videoStillOverlay = stillOverlay
+
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val newW = right - left
+            val newH = bottom - top
+            val oldW = oldRight - oldLeft
+            val oldH = oldBottom - oldTop
+            if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH || !currentViewportRect.isValid)) {
+                currentViewportRect = VideoViewportRect.computeFitRect(newW, newH, remoteVideoWidth, remoteVideoHeight)
+                root.post { relayoutVideoViews() }
+            }
+        }
 
         val imeProxy = VelaImeProxyView(
             context = ctx,
@@ -414,7 +471,8 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 val mode = if (still) "4:4:4 静止锐化" else "${fps}fps 硬解"
                 statsBadge = "${w}×${h} · $mode · $connectedAddr"
             },
-            onRequestKeyframe = { client.requestKeyframe() }
+            onRequestKeyframe = { client.requestKeyframe() },
+            onVideoSizeChanged = { w, h -> updateRemoteVideoSize(w, h) }
         )
         this.presenter = p
 
@@ -427,7 +485,13 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
 
         val engine = TouchpadGestureEngine(
             isDirectMode = { directTouchMode },
-            getViewSize = { root.width to root.height },
+            getViewportRect = {
+                if (currentViewportRect.isValid) {
+                    currentViewportRect
+                } else {
+                    VideoViewportRect.computeFitRect(root.width, root.height, remoteVideoWidth, remoteVideoHeight)
+                }
+            },
             onMoveDelta = { dx, dy -> client.sendPointerDelta(dx, dy) },
             onMoveAbsolute = { x, y -> client.sendPointerMove(x, y) },
             onButton = { x, y, btn, down, cur -> client.sendPointerButton(x, y, btn, down, cur) },
@@ -496,11 +560,11 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             if (prefs.getString("fingerprint", "").isNullOrBlank() && fingerprintHex.length == 64) {
                 prefs.edit().putString("fingerprint", fingerprintHex).apply()
             }
-            val dm = resources.displayMetrics
+            val (targetW, targetH) = currentTargetDisplaySize()
             client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                width = dm.widthPixels,
-                height = dm.heightPixels,
+                width = targetW,
+                height = targetH,
                 scale = 2,
                 portrait = isPortrait,
                 hevc = true
@@ -521,6 +585,18 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             try {
                 val root = JSONObject(json)
                 when {
+                    root.has("HelloAck") -> {
+                        val o = root.getJSONObject("HelloAck")
+                        val w = o.optInt("display_width", 0)
+                        val h = o.optInt("display_height", 0)
+                        updateRemoteVideoSize(w, h)
+                    }
+                    root.has("DisplayChanged") -> {
+                        val o = root.getJSONObject("DisplayChanged")
+                        val w = o.optInt("width", 0)
+                        val h = o.optInt("height", 0)
+                        updateRemoteVideoSize(w, h)
+                    }
                     root.has("FocusRequiredNotice") -> {
                         val o = root.getJSONObject("FocusRequiredNotice")
                         focusNotice = Triple(
@@ -580,7 +656,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         format: Int,
         payload: ByteArray
     ) {
-        presenter?.submitStillFrame(width, height, payload)
+        presenter?.submitStillFrame(gopId, frameId, width, height, payload)
     }
 
     override fun onDestroy() {

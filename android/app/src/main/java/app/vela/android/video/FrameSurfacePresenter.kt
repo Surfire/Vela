@@ -11,6 +11,81 @@ import android.view.Surface
 import android.view.View
 import android.widget.ImageView
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Pure Kotlin state tracker guarding the 250ms crisp still overlay against stale frames:
+ * rejects still frames whose dimensions mismatch active video, whose gopId is behind
+ * the latest video GOP, whose frameId is older than the latest motion frame in the same GOP,
+ * or whose generation has been superseded by a newer video frame.
+ */
+internal class StillFrameGuard {
+    var hasVideoFrame: Boolean = false
+        private set
+    var latestVideoGopId: Int = 0
+        private set
+    var latestVideoFrameId: Int = 0
+        private set
+    var activeWidth: Int = 0
+        private set
+    var activeHeight: Int = 0
+        private set
+    var videoGeneration: Long = 0L
+        private set
+
+    fun onVideoFrame(gopId: Int, frameId: Int, width: Int, height: Int): Long {
+        if (!hasVideoFrame) {
+            latestVideoGopId = gopId
+            latestVideoFrameId = frameId
+            hasVideoFrame = true
+        } else {
+            val incomingGop = gopId.toUInt()
+            val currentGop = latestVideoGopId.toUInt()
+            if (incomingGop > currentGop ||
+                (incomingGop == currentGop && frameId.toUInt() >= latestVideoFrameId.toUInt())
+            ) {
+                latestVideoGopId = gopId
+                latestVideoFrameId = frameId
+            }
+        }
+        if (width > 0 && height > 0) {
+            activeWidth = width
+            activeHeight = height
+        }
+        videoGeneration += 1L
+        return videoGeneration
+    }
+
+    fun onCodecReleased(): Long {
+        activeWidth = 0
+        activeHeight = 0
+        videoGeneration += 1L
+        return videoGeneration
+    }
+
+    fun shouldAcceptStillFrame(
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        expectedGeneration: Long = videoGeneration
+    ): Boolean {
+        if (expectedGeneration != videoGeneration) return false
+        if (width <= 0 || height <= 0) return false
+        if (activeWidth > 0 && activeHeight > 0 && (width != activeWidth || height != activeHeight)) {
+            return false
+        }
+        if (hasVideoFrame) {
+            val stillGop = gopId.toUInt()
+            val latestGop = latestVideoGopId.toUInt()
+            if (stillGop < latestGop) return false
+            if (stillGop == latestGop && frameId.toUInt() < latestVideoFrameId.toUInt()) {
+                return false
+            }
+        }
+        return true
+    }
+}
 
 /**
  * Unified 2-layer zero-copy presenter (MIT Axiomatic Convergence):
@@ -20,7 +95,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class FrameSurfacePresenter(
     private val stillOverlayView: ImageView,
     private val onStatsUpdate: (fps: Int, width: Int, height: Int, stillActive: Boolean) -> Unit,
-    private val onRequestKeyframe: () -> Unit
+    private val onRequestKeyframe: () -> Unit,
+    private val onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> }
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeThread = HandlerThread("vela-decode").apply { start() }
@@ -33,6 +109,11 @@ class FrameSurfacePresenter(
     private var configuredHeight = 0
     private var configuredCodecId = 0
     private var waitingForKeyframe = true
+    private var lastReportedVideoWidth = 0
+    private var lastReportedVideoHeight = 0
+
+    private val stillGuard = StillFrameGuard()
+    private val currentVideoGeneration = AtomicLong(0L)
 
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
@@ -41,13 +122,22 @@ class FrameSurfacePresenter(
 
     fun attachSurface(newSurface: Surface) {
         decodeHandler.post {
+            val sameSurface = (surface === newSurface)
             surface = newSurface
             try {
                 newSurface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             } catch (_: Throwable) {
             }
-            waitingForKeyframe = true
-            onRequestKeyframe()
+            if (!sameSurface) {
+                if (codec != null) {
+                    releaseCodecLocked()
+                }
+                waitingForKeyframe = true
+                onRequestKeyframe()
+            } else if (codec == null) {
+                waitingForKeyframe = true
+                onRequestKeyframe()
+            }
         }
     }
 
@@ -90,6 +180,19 @@ class FrameSurfacePresenter(
             if (waitingForKeyframe && !isKeyframe) return@post
             waitingForKeyframe = false
 
+            val gen = stillGuard.onVideoFrame(gopId, frameId, configuredWidth, configuredHeight)
+            currentVideoGeneration.set(gen)
+
+            if (configuredWidth > 0 && configuredHeight > 0 &&
+                (configuredWidth != lastReportedVideoWidth || configuredHeight != lastReportedVideoHeight)
+            ) {
+                lastReportedVideoWidth = configuredWidth
+                lastReportedVideoHeight = configuredHeight
+                val reportedW = configuredWidth
+                val reportedH = configuredHeight
+                mainHandler.post { onVideoSizeChanged(reportedW, reportedH) }
+            }
+
             // Hide still overlay immediately when motion video resumes.
             mainHandler.post {
                 if (stillOverlayView.visibility == View.VISIBLE) {
@@ -130,10 +233,22 @@ class FrameSurfacePresenter(
         }
     }
 
-    fun submitStillFrame(width: Int, height: Int, payload: ByteArray) {
+    fun submitStillFrame(
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        payload: ByteArray
+    ) {
         decodeHandler.post {
+            val genSnapshot = stillGuard.videoGeneration
+            if (!stillGuard.shouldAcceptStillFrame(gopId, frameId, width, height, genSnapshot)) {
+                return@post
+            }
             val bmp: Bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return@post
+            if (currentVideoGeneration.get() != genSnapshot) return@post
             mainHandler.post {
+                if (currentVideoGeneration.get() != genSnapshot) return@post
                 stillOverlayView.setImageBitmap(bmp)
                 stillOverlayView.visibility = View.VISIBLE
                 onStatsUpdate(currentFps, width, height, true)
@@ -193,6 +308,7 @@ class FrameSurfacePresenter(
         codec = null
         configuredWidth = 0
         configuredHeight = 0
+        currentVideoGeneration.set(stillGuard.onCodecReleased())
     }
 
     fun release() {
