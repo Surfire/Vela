@@ -220,6 +220,11 @@ class VelaNativeClient {
     fun returnWindow(windowId: Int) =
         sendControlJson(JSONObject().put("ReturnWindow", JSONObject().put("window_id", windowId)).toString())
 
+    fun returnAllWindows() = sendControlJson("\"ReturnAllWindows\"")
+
+    fun focusWindow(windowId: Int) =
+        sendControlJson(JSONObject().put("FocusWindow", JSONObject().put("window_id", windowId)).toString())
+
     fun inspectAx(xNorm: Float, yNorm: Float) =
         sendControlJson(
             JSONObject().put(

@@ -1,9 +1,12 @@
 package app.vela.android
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Outline
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +15,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Base64
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -22,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -34,8 +39,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +49,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -54,18 +59,29 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import app.vela.android.input.AppAwareShortcutPresets
 import app.vela.android.input.TouchpadGestureEngine
 import app.vela.android.input.VelaImeProxyView
+import app.vela.android.input.VelaShortcut
+import app.vela.android.input.VelaShortcutCodec
+import app.vela.android.input.VelaShortcutPrefs
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
+import app.vela.android.ui.CapsuleAppSwitcherButton
+import app.vela.android.ui.EmptyVirtualDesktopPrompt
+import app.vela.android.ui.VelaAppSwitcherSheetContent
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaIcons
+import app.vela.android.ui.VelaShortcutEditorSheetContent
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.video.FrameSurfacePresenter
 import app.vela.android.video.VideoViewportRect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -73,6 +89,7 @@ import java.io.FileOutputStream
 data class MacWindowItem(
     val windowId: Int,
     val appName: String,
+    val bundleId: String,
     val title: String,
     val displayIndex: Int,
     val onVirtual: Boolean
@@ -113,10 +130,16 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     // Focus-Borrow confirmation notice (shown when Mac physical HID is active <1.5s)
     private var focusNotice by mutableStateOf<Triple<String, Float, Float>?>(null)
 
-    // Bottom sheets: Window Pull/Return, More/Telemetry, and AX Semantic Reader
+    // Bottom sheets: Window Pull/Return, More/Telemetry, Custom Shortcuts, and AX Semantic Reader
     private var showWindowsSheet by mutableStateOf(false)
     private var showMoreSheet by mutableStateOf(false)
+    private var showShortcutEditorSheet by mutableStateOf(false)
     private var windowsList by mutableStateOf<List<MacWindowItem>>(emptyList())
+    private var appIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
+    private var activeAppBundleId by mutableStateOf("")
+    private var activeAppName by mutableStateOf("")
+    private var activeAppIsTerminal by mutableStateOf(false)
+    private var customShortcuts by mutableStateOf<List<VelaShortcut>>(VelaShortcutCodec.defaultShortcuts())
     private var axReaderContent by mutableStateOf<Pair<String, String>?>(null)
 
     // Voice preview capsule (physical-level terminal safety: never auto-Enter!)
@@ -124,6 +147,17 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var isListeningVoice by mutableStateOf(false)
 
     private var orientationDebounce: Runnable? = null
+
+    private val recordAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startVoiceRecognitionInternal()
+        } else {
+            voiceCapsuleText = ""
+            showToast("未授予麦克风权限，可手动输入预览")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -133,6 +167,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
         }
 
+        customShortcuts = VelaShortcutPrefs.load(this)
         isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         val lanIp = intent.getStringExtra("lan_ip").orEmpty()
@@ -426,7 +461,30 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Expandable ⌘ Shortcut Strip (clean monochrome keycaps, zero overflow clipping)
+                // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled)
+                AnimatedVisibility(
+                    visible = isConnected && windowsList.isNotEmpty() && windowsList.none { it.onVirtual } && dockExpanded && !showShortcutStrip,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 }
+                ) {
+                    EmptyVirtualDesktopPrompt(
+                        windowsList = windowsList,
+                        appIcons = appIcons,
+                        onClick = {
+                            client.requestWindows()
+                            showWindowsSheet = true
+                        }
+                    )
+                }
+
+                // Expandable ⌘ Shortcut Strip (App-Aware smart keys + user shortcuts + "+ 自定义")
+                val smartShortcuts = remember(activeAppBundleId, activeAppIsTerminal, customShortcuts) {
+                    AppAwareShortcutPresets.forApp(
+                        bundleId = activeAppBundleId,
+                        isTerminal = activeAppIsTerminal,
+                        existing = customShortcuts
+                    )
+                }
                 AnimatedVisibility(
                     visible = dockExpanded && showShortcutStrip,
                     enter = fadeIn() + slideInVertically { it / 2 },
@@ -444,17 +502,41 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            KeycapChip("Esc") { client.sendKeyTap(53) }
-                            KeycapChip("Tab") { client.sendKeyTap(48) }
-                            KeycapChip("⌃C") { client.sendKeyTap(8, 0x02) }
-                            KeycapChip("⌘S") { client.sendKeyTap(1, 0x08) }
-                            KeycapChip("⌘Z") { client.sendKeyTap(6, 0x08) }
-                            KeycapChip("⌘C") { client.sendKeyTap(8, 0x08) }
-                            KeycapChip("⌘V") { client.sendKeyTap(9, 0x08) }
-                            KeycapChip("←") { client.sendKeyTap(123) }
-                            KeycapChip("↑") { client.sendKeyTap(126) }
-                            KeycapChip("↓") { client.sendKeyTap(125) }
-                            KeycapChip("→") { client.sendKeyTap(124) }
+                            smartShortcuts.forEach { s ->
+                                KeycapChip(label = s.label, smartIndicator = true) {
+                                    client.sendKeyTap(s.macKeycode, s.modifiers)
+                                }
+                            }
+                            if (smartShortcuts.isNotEmpty() && customShortcuts.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(horizontal = 2.dp)
+                                        .width(1.dp)
+                                        .height(18.dp)
+                                        .background(VelaColors.Divider)
+                                )
+                            }
+                            customShortcuts.forEach { s ->
+                                KeycapChip(label = s.label) {
+                                    client.sendKeyTap(s.macKeycode, s.modifiers)
+                                }
+                            }
+                            Surface(
+                                color = VelaColors.AccentBlue.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VelaColors.AccentBlue.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { showShortcutEditorSheet = true }
+                            ) {
+                                Text(
+                                    text = "+ 自定义",
+                                    color = VelaColors.AccentBlue,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -499,9 +581,11 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                     active = isListeningVoice,
                                     onClick = { toggleVoiceInput() }
                                 )
-                                CapsuleIconButton(
-                                    icon = VelaIcons.WindowStack,
-                                    contentDescription = "窗口管理",
+                                CapsuleAppSwitcherButton(
+                                    windowsList = windowsList,
+                                    appIcons = appIcons,
+                                    activeAppBundleId = activeAppBundleId,
+                                    activeAppName = activeAppName,
                                     onClick = {
                                         client.requestWindows()
                                         showWindowsSheet = true
@@ -677,95 +761,83 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 }
             }
 
-            // Window Pull / Return In-Window OLED Sheet
+            // Window Pull / Return / Focus In-Window OLED Sheet
             ImmersiveOledSheet(
                 visible = showWindowsSheet,
                 onDismiss = { showWindowsSheet = false }
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Mac 多屏窗口", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.TextPrimary)
-                        TextButton(onClick = { client.requestWindows() }) {
-                            Text("刷新", color = VelaColors.AccentBlue)
-                        }
+                VelaAppSwitcherSheetContent(
+                    windowsList = windowsList,
+                    appIcons = appIcons,
+                    activeAppBundleId = activeAppBundleId,
+                    onRefresh = { client.requestWindows() },
+                    onReturnAll = {
+                        client.returnAllWindows()
+                        showWindowsSheet = false
+                        showToast("已将副屏应用全部归位", 1600L)
+                        mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                    },
+                    onFocusWindow = { windowId ->
+                        client.focusWindow(windowId)
+                        showWindowsSheet = false
+                    },
+                    onReturnWindow = { windowId ->
+                        client.returnWindow(windowId)
+                        mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                    },
+                    onPullWindow = { windowId ->
+                        client.pullWindow(windowId)
+                        showWindowsSheet = false
+                        mainHandler.postDelayed({ client.requestWindows() }, 350L)
                     }
-                    if (windowsList.isEmpty()) {
-                        Text(
-                            "正在读取窗口列表…",
-                            fontSize = 14.sp,
-                            color = VelaColors.TextSecondary,
-                            modifier = Modifier.padding(vertical = 20.dp)
-                        )
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.heightIn(max = 360.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            items(windowsList) { w ->
-                                Surface(
-                                    color = if (w.onVirtual) Color(0xFF13263E) else VelaColors.CardSurface,
-                                    shape = RoundedCornerShape(14.dp),
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (w.onVirtual) VelaColors.AccentBlue.copy(alpha = 0.55f) else VelaColors.Hairline
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            if (w.onVirtual) client.returnWindow(w.windowId)
-                                            else client.pullWindow(w.windowId)
-                                            showWindowsSheet = false
-                                        }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(
-                                                text = w.title,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = VelaColors.TextPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "${w.appName} · 屏 ${w.displayIndex}",
-                                                fontSize = 12.sp,
-                                                color = VelaColors.TextSecondary
-                                            )
-                                        }
-                                        Surface(
-                                            color = if (w.onVirtual) VelaColors.AccentBlue else VelaColors.ElevatedSurface,
-                                            shape = RoundedCornerShape(10.dp)
-                                        ) {
-                                            Text(
-                                                text = if (w.onVirtual) "归位" else "拉入",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = Color.White,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                            )
-                                        }
-                                    }
-                                }
+                )
+            }
+
+            // Custom Shortcut Editor In-Window OLED Sheet (zero system bar flash)
+            ImmersiveOledSheet(
+                visible = showShortcutEditorSheet,
+                onDismiss = { showShortcutEditorSheet = false }
+            ) {
+                VelaShortcutEditorSheetContent(
+                    shortcuts = customShortcuts,
+                    onAddShortcut = { added ->
+                        val updated = customShortcuts + added
+                        customShortcuts = updated
+                        VelaShortcutPrefs.save(this@SessionActivity, updated)
+                        showToast("已添加快捷键 ${added.label}", 1400L)
+                    },
+                    onMoveUp = { idx ->
+                        if (idx in 1 until customShortcuts.size) {
+                            val updated = customShortcuts.toMutableList().apply {
+                                val item = removeAt(idx)
+                                add(idx - 1, item)
                             }
+                            customShortcuts = updated
+                            VelaShortcutPrefs.save(this@SessionActivity, updated)
                         }
+                    },
+                    onMoveDown = { idx ->
+                        if (idx in 0 until customShortcuts.lastIndex) {
+                            val updated = customShortcuts.toMutableList().apply {
+                                val item = removeAt(idx)
+                                add(idx + 1, item)
+                            }
+                            customShortcuts = updated
+                            VelaShortcutPrefs.save(this@SessionActivity, updated)
+                        }
+                    },
+                    onDelete = { idx ->
+                        if (idx in customShortcuts.indices) {
+                            val updated = customShortcuts.toMutableList().apply { removeAt(idx) }
+                            customShortcuts = updated
+                            VelaShortcutPrefs.save(this@SessionActivity, updated)
+                        }
+                    },
+                    onResetDefaults = {
+                        customShortcuts = VelaShortcutPrefs.reset(this@SessionActivity)
+                        showToast("已恢复默认快捷键", 1400L)
                     }
-                }
+                )
             }
 
             // Semantic Text Reader In-Window OLED Sheet (on-demand AX inspection)
@@ -878,22 +950,42 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     }
 
     @Composable
-    private fun KeycapChip(label: String, onClick: () -> Unit) {
+    private fun KeycapChip(
+        label: String,
+        smartIndicator: Boolean = false,
+        onClick: () -> Unit
+    ) {
         Surface(
             color = VelaColors.ElevatedSurface,
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, VelaColors.Hairline),
+            border = BorderStroke(
+                1.dp,
+                if (smartIndicator) VelaColors.AccentBlue.copy(alpha = 0.4f) else VelaColors.Hairline
+            ),
             modifier = Modifier
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onClick)
         ) {
-            Text(
-                text = label,
-                color = VelaColors.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
-            )
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (smartIndicator) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(VelaColors.AccentBlue)
+                    )
+                }
+                Text(
+                    text = label,
+                    color = VelaColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
     }
 
@@ -1041,6 +1133,18 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             voiceCapsuleText = ""
             return
         }
+        val hasAudioPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudioPermission) {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        startVoiceRecognitionInternal()
+    }
+
+    private fun startVoiceRecognitionInternal() {
         val sr = speechRecognizer ?: SpeechRecognizer.createSpeechRecognizer(this).also {
             speechRecognizer = it
         }
@@ -1127,6 +1231,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
                         updateRemoteVideoSize(w, h)
+                        client.requestWindows()
                     }
                     root.has("DisplayChanged") -> {
                         val o = root.getJSONObject("DisplayChanged")
@@ -1151,6 +1256,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                 MacWindowItem(
                                     windowId = w.getInt("window_id"),
                                     appName = w.optString("app_name"),
+                                    bundleId = w.optString("bundle_id"),
                                     title = w.optString("title"),
                                     displayIndex = w.optInt("display_index", 1),
                                     onVirtual = w.optBoolean("is_on_virtual_display", false)
@@ -1158,6 +1264,46 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                             )
                         }
                         windowsList = items
+                    }
+                    root.has("AppIconsResponse") -> {
+                        val arr = root.getJSONObject("AppIconsResponse").optJSONArray("icons")
+                        if (arr != null && arr.length() > 0) {
+                            val entries = ArrayList<Pair<String, String>>(arr.length())
+                            for (i in 0 until arr.length()) {
+                                val item = arr.optJSONObject(i) ?: continue
+                                val bundleId = item.optString("bundle_id")
+                                val pngBase64 = item.optString("png_base64")
+                                if (bundleId.isNotBlank() && pngBase64.isNotBlank()) {
+                                    entries.add(bundleId to pngBase64)
+                                }
+                            }
+                            if (entries.isNotEmpty()) {
+                                lifecycleScope.launch(Dispatchers.Default) {
+                                    val decoded = HashMap<String, ImageBitmap>(entries.size)
+                                    for ((bundleId, pngBase64) in entries) {
+                                        try {
+                                            val bytes = Base64.decode(pngBase64, Base64.DEFAULT)
+                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                            if (bmp != null) {
+                                                decoded[bundleId] = bmp.asImageBitmap()
+                                            }
+                                        } catch (_: Throwable) {
+                                        }
+                                    }
+                                    if (decoded.isNotEmpty()) {
+                                        withContext(Dispatchers.Main) {
+                                            appIcons = appIcons + decoded
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    root.has("ActiveAppChanged") -> {
+                        val o = root.getJSONObject("ActiveAppChanged")
+                        activeAppBundleId = o.optString("bundle_id")
+                        activeAppName = o.optString("app_name")
+                        activeAppIsTerminal = o.optBoolean("is_terminal", false)
                     }
                     root.has("AxInspectResponse") -> {
                         val o = root.getJSONObject("AxInspectResponse")
