@@ -357,9 +357,9 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertGreaterThan(image.size.height, 100)
     }
 
-    func testCapturePipelineEncodeStillImageWebPOrPNGFallback() throws {
-        let width = 64
-        let height = 64
+    func testCapturePipelineEncodeStillImageCompactWebPOrJPEG() throws {
+        let width = 1280
+        let height = 720
         let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
         let ctx = try XCTUnwrap(CGContext(
             data: nil,
@@ -370,19 +370,124 @@ final class VelaHostCoreTests: XCTestCase {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
-        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+        // Render synthetic multi-band UI-like pattern (background + crisp bars)
+        ctx.setFillColor(red: 0.12, green: 0.14, blue: 0.18, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        for row in 0..<24 {
+            let shade = CGFloat(row % 4) * 0.15 + 0.35
+            ctx.setFillColor(red: shade, green: 0.6, blue: 0.9, alpha: 1.0)
+            ctx.fill(CGRect(x: 32, y: row * 28 + 12, width: width - 64, height: 12))
+        }
         let cgImage = try XCTUnwrap(ctx.makeImage())
 
         let encoded = try XCTUnwrap(CapturePipeline.encodeStillImage(cgImage))
-        XCTAssertGreaterThan(encoded.data.count, 16)
+        XCTAssertGreaterThan(encoded.data.count, 100)
+        XCTAssertLessThan(encoded.data.count, 500 * 1024, "Expected compact still frame <500KB, got \(encoded.data.count) bytes")
         if CapturePipeline.supportsWebPEncoding {
             XCTAssertEqual(encoded.format, 1)
             XCTAssertEqual(encoded.formatName, "WebP")
         } else {
-            XCTAssertEqual(encoded.format, 2)
-            XCTAssertEqual(encoded.formatName, "PNG")
+            XCTAssertEqual(encoded.format, 3)
+            XCTAssertEqual(encoded.formatName, "JPEG")
+            // Verify valid JPEG SOI header (0xFF 0xD8)
+            XCTAssertEqual(encoded.data[0], 0xFF)
+            XCTAssertEqual(encoded.data[1], 0xD8)
         }
+    }
+
+    func testWindowThumbnailsCodecRoundtrip() throws {
+        let reqJSON = #"{"WindowThumbnailsRequest":{"max_width":360,"max_height":260}}"#
+        let decoded = ProtocolCodec.decodeControl(Data(reqJSON.utf8))
+        if case let .windowThumbnailsRequest(maxW, maxH) = decoded {
+            XCTAssertEqual(maxW, 360)
+            XCTAssertEqual(maxH, 260)
+        } else {
+            XCTFail("Expected .windowThumbnailsRequest, got \(String(describing: decoded))")
+        }
+
+        let thumbs = [
+            VelaWindowThumbnail(windowId: 123, width: 360, height: 225, jpegBase64: "/9j/4AAQSkZJRg=="),
+            VelaWindowThumbnail(windowId: 456, width: 240, height: 260, jpegBase64: "/9j/2wBDAA=="),
+        ]
+        let respData = try XCTUnwrap(ProtocolCodec.windowThumbnailsResponse(thumbs))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: respData) as? [String: Any])
+        let body = try XCTUnwrap(root["WindowThumbnailsResponse"] as? [String: Any])
+        let list = try XCTUnwrap(body["thumbnails"] as? [[String: Any]])
+        XCTAssertEqual(list.count, 2)
+        XCTAssertEqual((list[0]["window_id"] as? NSNumber)?.uint32Value, 123)
+        XCTAssertEqual((list[0]["width"] as? NSNumber)?.uint16Value, 360)
+        XCTAssertEqual((list[0]["height"] as? NSNumber)?.uint16Value, 225)
+        XCTAssertEqual(list[0]["jpeg_base64"] as? String, "/9j/4AAQSkZJRg==")
+        XCTAssertEqual((list[1]["window_id"] as? NSNumber)?.uint32Value, 456)
+    }
+
+    func testVirtualDisplayManagerLogicalDimsPhoneFoldableTablet() {
+        // Phone: 1260x2800 @2x -> 1400x624 logical (8pt aligned)
+        let phone = VirtualDisplayManager.computeLogicalDims(physWidth: 1260, physHeight: 2800, scale: 2)
+        XCTAssertEqual(phone.long, 1400)
+        XCTAssertEqual(phone.short, 624)
+        XCTAssertEqual(phone.scale, 2)
+        XCTAssertEqual(phone.long % 8, 0)
+        XCTAssertEqual(phone.short % 8, 0)
+
+        // Foldable inner display: 2208x2480 @2x -> 1240x1104 logical
+        let foldable = VirtualDisplayManager.computeLogicalDims(physWidth: 2208, physHeight: 2480, scale: 2)
+        XCTAssertEqual(foldable.long, 1240)
+        XCTAssertEqual(foldable.short, 1104)
+        XCTAssertEqual(foldable.scale, 2)
+
+        // 11"-13" Tablet: 3840x2400 @2x -> 1920x1200 logical
+        let tablet = VirtualDisplayManager.computeLogicalDims(physWidth: 3840, physHeight: 2400, scale: 2)
+        XCTAssertEqual(tablet.long, 1920)
+        XCTAssertEqual(tablet.short, 1200)
+        XCTAssertEqual(tablet.scale, 2)
+
+        // Ultra-high-res Tablet clamped cleanly to 1920x1200 @2x
+        let oversized = VirtualDisplayManager.computeLogicalDims(physWidth: 4200, physHeight: 2900, scale: 2)
+        XCTAssertEqual(oversized.long, 1920)
+        XCTAssertEqual(oversized.short, 1200)
+        XCTAssertEqual(oversized.scale, 2)
+
+        // Small screen clamped to min 640x360
+        let tiny = VirtualDisplayManager.computeLogicalDims(physWidth: 480, physHeight: 800, scale: 2)
+        XCTAssertEqual(tiny.long, 640)
+        XCTAssertEqual(tiny.short, 360)
+        XCTAssertEqual(tiny.scale, 2)
+    }
+
+    func testFindWindowOwnerPidSkipsEmptyDesktopAndSystemChrome() {
+        let windows: [[String: Any]] = [
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowOwnerPID as String: pid_t(10),
+                kCGWindowBounds as String: ["X": CGFloat(0), "Y": CGFloat(0), "Width": CGFloat(1400), "Height": CGFloat(900)],
+            ],
+            [
+                kCGWindowLayer as String: 20,
+                kCGWindowOwnerPID as String: pid_t(42),
+                kCGWindowBounds as String: ["X": CGFloat(200), "Y": CGFloat(200), "Width": CGFloat(500), "Height": CGFloat(300)],
+            ],
+            [
+                kCGWindowLayer as String: 0,
+                kCGWindowOwnerPID as String: pid_t(99),
+                kCGWindowBounds as String: ["X": CGFloat(100), "Y": CGFloat(100), "Width": CGFloat(600), "Height": CGFloat(400)],
+            ],
+        ]
+        let bundleLookup: (pid_t) -> String = { pid in
+            switch pid {
+            case 10: return "com.apple.Wallpaper"
+            case 42: return "io.github.surfire.lumen"
+            case 99: return "com.apple.Notes"
+            default: return ""
+            }
+        }
+
+        // Empty virtual desktop area (only Wallpaper covers it) -> nil (never pop IME)
+        XCTAssertNil(InputAndAXEngine.findWindowOwnerPid(at: CGPoint(x: 50, y: 50), in: windows, bundleIdForPid: bundleLookup))
+        // Floating LSUIElement panel (layer 20) hit -> returns panel PID 42
+        XCTAssertEqual(InputAndAXEngine.findWindowOwnerPid(at: CGPoint(x: 300, y: 300), in: windows, bundleIdForPid: bundleLookup), 42)
+        // Normal layer-0 window hit outside floating panel -> returns app PID 99
+        XCTAssertEqual(InputAndAXEngine.findWindowOwnerPid(at: CGPoint(x: 150, y: 150), in: windows, bundleIdForPid: bundleLookup), 99)
     }
 
     func testDecodeDisconnectAndEncodeTextInputFocus() throws {

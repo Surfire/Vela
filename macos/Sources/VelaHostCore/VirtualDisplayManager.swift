@@ -29,13 +29,14 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return CGDisplayBounds(id)
     }
 
-    /// Computes even-aligned logical dimensions clamped cleanly for phone readability & HEVC macroblocks.
-    private static func computeLogicalDims(physWidth: UInt16, physHeight: UInt16, scale: UInt8) -> (long: UInt32, short: UInt32, scale: UInt8) {
+    /// Computes even-aligned logical dimensions clamped cleanly for Phone, Foldable, and 11"-13" Tablet
+    /// readability & HEVC macroblock alignment (8pt logical = 16px physical @2x).
+    public static func computeLogicalDims(physWidth: UInt16, physHeight: UInt16, scale: UInt8) -> (long: UInt32, short: UInt32, scale: UInt8) {
         let s: UInt32 = scale >= 2 ? 2 : 1
         let rawLong = max(UInt32(physWidth), UInt32(physHeight))
         let rawShort = min(UInt32(physWidth), UInt32(physHeight))
-        // Clamp to sensible macOS HiDPI range so text is readable on a ~6.7" phone and fits 16px blocks.
-        let clampedLong = min(max(rawLong / s, 640), 1600)
+        // Support phones (640x360+) through foldables and 11"-13" tablets (up to 1920x1200 @2x = 3840x2400).
+        let clampedLong = min(max(rawLong / s, 640), 1920)
         let clampedShort = min(max(rawShort / s, 360), 1200)
         // Round to multiples of 8 logical pts (= 16 physical px at @2x) for optimal VideoToolbox macroblocks.
         let alignedLong = (clampedLong / 8) * 8
@@ -58,7 +59,13 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         let dims = Self.computeLogicalDims(physWidth: physWidth, physHeight: physHeight, scale: scale)
 
         if let existing = shim, existing.displayID != kCGNullDirectDisplay {
-            let needsApply = (dims.long != logicalLong || dims.short != logicalShort || dims.scale != currentScale || orientation != currentOrientation)
+            let needsApply = (
+                dims.long != logicalLong
+                || dims.short != logicalShort
+                || dims.scale != currentScale
+                || dims.scale != existing.currentScale
+                || orientation != currentOrientation
+            )
             if needsApply {
                 let ok = existing.applyOrientationPortrait(
                     orientation == .portrait,
@@ -69,7 +76,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 if ok {
                     logicalLong = dims.long
                     logicalShort = dims.short
-                    currentScale = dims.scale
+                    currentScale = existing.currentScale
                     currentOrientation = orientation
                     _ = existing.pinToMainDisplayCorner()
                 }
@@ -94,7 +101,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         self.shim = created
         self.logicalLong = dims.long
         self.logicalShort = dims.short
-        self.currentScale = dims.scale
+        self.currentScale = created.currentScale
         self.currentOrientation = orientation
         let res = (created.displayID, UInt16(created.currentWidth), UInt16(created.currentHeight), created.currentScale)
         lock.unlock()

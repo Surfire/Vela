@@ -187,6 +187,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }()
 
+        // Direct Touch tap: snap the visible macOS cursor sprite immediately before mouse-down.
+        if !useCurrentPos && down {
+            if let moveEv = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                moveEv.post(tap: .cgSessionEventTap)
+            }
+        }
+
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
             ev.post(tap: .cgSessionEventTap)
         }
@@ -234,57 +241,108 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard !text.isEmpty else { return }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let bundleId = frontApp?.bundleIdentifier ?? ""
-        let isTerminal = Self.terminalBundleIds.contains(bundleId)
+        let frontmostPid = frontApp?.processIdentifier ?? 0
+        let frontmostBundleId = frontApp?.bundleIdentifier ?? ""
 
-        // Safety invariant: sanitize bare \r/\n in terminal when bracketedPasteIfMultiline is enabled
-        // so voice/IME commits can never accidentally execute an unconfirmed shell command.
-        let didBracket = isTerminal && bracketedPasteIfMultiline && (text.contains("\n") || text.contains("\r"))
-        let safeText: String
-        if didBracket {
-            let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            safeText = "\u{1B}[200~" + cleaned + "\u{1B}[201~"
-        } else {
-            safeText = text
-        }
+        // Query the actual focused AX element on the 80ms-fused serial queue so non-activating
+        // LSUIElement floating panels (Lumen, Spotlight, Raycast, Alfred) are identified by their
+        // true focused PID rather than the underlying frontmostApplication.
+        let axOutcome: (focusedPid: pid_t, effectiveBundleId: String, didBracket: Bool, safeText: String, insertedViaAX: Bool) = axQueue.sync {
+            var focusedEl: AXUIElement?
+            var focusedPid: pid_t = 0
+            var focusedBundleId = ""
 
-        let utf16Count = safeText.utf16.count
-        let logBundleId = bundleId.isEmpty ? "unknown" : bundleId
-
-        // Level 1: Try AXSelectedText on native non-Chromium/non-Electron/non-IDE/non-terminal apps for short/medium commits
-        if !Self.shouldSkipAXTextInsert(bundleId: bundleId) && safeText.count <= 200 {
-            if tryAxInsertTextSync(safeText) {
-                print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(didBracket)")
-                return
+            if AXIsProcessTrusted() {
+                let sys = makeFusedSystemElement()
+                var focusedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+                   let focused = focusedRef {
+                    let el = focused as! AXUIElement
+                    AXUIElementSetMessagingTimeout(el, 0.08)
+                    focusedEl = el
+                    AXUIElementGetPid(el, &focusedPid)
+                    if focusedPid > 0 {
+                        focusedBundleId = NSRunningApplication(processIdentifier: focusedPid)?.bundleIdentifier ?? ""
+                    }
+                }
             }
+
+            let effectiveBundleId = !focusedBundleId.isEmpty ? focusedBundleId : frontmostBundleId
+            let isTerminal = Self.isTerminalBundleId(effectiveBundleId)
+
+            // Safety invariant: sanitize bare \r/\n in terminal when bracketedPasteIfMultiline is enabled
+            // so voice/IME commits can never accidentally execute an unconfirmed shell command.
+            let didBracket = isTerminal && bracketedPasteIfMultiline && (text.contains("\n") || text.contains("\r"))
+            let safeText: String
+            if didBracket {
+                let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                safeText = "\u{1B}[200~" + cleaned + "\u{1B}[201~"
+            } else {
+                safeText = text
+            }
+
+            // Level 1: Try AXSelectedText directly on the actual focused element for native non-excluded apps.
+            var insertedViaAX = false
+            if let el = focusedEl,
+               !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId),
+               safeText.count <= 200 {
+                var settable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
+                   settable.boolValue,
+                   AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, safeText as CFTypeRef) == .success {
+                    insertedViaAX = true
+                }
+            }
+
+            return (focusedPid, effectiveBundleId, didBracket, safeText, insertedViaAX)
         }
+
+        let utf16Count = axOutcome.safeText.utf16.count
+        let logBundleId = axOutcome.effectiveBundleId.isEmpty ? "unknown" : axOutcome.effectiveBundleId
+
+        if axOutcome.insertedViaAX {
+            print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(axOutcome.didBracket)")
+            return
+        }
+
+        // Non-activating LSUIElement panels (Lumen, Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
+        // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
+        let directTargetPid: pid_t = (axOutcome.focusedPid > 0 && axOutcome.focusedPid != frontmostPid) ? axOutcome.focusedPid : 0
 
         // Level 2: Native macOS CGEventKeyboardSetUnicodeString (zero clipboard impact!)
         if utf16Count <= 100 {
-            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(didBracket)")
-            postUnicodeCGEvents(safeText)
+            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(utf16Count) bundleId=\(logBundleId) targetPid=\(directTargetPid) bracketed=\(axOutcome.didBracket)")
+            postUnicodeCGEvents(axOutcome.safeText, targetPid: directTargetPid)
             return
         }
 
         // Level 3: Atomic TransientType Clipboard Paste for large text payloads (>100 UTF-16 units)
-        print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(didBracket)")
-        pasteWithTransientClipboard(safeText)
+        print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(utf16Count) bundleId=\(logBundleId) targetPid=\(directTargetPid) bracketed=\(axOutcome.didBracket)")
+        pasteWithTransientClipboard(axOutcome.safeText, targetPid: directTargetPid)
     }
 
-    private func postUnicodeCGEvents(_ text: String) {
+    private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
         let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
         for chunk in chunks {
             var slice = chunk
             if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 0, keyDown: true),
                let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 0, keyDown: false) {
+                // Explicitly clear modifier flags so stale Command/Option from shortcuts (e.g. Cmd+Space) never stick.
+                down.flags = []
+                up.flags = []
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                down.post(tap: .cgSessionEventTap)
-                up.post(tap: .cgSessionEventTap)
+                if targetPid > 0 {
+                    down.postToPid(targetPid)
+                    up.postToPid(targetPid)
+                } else {
+                    down.post(tap: .cgSessionEventTap)
+                    up.post(tap: .cgSessionEventTap)
+                }
             }
         }
     }
 
-    private func pasteWithTransientClipboard(_ text: String) {
+    private func pasteWithTransientClipboard(_ text: String, targetPid: pid_t = 0) {
         DispatchQueue.main.async {
             let pb = NSPasteboard.general
             let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
@@ -304,8 +362,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
                let up = CGEvent(keyboardEventSource: self.syntheticEventSource, virtualKey: 9, keyDown: false) {
                 down.flags = .maskCommand
                 up.flags = .maskCommand
-                down.post(tap: .cgSessionEventTap)
-                up.post(tap: .cgSessionEventTap)
+                if targetPid > 0 {
+                    down.postToPid(targetPid)
+                    up.postToPid(targetPid)
+                } else {
+                    down.post(tap: .cgSessionEventTap)
+                    up.post(tap: .cgSessionEventTap)
+                }
             }
 
             // Restore original clipboard after target app consumes paste
@@ -326,23 +389,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.08) // 80ms circuit breaker
         return sys
-    }
-
-    private func tryAxInsertTextSync(_ text: String) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
-        return axQueue.sync {
-            let sys = makeFusedSystemElement()
-            var focusedRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-                  let focused = focusedRef else { return false }
-            let el = focused as! AXUIElement
-            AXUIElementSetMessagingTimeout(el, 0.08)
-
-            var settable = DarwinBoolean(false)
-            guard AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
-                  settable.boolValue else { return false }
-            return AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success
-        }
     }
 
     public func trySemanticPressSync(at pt: CGPoint) -> Bool {
@@ -402,31 +448,94 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    private static let nonInteractiveWindowBundleIds: Set<String> = [
+        "com.apple.dock",
+        "com.apple.WindowManager",
+        "com.apple.Wallpaper",
+    ]
+
+    /// Hit-tests a CGWindowList snapshot (front-to-back) to find the owning PID of any real
+    /// interactive window (`layer 0...25`, `>= 60x40`, excluding desktop/dock/wallpaper chrome)
+    /// containing `pt`. Returns `nil` when `pt` lands on empty desktop wallpaper.
+    public static func findWindowOwnerPid(
+        at pt: CGPoint,
+        in windowList: [[String: Any]],
+        bundleIdForPid: (pid_t) -> String
+    ) -> pid_t? {
+        for info in windowList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer >= 0 && layer <= 25 else { continue }
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let rect = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 0,
+                height: boundsDict["Height"] ?? 0
+            )
+            guard rect.width >= 60 && rect.height >= 40, rect.contains(pt) else { continue }
+            let bundleId = bundleIdForPid(pid)
+            if nonInteractiveWindowBundleIds.contains(bundleId) || bundleId.lowercased().hasPrefix("com.apple.wallpaper") {
+                continue
+            }
+            return pid
+        }
+        return nil
+    }
+
+    private func hitTestWindowOwnerPid(at pt: CGPoint) -> pid_t? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var pidBundleCache: [pid_t: String] = [:]
+        return Self.findWindowOwnerPid(at: pt, in: list) { pid in
+            if let cached = pidBundleCache[pid] { return cached }
+            let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            pidBundleCache[pid] = bid
+            return bid
+        }
+    }
+
     /// On-demand 80ms-fused AX check run after a left click to determine whether an editable
-    /// text box or terminal just gained focus, plus its normalized Y position inside `displayBounds`
+    /// text box or terminal on `displayBounds` just gained focus, plus its normalized Y position
     /// so Android can auto-summon the soft keyboard and pan upward if the input is near the bottom.
+    /// Never pops Android IME on empty virtual display taps or focus held on another monitor.
     public func detectEditableFocusAfterClick(
+        clickPoint: CGPoint,
         fallbackYNorm: Double,
         displayBounds: CGRect,
         completion: @escaping @Sendable (_ editable: Bool, _ yNorm: Double) -> Void
     ) {
         let clampedFallback = max(0.0, min(1.0, fallbackYNorm))
         axQueue.async {
-            let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-            if Self.isTerminalBundleId(frontBundleId) {
-                completion(true, clampedFallback)
+            // 1. Hit-test real on-screen windows at the actual click coordinate.
+            //    If the tap landed on empty wallpaper, never summon Android IME.
+            guard let hitPid = self.hitTestWindowOwnerPid(at: clickPoint) else {
+                completion(false, clampedFallback)
                 return
             }
+            let hitBundleId = NSRunningApplication(processIdentifier: hitPid)?.bundleIdentifier ?? ""
+            let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+
             guard AXIsProcessTrusted() else {
+                if Self.isTerminalBundleId(hitBundleId) && frontmostPid == hitPid {
+                    completion(true, clampedFallback)
+                    return
+                }
                 self.checkSystemCursorIsIBeamAsync { isIBeam in
                     completion(isIBeam, clampedFallback)
                 }
                 return
             }
+
             let sys = self.makeFusedSystemElement()
             var focusedRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
                   let focused = focusedRef else {
+                if Self.isTerminalBundleId(hitBundleId) && frontmostPid == hitPid {
+                    completion(true, clampedFallback)
+                    return
+                }
                 self.checkSystemCursorIsIBeamAsync { isIBeam in
                     completion(isIBeam, clampedFallback)
                 }
@@ -434,6 +543,36 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
             let el = focused as! AXUIElement
             AXUIElementSetMessagingTimeout(el, 0.08)
+
+            var focusedPid: pid_t = 0
+            AXUIElementGetPid(el, &focusedPid)
+            let focusedBundleId = focusedPid > 0 ? (NSRunningApplication(processIdentifier: focusedPid)?.bundleIdentifier ?? "") : ""
+
+            var elRect: CGRect?
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+               AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+               let pVal = posRef, let sVal = sizeRef {
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
+                AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+                elRect = CGRect(origin: pt, size: sz)
+            }
+
+            // Ownership / display gate: only consider focus editable if the focused AX element belongs
+            // to the clicked window's PID OR its frame intersects the virtual display bounds.
+            let focusedOnVirtualTarget = (focusedPid == hitPid) || (elRect.map { displayBounds.intersects($0) } ?? false)
+            guard focusedOnVirtualTarget else {
+                completion(false, clampedFallback)
+                return
+            }
+
+            if Self.isTerminalBundleId(hitBundleId) || Self.isTerminalBundleId(focusedBundleId) {
+                completion(true, clampedFallback)
+                return
+            }
 
             var roleRef: CFTypeRef?
             let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? (roleRef as? String) : nil) ?? ""
@@ -473,24 +612,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
             // Compute normalized Y from the compact text field frame when available; for large
             // multi-line containers (web areas / code editors > 35% screen height), use the click Y.
             var resolvedY = clampedFallback
-            var posRef: CFTypeRef?
-            var sizeRef: CFTypeRef?
             if displayBounds.height > 1,
-               AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
-               AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-               let pVal = posRef, let sVal = sizeRef {
-                var pt = CGPoint.zero
-                var sz = CGSize.zero
-                AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
-                AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-                let rect = CGRect(origin: pt, size: sz)
-                if displayBounds.intersects(rect) && sz.height > 4 && sz.height <= displayBounds.height * 0.35 {
-                    let bottomY = min(displayBounds.maxY, rect.maxY)
-                    resolvedY = max(0.0, min(1.0, (bottomY - displayBounds.minY) / displayBounds.height))
-                }
+               let rect = elRect,
+               displayBounds.intersects(rect),
+               rect.height > 4,
+               rect.height <= displayBounds.height * 0.35 {
+                let bottomY = min(displayBounds.maxY, rect.maxY)
+                resolvedY = max(0.0, min(1.0, (bottomY - displayBounds.minY) / displayBounds.height))
             }
             completion(true, resolvedY)
         }
+    }
+
+    /// Returns the current virtual cursor's point inside `displayBounds` (or center if unset).
+    public func currentVirtualCursorPoint(in displayBounds: CGRect) -> CGPoint {
+        stateLock.lock()
+        let pt = virtualCursorPos
+        stateLock.unlock()
+        return displayBounds.contains(pt) ? pt : CGPoint(x: displayBounds.midX, y: displayBounds.midY)
     }
 
     /// Returns the current virtual cursor's normalized Y inside `displayBounds` (or 0.5 if unset).

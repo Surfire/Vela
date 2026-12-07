@@ -52,6 +52,29 @@ public struct VelaWindowInfo: Sendable {
     }
 }
 
+public struct VelaWindowThumbnail: Sendable {
+    public let windowId: UInt32
+    public let width: UInt16
+    public let height: UInt16
+    public let jpegBase64: String
+
+    public init(windowId: UInt32, width: UInt16, height: UInt16, jpegBase64: String) {
+        self.windowId = windowId
+        self.width = width
+        self.height = height
+        self.jpegBase64 = jpegBase64
+    }
+
+    public func toDict() -> [String: Any] {
+        [
+            "window_id": windowId,
+            "width": width,
+            "height": height,
+            "jpeg_base64": jpegBase64,
+        ]
+    }
+}
+
 public enum IncomingControl: Sendable {
     case hello(clientName: String, width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, preferCodec: VelaVideoCodec)
     case setOrientation(orientation: VelaOrientation, width: UInt16, height: UInt16, scale: UInt8)
@@ -64,6 +87,7 @@ public enum IncomingControl: Sendable {
     case semanticTap(xNorm: Double, yNorm: Double)
     case confirmFocusBorrow(xNorm: Double, yNorm: Double, button: VelaMouseButton)
     case windowListRequest
+    case windowThumbnailsRequest(maxWidth: UInt16, maxHeight: UInt16)
     case pullWindow(windowId: UInt32)
     case returnWindow(windowId: UInt32)
     case returnAllWindows
@@ -163,6 +187,12 @@ public enum ProtocolCodec {
                 return nil
             }
 
+        case "WindowThumbnailsRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let maxW = UInt16(max(1, min(Int(UInt16.max), (o["max_width"] as? NSNumber)?.intValue ?? 360)))
+            let maxH = UInt16(max(1, min(Int(UInt16.max), (o["max_height"] as? NSNumber)?.intValue ?? 260)))
+            return .windowThumbnailsRequest(maxWidth: maxW, maxHeight: maxH)
+
         case "PullWindow":
             guard let o = val as? [String: Any] else { return nil }
             return .pullWindow(windowId: UInt32((o["window_id"] as? NSNumber)?.uint64Value ?? 0))
@@ -260,6 +290,14 @@ public enum ProtocolCodec {
         encodeJSON([
             "WindowListResponse": [
                 "windows": windows.map { $0.toDict() }
+            ]
+        ])
+    }
+
+    public static func windowThumbnailsResponse(_ thumbnails: [VelaWindowThumbnail]) -> Data? {
+        encodeJSON([
+            "WindowThumbnailsResponse": [
+                "thumbnails": thumbnails.map { $0.toDict() }
             ]
         ])
     }

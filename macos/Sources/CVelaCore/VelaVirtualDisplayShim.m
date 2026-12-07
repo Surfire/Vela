@@ -8,6 +8,7 @@
 @property (nonatomic, readwrite) uint32_t currentWidth;
 @property (nonatomic, readwrite) uint32_t currentHeight;
 @property (nonatomic, readwrite) uint8_t currentScale;
+@property (nonatomic) BOOL hasDisplayModeOverride;
 @end
 
 @implementation VelaVirtualDisplayShim
@@ -23,34 +24,14 @@ static id _Nullable createMode(uint32_t width, uint32_t height, double refreshRa
     );
 }
 
-static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logicalShort, uint8_t scale, BOOL preferPortraitFirst) {
+static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
     NSMutableArray *modes = [NSMutableArray array];
-    uint32_t s = (scale >= 2) ? 2 : 1;
-
-    uint32_t pW = logicalShort, pH = logicalLong;
-    uint32_t lW = logicalLong,  lH = logicalShort;
-
-    // Order preferred orientation first so WindowServer selects it on initial mount.
-    uint32_t firstW  = preferPortraitFirst ? pW : lW;
-    uint32_t firstH  = preferPortraitFirst ? pH : lH;
-    uint32_t secondW = preferPortraitFirst ? lW : pW;
-    uint32_t secondH = preferPortraitFirst ? lH : pH;
-
-    // Primary orientation paired HiDPI modes
-    id m1Phys = createMode(firstW * s, firstH * s, 60.0);
-    if (m1Phys) [modes addObject:m1Phys];
-    if (s == 2) {
-        id m1Log = createMode(firstW, firstH, 60.0);
-        if (m1Log) [modes addObject:m1Log];
-    }
-
-    // Secondary orientation paired HiDPI modes (pre-registered in the SAME display EDID!)
-    id m2Phys = createMode(secondW * s, secondH * s, 60.0);
-    if (m2Phys) [modes addObject:m2Phys];
-    if (s == 2) {
-        id m2Log = createMode(secondW, secondH, 60.0);
-        if (m2Log) [modes addObject:m2Log];
-    }
+    // With CGVirtualDisplaySettings.hiDPI = 1, registering the logical mode (logW, logH) causes
+    // WindowServer to synthesize and default directly to true 2x HiDPI (logW*2 x logH*2 pixels)
+    // without a 1x native-pixel mode hijacking the default selection or blocking orientation switches.
+    id mLog = createMode(logW, logH, 60.0);
+    if (mLog) [modes addObject:mLog];
+    (void)scale;
     return modes;
 }
 
@@ -70,7 +51,9 @@ static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logical
     }
 
     uint32_t s = (scale >= 2) ? 2 : 1;
-    uint32_t maxPixels = logicalLong * s;
+    // Allow up to 1920x1200 @2x (3840px) in-place upgrades if a Tablet connects during lazy cooldown.
+    uint32_t requestedMax = logicalLong * s;
+    uint32_t maxPixels = (requestedMax > 3840) ? requestedMax : 3840;
 
     id desc = [[descCls alloc] init];
     [desc setValue:name forKey:@"name"];
@@ -95,10 +78,12 @@ static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logical
     NSNumber *did = [display valueForKey:@"displayID"];
     self.displayID = (CGDirectDisplayID)[did unsignedIntValue];
 
-    // Pre-register BOTH Portrait and Landscape HiDPI modes ONCE in the display EDID.
+    uint32_t initLogW = startPortrait ? logicalShort : logicalLong;
+    uint32_t initLogH = startPortrait ? logicalLong : logicalShort;
+
     id settings = [[setCls alloc] init];
     [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
-    NSArray *modes = buildDualOrientationModes(logicalLong, logicalShort, (uint8_t)s, startPortrait);
+    NSArray *modes = buildTargetModes(initLogW, initLogH, (uint8_t)s);
     [settings setValue:modes forKey:@"modes"];
 
     SEL applySel = sel_registerName("applySettings:");
@@ -109,27 +94,63 @@ static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logical
         return nil;
     }
 
-    uint32_t initLogW = startPortrait ? logicalShort : logicalLong;
-    uint32_t initLogH = startPortrait ? logicalLong : logicalShort;
     self.currentWidth = initLogW * s;
     self.currentHeight = initLogH * s;
     self.currentScale = (uint8_t)s;
 
-    // Select exact starting HiDPI mode and corner-pin to main display.
-    [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s];
+    // Select exact starting HiDPI mode (verifying actual CoreGraphics mode so currentScale never lies)
+    // and corner-pin to main display.
+    if (![self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s]) {
+        [self refreshCurrentModeFromDisplay];
+    }
     [self pinToMainDisplayCorner];
     return self;
 }
 
+- (void)refreshCurrentModeFromDisplay {
+    if (self.displayID == kCGNullDirectDisplay) return;
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.displayID);
+    if (!cur) return;
+    size_t mw = CGDisplayModeGetWidth(cur);
+    size_t pw = CGDisplayModeGetPixelWidth(cur);
+    size_t ph = CGDisplayModeGetPixelHeight(cur);
+    if (pw > 0 && ph > 0) {
+        self.currentWidth = (uint32_t)pw;
+        self.currentHeight = (uint32_t)ph;
+        self.currentScale = (pw > mw) ? 2 : 1;
+    }
+    CGDisplayModeRelease(cur);
+}
+
 - (BOOL)selectDisplayModeLogicalWidth:(uint32_t)logW logicalHeight:(uint32_t)logH scale:(uint8_t)scale {
     if (self.displayID == kCGNullDirectDisplay) return NO;
+    uint32_t targetScale = (scale >= 2) ? 2 : 1;
+    uint32_t targetPixW = logW * targetScale;
+    uint32_t targetPixH = logH * targetScale;
+
+    // Fast path: if WindowServer already selected the exact target HiDPI mode after applySettings:,
+    // avoid creating an unnecessary CGDisplaySetDisplayMode override.
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.displayID);
+    if (cur) {
+        size_t cmw = CGDisplayModeGetWidth(cur);
+        size_t cmh = CGDisplayModeGetHeight(cur);
+        size_t cpw = CGDisplayModeGetPixelWidth(cur);
+        size_t cph = CGDisplayModeGetPixelHeight(cur);
+        CGDisplayModeRelease(cur);
+        if (cmw == logW && cmh == logH && cpw == targetPixW && cph == targetPixH) {
+            self.currentWidth = (uint32_t)cpw;
+            self.currentHeight = (uint32_t)cph;
+            self.currentScale = (cpw > cmw) ? 2 : 1;
+            return YES;
+        }
+    }
+
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef allModes = CGDisplayCopyAllDisplayModes(self.displayID, (__bridge CFDictionaryRef)opts);
     if (!allModes) return NO;
 
-    uint32_t targetPixW = logW * (scale >= 2 ? 2 : 1);
-    uint32_t targetPixH = logH * (scale >= 2 ? 2 : 1);
-    CGDisplayModeRef best = NULL;
+    CGDisplayModeRef exactMatch = NULL;
+    CGDisplayModeRef logicalFallback = NULL;
 
     CFIndex count = CFArrayGetCount(allModes);
     for (CFIndex i = 0; i < count; i++) {
@@ -139,18 +160,20 @@ static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logical
         size_t pw = CGDisplayModeGetPixelWidth(m);
         size_t ph = CGDisplayModeGetPixelHeight(m);
         if (mw == logW && mh == logH && pw == targetPixW && ph == targetPixH) {
-            best = m;
+            exactMatch = m;
             break;
         }
-        if (!best && mw == logW && mh == logH) {
-            best = m;
+        if (!logicalFallback && targetScale == 1 && mw == logW && mh == logH) {
+            logicalFallback = m;
         }
     }
 
+    CGDisplayModeRef best = exactMatch ? exactMatch : logicalFallback;
     BOOL ok = NO;
     if (best) {
         CGError err = CGDisplaySetDisplayMode(self.displayID, best, NULL);
         if (err == kCGErrorSuccess) {
+            self.hasDisplayModeOverride = YES;
             self.currentWidth = (uint32_t)CGDisplayModeGetPixelWidth(best);
             self.currentHeight = (uint32_t)CGDisplayModeGetPixelHeight(best);
             self.currentScale = (CGDisplayModeGetPixelWidth(best) > CGDisplayModeGetWidth(best)) ? 2 : 1;
@@ -170,31 +193,31 @@ static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logical
     uint32_t logW = portrait ? logicalShort : logicalLong;
     uint32_t logH = portrait ? logicalLong : logicalShort;
 
-    // 1. Try instant native CoreGraphics mode switch if the rotated mode is already exposed.
+    // 1. Try instant native CoreGraphics mode switch if the exact target HiDPI mode is already exposed.
     if ([self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s]) {
         [self pinToMainDisplayCorner];
         return YES;
     }
 
-    // 2. Fallback: update CGVirtualDisplaySettings in-place on the SAME displayID (verified on macOS 27).
+    // 2. Fallback: update CGVirtualDisplaySettings in-place on the SAME displayID.
+    //    Release any prior app-scoped CGDisplaySetDisplayMode override first so WindowServer
+    //    accepts the updated virtual display mode list cleanly instead of freezing on the old mode.
     Class setCls = NSClassFromString(@"CGVirtualDisplaySettings");
     if (!setCls) return NO;
+    if (self.hasDisplayModeOverride) {
+        CGRestorePermanentDisplayConfiguration();
+        self.hasDisplayModeOverride = NO;
+    }
     id settings = [[setCls alloc] init];
     [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
-    NSMutableArray *modes = [NSMutableArray array];
-    id mPhys = createMode(logW * s, logH * s, 60.0);
-    if (mPhys) [modes addObject:mPhys];
-    if (s == 2) {
-        id mLog = createMode(logW, logH, 60.0);
-        if (mLog) [modes addObject:mLog];
-    }
+    NSArray *modes = buildTargetModes(logW, logH, (uint8_t)s);
     [settings setValue:modes forKey:@"modes"];
     SEL applySel = sel_registerName("applySettings:");
     BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(self.virtualDisplay, applySel, settings);
     if (applied) {
-        self.currentWidth = logW * s;
-        self.currentHeight = logH * s;
-        self.currentScale = (uint8_t)s;
+        if (![self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s]) {
+            [self refreshCurrentModeFromDisplay];
+        }
         [self pinToMainDisplayCorner];
     }
     return applied;
@@ -215,6 +238,10 @@ static NSArray *buildDualOrientationModes(uint32_t logicalLong, uint32_t logical
 }
 
 - (void)teardown {
+    if (self.hasDisplayModeOverride) {
+        CGRestorePermanentDisplayConfiguration();
+        self.hasDisplayModeOverride = NO;
+    }
     self.virtualDisplay = nil;
     self.displayID = kCGNullDirectDisplay;
 }

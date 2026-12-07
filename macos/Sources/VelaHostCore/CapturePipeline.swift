@@ -14,8 +14,8 @@ public struct EncodedVideoCallback: Sendable {
 }
 
 /// Captures a target display via ScreenCaptureKit, encodes motion frames with VideoToolbox
-/// (HEVC/H.264 4:2:0 low-latency), and emits a crisp lossless/Q95 4:4:4 still overlay after
-/// 250ms idle (Hybrid Still-Sharpness).
+/// (HEVC/H.264 4:2:0 low-latency), and emits a crisp WebP/JPEG Q93 still overlay after
+/// 380ms idle (Hybrid Still-Sharpness).
 public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let callbacks: EncodedVideoCallback
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
@@ -35,7 +35,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var forceNextKeyframe = true
     private var loggedFirstKeyframe = false
 
-    // Hybrid Still-Sharpness state: hold latest CVPixelBuffer, fire crisp 4:4:4 image after 250ms idle.
+    // Hybrid Still-Sharpness state: hold latest CVPixelBuffer, fire crisp still image after 380ms idle.
     private var latestPixelBuffer: CVPixelBuffer?
     private var stillWorkItem: DispatchWorkItem?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -154,6 +154,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 180 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 3.0 as CFNumber)
@@ -231,11 +232,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
         stillWorkItem = item
         stateLock.unlock()
-        stillQueue.asyncAfter(deadline: .now() + 0.25, execute: item)
+        stillQueue.asyncAfter(deadline: .now() + 0.38, execute: item)
+    }
+
+    /// Encodes a CGImage to JPEG via ImageIO at the requested lossy quality (`0.0...1.0`).
+    public static func encodeJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
+        let jpgData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(jpgData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest), jpgData.length > 0 else { return nil }
+        return jpgData as Data
     }
 
     /// Encodes a crisp still frame preferring native WebP (`format=1`, Q94) when supported by
-    /// ImageIO, falling back cleanly to lossless PNG (`format=2`, <=2MB) or JPEG Q96 (`format=3`).
+    /// ImageIO, else fast compact JPEG Q93 (`format=3`), falling back to PNG (`format=2`) only
+    /// if JPEG encoding fails.
     public static func encodeStillImage(_ cgImage: CGImage) -> (format: UInt8, formatName: String, data: Data)? {
         if supportsWebPEncoding {
             let webpData = NSMutableData()
@@ -247,29 +260,93 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             }
         }
 
+        if let jpgData = encodeJPEG(cgImage, quality: 0.93) {
+            return (3, "JPEG", jpgData)
+        }
+
         let pngData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil) else {
             return nil
         }
         CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-
-        let data = pngData as Data
-        if data.count <= 2 * 1024 * 1024 {
-            return (2, "PNG", data)
-        }
-
-        let jpgData = NSMutableData()
-        if let jdest = CGImageDestinationCreateWithData(jpgData, UTType.jpeg.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(jdest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
-            if CGImageDestinationFinalize(jdest), jpgData.length > 0 {
-                return (3, "JPEG", jpgData as Data)
-            }
-        }
-        return nil
+        guard CGImageDestinationFinalize(dest), pngData.length > 0 else { return nil }
+        return (2, "PNG", pngData as Data)
     }
 
-    /// Emits a crisp 4:4:4 WebP/PNG/JPEG still frame after 250ms idle so text stays razor-sharp without 4:4:4 SW decode.
+    private static let excludedThumbnailBundleIds: Set<String> = [
+        "com.apple.WindowManager",
+        "com.apple.dock",
+        "com.apple.Wallpaper",
+    ]
+
+    /// Strictly on-demand parallel capture of up to 16 visible layer-0 window thumbnails (`>=120x80`)
+    /// using `SCScreenshotManager.captureImage`, aspect-fitted within `maxWidth x maxHeight` and
+    /// encoded as compact JPEG Q72. Creates zero persistent capture streams.
+    public static func captureWindowThumbnails(maxWidth: UInt16, maxHeight: UInt16) async -> [VelaWindowThumbnail] {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else {
+            return []
+        }
+
+        let clampedMaxW = max(64, min(1024, Int(maxWidth)))
+        let clampedMaxH = max(64, min(1024, Int(maxHeight)))
+
+        let eligible: [SCWindow] = content.windows.filter { win in
+            guard win.windowLayer == 0, win.isOnScreen else { return false }
+            guard win.frame.width >= 120 && win.frame.height >= 80 else { return false }
+            let bundleId = win.owningApplication?.bundleIdentifier ?? ""
+            if excludedThumbnailBundleIds.contains(bundleId) || bundleId.lowercased().hasPrefix("com.apple.wallpaper") {
+                return false
+            }
+            return true
+        }
+        let targets = Array(eligible.prefix(16))
+        guard !targets.isEmpty else { return [] }
+
+        var indexedResults: [(Int, VelaWindowThumbnail)] = []
+        await withTaskGroup(of: (Int, VelaWindowThumbnail)?.self) { group in
+            for (idx, scWin) in targets.enumerated() {
+                let winId = scWin.windowID
+                let winW = max(1.0, Double(scWin.frame.width))
+                let winH = max(1.0, Double(scWin.frame.height))
+                let ratio = min(Double(clampedMaxW) / winW, Double(clampedMaxH) / winH, 2.0)
+                let targetW = max(2, Int((winW * ratio).rounded()) & ~1)
+                let targetH = max(2, Int((winH * ratio).rounded()) & ~1)
+
+                group.addTask {
+                    let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                    let cfg = SCStreamConfiguration()
+                    cfg.width = targetW
+                    cfg.height = targetH
+                    cfg.showsCursor = false
+                    cfg.scalesToFit = true
+                    cfg.capturesAudio = false
+
+                    guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
+                          let jpegData = Self.encodeJPEG(cgImage, quality: 0.72)
+                    else { return nil }
+
+                    let thumb = VelaWindowThumbnail(
+                        windowId: winId,
+                        width: UInt16(clamping: cgImage.width),
+                        height: UInt16(clamping: cgImage.height),
+                        jpegBase64: jpegData.base64EncodedString()
+                    )
+                    return (idx, thumb)
+                }
+            }
+
+            for await item in group {
+                if let item {
+                    indexedResults.append(item)
+                }
+            }
+        }
+
+        indexedResults.sort { $0.0 < $1.0 }
+        return indexedResults.map { $0.1 }
+    }
+
+    /// Emits a crisp WebP/JPEG still frame after 380ms idle so text stays razor-sharp without 4:4:4 SW decode.
     private func emitCrispStillFrame(gopId: UInt32, frameId: UInt32) {
         stateLock.lock()
         guard self.gopId == gopId, self.frameId == frameId, let pb = latestPixelBuffer else {

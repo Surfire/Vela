@@ -229,8 +229,11 @@ public final class HostSessionController: @unchecked Sendable {
             if !ok, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
                 sendControl(notice)
             } else if ok && btn == .left && !down {
+                let clickPt = useCur
+                    ? inputEngine.currentVirtualCursorPoint(in: bounds)
+                    : inputEngine.mapNormalized(x, y, in: bounds)
                 let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
-                scheduleEditableFocusProbe(fallbackYNorm: fallbackY, displayBounds: bounds)
+                scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: fallbackY, displayBounds: bounds)
             }
 
         case let .confirmFocusBorrow(x, y, btn):
@@ -238,7 +241,8 @@ public final class HostSessionController: @unchecked Sendable {
             _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
             _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
             if btn == .left {
-                scheduleEditableFocusProbe(fallbackYNorm: y, displayBounds: bounds)
+                let clickPt = inputEngine.mapNormalized(x, y, in: bounds)
+                scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
             }
 
         case let .scroll(x, y, dx, dy, _):
@@ -260,6 +264,17 @@ public final class HostSessionController: @unchecked Sendable {
 
         case .windowListRequest:
             sendWindowListAndMissingIcons()
+
+        case let .windowThumbnailsRequest(maxW, maxH):
+            let gen = self.sessionGeneration
+            Task.detached(priority: .utility) { [weak self] in
+                let thumbs = await CapturePipeline.captureWindowThumbnails(maxWidth: maxW, maxHeight: maxH)
+                guard let self, let payload = ProtocolCodec.windowThumbnailsResponse(thumbs) else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    self.sendControl(payload)
+                }
+            }
 
         case let .pullWindow(wid):
             inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: displayManager.currentBounds)
@@ -300,11 +315,15 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    private func scheduleEditableFocusProbe(fallbackYNorm: Double, displayBounds: CGRect) {
+    private func scheduleEditableFocusProbe(clickPoint: CGPoint, fallbackYNorm: Double, displayBounds: CGRect) {
         let gen = self.sessionGeneration
         workQueue.asyncAfter(deadline: .now() + 0.07) { [weak self] in
             guard let self, self.sessionGeneration == gen else { return }
-            self.inputEngine.detectEditableFocusAfterClick(fallbackYNorm: fallbackYNorm, displayBounds: displayBounds) { [weak self] editable, yNorm in
+            self.inputEngine.detectEditableFocusAfterClick(
+                clickPoint: clickPoint,
+                fallbackYNorm: fallbackYNorm,
+                displayBounds: displayBounds
+            ) { [weak self] editable, yNorm in
                 guard let self else { return }
                 // Always report resolved Y so Trackpad Mode stays synced for smart IME upward panning;
                 // Android auto-summons the soft keyboard only when `active == true`.
