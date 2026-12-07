@@ -941,27 +941,25 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return displayBounds.contains(topLeftAnchor)
     }
 
-    private func applyWindowPlacement(axWin: AXUIElement, pid: pid_t, targetPos: CGPoint, targetSize: CGSize) {
-        var pos1 = targetPos
-        var size1 = targetSize
-        if let posVal = AXValueCreate(.cgPoint, &pos1) {
-            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+    private func setAXPosition(_ win: AXUIElement, _ point: CGPoint) {
+        var pt = point
+        if let val = AXValueCreate(.cgPoint, &pt) {
+            AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, val)
         }
-        if let sizeVal = AXValueCreate(.cgSize, &size1) {
-            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
-        }
-        var pos2 = targetPos
-        var size2 = targetSize
-        if let posVal2 = AXValueCreate(.cgPoint, &pos2) {
-            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal2)
-        }
-        if let sizeVal2 = AXValueCreate(.cgSize, &size2) {
-            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal2)
-        }
-        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-        NSRunningApplication(processIdentifier: pid)?.activate()
     }
 
+    private func setAXSize(_ win: AXUIElement, _ size: CGSize) {
+        var sz = size
+        if let val = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, val)
+        }
+    }
+
+    /// Spaced 3-step cross-display placement (`POS -> 80ms -> SIZE -> 80ms -> POS`):
+    /// Qt6/WeChat on macOS reverts `AXPosition` to its stale pre-move origin whenever `AXSize` is
+    /// written immediately or overflows the target display's visible height (macOS 27 menu bar is 30pt).
+    /// Spacing each step by 80ms and ALWAYS ending on `AXPosition` guarantees 1st-attempt landing
+    /// across 1x<->2x displays and tiled split-screen states.
     private func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) else { return }
@@ -984,27 +982,52 @@ public final class InputAndAXEngine: @unchecked Sendable {
             AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
 
-        // Reliable macOS cross-monitor fit sequence (handles Sequoia/Tahoe tiled & Lumen split-screen windows):
-        // 1. Move position FIRST to break tiling on the source monitor, then size, then confirm position + size.
-        // 2. Verify 140ms later: if macOS Tiling/app asynchronously untiled and snapped back to the source monitor
-        //    on the first AX mutation, automatically re-apply placement once so the first pull always succeeds.
-        let targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - 26))
-        let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + 26)
-        applyWindowPlacement(axWin: axWin, pid: info.pid, targetPos: targetPos, targetSize: targetSize)
+        // macOS menu bar is 30pt on virtual displays; reserve 34pt top + 2pt bottom safety margin
+        // so `targetPos.y + targetSize.height <= virtualBounds.maxY` never triggers display rejection.
+        let topInset: CGFloat = 34
+        let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + topInset)
+        let targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - topInset - 2))
 
-        axQueue.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let stillPulled = self.pulledWindowOriginalFrames[windowId] != nil
-            self.stateLock.unlock()
-            guard stillPulled else { return }
-            guard let post = self.windowInfoSnapshot(windowId: windowId) else { return }
-            if !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds) {
-                if let retryWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) {
-                    self.applyWindowPlacement(axWin: retryWin, pid: post.pid, targetPos: targetPos, targetSize: targetSize)
+        // Step 1 (t=0ms): Move position to virtual display FIRST (breaks tiling & triggers 1x->2x scale update)
+        setAXPosition(axWin, targetPos)
+        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+        NSRunningApplication(processIdentifier: info.pid)?.activate()
+
+        // Step 2 (t=80ms): Fit size to virtual display usable bounds
+        axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.isWindowStillPulled(windowId) else { return }
+            let curFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+            guard let win = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: curFrame) else { return }
+            self.setAXSize(win, targetSize)
+
+            // Step 3 (t=160ms): Always end on AXPosition so Qt/WeChat/Electron cannot bounce back
+            self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self, self.isWindowStillPulled(windowId) else { return }
+                let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
+                guard let win2 = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: cur2) else { return }
+                self.setAXPosition(win2, targetPos)
+                AXUIElementPerformAction(win2, kAXRaiseAction as CFString)
+                NSRunningApplication(processIdentifier: info.pid)?.activate()
+
+                // Step 4 (t=320ms): Final guard if an app untiled asynchronously after Step 3
+                self.axQueue.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+                    guard let self, self.isWindowStillPulled(windowId),
+                          let post = self.windowInfoSnapshot(windowId: windowId),
+                          !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds),
+                          let retryWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) else { return }
+                    self.setAXPosition(retryWin, targetPos)
+                    AXUIElementPerformAction(retryWin, kAXRaiseAction as CFString)
+                    NSRunningApplication(processIdentifier: post.pid)?.activate()
                 }
             }
         }
+    }
+
+    private func isWindowStillPulled(_ windowId: UInt32) -> Bool {
+        stateLock.lock()
+        let ok = pulledWindowOriginalFrames[windowId] != nil
+        stateLock.unlock()
+        return ok
     }
 
     public func returnWindow(_ windowId: UInt32) {
@@ -1037,34 +1060,34 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     private func restoreWindow(windowId: UInt32, pid: pid_t, originalFrame: CGRect) {
         guard AXIsProcessTrusted() else { return }
-        axQueue.async {
+        axQueue.async { [weak self] in
+            guard let self else { return }
             let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
             guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: currentFrame) else { return }
 
-            // Shrink first when returning from a tall Portrait virtual display to a shorter
-            // Landscape physical display so macOS WindowServer doesn't clamp the restored origin.
+            // Spaced POS -> 80ms -> SIZE -> 80ms -> POS so both tall-portrait->short-landscape
+            // and Qt6/WeChat 2x->1x returns land cleanly without stale-origin bounce.
             if let cur = currentFrame,
                cur.width > originalFrame.width + 2 || cur.height > originalFrame.height + 2 {
-                var preSize = CGSize(
+                self.setAXSize(win, CGSize(
                     width: min(cur.width, originalFrame.width),
                     height: min(cur.height, originalFrame.height)
-                )
-                if let preVal = AXValueCreate(.cgSize, &preSize) {
-                    AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, preVal)
-                }
+                ))
             }
+            self.setAXPosition(win, originalFrame.origin)
 
-            var pos = originalFrame.origin
-            var size = originalFrame.size
-            if let pVal = AXValueCreate(.cgPoint, &pos) {
-                AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
-            }
-            if let sVal = AXValueCreate(.cgSize, &size) {
-                AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
-            }
-            var confirmPos = originalFrame.origin
-            if let pVal2 = AXValueCreate(.cgPoint, &confirmPos) {
-                AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal2)
+            self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self else { return }
+                let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
+                guard let win2 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur2) else { return }
+                self.setAXSize(win2, originalFrame.size)
+
+                self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    guard let self else { return }
+                    let cur3 = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win3 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur3) else { return }
+                    self.setAXPosition(win3, originalFrame.origin)
+                }
             }
         }
     }
