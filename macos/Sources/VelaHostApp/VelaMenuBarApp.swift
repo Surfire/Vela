@@ -2,40 +2,193 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ServiceManagement
 import SwiftUI
 import VelaHostCore
 
+// MARK: - Shared View Model
+
 @MainActor
 final class VelaMenuBarViewModel: ObservableObject {
+    private static let hasEverPairedKey = "vela.hasEverPaired.v1"
+    private static let autoReturnKey = "vela.autoReturnPulledWindows.v1"
+
     @Published var connectedClient: String?
     @Published var lanIp: String = ""
     @Published var tailscaleIp: String = ""
+    @Published var magicDNSSuffix: String?
+    @Published var isBonjourPublished: Bool = false
+    @Published var bonjourServiceName: String?
     @Published var hasScreenRecording: Bool = false
     @Published var hasAccessibility: Bool = false
     @Published var hasScreenSharing: Bool = false
     @Published var qrImage: NSImage?
     @Published var feedbackText: String?
+    @Published var isQRExpanded: Bool
+    @Published var isPermissionsExpanded: Bool = false
+    @Published var launchAtLogin: Bool = false
+    @Published var autoReturnPulledWindows: Bool {
+        didSet {
+            defaults.set(autoReturnPulledWindows, forKey: Self.autoReturnKey)
+            controller?.autoReturnPulledWindows = autoReturnPulledWindows
+        }
+    }
 
     let hostName: String
     let port: UInt16
     let fingerprint: String
+    let appVersion: String
+    let isRunningFromAppBundle: Bool
+    let updateStore: VelaUpdateStore
 
-    private let controller: HostSessionController
+    private let controller: HostSessionController?
+    private let bonjour: VelaBonjourAdvertiser?
+    private let defaults: UserDefaults
     private var lastQRPayload: String = ""
     private var feedbackTask: Task<Void, Never>?
 
-    init(controller: HostSessionController, port: UInt16, fingerprint: String) {
+    init(
+        controller: HostSessionController,
+        bonjour: VelaBonjourAdvertiser,
+        port: UInt16,
+        fingerprint: String,
+        updateStore: VelaUpdateStore = VelaUpdateStore(),
+        defaults: UserDefaults = .standard
+    ) {
         self.controller = controller
+        self.bonjour = bonjour
+        self.defaults = defaults
+        self.updateStore = updateStore
         self.hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         self.port = port
         self.fingerprint = fingerprint
-        refreshStatus()
+        self.appVersion = VelaUpdater.currentAppVersion()
+        self.isRunningFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+
+        let hasPairedBefore = defaults.bool(forKey: Self.hasEverPairedKey)
+        self.isQRExpanded = !hasPairedBefore
+
+        let savedAutoReturn = defaults.object(forKey: Self.autoReturnKey) as? Bool ?? true
+        self.autoReturnPulledWindows = savedAutoReturn
+        controller.autoReturnPulledWindows = savedAutoReturn
+
+        if self.isRunningFromAppBundle {
+            self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+
+        bonjour.onPublishStateChange = { [weak self] published in
+            Task { @MainActor [weak self] in
+                self?.isBonjourPublished = published
+                self?.bonjourServiceName = bonjour.publishedServiceName
+            }
+        }
 
         controller.onStatusChange = { [weak self] client in
             Task { @MainActor [weak self] in
-                self?.connectedClient = client
+                guard let self else { return }
+                self.connectedClient = client
+                if let client, !client.isEmpty {
+                    self.defaults.set(true, forKey: Self.hasEverPairedKey)
+                }
             }
         }
+
+        refreshStatus()
+        bonjour.start(
+            hostName: hostName,
+            port: port,
+            fingerprint: fingerprint,
+            lanIp: lanIp,
+            tailscaleIp: tailscaleIp
+        )
+        VelaUpdater.cleanupStaleBackups()
+        updateStore.scheduleBackgroundCheck()
+    }
+
+    /// Side-effect-free initializer for deterministic offscreen UI previews.
+    private init(
+        previewHostName: String,
+        port: UInt16,
+        fingerprint: String,
+        appVersion: String,
+        lanIp: String,
+        tailscaleIp: String,
+        magicDNSSuffix: String?,
+        connectedClient: String?,
+        isBonjourPublished: Bool,
+        hasScreenRecording: Bool,
+        hasAccessibility: Bool,
+        hasScreenSharing: Bool,
+        isQRExpanded: Bool,
+        isRunningFromAppBundle: Bool,
+        launchAtLogin: Bool,
+        autoReturnPulledWindows: Bool,
+        updateStore: VelaUpdateStore
+    ) {
+        self.controller = nil
+        self.bonjour = nil
+        self.defaults = UserDefaults(suiteName: "app.vela.preview.\(UUID().uuidString)") ?? .standard
+        self.updateStore = updateStore
+        self.hostName = previewHostName
+        self.port = port
+        self.fingerprint = fingerprint
+        self.appVersion = appVersion
+        self.lanIp = lanIp
+        self.tailscaleIp = tailscaleIp
+        self.magicDNSSuffix = magicDNSSuffix
+        self.connectedClient = connectedClient
+        self.isBonjourPublished = isBonjourPublished
+        self.bonjourServiceName = isBonjourPublished ? previewHostName : nil
+        self.hasScreenRecording = hasScreenRecording
+        self.hasAccessibility = hasAccessibility
+        self.hasScreenSharing = hasScreenSharing
+        self.isQRExpanded = isQRExpanded
+        self.isRunningFromAppBundle = isRunningFromAppBundle
+        self.launchAtLogin = launchAtLogin
+        self.autoReturnPulledWindows = autoReturnPulledWindows
+
+        let payload = pairingInfo.toQRJSONString()
+        self.lastQRPayload = payload
+        self.qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
+    }
+
+    static func makePreview(
+        connectedClient: String? = nil,
+        lanIp: String = "192.168.1.42",
+        tailscaleIp: String = "100.64.0.12",
+        magicDNSSuffix: String? = "tailnet-example.ts.net",
+        hasScreenRecording: Bool = true,
+        hasAccessibility: Bool = true,
+        hasScreenSharing: Bool = true,
+        isQRExpanded: Bool = true,
+        availableRelease: VelaReleaseManifest? = nil,
+        statusMessage: String? = "已是最新版本 v0.1.0-rc.1"
+    ) -> VelaMenuBarViewModel {
+        let syntheticFp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        let store = VelaUpdateStore.previewInstance(
+            version: "0.1.0-rc.1",
+            availableRelease: availableRelease,
+            statusMessage: statusMessage
+        )
+        return VelaMenuBarViewModel(
+            previewHostName: "MacBook-Pro",
+            port: 47890,
+            fingerprint: syntheticFp,
+            appVersion: "0.1.0-rc.1",
+            lanIp: lanIp,
+            tailscaleIp: tailscaleIp,
+            magicDNSSuffix: magicDNSSuffix,
+            connectedClient: connectedClient,
+            isBonjourPublished: true,
+            hasScreenRecording: hasScreenRecording,
+            hasAccessibility: hasAccessibility,
+            hasScreenSharing: hasScreenSharing,
+            isQRExpanded: isQRExpanded,
+            isRunningFromAppBundle: true,
+            launchAtLogin: true,
+            autoReturnPulledWindows: true,
+            updateStore: store
+        )
     }
 
     var pairingInfo: VelaPairingInfo {
@@ -48,7 +201,21 @@ final class VelaMenuBarViewModel: ObservableObject {
         )
     }
 
-    var statusLabel: String {
+    var allPermissionsGranted: Bool {
+        hasScreenRecording && hasAccessibility && hasScreenSharing
+    }
+
+    var missingPermissionCount: Int {
+        (hasScreenRecording ? 0 : 1) + (hasAccessibility ? 0 : 1) + (hasScreenSharing ? 0 : 1)
+    }
+
+    var shortFingerprint: String {
+        let fp = fingerprint.lowercased()
+        guard fp.count >= 16 else { return fp }
+        return "\(fp.prefix(8))…\(fp.suffix(8))"
+    }
+
+    var statusSummary: String {
         if let client = connectedClient, !client.isEmpty {
             return "已连接 · \(client)"
         }
@@ -56,11 +223,23 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func refreshStatus() {
-        let detected = VelaPairingInfo.detectLocalIPv4s()
-        lanIp = detected.lan
-        tailscaleIp = detected.tailscale
+        let network = VelaNetworkSummary.detect()
+        lanIp = network.lanIp
+        tailscaleIp = network.tailscaleIp
+        magicDNSSuffix = network.magicDNSSuffix
+
+        bonjour?.updateTXT(
+            fingerprint: fingerprint,
+            lanIp: lanIp,
+            tailscaleIp: tailscaleIp
+        )
+
         hasScreenRecording = CGPreflightScreenCaptureAccess()
         hasAccessibility = AXIsProcessTrusted()
+        if isRunningFromAppBundle {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+
         Task.detached(priority: .utility) { [weak self] in
             let available = HostSessionController.isScreenSharingAvailable()
             await MainActor.run { [weak self] in
@@ -75,12 +254,30 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
     }
 
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard isRunningFromAppBundle else {
+            launchAtLogin = false
+            return
+        }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            showFeedback("开机自启状态更新失败")
+        }
+    }
+
     func copyPairingJSON() {
         copyToPasteboard(pairingInfo.toQRJSONString(), feedback: "已复制配对码")
     }
 
     func copyFingerprint() {
-        copyToPasteboard(fingerprint, feedback: "已复制指纹")
+        copyToPasteboard(fingerprint, feedback: "已复制证书指纹")
     }
 
     func openScreenRecordingSettings() {
@@ -102,17 +299,22 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func returnAllWindows() {
-        controller.inputEngine.returnAllPulledWindows()
+        controller?.inputEngine.returnAllPulledWindows()
         showFeedback("已归位所有拉入窗口")
     }
 
     func teardownVirtualDisplay() {
-        controller.teardownVirtualDisplayNow()
+        controller?.teardownVirtualDisplayNow()
         showFeedback("已回收虚拟副屏")
     }
 
+    func openSettings(tab: VelaSettingsTab) {
+        VelaSettingsWindowController.shared.show(tab: tab, model: self)
+    }
+
     func quitApp() {
-        controller.stop()
+        bonjour?.stop()
+        controller?.stop()
         NSApplication.shared.terminate(nil)
     }
 
@@ -134,204 +336,497 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 }
 
-private struct VelaMenuBarPopoverView: View {
+// MARK: - Editorial Menu Bar Popover (340pt wide)
+
+struct VelaMenuBarPopoverView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
+    @ObservedObject var updateStore: VelaUpdateStore
+    var onSizeChange: ((CGFloat) -> Void)? = nil
+
+    private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
+
+    init(
+        model: VelaMenuBarViewModel,
+        onSizeChange: ((CGFloat) -> Void)? = nil
+    ) {
+        self.model = model
+        self.updateStore = model.updateStore
+        self.onSizeChange = onSizeChange
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Header
-            HStack(spacing: 7) {
-                Image(nsImage: VelaMenuBarIcon.templateImage())
-                    .renderingMode(.template)
-                    .resizable()
-                    .frame(width: 16, height: 16)
-                    .foregroundStyle(.primary)
-                Text("Vela Host")
-                    .font(.system(size: 15, weight: .semibold))
-                Spacer(minLength: 4)
+        VStack(spacing: 0) {
+            headerSection
+
+            VelaHairline()
+
+            VStack(spacing: 10) {
+                if let feedback = model.feedbackText {
+                    inlineFeedbackBanner(feedback)
+                }
+
+                pairingCard
+
+                systemReadinessCard
+
+                quickControlsRow
+            }
+            .padding(12)
+            .background(palette.canvasBg)
+
+            VelaHairline()
+
+            footerSection
+        }
+        .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(palette.sidebarBg)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { onSizeChange?(proxy.size.height) }
+                    .onChange(of: proxy.size.height) { _, newHeight in
+                        onSizeChange?(newHeight)
+                    }
+            }
+        )
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(spacing: 9) {
+            VelaEmblemView(size: 24)
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 3, y: 1)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text("Vela")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(palette.inkPrimary)
+
+                    Text("v\(model.appVersion)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.inkSecondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(palette.wellBg, in: Capsule(style: .continuous))
+                }
+
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(model.connectedClient != nil ? Color.green : Color.blue)
-                        .frame(width: 7, height: 7)
-                    Text(model.statusLabel)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .fill(model.connectedClient != nil ? palette.green : palette.accent)
+                        .frame(width: 6, height: 6)
+
+                    Text(model.statusSummary)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(model.connectedClient != nil ? palette.green : palette.inkSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.primary.opacity(0.08))
-                .clipShape(Capsule())
             }
 
-            // QR Pairing Card
-            VStack(spacing: 8) {
-                if let qr = model.qrImage {
-                    Image(nsImage: qr)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 132, height: 132)
-                        .padding(8)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.secondary.opacity(0.15))
-                        .frame(width: 148, height: 148)
-                        .overlay(Text("二维码不可用").font(.caption).foregroundStyle(.secondary))
-                }
+            Spacer(minLength: 4)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("LAN")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, alignment: .leading)
-                        Text(model.lanIp.isEmpty ? "未检测到" : model.lanIp)
-                            .font(.system(size: 11, design: .monospaced))
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    HStack {
-                        Text("TS")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, alignment: .leading)
-                        Text(model.tailscaleIp.isEmpty ? "未检测到" : model.tailscaleIp)
-                            .font(.system(size: 11, design: .monospaced))
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Button("复制配对码") {
-                        model.copyPairingJSON()
-                    }
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
-
-                    Button("复制指纹") {
-                        model.copyFingerprint()
-                    }
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
-                }
-
-                if let feedback = model.feedbackText {
-                    Text(feedback)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .transition(.opacity)
-                }
+            Button {
+                model.refreshStatus()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                    .frame(width: 26, height: 26)
+                    .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(palette.wellBorder, lineWidth: 1)
+                    )
             }
-            .padding(10)
-            .background(Color.primary.opacity(0.05))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            // TCC Permission Card
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("系统权限")
-                        .font(.system(size: 12, weight: .semibold))
-                    Spacer()
-                    Button("刷新状态") {
-                        model.refreshStatus()
-                    }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
-                }
-
-                permissionRow(
-                    title: "屏幕录制",
-                    granted: model.hasScreenRecording,
-                    action: model.openScreenRecordingSettings
-                )
-                permissionRow(
-                    title: "辅助功能",
-                    granted: model.hasAccessibility,
-                    action: model.openAccessibilitySettings
-                )
-                permissionRow(
-                    title: "屏幕共享（远程解锁）",
-                    granted: model.hasScreenSharing,
-                    action: model.openScreenSharingSettings
-                )
-            }
-            .padding(10)
-            .background(Color.primary.opacity(0.05))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            // Quick Controls
-            VStack(spacing: 6) {
-                Button {
-                    model.returnAllWindows()
-                } label: {
-                    Text("归位所有已拉入窗口")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-
-                Button {
-                    model.teardownVirtualDisplay()
-                } label: {
-                    Text("立即回收虚拟副屏")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-
-                Divider()
-                    .padding(.vertical, 2)
-
-                Button(role: .destructive) {
-                    model.quitApp()
-                } label: {
-                    Text("退出 Vela Host")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-
-                Text("用爱和 Gemini 打造")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 2)
-            }
+            .buttonStyle(.plain)
+            .help("刷新网络与权限状态")
         }
-        .padding(12)
-        .frame(width: 320, height: 520, alignment: .top)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(palette.sidebarBg)
     }
 
-    @ViewBuilder
+    private func inlineFeedbackBanner(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.green)
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.inkPrimary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(palette.greenSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // MARK: - Pairing Card
+
+    private var pairingCard: some View {
+        VelaEditorialCard(
+            title: "连接与配对",
+            icon: "qrcode",
+            padding: 12,
+            trailing: {
+                HStack(spacing: 5) {
+                    if !model.lanIp.isEmpty {
+                        VelaStatusPill(text: "局域网", tone: .green, showDot: true)
+                    }
+                    if !model.tailscaleIp.isEmpty {
+                        VelaStatusPill(text: "Tailscale 异地就绪", tone: .accent, icon: "globe")
+                    } else {
+                        VelaStatusPill(text: "仅限局域网", tone: .neutral)
+                    }
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 9) {
+                // Compact live address strip
+                VStack(spacing: 4) {
+                    addressLine(label: "LAN", value: model.lanIp.isEmpty ? "未检测到" : model.lanIp)
+                    if !model.tailscaleIp.isEmpty {
+                        addressLine(label: "TS", value: model.tailscaleIp)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6.5)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                // Collapsible QR drawer
+                if model.isQRExpanded {
+                    VStack(spacing: 7) {
+                        if let qr = model.qrImage {
+                            Image(nsImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 128, height: 128)
+                                .padding(7)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(palette.wellBorder, lineWidth: 1)
+                                )
+                        } else {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(palette.wellBg)
+                                .frame(width: 142, height: 142)
+                                .overlay(
+                                    Text("二维码不可用")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.inkTertiary)
+                                )
+                        }
+
+                        HStack(spacing: 5) {
+                            Text("指纹")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                            Text(model.shortFingerprint)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(palette.inkSecondary)
+                            if model.isBonjourPublished {
+                                Text("· mDNS")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(palette.accent)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
+                }
+
+                // Action buttons: toggle QR + copy pairing code
+                HStack(spacing: 7) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            model.isQRExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Image(systemName: model.isQRExpanded ? "chevron.up" : "qrcode")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(model.isQRExpanded ? "收起二维码" : "配对二维码")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(palette.inkPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(palette.wellBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        model.copyPairingJSON()
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("复制配对码")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func addressLine(label: String, value: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.inkTertiary)
+                .frame(width: 26, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(palette.inkPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: - System Readiness Card
+
+    private var systemReadinessCard: some View {
+        VelaEditorialCard(padding: 12) {
+            if model.allPermissionsGranted {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            model.isPermissionsExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.green)
+                            Text("系统权限全部就绪")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Spacer(minLength: 4)
+                            Text("3/3")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.green)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(palette.greenSoft, in: Capsule(style: .continuous))
+                            Image(systemName: model.isPermissionsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if model.isPermissionsExpanded {
+                        VelaHairline()
+                        permissionRow(title: "屏幕录制", granted: true, action: model.openScreenRecordingSettings)
+                        permissionRow(title: "辅助功能", granted: true, action: model.openAccessibilitySettings)
+                        permissionRow(title: "屏幕共享（远程解锁）", granted: true, action: model.openScreenSharingSettings)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.amber)
+                        Text("系统权限待开启")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                        Spacer(minLength: 4)
+                        VelaStatusPill(
+                            text: "缺 \(model.missingPermissionCount) 项",
+                            tone: .amber
+                        )
+                    }
+
+                    VelaHairline()
+
+                    if !model.hasScreenRecording {
+                        permissionRow(title: "屏幕录制", granted: false, action: model.openScreenRecordingSettings)
+                    }
+                    if !model.hasAccessibility {
+                        permissionRow(title: "辅助功能", granted: false, action: model.openAccessibilitySettings)
+                    }
+                    if !model.hasScreenSharing {
+                        permissionRow(title: "屏幕共享（远程解锁）", granted: false, action: model.openScreenSharingSettings)
+                    }
+                }
+            }
+        }
+    }
+
     private func permissionRow(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
         HStack(spacing: 6) {
+            Circle()
+                .fill(granted ? palette.green : palette.amber)
+                .frame(width: 6, height: 6)
             Text(title)
-                .font(.system(size: 12))
-            Spacer()
-            Text(granted ? "已授权" : "未授权")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(granted ? Color.green : Color.orange)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background((granted ? Color.green : Color.orange).opacity(0.14))
-                .clipShape(Capsule())
-            Button("前往设置", action: action)
-                .controlSize(.mini)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.inkPrimary)
+            Spacer(minLength: 4)
+            if granted {
+                Text("已就绪")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.green)
+            } else {
+                Button {
+                    action()
+                } label: {
+                    Text("前往开启")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(palette.amberSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
+
+    // MARK: - Quick Controls
+
+    private var quickControlsRow: some View {
+        HStack(spacing: 8) {
+            quickActionButton(title: "归位已拉入窗口", icon: "macwindow.on.rectangle") {
+                model.returnAllWindows()
+            }
+            quickActionButton(title: "回收虚拟副屏", icon: "display.trianglebadge.exclamationmark") {
+                model.teardownVirtualDisplay()
+            }
+        }
+    }
+
+    private func quickActionButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7.5)
+            .padding(.horizontal, 8)
+            .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(palette.cardBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Footer
+
+    private var footerSection: some View {
+        HStack(spacing: 4) {
+            footerButton(title: "设置…", icon: "gearshape") {
+                model.openSettings(tab: .general)
+            }
+
+            footerButton(
+                title: "关于",
+                icon: "info.circle",
+                showBadgeDot: updateStore.hasAvailableUpdate
+            ) {
+                model.openSettings(tab: .about)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                model.quitApp()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "power")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("退出")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(palette.inkSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8.5)
+        .background(palette.sidebarBg)
+    }
+
+    private func footerButton(
+        title: String,
+        icon: String,
+        showBadgeDot: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.inkSecondary)
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                if showBadgeDot {
+                    Circle()
+                        .fill(palette.amber)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
 }
+
+// MARK: - Menu Bar App Delegate
 
 @MainActor
 final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
     private let controller: HostSessionController
+    private let bonjour: VelaBonjourAdvertiser
     private let model: VelaMenuBarViewModel
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
 
-    init(controller: HostSessionController, port: UInt16, fingerprint: String) {
+    init(
+        controller: HostSessionController,
+        bonjour: VelaBonjourAdvertiser,
+        port: UInt16,
+        fingerprint: String
+    ) {
         self.controller = controller
-        self.model = VelaMenuBarViewModel(controller: controller, port: port, fingerprint: fingerprint)
+        self.bonjour = bonjour
+        self.model = VelaMenuBarViewModel(
+            controller: controller,
+            bonjour: bonjour,
+            port: port,
+            fingerprint: fingerprint
+        )
         super.init()
     }
 
@@ -341,19 +836,28 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
             let icon = VelaMenuBarIcon.templateImage()
             button.image = icon
             button.imagePosition = .imageOnly
-            button.toolTip = "Vela Host"
+            button.toolTip = "Vela"
             button.target = self
             button.action = #selector(togglePopover(_:))
         }
         statusItem = item
 
-        popover.contentSize = NSSize(width: 320, height: 520)
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: VelaMenuBarPopoverView(model: model))
+        let rootView = VelaMenuBarPopoverView(model: model) { [weak self] newHeight in
+            guard let self, newHeight > 40 else { return }
+            let target = NSSize(width: 340, height: ceil(newHeight))
+            if abs(self.popover.contentSize.height - target.height) > 1 {
+                self.popover.contentSize = target
+            }
+        }
+        let hosting = NSHostingController(rootView: rootView)
+        popover.contentViewController = hosting
+        popover.contentSize = NSSize(width: 340, height: 470)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        bonjour.stop()
         controller.stop()
     }
 
@@ -368,6 +872,8 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 }
+
+// MARK: - Menu Bar Template Icon
 
 @MainActor
 enum VelaMenuBarIcon {
@@ -400,17 +906,116 @@ enum VelaMenuBarIcon {
             return true
         }
         img.isTemplate = true
-        img.accessibilityDescription = "Vela Host"
+        img.accessibilityDescription = "Vela"
         return img
     }
 }
 
+// MARK: - Offscreen 2x PNG UI Preview Renderer (--render-ui-previews)
+
+@MainActor
+enum VelaUIPreviewRenderer {
+    static func renderAll(to outputDir: URL) throws {
+        // Initialize NSApplication in prohibited/accessory mode so AppKit fonts & symbols work headless
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        // 1. Popover Light (QR expanded, LAN + Tailscale ready, all 3 permissions ready)
+        let popoverLightModel = VelaMenuBarViewModel.makePreview(
+            connectedClient: nil,
+            hasScreenRecording: true,
+            hasAccessibility: true,
+            hasScreenSharing: true,
+            isQRExpanded: true
+        )
+        try renderSnapshot(
+            view: VelaMenuBarPopoverView(model: popoverLightModel)
+                .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("popover_light.png")
+        )
+
+        // 2. Popover Dark (Connected client, QR collapsed, 1 missing permission with warm amber CTA)
+        let sampleUpdate = VelaReleaseManifest(
+            version: "0.1.0",
+            build: "2",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.1.0/Vela-0.1.0.zip")!,
+            sha256: String(repeating: "0", count: 64),
+            notes: "Stable release"
+        )
+        let popoverDarkModel = VelaMenuBarViewModel.makePreview(
+            connectedClient: "Android-Client",
+            hasScreenRecording: true,
+            hasAccessibility: false,
+            hasScreenSharing: true,
+            isQRExpanded: false,
+            availableRelease: sampleUpdate,
+            statusMessage: "发现新版本 v0.1.0"
+        )
+        try renderSnapshot(
+            view: VelaMenuBarPopoverView(model: popoverDarkModel)
+                .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("popover_dark.png")
+        )
+
+        // 3. About Light (640x480 Settings window on "关于 Vela" tab with 72pt emblem + colophon)
+        let aboutNav = VelaSettingsNavigationState(selectedTab: .about)
+        try renderSnapshot(
+            view: VelaSettingsRootView(model: popoverLightModel, navigation: aboutNav, embedInScrollView: false)
+                .environment(\.colorScheme, .light),
+            outputURL: outputDir.appendingPathComponent("about_light.png")
+        )
+
+        // 4. Settings Dark (640x480 Settings window on "通用" tab with dark sidebar + cards)
+        let settingsNav = VelaSettingsNavigationState(selectedTab: .general)
+        try renderSnapshot(
+            view: VelaSettingsRootView(model: popoverDarkModel, navigation: settingsNav, embedInScrollView: false)
+                .environment(\.colorScheme, .dark),
+            outputURL: outputDir.appendingPathComponent("settings_dark.png")
+        )
+    }
+
+    private static func renderSnapshot<V: View>(view: V, outputURL: URL) throws {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        guard let cgImage = renderer.cgImage else {
+            throw NSError(
+                domain: "VelaUIPreviewRenderer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to rasterize SwiftUI view for \(outputURL.lastPathComponent)"]
+            )
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(
+                domain: "VelaUIPreviewRenderer",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG for \(outputURL.lastPathComponent)"]
+            )
+        }
+        try pngData.write(to: outputURL, options: .atomic)
+    }
+}
+
+// MARK: - App Runner Entry Point
+
 @MainActor
 enum VelaMenuBarApp {
-    static func run(controller: HostSessionController, port: UInt16, fingerprint: String) {
+    static func run(
+        controller: HostSessionController,
+        bonjour: VelaBonjourAdvertiser,
+        port: UInt16,
+        fingerprint: String
+    ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let delegate = VelaMenuBarAppDelegate(controller: controller, port: port, fingerprint: fingerprint)
+        let delegate = VelaMenuBarAppDelegate(
+            controller: controller,
+            bonjour: bonjour,
+            port: port,
+            fingerprint: fingerprint
+        )
         app.delegate = delegate
         withExtendedLifetime(delegate) {
             app.run()

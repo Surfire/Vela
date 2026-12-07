@@ -1,0 +1,791 @@
+import AppKit
+import SwiftUI
+import VelaHostCore
+
+// MARK: - Settings Tab Definition
+
+enum VelaSettingsTab: String, CaseIterable, Identifiable {
+    case general
+    case network
+    case about
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: return "通用"
+        case .network: return "网络与配对"
+        case .about: return "关于 Vela"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .general: return "启动、窗口与更新"
+        case .network: return "mDNS、异地与配对"
+        case .about: return "版本与开源许可"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .general: return "slider.horizontal.3"
+        case .network: return "antenna.radiowaves.left.and.right"
+        case .about: return "sparkles"
+        }
+    }
+}
+
+// MARK: - Singleton Window Controller
+
+@MainActor
+final class VelaSettingsWindowController: NSObject, NSWindowDelegate {
+    static let shared = VelaSettingsWindowController()
+
+    private var window: NSWindow?
+    private var selectedTabBinding: VelaSettingsNavigationState?
+
+    private override init() {
+        super.init()
+    }
+
+    func show(tab: VelaSettingsTab, model: VelaMenuBarViewModel) {
+        if let window, let nav = selectedTabBinding {
+            nav.selectedTab = tab
+            window.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate()
+            return
+        }
+
+        let nav = VelaSettingsNavigationState(selectedTab: tab)
+        self.selectedTabBinding = nav
+
+        let rootView = VelaSettingsRootView(model: model, navigation: nav)
+        let hosting = NSHostingController(rootView: rootView)
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 516),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Vela 设置"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
+        win.backgroundColor = VelaTheme.canvasNSColor
+        win.contentViewController = hosting
+        win.setContentSize(NSSize(width: 660, height: 516))
+        win.minSize = NSSize(width: 660, height: 516)
+        win.maxSize = NSSize(width: 660, height: 516)
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate()
+
+        self.window = win
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Keep controller lightweight; recreate cleanly if reopened.
+        window = nil
+        selectedTabBinding = nil
+    }
+}
+
+@MainActor
+final class VelaSettingsNavigationState: ObservableObject {
+    @Published var selectedTab: VelaSettingsTab
+
+    init(selectedTab: VelaSettingsTab = .general) {
+        self.selectedTab = selectedTab
+    }
+}
+
+// MARK: - Settings Root View (640x480 Warm Sidebar + Warm Canvas)
+
+struct VelaSettingsRootView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var model: VelaMenuBarViewModel
+    @ObservedObject var navigation: VelaSettingsNavigationState
+    var embedInScrollView: Bool = true
+
+    private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(width: 1)
+            detailCanvas
+        }
+        .frame(width: 660, height: 516)
+        .background(palette.canvasBg)
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Brand lockup (leaves clear top space for macOS traffic lights)
+            HStack(spacing: 9) {
+                VelaEmblemView(size: 28)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 4, y: 2)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Vela")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(palette.inkPrimary)
+                    Text("v\(model.appVersion)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.inkTertiary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 36)
+
+            VStack(spacing: 4) {
+                ForEach(VelaSettingsTab.allCases) { tab in
+                    sidebarItem(tab)
+                }
+            }
+            .padding(.horizontal, 10)
+
+            Spacer(minLength: 0)
+
+            // Subtle live host status pill at sidebar bottom
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(model.connectedClient != nil ? palette.green : palette.accent)
+                    .frame(width: 6.5, height: 6.5)
+                Text(model.connectedClient != nil ? "客户端已连接" : "UDP :\(String(model.port))")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.inkSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(palette.wellBorder, lineWidth: 1)
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 14)
+        }
+        .frame(width: 194)
+        .frame(maxHeight: .infinity)
+        .background(palette.sidebarBg)
+    }
+
+    private func sidebarItem(_ tab: VelaSettingsTab) -> some View {
+        let isSelected = navigation.selectedTab == tab
+        let hasUpdateDot = (tab == .about || tab == .general) && model.updateStore.hasAvailableUpdate
+
+        return Button {
+            navigation.selectedTab = tab
+        } label: {
+            HStack(spacing: 9) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(isSelected ? palette.navActiveIndicator : Color.clear)
+                    .frame(width: 3, height: 18)
+
+                Image(systemName: tab.icon)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(isSelected ? palette.navActiveTitle : palette.inkSecondary)
+                    .frame(width: 16)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tab.title)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? palette.navActiveTitle : palette.inkPrimary)
+                        .lineLimit(1)
+                    Text(tab.subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(isSelected ? palette.navActiveSubtitle : palette.inkTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if hasUpdateDot {
+                    Circle()
+                        .fill(palette.amber)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.vertical, 7)
+            .padding(.leading, 4)
+            .padding(.trailing, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: VelaTheme.cornerMD, style: .continuous)
+                    .fill(isSelected ? palette.navActiveBg : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Detail Canvas
+
+    @ViewBuilder
+    private var detailCanvas: some View {
+        switch navigation.selectedTab {
+        case .general:
+            scrollableCanvas {
+                VelaGeneralSettingsTab(model: model, updateStore: model.updateStore)
+            }
+
+        case .network:
+            scrollableCanvas {
+                VelaNetworkSettingsTab(model: model)
+            }
+
+        case .about:
+            VelaAboutSettingsTab(model: model, updateStore: model.updateStore)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(palette.canvasBg)
+        }
+    }
+
+    @ViewBuilder
+    private func scrollableCanvas<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if embedInScrollView {
+            ScrollView {
+                content()
+                    .padding(.horizontal, 24)
+                    .padding(.top, 26)
+                    .padding(.bottom, 22)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.canvasBg)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                content()
+                    .padding(.horizontal, 24)
+                    .padding(.top, 26)
+                    .padding(.bottom, 22)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(palette.canvasBg)
+        }
+    }
+}
+
+// MARK: - Tab 1: 通用 (General)
+
+private struct VelaGeneralSettingsTab: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var model: VelaMenuBarViewModel
+    @ObservedObject var updateStore: VelaUpdateStore
+
+    private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VelaSectionHeader(
+                kicker: "General",
+                title: "通用",
+                description: "配置开机自启、断开时的窗口归位行为以及版本更新渠道。"
+            )
+
+            // Startup & Window Behavior Card
+            VelaEditorialCard(title: "启动与窗口行为", icon: "macwindow") {
+                VStack(spacing: 12) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("登录时自动启动 Vela")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text(
+                                model.isRunningFromAppBundle
+                                    ? "使用 macOS ServiceManagement 静默常驻菜单栏。"
+                                    : "当前为命令行调试运行，仅在 .app 安装包中支持开机自启。"
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        VelaSwitch(
+                            isOn: Binding(
+                                get: { model.launchAtLogin },
+                                set: { model.setLaunchAtLogin($0) }
+                            ),
+                            disabled: !model.isRunningFromAppBundle
+                        )
+                    }
+
+                    VelaHairline()
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("断开连接时自动归位已拉入窗口")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text("客户端主动断开后立即归位，意外断网 15 秒后自动归位回物理屏。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        VelaSwitch(isOn: $model.autoReturnPulledWindows)
+                    }
+                }
+            }
+
+            // Software Update Card
+            VelaEditorialCard(
+                title: "软件更新",
+                icon: "arrow.triangle.2.circlepath",
+                trailing: {
+                    if let release = updateStore.availableRelease {
+                        VelaStatusPill(text: "新版本 v\(release.version)", tone: .amber, icon: "sparkles")
+                    } else if updateStore.hasChecked && updateStore.errorMessage == nil {
+                        VelaStatusPill(text: "已是最新", tone: .green, icon: "checkmark")
+                    }
+                }
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("更新渠道")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text("每 24 小时后台静默检查，零启动阻塞。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        VelaSegmentedPicker(
+                            options: VelaUpdateChannel.allCases,
+                            selection: $updateStore.channel,
+                            label: \.displayName
+                        )
+                    }
+
+                    VelaHairline()
+
+                    HStack(spacing: 10) {
+                        Button {
+                            updateStore.checkForUpdates(userInitiated: true)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if updateStore.isChecking {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                Text(updateStore.isChecking ? "检查中…" : "检查更新")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(updateStore.isChecking || updateStore.isInstalling)
+
+                        if let release = updateStore.availableRelease {
+                            Button {
+                                updateStore.installOrOpenDownload()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: updateStore.installableInPlace ? "arrow.down.circle.fill" : "safari")
+                                        .font(.system(size: 11))
+                                    Text(
+                                        updateStore.installableInPlace
+                                            ? "安装 v\(release.version) 并重启"
+                                            : "下载 v\(release.version)"
+                                    )
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(updateStore.isInstalling)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if let error = updateStore.errorMessage {
+                            Text(error)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.red)
+                                .lineLimit(2)
+                        } else if let status = updateStore.statusMessage {
+                            Text(status)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    if updateStore.isAdHocBuild {
+                        Text("当前为社区 Ad-hoc 构建，发现新版本时将打开 GitHub Releases 下载最新 DMG。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Tab 2: 网络与配对 (Network & Pairing)
+
+private struct VelaNetworkSettingsTab: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var model: VelaMenuBarViewModel
+    @State private var showTailscaleGuide = false
+
+    private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VelaSectionHeader(
+                kicker: "Network & Pairing",
+                title: "网络与配对",
+                description: "局域网通过 Bonjour mDNS 自动发现，异地网络通过 Tailscale 直连。"
+            )
+
+            // Discovery & Endpoints Card
+            VelaEditorialCard(
+                title: "主机与网络发现",
+                icon: "network",
+                trailing: {
+                    VelaStatusPill(
+                        text: model.isBonjourPublished ? "mDNS 已广播" : "mDNS 待就绪",
+                        tone: model.isBonjourPublished ? .green : .neutral,
+                        showDot: true
+                    )
+                }
+            ) {
+                VStack(spacing: 8) {
+                    infoRow(label: "主机名称", value: model.hostName)
+                    VelaHairline()
+                    infoRow(label: "Bonjour 服务", value: "\(VelaBonjourAdvertiser.serviceType) · UDP :\(model.port)")
+                    VelaHairline()
+                    infoRow(
+                        label: "局域网 IP",
+                        value: model.lanIp.isEmpty ? "未检测到物理局域网" : model.lanIp,
+                        badge: model.lanIp.isEmpty ? nil : ("局域网", .green)
+                    )
+                    VelaHairline()
+                    infoRow(
+                        label: "Tailscale IP",
+                        value: model.tailscaleIp.isEmpty
+                            ? "未检测到"
+                            : (model.magicDNSSuffix.map { "\(model.tailscaleIp) · \($0)" } ?? model.tailscaleIp),
+                        badge: model.tailscaleIp.isEmpty ? ("仅限局域网", .neutral) : ("异地就绪", .accent)
+                    )
+                }
+            }
+
+            // Collapsible 3-step Tailscale guide ONLY when Tailscale is not detected (zero nag when detected)
+            if model.tailscaleIp.isEmpty {
+                VelaEditorialCard(padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showTailscaleGuide.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "globe.asia.australia.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.accent)
+                                Text("需要外出或跨网访问 Mac？查看 Tailscale 异地直连指南")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(palette.inkPrimary)
+                                Spacer(minLength: 4)
+                                Image(systemName: showTailscaleGuide ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(palette.inkTertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if showTailscaleGuide {
+                            VelaHairline()
+                            VStack(alignment: .leading, spacing: 6) {
+                                guideStep("1", "在 Mac 与 Android 端安装 Tailscale 并登录同一账号。")
+                                guideStep("2", "开启 Tailscale 后点击刷新，Vela 将自动识别 100.64.x.x 地址并写入配对码。")
+                                guideStep("3", "外出时 Android 端将优先尝试直连，无感切换至加密 UDP 隧道。")
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                }
+            }
+
+            // QR & TLS Fingerprint Card
+            VelaEditorialCard(title: "mTLS 1.3 证书配对", icon: "qrcode") {
+                HStack(alignment: .top, spacing: 14) {
+                    if let qr = model.qrImage {
+                        Image(nsImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 112, height: 112)
+                            .padding(7)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(palette.wellBorder, lineWidth: 1)
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("SHA-256 证书指纹")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.inkTertiary)
+
+                        Text(model.fingerprint)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(palette.inkPrimary)
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                        HStack(spacing: 8) {
+                            Button {
+                                model.copyPairingJSON()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 10.5))
+                                    Text("复制配对码")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                model.copyFingerprint()
+                            } label: {
+                                Text("复制指纹")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.inkPrimary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(palette.wellBorder, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            if let fb = model.feedbackText {
+                                Text(fb)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(palette.green)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func infoRow(label: String, value: String, badge: (String, VelaStatusTone)? = nil) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+                .frame(width: 82, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(palette.inkPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if let badge {
+                VelaStatusPill(text: badge.0, tone: badge.1)
+            }
+        }
+    }
+
+    private func guideStep(_ index: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Text(index)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(palette.accent)
+                .frame(width: 16, height: 16)
+                .background(palette.accentSoft, in: Circle())
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - Tab 3: 关于 Vela (About)
+
+struct VelaAboutSettingsTab: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var model: VelaMenuBarViewModel
+    @ObservedObject var updateStore: VelaUpdateStore
+
+    private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 16)
+
+            VStack(spacing: 14) {
+                VelaEmblemView(size: 72)
+                    .shadow(
+                        color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.14),
+                        radius: 12,
+                        y: 5
+                    )
+
+                VStack(spacing: 6) {
+                    Text("Vela")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(palette.inkPrimary)
+
+                    Text("v\(model.appVersion)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3.5)
+                        .background(palette.accentSoft, in: Capsule(style: .continuous))
+                }
+
+                Text("轻量、无打扰的 macOS 虚拟副屏宿主")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                    .multilineTextAlignment(.center)
+
+                // Inline update status badge
+                updateStatusView
+
+                // Action buttons: Check Update + GitHub + MIT License
+                HStack(spacing: 8) {
+                    Button {
+                        updateStore.checkForUpdates(userInitiated: true)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if updateStore.isChecking {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(updateStore.isChecking ? "检查中…" : "检查更新")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6.5)
+                        .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(updateStore.isChecking || updateStore.isInstalling)
+
+                    secondaryLinkButton(title: "GitHub", icon: "link", url: VelaUpdater.repositoryURL)
+                    secondaryLinkButton(title: "MIT License", icon: "doc.text", url: VelaUpdater.licenseURL)
+                }
+                .padding(.top, 2)
+            }
+            .padding(.horizontal, 28)
+
+            Spacer(minLength: 16)
+
+            VelaHairline()
+                .padding(.horizontal, 28)
+                .padding(.bottom, 14)
+
+            VelaLoveGeminiColophon()
+                .padding(.bottom, 22)
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusView: some View {
+        if let release = updateStore.availableRelease {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.amber)
+                Text("发现新版本 v\(release.version)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.inkPrimary)
+                Button(updateStore.installableInPlace ? "立即更新" : "下载") {
+                    updateStore.installOrOpenDownload()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5.5)
+            .background(palette.amberSoft, in: Capsule(style: .continuous))
+        } else if let error = updateStore.errorMessage {
+            Text(error)
+                .font(.system(size: 11))
+                .foregroundStyle(palette.red)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(palette.redSoft, in: Capsule(style: .continuous))
+        } else if let status = updateStore.statusMessage {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.green)
+                Text(status)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(palette.greenSoft, in: Capsule(style: .continuous))
+        } else {
+            Text("QUIC Stream-per-Frame · mTLS 1.3 · CGVirtualDisplay")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(palette.inkTertiary)
+        }
+    }
+
+    private func secondaryLinkButton(title: String, icon: String, url: URL) -> some View {
+        Button {
+            NSWorkspace.shared.open(url)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(palette.inkPrimary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6.5)
+            .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(palette.cardBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}

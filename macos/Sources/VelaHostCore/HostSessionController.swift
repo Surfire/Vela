@@ -25,6 +25,21 @@ public final class HostSessionController: @unchecked Sendable {
     private var pendingWindowReturnItem: DispatchWorkItem?
     private let statusLock = NSLock()
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
+    private var _autoReturnPulledWindows: Bool = true
+
+    /// Whether pulled windows automatically return to physical displays when the Android client disconnects.
+    public var autoReturnPulledWindows: Bool {
+        get {
+            statusLock.lock()
+            defer { statusLock.unlock() }
+            return _autoReturnPulledWindows
+        }
+        set {
+            statusLock.lock()
+            _autoReturnPulledWindows = newValue
+            statusLock.unlock()
+        }
+    }
 
     /// Optional status callback invoked immediately on client connect (`remote`) and disconnect (`nil`).
     public var onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)? {
@@ -117,10 +132,15 @@ public final class HostSessionController: @unchecked Sendable {
                 self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
                 Task { await self.capturePipeline?.stop() }
+                let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
-                    print("[vela-host] Client cleanly disconnected: \(remote) (pulled windows returned immediately; virtual display lazy cooldown 10m)")
-                    self.inputEngine.returnAllPulledWindows()
-                } else {
+                    if shouldAutoReturn {
+                        print("[vela-host] Client cleanly disconnected: \(remote) (pulled windows returned immediately; virtual display lazy cooldown 10m)")
+                        self.inputEngine.returnAllPulledWindows()
+                    } else {
+                        print("[vela-host] Client cleanly disconnected: \(remote) (auto-return disabled; virtual display lazy cooldown 10m)")
+                    }
+                } else if shouldAutoReturn {
                     print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return windows in 15s unless reconnected)")
                     self.pendingWindowReturnItem?.cancel()
                     let returnItem = DispatchWorkItem { [weak self] in
@@ -129,6 +149,8 @@ public final class HostSessionController: @unchecked Sendable {
                     }
                     self.pendingWindowReturnItem = returnItem
                     self.workQueue.asyncAfter(deadline: .now() + 15.0, execute: returnItem)
+                } else {
+                    print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return disabled)")
                 }
                 self.displayManager.scheduleLazyTeardown(afterSeconds: 600) { [weak self] in
                     self?.inputEngine.returnAllPulledWindows()
@@ -466,7 +488,8 @@ public final class HostSessionController: @unchecked Sendable {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.workQueue.async {
+            self.workQueue.async { [weak self] in
+                guard let self else { return }
                 print("[vela-host] Screen unlocked; resuming virtual display capture")
                 guard self.isClientConnected else { return }
                 self.emitCurrentScreenLockState(locked: false)

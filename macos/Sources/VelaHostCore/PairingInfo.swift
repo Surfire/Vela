@@ -209,3 +209,54 @@ public struct VelaPairingInfo: Sendable, Equatable {
         return NSImage(cgImage: scaledCG, size: NSSize(width: targetWidth, height: targetHeight))
     }
 }
+
+/// Non-blocking snapshot of the Mac host's LAN and Tailscale reachability for UI display.
+public struct VelaNetworkSummary: Sendable, Equatable {
+    public let lanIp: String
+    public let tailscaleIp: String
+    public let magicDNSSuffix: String?
+
+    public var hasLan: Bool { !lanIp.isEmpty }
+    public var hasTailscale: Bool { !tailscaleIp.isEmpty }
+
+    public init(lanIp: String, tailscaleIp: String, magicDNSSuffix: String? = nil) {
+        self.lanIp = lanIp
+        self.tailscaleIp = tailscaleIp
+        self.magicDNSSuffix = magicDNSSuffix
+    }
+
+    /// Detects live LAN IPv4, Tailscale IPv4, and optional `*.ts.net` MagicDNS search suffix without spawning subprocesses.
+    public static func detect() -> VelaNetworkSummary {
+        let detected = VelaPairingInfo.detectLocalIPv4s()
+        let suffix: String?
+        if !detected.tailscale.isEmpty,
+           let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
+            suffix = parseMagicDNSSuffix(fromResolvConf: resolv)
+        } else {
+            suffix = nil
+        }
+        return VelaNetworkSummary(
+            lanIp: detected.lan,
+            tailscaleIp: detected.tailscale,
+            magicDNSSuffix: suffix
+        )
+    }
+
+    /// Extracts a Tailscale MagicDNS search domain (`*.ts.net`) from `/etc/resolv.conf` contents.
+    public static func parseMagicDNSSuffix(fromResolvConf contents: String) -> String? {
+        for rawLine in contents.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.hasPrefix("#") else { continue }
+            let tokens = line.split(whereSeparator: \.isWhitespace)
+            guard let directive = tokens.first,
+                  directive == "search" || directive == "domain" else { continue }
+            for token in tokens.dropFirst() {
+                let candidate = token.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if candidate.lowercased().hasSuffix(".ts.net") {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+}

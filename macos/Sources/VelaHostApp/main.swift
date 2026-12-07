@@ -6,6 +6,26 @@ import VelaHostCore
 struct VelaHostMain {
     static func main() {
         let args = CommandLine.arguments
+
+        // Fast-path offscreen UI visual snapshot renderer (does not bind UDP or start Bonjour)
+        if let renderIdx = args.firstIndex(of: "--render-ui-previews") {
+            guard renderIdx + 1 < args.count else {
+                fputs("[vela-host] ERROR: --render-ui-previews requires an output directory argument\n", stderr)
+                exit(2)
+            }
+            let outputDir = URL(fileURLWithPath: args[renderIdx + 1], isDirectory: true)
+            do {
+                try MainActor.assumeIsolated {
+                    try VelaUIPreviewRenderer.renderAll(to: outputDir)
+                }
+                print("[vela-host] Rendered 4 UI preview PNGs to \(outputDir.path)")
+                exit(0)
+            } catch {
+                fputs("[vela-host] ERROR: Failed to render UI previews: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+
         let port = args.firstIndex(of: "--port").flatMap { idx in
             idx + 1 < args.count ? UInt16(args[idx + 1]) : nil
         } ?? 47890
@@ -54,14 +74,37 @@ struct VelaHostMain {
 
         if shouldRunMenuBar {
             MainActor.assumeIsolated {
-                VelaMenuBarApp.run(controller: controller, port: info.port, fingerprint: info.fingerprint)
+                let bonjour = VelaBonjourAdvertiser()
+                VelaMenuBarApp.run(
+                    controller: controller,
+                    bonjour: bonjour,
+                    port: info.port,
+                    fingerprint: info.fingerprint
+                )
             }
             return
+        }
+
+        // CLI headless mode: also publish Bonjour `_vela._udp.` on the main RunLoop
+        let cliBonjour: VelaBonjourAdvertiser = MainActor.assumeIsolated {
+            let advertiser = VelaBonjourAdvertiser()
+            let net = VelaPairingInfo.detectLocalIPv4s()
+            let hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+            advertiser.start(
+                hostName: hostName,
+                port: info.port,
+                fingerprint: info.fingerprint,
+                lanIp: net.lan,
+                tailscaleIp: net.tailscale
+            )
+            return advertiser
         }
 
         signal(SIGINT) { _ in
             exit(0)
         }
-        RunLoop.main.run()
+        withExtendedLifetime(cliBonjour) {
+            RunLoop.main.run()
+        }
     }
 }
