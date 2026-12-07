@@ -196,7 +196,7 @@ pub fn build_apple_dh_response(
     creds[64 + p_len] = 0;
 
     let cipher = Aes128::new(GenericArray::from_slice(&aes_key));
-    for chunk in creds.chunks_exact_mut(16) {
+    for chunk in creds.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
 
@@ -934,7 +934,7 @@ mod tests {
         let srv_shared = pad_biguint_be(&c_pub_int.modpow(&srv_priv, &p), key_len);
         let aes_key: [u8; 16] = Md5::digest(&srv_shared).into();
         let cipher = Aes128::new(GenericArray::from_slice(&aes_key));
-        for chunk in ciphertext.chunks_exact_mut(16) {
+        for chunk in ciphertext.as_chunks_mut::<16>().0 {
             cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
         }
 
@@ -949,7 +949,7 @@ mod tests {
         let w = 2560usize;
         let h = 1600usize;
         let mut fb = vec![0u8; w * h * 4];
-        for px in fb.chunks_exact_mut(4) {
+        for px in fb.as_chunks_mut::<4>().0 {
             px[0] = 10;
             px[1] = 200;
             px[2] = 240;
@@ -1009,7 +1009,7 @@ mod tests {
             );
             let key: [u8; 16] = Md5::digest(&shared).into();
             let cipher = Aes128::new(GenericArray::from_slice(&key));
-            for blk in creds.chunks_exact_mut(16) {
+            for blk in creds.as_chunks_mut::<16>().0 {
                 cipher.decrypt_block(GenericArray::from_mut_slice(blk));
             }
             assert_eq!(&creds[..3], b"bob");
