@@ -346,8 +346,10 @@ private fun VelaHomeScreen(
 
     // Progressive-Disclosure Host Config Bottom Sheet
     if (showConfigSheet) {
+        val configSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showConfigSheet = false },
+            sheetState = configSheetState,
             containerColor = VelaColors.SheetSurface,
             contentColor = VelaColors.TextPrimary,
             dragHandle = { BottomSheetDefaults.DragHandle(color = VelaColors.HairlineStrong) }
@@ -355,9 +357,11 @@ private fun VelaHomeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
@@ -533,8 +537,10 @@ private fun VelaHomeScreen(
 
     // Real, Ultra-Clean Settings Sheet
     if (showSettingsSheet) {
+        val settingsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showSettingsSheet = false },
+            sheetState = settingsSheetState,
             containerColor = VelaColors.SheetSurface,
             contentColor = VelaColors.TextPrimary,
             dragHandle = { BottomSheetDefaults.DragHandle(color = VelaColors.HairlineStrong) }
@@ -542,8 +548,9 @@ private fun VelaHomeScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 Text(

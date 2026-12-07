@@ -87,14 +87,14 @@ Vela/
     └── build-rust-android.sh
 ```
 
-### 3.2 当前验证矩阵（2026-12-07 Phase M1 交付基线）
+### 3.2 当前验证矩阵（2026-12-07 Phase M1.5 真机交付基线）
 
 | 模块 | 状态 | 实测证据 | 剩余验证缺口 |
 | :--- | :---: | :--- | :--- |
-| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **8/8 通过**（含真实 QUIC 回环、视频/静止帧、错误指纹拒连、ABR、坏握手存活、死会话并发秒切、`Disconnect`/`TextInputFocus` 协议往返） | 建议后续补 GOP stall 触发 IDR 集成测试 |
+| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **8/8 通过**（含真实 QUIC 回环、视频/静止帧、错误指纹拒连、ABR、坏握手存活、死会话并发秒切、`Disconnect`/`TextInputFocus`/`WindowThumbnails` 协议往返） | 建议后续补 GOP stall 触发 IDR 集成测试 |
 | **Rust 双端交叉产物** | ✅ **Built & Verified** | macOS `libvela_ffi.a`（`MACOSX_DEPLOYMENT_TARGET=15.0`，0 链接警告）与 Android `arm64-v8a/libvela_ffi.so`（3.2 MB，16KB 页对齐） | — |
-| **macOS `vela-host` / `VelaHost.app`** | ✅ **Verified（真机端到端）** | `swift test` **20/20 通过**、`--self-test` 全绿、`scripts/build-macos-app.sh` 签名 `.app` 通过 `codesign --deep --strict`；真机验证 HEVC 57fps + 250ms 静止叠图、`--menubar` 菜单栏二维码/TCC 面板、`_AXUIElementGetWindow` 多窗精确拉取与焦点切换、48×48 真应用图标缓存、显式 `Disconnect` 0ms 窗口像素级归位（`0.0pt` 漂移）、意外断线 15s 宽限自动归位、`ActiveAppChanged` 实时推送、80ms AX + I-Beam 光标自动聚焦探测 | `VelaHost.app` 独立包双击启动需用户在 macOS 系统设置中为其首次授予 TCC 屏幕录制与辅助功能权限；当前 macOS ImageIO 运行时自动回退 PNG/JPEG 静止帧 |
-| **Android `Vela` APK** | ✅ **Verified（真机端到端）** | `:app:testDebugUnitTest` **34/34 通过**，Release APK **5.4 MB**；Android 真机实测纯 LAN + 纯 FlClash Tailscale (`:47890`) 57fps 出图、OLED 沉浸式隐藏系统栏、首页自动预览卡 + 扫码入口、多屏真图标应用切换器 + 空副屏引导、自定义快捷键（默认首位 `⌘Space` + 固定右侧 `+ 自定义` + App-Aware 智能芯片）、`VelaSessionService` 前台保活、`ReconnectBackoff` 主机重启 4s 内零触控自动重连、点击输入框自动弹起水杉输入法 + 120Hz 智能视口上推避让（底部输入框完全不被键盘遮挡） | Camera2 + ZXing 二维码扫描界面与解析逻辑已单测覆盖，待真机对准 Mac 菜单栏二维码实拍验一次 |
+| **macOS `vela-host` / `VelaHost.app`** | ✅ **Verified（真机端到端）** | `swift test` **23/23 通过**、`--self-test` 全绿、`scripts/build-macos-app.sh` 签名 `.app`（含新折纸风帆 `Vela.icns` 与菜单栏模板图标）通过 `codesign --deep --strict`；真机验证 **7 次连续横竖屏/平板/折叠屏同 `displayID` 锁死真 `2x HiDPI`**、`Lumen`（`LSUIElement=1`）按真实焦点 PID 直注文字并触发实时搜索、空副屏点击零误弹键盘、直触点击前即时发光标移动、并发 `SCScreenshotManager` 窗口实时缩略图、紧凑 JPEG Q93 静止帧（`~400KB`）+ `MaxFrameDelayCount=1`、断开 0ms/15s 自动归位 | `VelaHost.app` 独立包双击启动需用户在 macOS 系统设置中首次授予 TCC 屏幕录制与辅助功能权限 |
+| **Android `Vela` APK** | ✅ **Verified（真机端到端）** | `:app:testDebugUnitTest` **46/46 通过**，Release APK **5.50 MB**；手机真机实测异步 `MediaCodec.Callback` 零末帧卡顿 + 独立后台线程静止图解码、新折纸风帆 Logo 全端同步、极简设置（副屏字号 3 档 / 默认操控 / 自动弹键盘）与去废话「更多」抽屉、2 列「窗口全览」真实缩略图网格 + 屏幕筛选胶囊、`528×1120 @2x` 稳定清晰字号、空副屏触控板与直触均零误弹键盘、Lumen 实测输入无重复字 | ① Camera2 扫码对准 Mac 菜单栏二维码实拍；② 实体平板/折叠屏设备接入后的大屏双栏与 4 列全览实机复验（逻辑/单测已就绪） |
 
 ---
 
@@ -172,6 +172,12 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - ✅ **断线自动重连与后台保活**：`VelaSessionService` (`dataSync` ForegroundService) + `ReconnectBackoff`（1s/2s/4s/8s/12s 退避），真机实测重启主机 4s 内自动恢复连接与推流。
 - ✅ **智能点击弹键盘 + 底部输入框防遮挡上推**：80ms 熔断 AX + WindowServer I-Beam 光标探测（覆盖原生 App、终端及 Electron/Antigravity/Chrome/微信且零 `AXManualAccessibility` 开销）→ `TextInputFocus` 同步焦点 Y 轴，Compose `WindowInsets.ime` 120Hz 驱动 `VideoViewportRect.computeImeShiftYPx` 平滑上推视口并同步补偿触控坐标，同时自动隐藏底部胶囊防冲突。
 - ✅ **macOS 菜单栏 `.app` 与扫码配对**：`VelaMenuBarApp`（CoreImage 二维码弹窗、实时 TCC 权限引导、一键归位/释放副屏）+ `scripts/build-macos-app.sh` 签名包；Android 原生 Camera2 + ZXing 扫码配对与剪贴板粘贴配对，动态 `RECORD_AUDIO` 麦克风权限。
+
+### Phase M1.5 · 极致跟手性能、窗口全览预览、品牌同步与平板/折叠屏适配（✅ 已于 2026-12-07 手机真机闭环）
+- ✅ **性能与延迟根治**：Android `FrameSurfacePresenter` 升级异步 `MediaCodec.Callback`（消除静止点击后末帧滞留 ~1s）并将静止图解码/首页缩略图存盘隔离至独立低优后台线程；Mac 端直触点击前即时发光标移动事件、静止图改紧凑 JPEG Q93（`~400KB`）+ `380ms` 节流 + `MaxFrameDelayCount=1`。
+- ✅ **Lumen 等悬浮窗打字 & 空桌面防误弹**：文字注入按 `AXUIElementGetPid` 定位真实光标进程（解决 `LSUIElement=1` 悬浮面板如 Lumen / Spotlight / Raycast 打不进字，真机已验证实打 `vela` 触发实时搜索）；空副屏点击先做 `CGWindowListCopyWindowInfo` 窗口命中校验与显示区/PID 归属校验，触控板与直触模式均零误弹键盘。
+- ✅ **2x HiDPI 锁死 & 手机/折叠屏/平板自适应**：修复 `VelaVirtualDisplayShim.m` 切换回退掉 1x 问题（最高支持 13" 平板 `1920×1200 @2x`）；新增 `VelaDisplayProfile`（手机 / 折叠屏展开 / 平板自动分型 × `舒适大字 / 标准 / 精细` 3 档 16px 对齐预设）、折叠屏无旋转展开/分屏动态重排、平板双栏首页与限宽抽屉。
+- ✅ **可视化「窗口全览」与去废话 UI + 折纸风帆 Logo**：新增 `WindowThumbnailsRequest/Response` + 并发 `SCScreenshotManager` 实时缩略图（2/3/4 列网格 + 按屏幕筛选胶囊）；清理全部技术黑话与无效文案，首页设置改为 3 项真实开关，折纸风帆新 Logo 同步至双端图标、Mac 菜单栏与 App 内页。
 
 ### Phase M2 · 音频、双向富媒体剪贴板与文件传输（下一步）
 - `ScreenCaptureKit` 音频 → Opus 48kHz 低延迟编码 → Android `AudioTrack` + 前台服务保活；
