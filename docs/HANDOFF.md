@@ -87,14 +87,14 @@ Vela/
     └── build-rust-android.sh
 ```
 
-### 3.2 当前验证矩阵
+### 3.2 当前验证矩阵（2026-12-07 Phase M0.5 真机闭环）
 
 | 模块 | 状态 | 实测证据 | 剩余验证缺口 |
 | :--- | :---: | :--- | :--- |
-| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **6/6 通过**（0.12s，含真实 QUIC 回环、视频/静止帧、错误指纹拒绝、ABR） | 建议后续补 GOP stall 触发 IDR 集成测试 |
-| **Rust 双端交叉产物** | ✅ **Built** | macOS `libvela_ffi.a` 与 Android `arm64-v8a/libvela_ffi.so`（3.2 MB，16KB 页对齐）编译成功 | — |
-| **macOS `vela-host`** | ✅ **Verified（本机自检）** | macOS 27.0.1 实测 `--self-test` 全绿：UDP QUIC 绑定 + 持久化指纹 + Portrait `1248×2800 @2x` → Landscape `2800×1248 @2x`（`same=true`）+ 无残留销毁 + 发现 8 个多屏窗口 | **尚未实测真实 `ScreenCaptureKit` 推流至 Android**（需给宿主终端/App 授「录屏与系统录音」TCC 权限） |
-| **Android `Vela` APK** | ✅ **Built** | `app-debug.apk` 与 `app-release-unsigned.apk`（**5.0 MB**）均一次编译打包成功 | **尚未在 Android 真机上安装并跑通端到端串流/输入法/横竖屏实测**（打包时手机未插 USB） |
+| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **8/8 通过**（含真实 QUIC 回环、视频/静止帧、错误指纹拒连、ABR、坏握手存活、死会话并发秒切） | 建议后续补 GOP stall 触发 IDR 集成测试 |
+| **Rust 双端交叉产物** | ✅ **Built & Verified** | macOS `libvela_ffi.a`（`MACOSX_DEPLOYMENT_TARGET=15.0`，0 链接警告）与 Android `arm64-v8a/libvela_ffi.so`（3.2 MB，16KB 页对齐） | — |
+| **macOS `vela-host`** | ✅ **Verified（真机端到端）** | `swift test` **11/11 通过**、`--self-test` 全绿；真机联调验证 `ScreenCaptureKit` + `VideoToolbox` HEVC 57fps 推流、250ms 静止无损 PNG/JPEG 叠图、`displayID` 原位竖屏↔横屏切换、`.privateState`+`.cgSessionEventTap` 内核 HID 零自锁、三级 Unicode 注入（TextEdit Tier 1 / Terminal Tier 2 / 444 字 Tier 3 均零剪贴板污染） | M1 升级 `.app` 菜单栏应用 + WebP 静止帧体积压缩 |
+| **Android `Vela` APK** | ✅ **Verified（真机端到端）** | `:app:testDebugUnitTest` **17/17 通过**；Android 真机实测纯 LAN 与纯 FlClash Tailscale (`:47890`) 均 57fps 硬解出图、Happy Eyeballs 固定指纹秒切、`VideoViewportRect` 像素级 FIT 居中与连续 3 点直触 0.0pt 误差、竖↔横↔竖原位无黑屏切换、水杉输入法（`app.msime.android`）中英/Emoji/退格/长文粘贴全通过 | 即将进入 **M0.5+ UI/交互精修**（沉浸式隐藏系统栏、OLED 极简顶部安全区工具栏、首页主机预览卡、底部丝滑交互坞） |
 
 ---
 
@@ -154,16 +154,16 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 ## 6. 接手 PM 优先执行路线图（Action Queue）
 
-### Phase M0.5 · 真机端到端通车（第一优先级，预计 1~2 天）
-1. **真机装包与首次通车**：连接 Android 真机，`adb install -r app-debug.apk`，在 Mac 启动 `vela-host`（授予 Screen Recording & Accessibility 权限）。
-2. **修通首个画面与比例精确映射**：
-   * 修复 `SurfaceView` + `BitmapOverlay` 按远端 `(width, height)` 精确 FIT 居中布局及触控坐标反向映射；
-   * 实测 **LAN (`<MAC_LAN_IP>:47890`)** 与 **FlClash Tailscale (`<MAC_TAILSCALE_IP>:47890`)** 两条链路均秒连出图；
-   * 实测 **静止 250ms 后 4:4:4 静止高清图叠层** 与运动切回无闪烁；
-   * 实测 **手机竖屏 ↔ 横屏旋转**：验证 500ms 防抖、Mac 同 `displayID` 原位切模式、Android `MediaCodec` 无黑屏切换。
-3. **实测中文输入法与三级 Unicode 注入**：
-   * 在手机微信输入法 / Jovi / Gboard 下向 Mac Terminal、VS Code、微信/备忘录输入中英混排、Emoji、长文本与连续退格，确认零吞字、零剪贴板污染。
-4. **建立 M0.5 真机实测回归记录**（严格区分实机录屏/日志验证结果，拒绝纸面验收）。
+### Phase M0.5 · 真机端到端通车（✅ 已于 2026-12-07 真机全绿通关）
+- ✅ **双链路真机出图**：纯 LAN 与纯 FlClash Tailscale (`:47890`) 均实测 `1248×2560 @ 57fps` 硬解出图 + 250ms 静止无损叠图零跳变；Happy Eyeballs 固定 SHA-256 指纹竞速秒连。
+- ✅ **精确比例与 0.0pt 直触对齐**：`VideoViewportRect` 单一真源同步 `SurfaceView` / `stillOverlay` / `TouchpadGestureEngine`，连续 3 点直触坐标误差实测 `0.0pt`。
+- ✅ **竖屏 ↔ 横屏原位切换**：同 `displayID` 原位完成 `1248×2560 → 2768×1104 → 1248×2560` 无黑屏切换，双方向静止帧防串帧生效。
+- ✅ **水杉输入法 + 三级 Unicode 注入**：实测 Tier 1 `AXSelectedText`（TextEdit）、Tier 2 `CGEventKeyboardSetUnicodeString`（Terminal 中英 + 跨 20 码元边界 Emoji + 多行）、Tier 3 `TransientType` 原子剪贴板（444 UTF-16 码元长文），剪贴板前后 SHA-256 完全一致（零污染）。
+- ✅ **联调顺手根治的 4 个关键并发/内核缺陷**：
+  1. `VelaServer::accept` 单次坏握手/竞速败者不再返回 `None` 杀死服务端监听；
+  2. `vela-ffi` accept 循环改为每连接 `tokio::spawn`，死会话不再阻塞重连 20 秒且被顶替时不误触发 `CLIENT_DISCONNECTED`；
+  3. `VelaNativeClient` 消除 `handle == 0L` 与 `onConnected -> sendHello` 的跨线程竞态；
+  4. `InputAndAXEngine` 合成事件改用 `CGEventSource(stateID: .privateState)` + `.cgSessionEventTap`，彻底消除 Vela 点击重置 `.hidSystemState` 导致的 1.5s 连点自锁。
 
 ### Phase M1 · 多屏生产力闭环与 macOS 菜单栏 App（1~2 周）
 - Mac Host 升级为 `.app` 菜单栏应用（含二维码配对、TCC 状态面板、一键归位所有窗口）；

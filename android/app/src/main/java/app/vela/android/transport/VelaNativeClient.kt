@@ -32,12 +32,46 @@ interface VelaNativeCallback {
  * TLS 1.3 SHA-256 pinning, Happy Eyeballs LAN/Tailscale concurrent connect).
  */
 class VelaNativeClient {
+    @Volatile
     private var handle: Long = 0L
 
     fun connect(endpoints: List<String>, pinnedFingerprint: String, callback: VelaNativeCallback): Boolean {
         disconnect()
-        handle = nativeConnect(endpoints.toTypedArray(), pinnedFingerprint, callback)
-        return handle != 0L
+        var pendingConnected: Pair<String, String>? = null
+        val wrapped = object : VelaNativeCallback {
+            override fun onConnected(remoteAddr: String, fingerprintHex: String) {
+                // Defer delivery until `handle` is assigned below so `sendHello()` inside
+                // `onConnected` can never race with `handle == 0L` and get silently dropped.
+                pendingConnected = remoteAddr to fingerprintHex
+            }
+            override fun onDisconnected(reason: String) = callback.onDisconnected(reason)
+            override fun onError(error: String) = callback.onError(error)
+            override fun onControlJson(json: String) = callback.onControlJson(json)
+            override fun onVideoFrame(
+                gopId: Int,
+                frameId: Int,
+                ptsUs: Long,
+                width: Int,
+                height: Int,
+                codec: Int,
+                flags: Int,
+                payload: ByteArray
+            ) = callback.onVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload)
+            override fun onStillFrame(
+                gopId: Int,
+                frameId: Int,
+                width: Int,
+                height: Int,
+                format: Int,
+                payload: ByteArray
+            ) = callback.onStillFrame(gopId, frameId, width, height, format, payload)
+        }
+        val h = nativeConnect(endpoints.toTypedArray(), pinnedFingerprint, wrapped)
+        handle = h
+        if (h != 0L) {
+            pendingConnected?.let { (addr, fp) -> callback.onConnected(addr, fp) }
+        }
+        return h != 0L
     }
 
     fun sendControlJson(json: String): Boolean {
@@ -61,7 +95,7 @@ class VelaNativeClient {
         scale: Int,
         portrait: Boolean,
         hevc: Boolean = true
-    ) {
+    ): Boolean {
         val body = JSONObject().apply {
             put("protocol_version", 1)
             put("client_name", clientName)
@@ -71,7 +105,7 @@ class VelaNativeClient {
             put("orientation", if (portrait) "Portrait" else "Landscape")
             put("prefer_codec", if (hevc) "Hevc" else "H264")
         }
-        sendControlJson(JSONObject().put("Hello", body).toString())
+        return sendControlJson(JSONObject().put("Hello", body).toString())
     }
 
     fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int) {

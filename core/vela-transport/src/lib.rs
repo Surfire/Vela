@@ -73,6 +73,23 @@ pub struct VelaServer {
     identity: HostIdentity,
 }
 
+/// Pending QUIC incoming client connection awaiting TLS + Stream-0 setup.
+pub struct IncomingClient(quinn::Incoming);
+
+impl IncomingClient {
+    /// Completes the QUIC/TLS handshake and opens the bidirectional control stream.
+    /// Bounded by a 10-second handshake timeout so stalled/aborted peers never leak tasks.
+    pub async fn accept(self) -> Result<VelaSession, TransportError> {
+        let conn = tokio::time::timeout(Duration::from_secs(10), self.0)
+            .await
+            .map_err(|_| TransportError::Tls("incoming QUIC handshake timed out".into()))??;
+        let (ctrl_send, ctrl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+            .await
+            .map_err(|_| TransportError::Tls("incoming control stream timed out".into()))??;
+        Ok(VelaSession::new(conn, ctrl_send, ctrl_recv))
+    }
+}
+
 impl VelaServer {
     pub fn bind(bind_addr: SocketAddr, cert_dir: Option<&Path>) -> Result<Self, TransportError> {
         tls::install_crypto_provider();
@@ -95,11 +112,21 @@ impl VelaServer {
         format_fingerprint_hex(&self.identity.fingerprint)
     }
 
+    /// Returns the next raw incoming QUIC connection immediately without blocking on handshake.
+    /// Returns `None` only when the server endpoint itself has been closed.
+    pub async fn accept_incoming(&self) -> Option<IncomingClient> {
+        self.endpoint.accept().await.map(IncomingClient)
+    }
+
+    /// Accepts the next fully-established client session, skipping any failed/aborted handshakes
+    /// (such as wrong TLS fingerprints or Happy Eyeballs race losers) so the accept loop never dies.
     pub async fn accept(&self) -> Option<VelaSession> {
-        let incoming = self.endpoint.accept().await?;
-        let conn = incoming.await.ok()?;
-        let (ctrl_send, ctrl_recv) = conn.accept_bi().await.ok()?;
-        Some(VelaSession::new(conn, ctrl_send, ctrl_recv))
+        loop {
+            let incoming = self.accept_incoming().await?;
+            if let Ok(session) = incoming.accept().await {
+                return Some(session);
+            }
+        }
     }
 
     pub fn close(&self) {
@@ -568,5 +595,108 @@ mod tests {
             .expect("wrong fingerprint MUST fail TLS handshake");
         assert!(err.to_string().contains("failed") || err.to_string().contains("TLS"));
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn server_accept_survives_failed_handshake_and_accepts_next_client() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let real_fp = server.fingerprint_hex();
+        let wrong_fp = "ff".repeat(32);
+
+        let srv_ref = server.clone();
+        let srv_task = tokio::spawn(async move {
+            let session = srv_ref
+                .accept()
+                .await
+                .expect("accept must survive bad TLS handshake and accept the next valid client");
+            let msg = session.recv_control().await.unwrap();
+            assert!(matches!(msg, ControlMessage::Ping { ts_us: 42 }));
+            session
+                .send_control(&ControlMessage::Pong {
+                    ts_us: 42,
+                    rtt_us: 100,
+                    fps: 60,
+                    bitrate_kbps: 12_000,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        // First client fails TLS pinning (mirrors aborted Happy Eyeballs loser or bad peer)
+        assert!(
+            connect_race(&[addr], Some(&wrong_fp), Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+
+        // Second valid client must connect immediately without restarting server
+        let (client, _, _) = connect_race(&[addr], Some(&real_fp), Duration::from_secs(2))
+            .await
+            .expect("second client must succeed after failed handshake");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 42 })
+            .await
+            .unwrap();
+        let pong = client.recv_control().await.unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 42, .. }));
+        client.close();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn server_concurrent_accept_supersedes_idle_client_immediately() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let srv_ref = server.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut accepted = 0;
+            while let Some(incoming) = srv_ref.accept_incoming().await {
+                accepted += 1;
+                tokio::spawn(async move {
+                    if let Ok(sess) = incoming.accept().await {
+                        if let Ok(ControlMessage::Ping { ts_us }) = sess.recv_control().await {
+                            let _ = sess
+                                .send_control(&ControlMessage::Pong {
+                                    ts_us,
+                                    rtt_us: 10,
+                                    fps: 60,
+                                    bitrate_kbps: 12_000,
+                                })
+                                .await;
+                            // Keep session alive until client closes or drains Pong
+                            let _ = sess.recv_control().await;
+                        }
+                    }
+                });
+                if accepted == 2 {
+                    break;
+                }
+            }
+        });
+
+        // Client 1 connects and writes 1 message then hangs open (never disconnects)
+        let (c1, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(2))
+            .await
+            .unwrap();
+        c1.send_control(&ControlMessage::Ping { ts_us: 1 }).await.unwrap();
+        let _ = c1.recv_control().await.unwrap();
+
+        // Client 2 must connect immediately without waiting for c1's 20s idle timeout
+        let (c2, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(2))
+            .await
+            .expect("client 2 must connect immediately while client 1 is still open");
+        c2.send_control(&ControlMessage::Ping { ts_us: 2 }).await.unwrap();
+        let pong = c2.recv_control().await.unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 2, .. }));
+
+        c1.close();
+        c2.close();
+        srv_task.await.unwrap();
+        server.close();
     }
 }

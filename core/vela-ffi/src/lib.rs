@@ -102,68 +102,84 @@ pub unsafe extern "C" fn vela_server_start(
         userdata: userdata as usize,
     };
 
-    // Accept loop
+    // Non-blocking accept loop: spawn each incoming handshake & session so a stalled/dead
+    // previous client or aborted Happy Eyeballs loser never blocks or kills future reconnects.
     let srv_clone = server.clone();
     let sess_slot = active_session.clone();
     let abr_clone = abr.clone();
     rt.spawn(async move {
-        while let Some(session) = srv_clone.accept().await {
-            let session = Arc::new(session);
-            let remote = session.remote_address().to_string();
-            {
-                let mut guard = sess_slot.lock().unwrap();
-                if let Some(prev) = guard.take() {
-                    prev.close();
+        while let Some(incoming) = srv_clone.accept_incoming().await {
+            let sess_slot = sess_slot.clone();
+            let abr_clone = abr_clone.clone();
+            let cb = cb;
+            tokio::spawn(async move {
+                let Ok(session) = incoming.accept().await else {
+                    return;
+                };
+                let session = Arc::new(session);
+                let remote = session.remote_address().to_string();
+                {
+                    let mut guard = sess_slot.lock().unwrap();
+                    if let Some(prev) = guard.take() {
+                        prev.close();
+                    }
+                    *guard = Some(session.clone());
                 }
-                *guard = Some(session.clone());
-            }
-            cb.emit(VELA_EVENT_CLIENT_CONNECTED, remote.as_bytes());
+                cb.emit(VELA_EVENT_CLIENT_CONNECTED, remote.as_bytes());
 
-            // Periodic RTT -> ABR loop for this session
-            let abr_sess = session.clone();
-            let abr_ctrl = abr_clone.clone();
-            let abr_handle = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                // Periodic RTT -> ABR loop for this session
+                let abr_sess = session.clone();
+                let abr_ctrl = abr_clone.clone();
+                let abr_handle = tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(250));
+                    loop {
+                        tick.tick().await;
+                        let rtt = abr_sess.rtt();
+                        let action = abr_ctrl.lock().unwrap().on_sample(rtt, false);
+                        let json = format!(
+                            "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1}}}",
+                            action.target_bitrate_kbps,
+                            action.target_fps,
+                            rtt.as_secs_f64() * 1000.0
+                        );
+                        cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                    }
+                });
+
+                // Control receive loop
                 loop {
-                    tick.tick().await;
-                    let rtt = abr_sess.rtt();
-                    let action = abr_ctrl.lock().unwrap().on_sample(rtt, false);
-                    let json = format!(
-                        "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1}}}",
-                        action.target_bitrate_kbps,
-                        action.target_fps,
-                        rtt.as_secs_f64() * 1000.0
-                    );
-                    cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                    match session.recv_control().await {
+                        Ok(ControlMessage::Disconnect) => break,
+                        Ok(ControlMessage::RequestKeyframe) => {
+                            cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
+                        }
+                        Ok(msg) => {
+                            if let Ok(json) = serde_json::to_vec(&msg) {
+                                cb.emit(VELA_EVENT_CONTROL_JSON, &json);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                abr_handle.abort();
+                let was_active = {
+                    let mut guard = sess_slot.lock().unwrap();
+                    if let Some(curr) = guard.as_ref() {
+                        if Arc::ptr_eq(curr, &session) {
+                            *guard = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if was_active {
+                    cb.emit(VELA_EVENT_CLIENT_DISCONNECTED, remote.as_bytes());
                 }
             });
-
-            // Control receive loop
-            loop {
-                match session.recv_control().await {
-                    Ok(ControlMessage::Disconnect) => break,
-                    Ok(ControlMessage::RequestKeyframe) => {
-                        cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
-                    }
-                    Ok(msg) => {
-                        if let Ok(json) = serde_json::to_vec(&msg) {
-                            cb.emit(VELA_EVENT_CONTROL_JSON, &json);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-
-            abr_handle.abort();
-            {
-                let mut guard = sess_slot.lock().unwrap();
-                if let Some(curr) = guard.as_ref() {
-                    if Arc::ptr_eq(curr, &session) {
-                        *guard = None;
-                    }
-                }
-            }
-            cb.emit(VELA_EVENT_CLIENT_DISCONNECTED, remote.as_bytes());
         }
     });
 

@@ -8,6 +8,9 @@ import Foundation
 public final class InputAndAXEngine: @unchecked Sendable {
     private let axQueue = DispatchQueue(label: "app.vela.ax.serial", qos: .userInitiated)
     private let stateLock = NSLock()
+    /// Isolated private CGEventSource posted to `.cgSessionEventTap` so Vela's own synthetic
+    /// mouse/keyboard events never reset kernel `.hidSystemState` physical idle telemetry.
+    private let syntheticEventSource = CGEventSource(stateID: .privateState)
 
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
@@ -97,8 +100,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         // Do not move hardware cursor while Mac user is actively using physical mouse/keyboard.
         guard !isMacPhysicalHidActive() else { return }
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-            ev.post(tap: .cghidEventTap)
+        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            ev.post(tap: .cgSessionEventTap)
         }
     }
 
@@ -114,8 +117,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         stateLock.unlock()
 
         guard !isMacPhysicalHidActive() else { return }
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-            ev.post(tap: .cghidEventTap)
+        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            ev.post(tap: .cgSessionEventTap)
         }
     }
 
@@ -168,8 +171,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }()
 
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
-            ev.post(tap: .cghidEventTap)
+        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
+            ev.post(tap: .cgSessionEventTap)
         }
 
         if forceBorrow && !down, let prevCursor {
@@ -186,23 +189,23 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func handleScroll(xNorm: Double, yNorm: Double, dx: Double, dy: Double, displayBounds: CGRect) {
         guard !isMacPhysicalHidActive() else { return }
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
-        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-            move.post(tap: .cghidEventTap)
+        if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.post(tap: .cgSessionEventTap)
         }
-        if let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
-            scroll.post(tap: .cghidEventTap)
+        if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
+            scroll.post(tap: .cgSessionEventTap)
         }
     }
 
     public func handleKey(macKeycode: UInt16, modifiers: UInt32, down: Bool) {
-        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(macKeycode), keyDown: down) else { return }
+        guard let ev = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: CGKeyCode(macKeycode), keyDown: down) else { return }
         var flags: CGEventFlags = []
         if (modifiers & 0x01) != 0 { flags.insert(.maskShift) }
         if (modifiers & 0x02) != 0 { flags.insert(.maskControl) }
         if (modifiers & 0x04) != 0 { flags.insert(.maskAlternate) }
         if (modifiers & 0x08) != 0 { flags.insert(.maskCommand) }
         ev.flags = flags
-        ev.post(tap: .cghidEventTap)
+        ev.post(tap: .cgSessionEventTap)
     }
 
     // MARK: - 3-Tier Unicode Text Injection (Fixes ALL Chinese Android IME Issues!)
@@ -256,11 +259,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
         for chunk in chunks {
             var slice = chunk
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+            if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 0, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                down.post(tap: .cgSessionEventTap)
+                up.post(tap: .cgSessionEventTap)
             }
         }
     }
@@ -281,12 +284,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
             pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
 
             // Synthesize Cmd+V (keycode 9 = 'v')
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+            if let down = CGEvent(keyboardEventSource: self.syntheticEventSource, virtualKey: 9, keyDown: true),
+               let up = CGEvent(keyboardEventSource: self.syntheticEventSource, virtualKey: 9, keyDown: false) {
                 down.flags = .maskCommand
                 up.flags = .maskCommand
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                down.post(tap: .cgSessionEventTap)
+                up.post(tap: .cgSessionEventTap)
             }
 
             // Restore original clipboard after target app consumes paste

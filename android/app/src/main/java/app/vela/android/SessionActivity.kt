@@ -67,6 +67,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var currentViewportRect: VideoViewportRect = VideoViewportRect(0, 0, 0, 0)
 
     private var statusText by mutableStateOf("正在通过 QUIC 并发连接…")
+    private var lastError by mutableStateOf("")
     private var connectedAddr by mutableStateOf("")
     private var statsBadge by mutableStateOf("")
     private var composingPreview by mutableStateOf("")
@@ -112,10 +113,13 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             val scope = rememberCoroutineScope()
             LaunchedEffect(Unit) {
                 scope.launch(Dispatchers.IO) {
+                    lastError = ""
                     val ok = client.connect(candidates, pinnedFp, this@SessionActivity)
                     if (!ok) {
                         mainHandler.post {
-                            statusText = "连接失败：请确认 Mac 已运行 vela-host (UDP $port)"
+                            if (lastError.isEmpty()) {
+                                statusText = "连接失败：请确认 Mac 已运行 vela-host (UDP $port)"
+                            }
                         }
                     }
                 }
@@ -552,6 +556,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     // MARK: - VelaNativeCallback (called from Rust QUIC tokio threads)
 
     override fun onConnected(remoteAddr: String, fingerprintHex: String) {
+        android.util.Log.i("Vela", "onConnected remote=$remoteAddr")
         mainHandler.post {
             connectedAddr = remoteAddr
             statusText = "已连接 $remoteAddr"
@@ -561,7 +566,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 prefs.edit().putString("fingerprint", fingerprintHex).apply()
             }
             val (targetW, targetH) = currentTargetDisplaySize()
-            client.sendHello(
+            val sent = client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
                 width = targetW,
                 height = targetH,
@@ -569,15 +574,21 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 portrait = isPortrait,
                 hevc = true
             )
+            android.util.Log.i("Vela", "sendHello ${targetW}x${targetH} portrait=$isPortrait ok=$sent")
         }
     }
 
     override fun onDisconnected(reason: String) {
+        android.util.Log.w("Vela", "onDisconnected reason=$reason")
         mainHandler.post { statusText = "连接已断开: $reason" }
     }
 
     override fun onError(error: String) {
-        mainHandler.post { statusText = "连接错误: $error" }
+        android.util.Log.e("Vela", "onError error=$error")
+        mainHandler.post {
+            lastError = error
+            statusText = "连接错误: $error"
+        }
     }
 
     override fun onControlJson(json: String) {
