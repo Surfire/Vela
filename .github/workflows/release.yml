@@ -1,0 +1,437 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0-rc.1)'
+        required: true
+        type: string
+      release_notes:
+        description: 'Optional release summary line'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      signed: ${{ steps.meta.outputs.signed }}
+      has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-
+
+      - name: Run core verification gates
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          cargo fmt --manifest-path core/Cargo.toml --all --check
+          cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
+          cargo test --manifest-path core/Cargo.toml --locked --workspace
+          python3 -B scripts/check-version-sync.py --tag "$TAG"
+          scripts/privacy-scan.sh
+          ./scripts/build-rust-macos.sh
+          (cd macos && swift test)
+
+      - name: Prepare release notes and signing mode
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          HAS_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
+          HAS_PASS: ${{ secrets.APPLE_CERT_PASSWORD != '' }}
+          HAS_ID: ${{ secrets.VELA_SIGN_IDENTITY != '' }}
+          HAS_MANIFEST_KEY: ${{ secrets.VELA_MANIFEST_KEY_PEM != '' }}
+          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
+          else
+            printf 'Vela %s (macOS 15+ Apple Silicon & Android 11+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
+          fi
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$HAS_HOMEBREW_TAP_TOKEN" = "true" ]; then
+            echo "has_homebrew_tap_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_homebrew_tap_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import Developer ID certificate and setup notarytool (Path A)
+        if: steps.meta.outputs.signed == 'true'
+        env:
+          CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
+          MANIFEST_KEY_PEM: ${{ secrets.VELA_MANIFEST_KEY_PEM }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+        run: |
+          RUNNER_TEMP_CLEAN="${RUNNER_TEMP:-/tmp}"
+          KEYCHAIN="$RUNNER_TEMP_CLEAN/vela-signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 16)"
+          printf '%s' "$CERT_B64" | base64 --decode > "$RUNNER_TEMP_CLEAN/cert.p12"
+          printf '%s\n' "$MANIFEST_KEY_PEM" > "$RUNNER_TEMP_CLEAN/manifest-key.pem"
+          chmod 600 "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP_CLEAN/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
+          echo "VELA_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "VELA_MANIFEST_KEY=$RUNNER_TEMP_CLEAN/manifest-key.pem" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ] && [ -n "$NOTARY_KEY_P8" ]; then
+            printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP_CLEAN/notary.p8"
+            chmod 600 "$RUNNER_TEMP_CLEAN/notary.p8"
+            xcrun notarytool store-credentials "vela-notary" \
+              --key "$RUNNER_TEMP_CLEAN/notary.p8" \
+              --key-id "$NOTARY_KEY_ID" \
+              --issuer "$NOTARY_ISSUER_ID" \
+              --keychain "$KEYCHAIN"
+            echo "VELA_NOTARY_PROFILE=vela-notary" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package macOS release artifacts
+        env:
+          VELA_VERSION: ${{ steps.meta.outputs.version }}
+          VELA_SIGN_IDENTITY: ${{ secrets.VELA_SIGN_IDENTITY }}
+        run: |
+          if [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
+            scripts/package-macos-release.sh dist /tmp/vela-notes.txt
+          else
+            VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh dist /tmp/vela-notes.txt
+          fi
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Cleanup temporary signing material
+        if: always() && steps.meta.outputs.signed == 'true'
+        run: |
+          RUNNER_TEMP_CLEAN="${RUNNER_TEMP:-/tmp}"
+          security delete-keychain "$RUNNER_TEMP_CLEAN/vela-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem" "$RUNNER_TEMP_CLEAN/notary.p8"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 5
+
+  build-android:
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.android_meta.outputs.signed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo and Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/target
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-android-release-${{ hashFiles('core/Cargo.lock', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/app/build.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-android-release-
+
+      - name: Ensure Android NDK
+        run: |
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            if [ -d "$SDK_ROOT/ndk" ]; then
+              NDK_DIR="$(find "$SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
+            fi
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Verify tag version sync and prepare Android metadata
+        id: android_meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          HAS_KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          python3 -B scripts/check-version-sync.py --tag "$TAG"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
+          else
+            printf 'Vela %s (Android 11+ arm64-v8a)\n' "$TAG" > /tmp/vela-notes.txt
+          fi
+          if [ "$HAS_KS" = "true" ] && [ "$HAS_KS_PASS" = "true" ] && [ "$HAS_KEY_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode Android signing keystore
+        if: steps.android_meta.outputs.signed == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          KS_PATH="${RUNNER_TEMP:-/tmp}/vela-release.keystore"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          echo "VELA_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Rust JNI, run unit tests, and package Android APK
+        env:
+          VELA_VERSION: ${{ steps.android_meta.outputs.version }}
+          VELA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VELA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VELA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./scripts/build-rust-android.sh
+          (cd android && ./gradlew :app:testDebugUnitTest)
+          if [ "${{ steps.android_meta.outputs.signed }}" = "true" ]; then
+            scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
+          else
+            VELA_ALLOW_UNSIGNED=1 scripts/package-android-release.sh android-dist /tmp/vela-notes.txt
+          fi
+          (cd android-dist && sha256sum -c SHA256SUMS.txt)
+          ls -lh android-dist
+
+      - name: Cleanup temporary keystore
+        if: always() && steps.android_meta.outputs.signed == 'true'
+        run: rm -f "${RUNNER_TEMP:-/tmp}/vela-release.keystore"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: android-dist
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-macos, build-android]
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: stage/macos
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-dist
+          path: stage/android
+
+      - name: Assemble and verify combined release assets
+        run: |
+          rm -rf release-assets
+          mkdir -p release-assets
+          for dir in stage/macos stage/android; do
+            for f in "$dir"/*; do
+              [ -f "$f" ] || continue
+              base="$(basename "$f")"
+              [ "$base" = "SHA256SUMS.txt" ] && continue
+              if [ -e "release-assets/$base" ]; then
+                echo "error: duplicate release asset filename '$base'" >&2
+                exit 1
+              fi
+              cp "$f" "release-assets/$base"
+            done
+          done
+          (
+            cd release-assets
+            python3 -c '
+          import hashlib, pathlib
+          lines = []
+          for p in sorted(pathlib.Path(".").iterdir(), key=lambda x: x.name):
+              if p.is_file() and p.name != "SHA256SUMS.txt":
+                  digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                  lines.append(f"{digest}  {p.name}\n")
+          pathlib.Path("SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+          '
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          MACOS_SIGNED: ${{ needs.build-macos.outputs.signed }}
+          ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          {
+            printf '### Vela %s (%s)\n\n' "$([ "$IS_PRERELEASE" = "true" ] && echo "Prerelease" || echo "Release")" "$TAG"
+            if [ -n "$INPUT_NOTES" ]; then
+              printf '%s\n\n' "$INPUT_NOTES"
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              printf '> **预发布版本 / Prerelease (`%s`)**：用于 `%s` 正式版发布前验证，不会自动同步至 Homebrew 稳定通道。\n> This release candidate is intended for pre-GA verification before `%s` and is not synced to Homebrew stable.\n\n' "$TAG" "${TAG%%-*}" "${TAG%%-*}"
+            fi
+            printf '#### macOS Host\n- **系统要求 / Requirements**：Apple Silicon (`arm64`), macOS 15.0+\n- **安装包 / Artifacts**：`Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json`\n'
+            if [ "$MACOS_SIGNED" != "true" ]; then
+              cat <<'BODY'
+
+          > **首次启动说明（社区 Ad-hoc 构建） / First-launch note (Community ad-hoc build)**：
+          > 将 `VelaHost.app` 拖入 `/Applications` 后，在终端执行一次：
+          > ```sh
+          > xattr -dr com.apple.quarantine /Applications/VelaHost.app
+          > ```
+          BODY
+            fi
+            printf '\n#### Android Client\n- **系统要求 / Requirements**：Android 11+ (API 30+), `arm64-v8a`\n- **安装包 / Artifacts**：`Vela-android-arm64.apk`、`vela-update-android.json`\n'
+            if [ "$ANDROID_SIGNED" != "true" ]; then
+              printf '\n> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。\n'
+            fi
+            printf '\n#### 完整性校验 / Verification\n```sh\nshasum -a 256 -c SHA256SUMS.txt\n```\n'
+          } > /tmp/release-body.md
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber -R "$GITHUB_REPOSITORY"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --prerelease --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            else
+              gh release edit "$TAG" --prerelease=false --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            fi
+          else
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" release-assets/* --prerelease --title "Vela $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" release-assets/* --title "Vela $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            fi
+          fi
+
+      - name: Skip Homebrew tap sync on prerelease or unset token
+        if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'
+        run: |
+          if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
+            echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/vela.rb sync."
+          else
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/vela.rb sync."
+          fi
+
+      - name: Checkout Surfire/homebrew-tap
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Surfire/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Sync Casks/vela.rb to Surfire/homebrew-tap
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        run: |
+          if [ ! -f homebrew-tap/Casks/vela.rb ]; then
+            echo "::notice::homebrew-tap/Casks/vela.rb does not exist yet; skipping Homebrew tap sync."
+            exit 0
+          fi
+          python3 -c '
+          import json, pathlib, re
+          manifest = json.loads(pathlib.Path("release-assets/vela-update-macos.json").read_text(encoding="utf-8"))
+          version = str(manifest["version"]).strip()
+          sha256 = str(manifest["sha256"]).strip().lower()
+          if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+              raise SystemExit(f"Invalid manifest version/sha256: {version!r} / {sha256!r}")
+          sums = pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          expected = f"{sha256}  Vela-macos-arm64.zip"
+          if expected not in sums:
+              raise SystemExit(f"Expected entry missing in SHA256SUMS.txt: {expected}")
+          cask_path = pathlib.Path("homebrew-tap/Casks/vela.rb")
+          text = cask_path.read_text(encoding="utf-8")
+          q = chr(34)
+          text, v_count = re.subn(r"^(\s*version\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + version + q, text, count=1, flags=re.MULTILINE)
+          text, s_count = re.subn(r"^(\s*sha256\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + sha256 + q, text, count=1, flags=re.MULTILINE)
+          if v_count != 1 or s_count != 1:
+              raise SystemExit(f"Unexpected cask field replacement counts: version={v_count}, sha256={s_count}")
+          cask_path.write_text(text, encoding="utf-8")
+          print(f"Updated Casks/vela.rb to v{version} ({sha256})")
+          '
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c homebrew-tap/Casks/vela.rb
+          fi
+          if git -C homebrew-tap diff --quiet -- Casks/vela.rb; then
+            echo "::notice::Surfire/homebrew-tap Casks/vela.rb already matches v${{ needs.build-macos.outputs.version }}; skipping push."
+            exit 0
+          fi
+          VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/vela-update-macos.json").read_text(encoding="utf-8"))["version"])')"
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap add Casks/vela.rb
+          git -C homebrew-tap commit -m "chore: update vela cask to v${VERSION}"
+          git -C homebrew-tap push origin HEAD:main

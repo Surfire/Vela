@@ -3,8 +3,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
-NDK_HOME="${ANDROID_NDK_HOME:-$HOME/Library/Android/sdk/ndk/28.2.13676358}"
-TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-$HOME/Library/Android/sdk/ndk/28.2.13676358}}}"
+case "$(uname -s)" in
+  Darwin) HOST_TAG="darwin-x86_64" ;;
+  Linux)  HOST_TAG="linux-x86_64" ;;
+  *)
+    echo "ERROR: Unsupported host OS for Android NDK build: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 
 if [ ! -d "$TOOLCHAIN" ]; then
   echo "ERROR: Android NDK toolchain not found at $TOOLCHAIN" >&2

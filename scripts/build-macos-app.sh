@@ -3,7 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MACOS_DIR="$ROOT/macos"
-APP_DIR="$MACOS_DIR/build/VelaHost.app"
+APP_DIR="${VELA_BUILD_APP_DIR:-$MACOS_DIR/build/VelaHost.app}"
+VELA_VERSION="${VELA_VERSION:-0.1.0}"
+VELA_BUILD_NUMBER="${VELA_BUILD_NUMBER:-1}"
+VELA_SKIP_SIGN="${VELA_SKIP_SIGN:-0}"
 LIB_PATH="$MACOS_DIR/Sources/CVelaCore/lib/libvela_ffi.a"
 
 if [[ ! -f "$LIB_PATH" ]]; then
@@ -22,7 +25,8 @@ if [[ ! -x "$BIN_PATH" ]]; then
     exit 1
 fi
 
-echo "[vela] Assembling $APP_DIR..."
+echo "[vela] Assembling $APP_DIR (version=$VELA_VERSION, build=$VELA_BUILD_NUMBER)..."
+mkdir -p "$(dirname "$APP_DIR")"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
@@ -33,7 +37,7 @@ if [[ -f "$ROOT/docs/brand/Vela.icns" ]]; then
     cp "$ROOT/docs/brand/Vela.icns" "$APP_DIR/Contents/Resources/Vela.icns"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
+cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -55,9 +59,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${VELA_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${VELA_BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -70,7 +74,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "[vela] Ad-hoc signing $APP_DIR..."
-codesign --force --deep --sign - "$APP_DIR"
+if [[ "$VELA_SKIP_SIGN" == "1" ]]; then
+    echo "[vela] Skipping ad-hoc signing (VELA_SKIP_SIGN=1)."
+else
+    echo "[vela] Ad-hoc signing $APP_DIR..."
+    codesign --force --deep --sign - "$APP_DIR"
+fi
 
 echo "[vela] Ready: $APP_DIR"
