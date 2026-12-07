@@ -45,6 +45,11 @@ let package = Package(
             name: "VelaHostApp",
             dependencies: ["VelaHostCore"],
             path: "Sources/VelaHostApp"
+        ),
+        .testTarget(
+            name: "VelaHostCoreTests",
+            dependencies: ["VelaHostCore"],
+            path: "Tests/VelaHostCoreTests"
         )
     ]
 )

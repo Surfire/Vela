@@ -141,8 +141,14 @@ public final class HostSessionController: @unchecked Sendable {
             if let changed = ProtocolCodec.displayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori) {
                 sendControl(changed)
             }
+            let codec = self.currentCodec
             Task {
-                try? await self.capturePipeline?.start(displayID: vd.0, width: vd.1, height: vd.2, codec: self.currentCodec)
+                do {
+                    try await self.capturePipeline?.start(displayID: vd.0, width: vd.1, height: vd.2, codec: codec)
+                    print("[vela-host] Restarted capture display \(vd.0) at \(vd.1)x\(vd.2) (\(codec.rawValue))")
+                } catch {
+                    print("[vela-host] ERROR restarting capture after orientation change: \(error)")
+                }
             }
 
         case let .pointerMove(x, y):

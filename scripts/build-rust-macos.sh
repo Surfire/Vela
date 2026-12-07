@@ -2,6 +2,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET=15.0
+# Avoid macOS ld/strip LINKEDIT misalignment in proc-macro dylibs during release builds.
+export CARGO_PROFILE_RELEASE_STRIP=none
 
 echo "[vela] Building Rust vela-ffi (macOS arm64 release)..."
 cargo build --manifest-path "$ROOT/core/Cargo.toml" -p vela-ffi --release

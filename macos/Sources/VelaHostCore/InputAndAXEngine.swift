@@ -13,7 +13,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     private var virtualCursorPos: CGPoint = .zero
 
-    /// Bundle IDs known to be terminals or code editors where auto-CR is strictly forbidden
+    /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
     private static let terminalBundleIds: Set<String> = [
         "com.apple.Terminal",
@@ -24,6 +24,45 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "dev.warp.Warp-Stable",
         "com.github.wez.wezterm",
     ]
+
+    /// Bundle ID prefixes for Chromium/Electron/IDE apps where Level-1 AXSelectedText
+    /// is unreliable or triggers sluggish AX bridges; these route directly to CGEvent Unicode.
+    private static let axExcludedBundlePrefixes: [String] = [
+        "com.microsoft.VSCode",
+        "com.todesktop",
+        "com.jetbrains",
+        "com.google.Chrome",
+        "org.chromium.",
+        "com.brave.Browser",
+        "company.thebrowser.Browser",
+        "com.electron.",
+    ]
+
+    public static func shouldSkipAXTextInsert(bundleId: String) -> Bool {
+        if terminalBundleIds.contains(bundleId) { return true }
+        if axExcludedBundlePrefixes.contains(where: { bundleId.hasPrefix($0) }) { return true }
+        let lower = bundleId.lowercased()
+        return lower.contains("chrome") || lower.contains("chromium") || lower.contains("electron") || lower.contains("vscode") || lower.contains("jetbrains")
+    }
+
+    /// Chunks a string's UTF-16 code units into slices of at most `maxUnits` without ever
+    /// splitting a UTF-16 surrogate pair across chunk boundaries.
+    public static func chunkUTF16CodeUnits(_ text: String, maxUnits: Int = 20) -> [[UniChar]] {
+        let utf16 = Array(text.utf16)
+        guard !utf16.isEmpty else { return [] }
+        let limit = max(1, maxUnits)
+        var chunks: [[UniChar]] = []
+        var idx = 0
+        while idx < utf16.count {
+            var end = min(idx + limit, utf16.count)
+            if end < utf16.count && end - idx > 1 && UTF16.isLeadSurrogate(utf16[end - 1]) {
+                end -= 1
+            }
+            chunks.append(Array(utf16[idx..<end]))
+            idx = end
+        }
+        return chunks
+    }
 
     public init() {}
 
@@ -181,46 +220,48 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         // Safety invariant: sanitize bare \r/\n in terminal when bracketedPasteIfMultiline is enabled
         // so voice/IME commits can never accidentally execute an unconfirmed shell command.
+        let didBracket = isTerminal && bracketedPasteIfMultiline && (text.contains("\n") || text.contains("\r"))
         let safeText: String
-        if isTerminal && bracketedPasteIfMultiline && (text.contains("\n") || text.contains("\r")) {
+        if didBracket {
             let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             safeText = "\u{1B}[200~" + cleaned + "\u{1B}[201~"
         } else {
             safeText = text
         }
 
-        // Level 1: Try AXSelectedText on native non-Chromium/non-terminal apps for short/medium commits
-        if !isTerminal && !bundleId.contains("Chrome") && !bundleId.contains("Electron") && !bundleId.contains("VSCode") && safeText.count <= 200 {
+        let utf16Count = safeText.utf16.count
+        let logBundleId = bundleId.isEmpty ? "unknown" : bundleId
+
+        // Level 1: Try AXSelectedText on native non-Chromium/non-Electron/non-IDE/non-terminal apps for short/medium commits
+        if !Self.shouldSkipAXTextInsert(bundleId: bundleId) && safeText.count <= 200 {
             if tryAxInsertTextSync(safeText) {
+                print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(didBracket)")
                 return
             }
         }
 
         // Level 2: Native macOS CGEventKeyboardSetUnicodeString (zero clipboard impact!)
-        let utf16 = Array(safeText.utf16)
-        if utf16.count <= 100 {
-            postUnicodeCGEvents(utf16)
+        if utf16Count <= 100 {
+            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(didBracket)")
+            postUnicodeCGEvents(safeText)
             return
         }
 
         // Level 3: Atomic TransientType Clipboard Paste for large text payloads (>100 UTF-16 units)
+        print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(didBracket)")
         pasteWithTransientClipboard(safeText)
     }
 
-    private func postUnicodeCGEvents(_ utf16: [UniChar]) {
-        let chunkSize = 20 // macOS CGEventKeyboardSetUnicodeString safe per-event limit
-        var idx = 0
-        while idx < utf16.count {
-            let end = min(idx + chunkSize, utf16.count)
-            var slice = Array(utf16[idx..<end])
+    private func postUnicodeCGEvents(_ text: String) {
+        let chunks = Self.chunkUTF16CodeUnits(text, maxUnits: 20)
+        for chunk in chunks {
+            var slice = chunk
             if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
                let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
             }
-            idx = end
         }
     }
 

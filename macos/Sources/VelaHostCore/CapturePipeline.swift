@@ -33,6 +33,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var gopId: UInt32 = 1
     private var frameId: UInt32 = 0
     private var forceNextKeyframe = true
+    private var loggedFirstKeyframe = false
 
     // Hybrid Still-Sharpness state: hold latest CVPixelBuffer, fire crisp 4:4:4 image after 250ms idle.
     private var latestPixelBuffer: CVPixelBuffer?
@@ -59,6 +60,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             self.gopId &+= 1
             self.frameId = 0
             self.forceNextKeyframe = true
+            self.loggedFirstKeyframe = false
         }
 
         try configureEncoder(width: Int32(width), height: Int32(height), codec: codec)
@@ -197,8 +199,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let forceKey = forceNextKeyframe
         forceNextKeyframe = false
         latestPixelBuffer = pixelBuffer
-        let currentGop = gopId
-        let currentFrame = frameId
         stateLock.unlock()
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -215,8 +215,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             sourceFrameRefcon: nil,
             infoFlagsOut: nil
         )
-
-        scheduleStillSharpnessFrame(gopId: currentGop, frameId: currentFrame)
     }
 
     private func scheduleStillSharpnessFrame(gopId: UInt32, frameId: UInt32) {
@@ -233,7 +231,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     /// Emits a 4:4:4 PNG/JPEG-Q95 still frame after 250ms idle so text stays razor-sharp without 4:4:4 SW decode.
     private func emitCrispStillFrame(gopId: UInt32, frameId: UInt32) {
         stateLock.lock()
-        guard let pb = latestPixelBuffer else {
+        guard self.gopId == gopId, self.frameId == frameId, let pb = latestPixelBuffer else {
             stateLock.unlock()
             return
         }
@@ -253,12 +251,15 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let data = outData as Data
         if data.count <= 2 * 1024 * 1024 {
             callbacks.onStill(gopId, frameId, w, h, 2 /* PNG */, data)
+            print("[vela-capture] Still frame sent gop=\(gopId) frame=\(frameId) \(w)x\(h) fmt=PNG bytes=\(data.count)")
         } else {
             let jpgData = NSMutableData()
             if let jdest = CGImageDestinationCreateWithData(jpgData, UTType.jpeg.identifier as CFString, 1, nil) {
                 CGImageDestinationAddImage(jdest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
                 if CGImageDestinationFinalize(jdest) {
-                    callbacks.onStill(gopId, frameId, w, h, 3 /* JPEG */, jpgData as Data)
+                    let jpeg = jpgData as Data
+                    callbacks.onStill(gopId, frameId, w, h, 3 /* JPEG */, jpeg)
+                    print("[vela-capture] Still frame sent gop=\(gopId) frame=\(frameId) \(w)x\(h) fmt=JPEG bytes=\(jpeg.count)")
                 }
             }
         }
@@ -277,8 +278,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }()
 
         stateLock.lock()
+        var shouldLogFirstKeyframe = false
         if isKeyframe {
             gopId &+= 1
+            if !loggedFirstKeyframe {
+                loggedFirstKeyframe = true
+                shouldLogFirstKeyframe = true
+            }
         }
         frameId &+= 1
         let curGop = gopId
@@ -345,6 +351,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let flags: UInt8 = isKeyframe ? 0x01 : 0x00
 
         callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, annexB)
+        if shouldLogFirstKeyframe {
+            print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) bytes=\(annexB.count)")
+        }
+        scheduleStillSharpnessFrame(gopId: curGop, frameId: curFrame)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
