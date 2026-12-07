@@ -25,7 +25,12 @@ if [ ! -f "$JNI_LIB" ]; then
 fi
 
 echo "[vela] Building Android release APK..."
-(cd "$ROOT/android" && ./gradlew :app:assembleRelease)
+(
+    cd "$ROOT/android"
+    VELA_VERSION_NAME="${VELA_VERSION:-${VELA_VERSION_NAME:-}}" \
+    VELA_VERSION_CODE="${VELA_VERSION_CODE:-}" \
+    ./gradlew :app:assembleRelease
+)
 
 APK_RELEASE_DIR="$ROOT/android/app/build/outputs/apk/release"
 APK_SIGNED_GRADLE="$APK_RELEASE_DIR/app-release.apk"

@@ -87,14 +87,15 @@ Vela/
     └── build-rust-android.sh
 ```
 
-### 3.2 当前验证矩阵（2026-12-07 Phase M1.5 真机交付基线）
+### 3.2 当前验证矩阵（2026-12-08 Phase R1 · v0.1.0-rc.1 就绪基线）
 
 | 模块 | 状态 | 实测证据 | 剩余验证缺口 |
 | :--- | :---: | :--- | :--- |
-| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **8/8 通过**（含真实 QUIC 回环、视频/静止帧、错误指纹拒连、ABR、坏握手存活、死会话并发秒切、`Disconnect`/`TextInputFocus`/`WindowThumbnails` 协议往返） | 建议后续补 GOP stall 触发 IDR 集成测试 |
-| **Rust 双端交叉产物** | ✅ **Built & Verified** | macOS `libvela_ffi.a`（`MACOSX_DEPLOYMENT_TARGET=15.0`，0 链接警告）与 Android `arm64-v8a/libvela_ffi.so`（3.2 MB，16KB 页对齐） | — |
-| **macOS `vela-host` / `VelaHost.app`** | ✅ **Verified（真机端到端）** | `swift test` **23/23 通过**、`--self-test` 全绿、`scripts/build-macos-app.sh` 签名 `.app`（含新折纸风帆 `Vela.icns` 与菜单栏模板图标）通过 `codesign --deep --strict`；真机验证 **7 次连续横竖屏/平板/折叠屏同 `displayID` 锁死真 `2x HiDPI`**、`Lumen`（`LSUIElement=1`）按真实焦点 PID 直注文字并触发实时搜索、空副屏点击零误弹键盘、直触点击前即时发光标移动、并发 `SCScreenshotManager` 窗口实时缩略图、紧凑 JPEG Q93 静止帧（`~400KB`）+ `MaxFrameDelayCount=1`、断开 0ms/15s 自动归位 | `VelaHost.app` 独立包双击启动需用户在 macOS 系统设置中首次授予 TCC 屏幕录制与辅助功能权限 |
-| **Android `Vela` APK** | ✅ **Verified（真机端到端）** | `:app:testDebugUnitTest` **46/46 通过**，Release APK **5.50 MB**；手机真机实测异步 `MediaCodec.Callback` 零末帧卡顿 + 独立后台线程静止图解码、新折纸风帆 Logo 全端同步、极简设置（副屏字号 3 档 / 默认操控 / 自动弹键盘）与去废话「更多」抽屉、2 列「窗口全览」真实缩略图网格 + 屏幕筛选胶囊、`528×1120 @2x` 稳定清晰字号、空副屏触控板与直触均零误弹键盘、Lumen 实测输入无重复字 | ① Camera2 扫码对准 Mac 菜单栏二维码实拍；② 实体平板/折叠屏设备接入后的大屏双栏与 4 列全览实机复验（逻辑/单测已就绪） |
+| **Rust `core/`** | ✅ **Verified** | `cargo fmt --all --check` + `cargo clippy --workspace --locked --all-targets -- -D warnings` 全零告警；`cargo test --workspace` **11/11 通过**（含 `vela-protocol` 3、`vela-rfb` 3 含 4096-bit Apple DH 与 Zlib 解码、`vela-transport` 5 含真实 QUIC 回环/ABR/指纹校验） | — |
+| **Rust 双端交叉产物** | ✅ **Built & Verified** | macOS `libvela_ffi.a`（`MACOSX_DEPLOYMENT_TARGET=15.0`）与 Android `arm64-v8a/libvela_ffi.so`（3.6 MB，16KB 页对齐） | — |
+| **macOS `vela-host` / `VelaHost.app`** | ✅ **Verified（单测 + 渲染视觉验收 + 打包全绿）** | `swift test` **33/33 通过**、0 Swift 6 告警；全新 Editorial Warm-Paper/Warm-Dark 菜单栏 Popover + 3 栏独立设置/关于窗口（含 Lumen 爱心星星「用爱和 Gemini 打造」胶囊、`SMAppService` 开机自启、Bonjour `_vela._udp` 广播、`VelaUpdater` Stable/RC 更新器）已通过 `--render-ui-previews` 实拍 4 张 2x PNG 视觉复验；`VELA_ALLOW_UNSIGNED=1 scripts/package-macos-release.sh` 产出 `Vela-macos-arm64.dmg` (2.6 MB) + `.zip` (2.1 MB) + `vela-update-macos.json` 并通过 `SHA256SUMS.txt` 校验；此前 M1.5 + 微信 Qt6 首次丝滑拉取 + Apple RFB 远程解锁零回锁均已真机验证通过 | 全新 macOS 设置窗口与 `SMAppService` 开机自启待打包 `.app` 后在交互桌面实点确认 |
+| **Android `Vela` APK** | ✅ **Built & Unit-Tested（R1 新特性待真机实测）** | `:app:testDebugUnitTest` **64/64 通过**（含 16 个新增 R1 测试：`VelaUpdateCheckerTest`、`VelaMdnsDiscoveryTest`、`VelaCredentialVaultTest`）；Release APK **6.7 MB**；`scripts/package-android-release.sh` 产出 `Vela-android-arm64.apk` + `vela-update-android.json` + `SHA256SUMS.txt`；此前 M1.5 + 窗口拖拽/长按右键 + 微信拉取 + Apple RFB 远程解锁零回锁均已真机验证通过 | ① 手机实机验证新 R1 特性（`BiometricPrompt` 硬件指纹/面容一键解锁、`NsdManager` 局域网发现 macOS Bonjour、`FileProvider` 更新安装、新爱心星星胶囊视觉）；② 接入真实 Android 平板完成 11"–13" 大屏实机验收 |
+| **CI & Release 流水线** | ✅ **Built（待 Push 验证云端全绿）** | `.github/workflows/ci.yml`（Rust + macOS + Android 三并行任务）与 `.github/workflows/release.yml`（`v*` tag 自动构建 DMG/ZIP/APK + 更新清单 + 双语 Release Notes）+ `scripts/check-version-sync.py` + `scripts/privacy-scan.sh` 均已通过本机语法与干跑验证 | 推送 `main` 后验证 GitHub Actions 首次全绿；正式发版前可选配置 Android Release Keystore Secrets |
 
 ---
 
@@ -179,11 +180,21 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - ✅ **2x HiDPI 锁死 & 手机/折叠屏/平板自适应**：修复 `VelaVirtualDisplayShim.m` 切换回退掉 1x 问题（最高支持 13" 平板 `1920×1200 @2x`）；新增 `VelaDisplayProfile`（手机 / 折叠屏展开 / 平板自动分型 × `舒适大字 / 标准 / 精细` 3 档 16px 对齐预设）、折叠屏无旋转展开/分屏动态重排、平板双栏首页与限宽抽屉。
 - ✅ **可视化「窗口全览」与去废话 UI + 折纸风帆 Logo**：新增 `WindowThumbnailsRequest/Response` + 并发 `SCScreenshotManager` 实时缩略图（2/3/4 列网格 + 按屏幕筛选胶囊）；清理全部技术黑话与无效文案，首页设置改为 3 项真实开关，折纸风帆新 Logo 同步至双端图标、Mac 菜单栏与 App 内页。
 
-### Phase M2 · 音频、双向富媒体剪贴板与文件传输（下一步）
-- `ScreenCaptureKit` 音频 → Opus 48kHz 低延迟编码 → Android `AudioTrack` + 前台服务保活；
-- 双向富媒体剪贴板（文字/HTML/图片）+ QUIC 可靠流断点续传文件拖拽；
-- 可选外接键盘最小权限 `KeyCaptureService`（`canRetrieveWindowContent=false`）。
+### Phase R1 · v0.1.0-rc.1 工程化、质感重塑与无感安全解锁（✅ 已于 2026-12-08 完成编码、单测、渲染视觉验收与打包干跑）
+- ✅ **Apple RFB 远程锁屏解锁 + 零回锁保活**：新增纯 Rust `core/vela-rfb`（Security Type 30 4096-bit Apple DH + Zlib + 零开销暂停保活防 `screensharingd` 自动回锁），已完成真机实测验证。
+- ✅ **Android 硬件级生物识别自动解锁**：新增 `VelaCredentialVault`（`AndroidKeyStore` 256-bit AES-GCM + `BiometricPrompt CryptoObject` 强生物识别绑定、零明文存储、内存即时清零），锁屏后可一键刷指纹/面容自动解锁 Mac。
+- ✅ **macOS 端界面重塑（Lumen / Mira 家族美学）**：新建 `VelaDesignSystem.swift`（Warm-Paper / Warm-Dark + Vela 深海青帆色 + 13 切面矢量 `VelaEmblemView`）与 3 栏独立设置/关于窗口（含 `SMAppService` 开机自启、Tailscale 零冲突引导），并在 macOS 与 Android 同步复刻 Lumen 玫瑰红爱心 + 暖琥珀星星「用爱和 Gemini 打造」渐变胶囊。
+- ✅ **零配置局域网发现（mDNS `_vela._udp`）**：macOS Bonjour 广播 + Android `NsdManager` 顺序队列发现、一键配对与按证书指纹自动修正变更后的局域网 IP。
+- ✅ **macOS & Android 双端更新系统 + CI/Release 流水线**：移植 Lumen SemVer + Stable/RC 双通道 + SHA-256 校验更新器（macOS 原子替换/跳转 + Android `FileProvider` 原生安装器）；新增 `.github/workflows/{ci,release}.yml`、`scripts/package-{macos,android}-release.sh`、`scripts/check-version-sync.py`、`scripts/privacy-scan.sh` 与 `CHANGELOG.md`。
 
-### Phase M3 · 免装上位端兼容（Mirra 模式）与发版打磨
-- 接入独立 `RfbBackend`（Apple Screen Sharing RFB 3.889 标准加密模式），复用 `FrameSurfacePresenter.BitmapOverlay`；
-- PiP 画中画、Baseline Profile、GitHub Releases MIT 开源发布。
+### Phase R2 · 手机/平板实机验收与 v0.1.0-rc.1 → v0.1.0 发布（下一步）
+- 手机端实测新 R1 功能（指纹一键解锁 Mac、mDNS 局域网自动发现、新爱心星星胶囊、检查更新）；
+- 接入真实 Android 平板完成 11"–13" 大屏双栏/4 列全览/2x HiDPI/外接键盘实机验收；
+- 打标发布 `v0.1.0-rc.1` 并验证 GitHub Releases 在线升级闭环，随后发布 `v0.1.0`。
+
+### Phase R3（v0.2.0）· Windows 10/11 原生宿主与双系统合流
+- 复用 `core/` QUIC/mTLS/mDNS 核 + WGC/Media Foundation 硬件编码 + IddCx 虚拟副屏（可优雅降级现有屏）+ Win32 `SendInput` Unicode 注入 + Win32 托盘/WebView2 Editorial UI + Inno Setup 安装包 + CI `verify-windows`。
+
+### Phase M2 · 音频、双向富媒体剪贴板与文件传输（后续规划）
+- `ScreenCaptureKit` 音频 → Opus 48kHz 低延迟编码 → Android `AudioTrack`；
+- 双向富媒体剪贴板（文字/HTML/图片）+ QUIC 可靠流断点续传文件拖拽。

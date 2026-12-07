@@ -29,6 +29,8 @@ android/app/src/main/jniLibs/
 *.keystore
 *.jks
 
-# Local runtime / logs
+# Local runtime / logs / Python
 *.log
 .env
+__pycache__/
+*.pyc
