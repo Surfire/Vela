@@ -66,6 +66,8 @@ public enum IncomingControl: Sendable {
     case windowListRequest
     case pullWindow(windowId: UInt32)
     case returnWindow(windowId: UInt32)
+    case returnAllWindows
+    case focusWindow(windowId: UInt32)
     case axInspectRequest(xNorm: Double, yNorm: Double)
     case clipboardPush(text: String)
     case ping(tsUs: UInt64)
@@ -73,10 +75,13 @@ public enum IncomingControl: Sendable {
 
 public enum ProtocolCodec {
     public static func decodeControl(_ data: Data) -> IncomingControl? {
-        guard let raw = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
         if let str = raw as? String {
-            if str == "WindowListRequest" { return .windowListRequest }
-            return nil
+            switch str {
+            case "WindowListRequest": return .windowListRequest
+            case "ReturnAllWindows": return .returnAllWindows
+            default: return nil
+            }
         }
         guard let dict = raw as? [String: Any], let (key, val) = dict.first else { return nil }
         switch key {
@@ -164,6 +169,10 @@ public enum ProtocolCodec {
             guard let o = val as? [String: Any] else { return nil }
             return .returnWindow(windowId: UInt32((o["window_id"] as? NSNumber)?.uint64Value ?? 0))
 
+        case "FocusWindow":
+            guard let o = val as? [String: Any] else { return nil }
+            return .focusWindow(windowId: UInt32((o["window_id"] as? NSNumber)?.uint64Value ?? 0))
+
         case "AxInspectRequest":
             guard let o = val as? [String: Any] else { return nil }
             return .axInspectRequest(
@@ -249,6 +258,17 @@ public enum ProtocolCodec {
         encodeJSON([
             "WindowListResponse": [
                 "windows": windows.map { $0.toDict() }
+            ]
+        ])
+    }
+
+    public static func appIconsResponse(_ icons: [(bundleId: String, pngBase64: String)]) -> Data? {
+        encodeJSON([
+            "AppIconsResponse": [
+                "icons": icons.map { [
+                    "bundle_id": $0.bundleId,
+                    "png_base64": $0.pngBase64,
+                ] }
             ]
         ])
     }

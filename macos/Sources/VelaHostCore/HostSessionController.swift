@@ -1,3 +1,4 @@
+import AppKit
 import CVelaCore
 import CoreGraphics
 import Foundation
@@ -11,6 +12,10 @@ public final class HostSessionController: @unchecked Sendable {
     private var capturePipeline: CapturePipeline?
     private var currentCodec: VelaVideoCodec = .hevc
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
+    private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
+    private var appActivationObserver: NSObjectProtocol?
+    private var sentIconBundleIds: Set<String> = []
+    private var sessionGeneration: UInt64 = 0
 
     public init() {
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
@@ -32,6 +37,7 @@ public final class HostSessionController: @unchecked Sendable {
         }
         guard let handle else { return nil }
         self.serverHandle = handle
+        installAppActivationObserver()
 
         var fpBuf = [CChar](repeating: 0, count: 128)
         let fpLen = vela_server_fingerprint(handle, &fpBuf, fpBuf.count)
@@ -41,6 +47,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public func stop() {
+        removeAppActivationObserver()
         if let pipe = capturePipeline {
             let sem = DispatchSemaphore(value: 0)
             Task {
@@ -98,6 +105,8 @@ public final class HostSessionController: @unchecked Sendable {
         case let .hello(clientName, w, h, scale, ori, preferCodec):
             print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             self.currentCodec = preferCodec
+            self.sessionGeneration &+= 1
+            self.sentIconBundleIds.removeAll()
             let target: (CGDirectDisplayID, UInt16, UInt16, UInt8)
             if let vd = displayManager.ensureDisplay(physWidth: w, physHeight: h, scale: scale, orientation: ori) {
                 target = vd
@@ -119,9 +128,17 @@ public final class HostSessionController: @unchecked Sendable {
                 sendControl(ack)
             }
 
-            // Send initial window list immediately
-            let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
-            if let wData = ProtocolCodec.windowList(wins) { sendControl(wData) }
+            // Emit current frontmost app right after HelloAck
+            if let front = NSWorkspace.shared.frontmostApplication {
+                let bundleId = front.bundleIdentifier ?? ""
+                let appName = front.localizedName ?? ""
+                if !bundleId.isEmpty || !appName.isEmpty {
+                    emitActiveAppChanged(bundleId: bundleId, appName: appName)
+                }
+            }
+
+            // Send initial window list immediately and lazily push unseen app icons
+            sendWindowListAndMissingIcons()
 
             // Start ScreenCaptureKit + VideoToolbox pipeline on the virtual display
             Task {
@@ -188,19 +205,23 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case .windowListRequest:
-            let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
-            if let data = ProtocolCodec.windowList(wins) { sendControl(data) }
+            sendWindowListAndMissingIcons()
 
         case let .pullWindow(wid):
             inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: displayManager.currentBounds)
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                guard let self else { return }
-                let wins = self.inputEngine.listWindows(virtualDisplayID: self.displayManager.displayID)
-                if let data = ProtocolCodec.windowList(wins) { self.sendControl(data) }
-            }
+            scheduleWindowListRefresh()
 
         case let .returnWindow(wid):
             inputEngine.returnWindow(wid)
+            scheduleWindowListRefresh()
+
+        case .returnAllWindows:
+            inputEngine.returnAllPulledWindows()
+            scheduleWindowListRefresh()
+
+        case let .focusWindow(wid):
+            inputEngine.focusWindow(windowId: wid, virtualBounds: displayManager.currentBounds)
+            scheduleWindowListRefresh()
 
         case let .axInspectRequest(x, y):
             inputEngine.inspectElement(xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds) { [weak self] role, title, text, actions in
@@ -215,6 +236,78 @@ public final class HostSessionController: @unchecked Sendable {
         case let .ping(tsUs):
             if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 0, fps: 60, bitrateKbps: 12_000) {
                 sendControl(pong)
+            }
+        }
+    }
+
+    private func installAppActivationObserver() {
+        removeAppActivationObserver()
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let bundleId = app.bundleIdentifier ?? ""
+            let appName = app.localizedName ?? ""
+            guard !bundleId.isEmpty || !appName.isEmpty else { return }
+            self.workQueue.async {
+                self.emitActiveAppChanged(bundleId: bundleId, appName: appName)
+            }
+        }
+    }
+
+    private func removeAppActivationObserver() {
+        if let obs = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appActivationObserver = nil
+        }
+    }
+
+    private func emitActiveAppChanged(bundleId: String, appName: String) {
+        let isTerminal = InputAndAXEngine.isTerminalBundleId(bundleId)
+        if let data = ProtocolCodec.activeAppChanged(bundleId: bundleId, appName: appName, isTerminal: isTerminal) {
+            sendControl(data)
+        }
+    }
+
+    private func scheduleWindowListRefresh() {
+        workQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.sendWindowListAndMissingIcons()
+        }
+    }
+
+    private func sendWindowListAndMissingIcons() {
+        let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
+        if let data = ProtocolCodec.windowList(wins) {
+            sendControl(data)
+        }
+
+        var missingBundleIds: [String] = []
+        var pidMap: [String: pid_t] = [:]
+        for win in wins {
+            guard !win.bundleId.isEmpty else { continue }
+            if pidMap[win.bundleId] == nil {
+                pidMap[win.bundleId] = win.pid
+            }
+            if !sentIconBundleIds.contains(win.bundleId) {
+                sentIconBundleIds.insert(win.bundleId)
+                missingBundleIds.append(win.bundleId)
+            }
+        }
+
+        guard !missingBundleIds.isEmpty else { return }
+        let batchBundleIds = missingBundleIds
+        let batchPidMap = pidMap
+        let generation = self.sessionGeneration
+        iconQueue.async { [weak self] in
+            guard let self else { return }
+            let icons = self.inputEngine.extractAppIconsBase64(for: batchBundleIds, pidMap: batchPidMap)
+            guard !icons.isEmpty, let payload = ProtocolCodec.appIconsResponse(icons) else { return }
+            self.workQueue.async { [weak self] in
+                guard let self, self.sessionGeneration == generation else { return }
+                self.sendControl(payload)
             }
         }
     }

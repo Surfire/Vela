@@ -2,6 +2,11 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowId: UnsafeMutablePointer<CGWindowID>) -> AXError
 
 /// Non-intrusive Input, 3-Tier Unicode Injection, Window Pull/Return, and 80ms-Fused On-Demand AX Engine.
 /// Strictly obeys macOS Single-Seat reality via Kernel HID Idle Gate (`secondsSinceLastEventType`).
@@ -15,6 +20,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     private var virtualCursorPos: CGPoint = .zero
+    /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
+    private var appIconCache: [String: String] = [:]
+    private static let maxAppIconCacheEntries = 128
 
     /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
@@ -40,6 +48,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "company.thebrowser.Browser",
         "com.electron.",
     ]
+
+    public static func isTerminalBundleId(_ bundleId: String) -> Bool {
+        terminalBundleIds.contains(bundleId)
+    }
 
     public static func shouldSkipAXTextInsert(bundleId: String) -> Bool {
         if terminalBundleIds.contains(bundleId) { return true }
@@ -446,37 +458,182 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return result
     }
 
+    /// Extracts and caches crisp 48x48 PNG base64 app icons for the given bundle IDs.
+    /// Runs safely off the capture hot path; cached entries are returned without re-rendering.
+    public func extractAppIconsBase64(
+        for bundleIds: [String],
+        pidMap: [String: pid_t] = [:]
+    ) -> [(bundleId: String, pngBase64: String)] {
+        var results: [(bundleId: String, pngBase64: String)] = []
+        var seen = Set<String>()
+
+        for bundleId in bundleIds {
+            guard !bundleId.isEmpty, seen.insert(bundleId).inserted else { continue }
+
+            stateLock.lock()
+            let cached = appIconCache[bundleId]
+            stateLock.unlock()
+            if let cached {
+                results.append((bundleId: bundleId, pngBase64: cached))
+                continue
+            }
+
+            guard let iconImage = resolveAppIconImage(bundleId: bundleId, pid: pidMap[bundleId]),
+                  let b64 = renderIconToBase64PNG(iconImage, size: 48) else {
+                continue
+            }
+
+            stateLock.lock()
+            if appIconCache.count >= Self.maxAppIconCacheEntries && appIconCache[bundleId] == nil {
+                if let firstKey = appIconCache.keys.first {
+                    appIconCache.removeValue(forKey: firstKey)
+                }
+            }
+            appIconCache[bundleId] = b64
+            stateLock.unlock()
+
+            results.append((bundleId: bundleId, pngBase64: b64))
+        }
+
+        return results
+    }
+
+    private func resolveAppIconImage(bundleId: String, pid: pid_t?) -> NSImage? {
+        if let pid, let app = NSRunningApplication(processIdentifier: pid), let icon = app.icon {
+            return icon
+        }
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first,
+           let icon = running.icon {
+            return icon
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return nil
+    }
+
+    private func renderIconToBase64PNG(_ image: NSImage, size: Int) -> String? {
+        var proposedRect = CGRect(x: 0, y: 0, width: size, height: size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        let drawRect = CGRect(x: 0, y: 0, width: size, height: size)
+        ctx.clear(drawRect)
+        ctx.draw(cgImage, in: drawRect)
+        guard let rendered = ctx.makeImage() else { return nil }
+
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            outData as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, rendered, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (outData as Data).base64EncodedString()
+    }
+
     public func pullWindowToVirtualDisplay(windowId: UInt32, virtualBounds: CGRect) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
-            guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
-                  let info = list.first,
-                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { return }
-
-            let origRect = CGRect(
-                x: boundsDict["X"] ?? 0,
-                y: boundsDict["Y"] ?? 0,
-                width: boundsDict["Width"] ?? 800,
-                height: boundsDict["Height"] ?? 600
-            )
-            if let axWin = self.findAXWindow(pid: pid, nearFrame: origRect) {
-                self.stateLock.lock()
-                if self.pulledWindowOriginalFrames[windowId] == nil {
-                    self.pulledWindowOriginalFrames[windowId] = (pid, origRect)
-                }
-                self.stateLock.unlock()
-
-                var targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + 24)
-                var targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - 24))
-                if let posVal = AXValueCreate(.cgPoint, &targetPos) {
-                    AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
-                }
-                if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
-                    AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
-                }
-            }
+            self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds)
         }
+    }
+
+    public func focusWindow(windowId: UInt32, virtualBounds: CGRect) {
+        guard AXIsProcessTrusted() else { return }
+        axQueue.async {
+            guard let info = self.windowInfoSnapshot(windowId: windowId) else { return }
+            let center = CGPoint(x: info.frame.midX, y: info.frame.midY)
+            let isInsideVirtual = virtualBounds.width > 0 && virtualBounds.height > 0 && virtualBounds.contains(center)
+
+            if !isInsideVirtual {
+                self.pullWindowOnAxQueue(windowId: windowId, virtualBounds: virtualBounds)
+                return
+            }
+
+            if let axWin = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) {
+                var minRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success,
+                   let isMin = minRef as? Bool, isMin {
+                    AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            }
+            NSRunningApplication(processIdentifier: info.pid)?.activate()
+        }
+    }
+
+    private func windowInfoSnapshot(windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+              let info = list.first,
+              let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+              let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else {
+            return nil
+        }
+        let rect = CGRect(
+            x: boundsDict["X"] ?? 0,
+            y: boundsDict["Y"] ?? 0,
+            width: boundsDict["Width"] ?? 800,
+            height: boundsDict["Height"] ?? 600
+        )
+        return (pid, rect)
+    }
+
+    private func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect) {
+        guard let info = windowInfoSnapshot(windowId: windowId) else { return }
+        guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) else { return }
+
+        stateLock.lock()
+        if pulledWindowOriginalFrames[windowId] == nil {
+            pulledWindowOriginalFrames[windowId] = (info.pid, info.frame)
+        }
+        stateLock.unlock()
+
+        // Unminimize before resizing/moving
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let isMin = minRef as? Bool, isMin {
+            AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+
+        // Reliable macOS cross-monitor fit sequence:
+        // 1. Shrink size FIRST so window fits target display
+        // 2. Move position onto virtual display (below 26pt menu bar)
+        // 3. Re-apply size (Electron/Chromium windows clamp during cross-monitor hops)
+        // 4. Raise window & activate owning app
+        var targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - 26))
+        var targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + 26)
+        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
+            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
+        }
+        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
+            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+        }
+        var reapplySize = targetSize
+        if let sizeVal2 = AXValueCreate(.cgSize, &reapplySize) {
+            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal2)
+        }
+        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+        NSRunningApplication(processIdentifier: info.pid)?.activate()
     }
 
     public func returnWindow(_ windowId: UInt32) {
@@ -484,7 +641,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let saved = pulledWindowOriginalFrames.removeValue(forKey: windowId)
         stateLock.unlock()
         guard let saved else { return }
-        restoreWindow(pid: saved.pid, originalFrame: saved.frame)
+        restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
     }
 
     public func returnAllPulledWindows() {
@@ -492,8 +649,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let all = pulledWindowOriginalFrames
         pulledWindowOriginalFrames.removeAll()
         stateLock.unlock()
-        for (_, saved) in all {
-            restoreWindow(pid: saved.pid, originalFrame: saved.frame)
+        for (windowId, saved) in all {
+            restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
         }
     }
 
@@ -507,15 +664,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func restoreWindow(pid: pid_t, originalFrame: CGRect) {
+    private func restoreWindow(windowId: UInt32, pid: pid_t, originalFrame: CGRect) {
         guard AXIsProcessTrusted() else { return }
         axQueue.async {
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.08)
-            var winsRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &winsRef) == .success,
-                  let wins = winsRef as? [AXUIElement],
-                  let win = wins.first else { return }
+            let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+            guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: currentFrame) else { return }
             var pos = originalFrame.origin
             var size = originalFrame.size
             if let pVal = AXValueCreate(.cgPoint, &pos) {
@@ -527,24 +680,38 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func findAXWindow(pid: pid_t, nearFrame: CGRect) -> AXUIElement? {
+    private func findAXWindow(pid: pid_t, windowId: UInt32, nearFrame: CGRect?) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.08)
         var winsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &winsRef) == .success,
               let wins = winsRef as? [AXUIElement] else { return nil }
+
+        // Pass 1: Exact CGWindowID match via _AXUIElementGetWindow (fixes multi-window apps)
         for win in wins {
             AXUIElementSetMessagingTimeout(win, 0.08)
-            var posRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
-               let posVal = posRef {
-                var pt = CGPoint.zero
-                AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
-                if abs(pt.x - nearFrame.origin.x) < 40 && abs(pt.y - nearFrame.origin.y) < 40 {
-                    return win
+            var axWid: CGWindowID = 0
+            if _AXUIElementGetWindow(win, &axWid) == .success && axWid == windowId {
+                return win
+            }
+        }
+
+        // Pass 2: Fallback proximity match against window frame if available
+        if let nearFrame {
+            for win in wins {
+                var posRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+                   let posVal = posRef,
+                   CFGetTypeID(posVal) == AXValueGetTypeID() {
+                    var pt = CGPoint.zero
+                    AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
+                    if abs(pt.x - nearFrame.origin.x) < 40 && abs(pt.y - nearFrame.origin.y) < 40 {
+                        return win
+                    }
                 }
             }
         }
+
         return wins.first
     }
 }

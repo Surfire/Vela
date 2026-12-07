@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import XCTest
 @testable import VelaHostCore
 
@@ -190,5 +191,91 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual((changed["height"] as? NSNumber)?.intValue, 1260)
         XCTAssertEqual((changed["scale"] as? NSNumber)?.intValue, 2)
         XCTAssertEqual(changed["orientation"] as? String, "Landscape")
+    }
+
+    func testDecodeReturnAllWindowsAndFocusWindow() {
+        let listReq = ProtocolCodec.decodeControl(Data("\"WindowListRequest\"".utf8))
+        guard case .windowListRequest = listReq else {
+            return XCTFail("Expected .windowListRequest, got \(String(describing: listReq))")
+        }
+
+        let returnAll = ProtocolCodec.decodeControl(Data("\"ReturnAllWindows\"".utf8))
+        guard case .returnAllWindows = returnAll else {
+            return XCTFail("Expected .returnAllWindows, got \(String(describing: returnAll))")
+        }
+
+        let focusJson = #"{"FocusWindow":{"window_id":74978}}"#
+        let focus = ProtocolCodec.decodeControl(Data(focusJson.utf8))
+        guard case let .focusWindow(windowId) = focus else {
+            return XCTFail("Expected .focusWindow, got \(String(describing: focus))")
+        }
+        XCTAssertEqual(windowId, 74978)
+    }
+
+    func testEncodeAppIconsResponseAndActiveAppChanged() throws {
+        let iconsData = try XCTUnwrap(ProtocolCodec.appIconsResponse([
+            (bundleId: "com.apple.Terminal", pngBase64: "iVBORw0KGgo="),
+            (bundleId: "com.apple.finder", pngBase64: "iVBORw0KGgoAAAANSUhEUg=="),
+        ]))
+        let iconsRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: iconsData) as? [String: Any])
+        let iconsObj = try XCTUnwrap(iconsRoot["AppIconsResponse"] as? [String: Any])
+        let iconsArr = try XCTUnwrap(iconsObj["icons"] as? [[String: Any]])
+        XCTAssertEqual(iconsArr.count, 2)
+        XCTAssertEqual(iconsArr[0]["bundle_id"] as? String, "com.apple.Terminal")
+        XCTAssertEqual(iconsArr[0]["png_base64"] as? String, "iVBORw0KGgo=")
+        XCTAssertEqual(iconsArr[1]["bundle_id"] as? String, "com.apple.finder")
+        XCTAssertEqual(iconsArr[1]["png_base64"] as? String, "iVBORw0KGgoAAAANSUhEUg==")
+
+        let activeData = try XCTUnwrap(ProtocolCodec.activeAppChanged(
+            bundleId: "com.apple.Terminal",
+            appName: "Terminal",
+            isTerminal: true
+        ))
+        let activeRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: activeData) as? [String: Any])
+        let activeObj = try XCTUnwrap(activeRoot["ActiveAppChanged"] as? [String: Any])
+        XCTAssertEqual(activeObj["bundle_id"] as? String, "com.apple.Terminal")
+        XCTAssertEqual(activeObj["app_name"] as? String, "Terminal")
+        XCTAssertEqual(activeObj["is_terminal"] as? Bool, true)
+    }
+
+    // MARK: - InputAndAXEngine Terminal Detection & App Icons
+
+    func testIsTerminalBundleId() {
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("com.apple.Terminal"))
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("com.googlecode.iterm2"))
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("com.mitchellh.ghostty"))
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("io.alacritty"))
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("net.kovidgoyal.kitty"))
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("dev.warp.Warp-Stable"))
+        XCTAssertTrue(InputAndAXEngine.isTerminalBundleId("com.github.wez.wezterm"))
+
+        XCTAssertFalse(InputAndAXEngine.isTerminalBundleId("com.apple.finder"))
+        XCTAssertFalse(InputAndAXEngine.isTerminalBundleId("com.apple.Notes"))
+        XCTAssertFalse(InputAndAXEngine.isTerminalBundleId("com.google.Chrome"))
+        XCTAssertFalse(InputAndAXEngine.isTerminalBundleId("com.microsoft.VSCode"))
+    }
+
+    func testExtractAppIconsBase64FinderAndCache() throws {
+        let engine = InputAndAXEngine()
+        let first = engine.extractAppIconsBase64(for: ["com.apple.finder"])
+        XCTAssertEqual(first.count, 1)
+        let entry = try XCTUnwrap(first.first)
+        XCTAssertEqual(entry.bundleId, "com.apple.finder")
+        XCTAssertFalse(entry.pngBase64.isEmpty)
+        XCTAssertTrue(entry.pngBase64.hasPrefix("iVBOR"), "Expected PNG base64 prefix iVBOR, got \(entry.pngBase64.prefix(16))")
+
+        // Verify valid 48x48 PNG payload
+        let rawData = try XCTUnwrap(Data(base64Encoded: entry.pngBase64))
+        XCTAssertGreaterThan(rawData.count, 32)
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(rawData as CFData, nil))
+        let img = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        XCTAssertEqual(img.width, 48)
+        XCTAssertEqual(img.height, 48)
+
+        // Repeat call hits cache and returns identical base64
+        let second = engine.extractAppIconsBase64(for: ["com.apple.finder", "com.apple.finder"])
+        XCTAssertEqual(second.count, 1)
+        XCTAssertEqual(second[0].bundleId, "com.apple.finder")
+        XCTAssertEqual(second[0].pngBase64, entry.pngBase64)
     }
 }
