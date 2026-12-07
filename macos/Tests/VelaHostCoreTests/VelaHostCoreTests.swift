@@ -520,4 +520,17 @@ final class VelaHostCoreTests: XCTestCase {
         let snappedBack = CGRect(x: -1080, y: -960, width: 1080, height: 960)
         XCTAssertFalse(InputAndAXEngine.isWindowFrameOnDisplay(snappedBack, displayBounds: portraitVirtual))
     }
+
+    func testEncodeScreenLockState() throws {
+        let data = try XCTUnwrap(ProtocolCodec.screenLockState(
+            locked: true,
+            screenSharingAvailable: true,
+            suggestedUsername: "alice"
+        ))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let obj = try XCTUnwrap(root["ScreenLockState"] as? [String: Any])
+        XCTAssertEqual(obj["locked"] as? Bool, true)
+        XCTAssertEqual(obj["screen_sharing_available"] as? Bool, true)
+        XCTAssertEqual(obj["suggested_username"] as? String, "alice")
+    }
 }

@@ -322,6 +322,20 @@ public enum ProtocolCodec {
         ])
     }
 
+    public static func screenLockState(
+        locked: Bool,
+        screenSharingAvailable: Bool,
+        suggestedUsername: String
+    ) -> Data? {
+        encodeJSON([
+            "ScreenLockState": [
+                "locked": locked,
+                "screen_sharing_available": screenSharingAvailable,
+                "suggested_username": suggestedUsername,
+            ]
+        ])
+    }
+
     public static func axInspectResponse(role: String, title: String, text: String, actions: [String]) -> Data? {
         encodeJSON([
             "AxInspectResponse": [

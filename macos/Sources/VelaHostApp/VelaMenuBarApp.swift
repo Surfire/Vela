@@ -12,6 +12,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var tailscaleIp: String = ""
     @Published var hasScreenRecording: Bool = false
     @Published var hasAccessibility: Bool = false
+    @Published var hasScreenSharing: Bool = false
     @Published var qrImage: NSImage?
     @Published var feedbackText: String?
 
@@ -60,6 +61,12 @@ final class VelaMenuBarViewModel: ObservableObject {
         tailscaleIp = detected.tailscale
         hasScreenRecording = CGPreflightScreenCaptureAccess()
         hasAccessibility = AXIsProcessTrusted()
+        Task.detached(priority: .utility) { [weak self] in
+            let available = HostSessionController.isScreenSharingAvailable()
+            await MainActor.run { [weak self] in
+                self?.hasScreenSharing = available
+            }
+        }
 
         let payload = pairingInfo.toQRJSONString()
         if payload != lastQRPayload || qrImage == nil {
@@ -84,6 +91,12 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openScreenSharingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -240,6 +253,11 @@ private struct VelaMenuBarPopoverView: View {
                     granted: model.hasAccessibility,
                     action: model.openAccessibilitySettings
                 )
+                permissionRow(
+                    title: "屏幕共享（远程解锁）",
+                    granted: model.hasScreenSharing,
+                    action: model.openScreenSharingSettings
+                )
             }
             .padding(10)
             .background(Color.primary.opacity(0.05))
@@ -282,7 +300,7 @@ private struct VelaMenuBarPopoverView: View {
             }
         }
         .padding(12)
-        .frame(width: 320, height: 492, alignment: .top)
+        .frame(width: 320, height: 520, alignment: .top)
     }
 
     @ViewBuilder
@@ -329,7 +347,7 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem = item
 
-        popover.contentSize = NSSize(width: 320, height: 492)
+        popover.contentSize = NSSize(width: 320, height: 520)
         popover.behavior = .transient
         popover.animates = true
         popover.contentViewController = NSHostingController(rootView: VelaMenuBarPopoverView(model: model))

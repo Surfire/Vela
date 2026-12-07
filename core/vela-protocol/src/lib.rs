@@ -395,6 +395,12 @@ pub enum ControlMessage {
     WindowThumbnailsResponse {
         thumbnails: Vec<WindowThumbnailEntry>,
     },
+    /// Host -> Android: event-driven macOS lock-screen state (triggers RFB remote unlock & seamless resume).
+    ScreenLockState {
+        locked: bool,
+        screen_sharing_available: bool,
+        suggested_username: String,
+    },
 }
 
 pub const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
@@ -510,6 +516,11 @@ mod tests {
                     height: 225,
                     jpeg_base64: "/9j/4AAQ".into(),
                 }],
+            },
+            ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: "demo".into(),
             },
         ];
         for m in msgs {

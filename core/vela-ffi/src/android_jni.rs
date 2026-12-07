@@ -264,3 +264,229 @@ fn emit_still(
         }
     }
 }
+
+// MARK: - Apple RFB 3.8/3.889 Lock-Screen Unlock & Screen Sharing Fallback JNI
+
+struct AndroidRfbHandle {
+    _rt: Runtime,
+    client: vela_rfb::RfbClientHandle,
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbConnect(
+    mut env: JNIEnv,
+    _cls: JClass,
+    endpoints_arr: JObjectArray,
+    username: JString,
+    password: JString,
+    auto_type_unlock: jboolean,
+    callback_obj: JObject,
+) -> jlong {
+    let Ok(vm) = env.get_java_vm() else {
+        return 0;
+    };
+    let Ok(cb_ref) = env.new_global_ref(callback_obj) else {
+        return 0;
+    };
+
+    let user_str: String = env
+        .get_string(&username)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    let pass_str: String = env
+        .get_string(&password)
+        .map(|s| s.into())
+        .unwrap_or_default();
+
+    let len = env.get_array_length(&endpoints_arr).unwrap_or(0);
+    let mut candidates = Vec::new();
+    for i in 0..len {
+        if let Ok(obj) = env.get_object_array_element(&endpoints_arr, i) {
+            let jstr = JString::from(obj);
+            if let Ok(s) = env.get_string(&jstr) {
+                let s: String = s.into();
+                if let Ok(addr) = s.parse::<SocketAddr>() {
+                    candidates.push(addr);
+                }
+            }
+        }
+    }
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("vela-android-rfb")
+        .build()
+    else {
+        return 0;
+    };
+
+    let cb_vm = match env.get_java_vm() {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    let cb_clone = cb_ref.clone();
+    let auto_unlock = auto_type_unlock != JNI_FALSE;
+
+    let res = rt.block_on(async move {
+        vela_rfb::connect_and_run(
+            candidates,
+            user_str,
+            pass_str,
+            auto_unlock,
+            Duration::from_secs(6),
+            move |ev| match ev {
+                vela_rfb::RfbEvent::Connected {
+                    width,
+                    height,
+                    server_name,
+                } => emit_rfb_connected(&cb_vm, &cb_clone, width, height, &server_name),
+                vela_rfb::RfbEvent::Frame {
+                    width,
+                    height,
+                    rgba,
+                } => emit_rfb_frame(&cb_vm, &cb_clone, width, height, &rgba),
+                vela_rfb::RfbEvent::Error(msg) => emit_rfb_error(&cb_vm, &cb_clone, &msg),
+                vela_rfb::RfbEvent::Disconnected(msg) => {
+                    emit_rfb_disconnected(&cb_vm, &cb_clone, &msg)
+                }
+            },
+        )
+        .await
+    });
+
+    match res {
+        Ok(client) => Box::into_raw(Box::new(AndroidRfbHandle { _rt: rt, client })) as jlong,
+        Err(e) => {
+            emit_rfb_error(&vm, &cb_ref, &e.to_string());
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbTypePasswordUnlock(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    password: JString,
+) {
+    if handle == 0 {
+        return;
+    }
+    let pass_str: String = env
+        .get_string(&password)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    if pass_str.is_empty() {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
+    h.client.type_unlock_password(pass_str);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSendPointer(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    x_norm: jni::sys::jfloat,
+    y_norm: jni::sys::jfloat,
+    button_mask: jni::sys::jint,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
+    h.client
+        .send_pointer(x_norm, y_norm, (button_mask & 0xFF) as u8);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSendKey(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    keysym: jni::sys::jint,
+    down: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
+    h.client.send_key(keysym as u32, down != JNI_FALSE);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbDisconnect(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { Box::from_raw(handle as *mut AndroidRfbHandle) };
+    h.client.close();
+    drop(h);
+}
+
+fn emit_rfb_connected(vm: &jni::JavaVM, cb: &GlobalRef, width: u16, height: u16, name: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        if let Ok(jn) = env.new_string(name) {
+            let _ = env.call_method(
+                cb.as_obj(),
+                "onRfbConnected",
+                "(IILjava/lang/String;)V",
+                &[
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Object(&jn),
+                ],
+            );
+        }
+    }
+}
+
+fn emit_rfb_frame(vm: &jni::JavaVM, cb: &GlobalRef, width: u16, height: u16, rgba: &[u8]) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        if let Ok(arr) = env.byte_array_from_slice(rgba) {
+            let _ = env.call_method(
+                cb.as_obj(),
+                "onRfbFrame",
+                "(II[B)V",
+                &[
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Object(&arr),
+                ],
+            );
+        }
+    }
+}
+
+fn emit_rfb_error(vm: &jni::JavaVM, cb: &GlobalRef, msg: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        if let Ok(jm) = env.new_string(msg) {
+            let _ = env.call_method(
+                cb.as_obj(),
+                "onRfbError",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jm)],
+            );
+        }
+    }
+}
+
+fn emit_rfb_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, reason: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        if let Ok(jr) = env.new_string(reason) {
+            let _ = env.call_method(
+                cb.as_obj(),
+                "onRfbDisconnected",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jr)],
+            );
+        }
+    }
+}

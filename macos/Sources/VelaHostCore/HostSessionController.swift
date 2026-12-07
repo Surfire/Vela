@@ -1,6 +1,7 @@
 import AppKit
 import CVelaCore
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Top-level macOS Host coordinator wiring Rust QUIC server (`libvela_ffi.a`)
@@ -14,9 +15,13 @@ public final class HostSessionController: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
     private var appActivationObserver: NSObjectProtocol?
+    private var screenLockedObserver: NSObjectProtocol?
+    private var screenUnlockedObserver: NSObjectProtocol?
     private var sentIconBundleIds: Set<String> = []
     private var sessionGeneration: UInt64 = 0
     private var explicitDisconnectReceived = false
+    private var isClientConnected = false
+    private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
     private var pendingWindowReturnItem: DispatchWorkItem?
     private let statusLock = NSLock()
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
@@ -56,6 +61,7 @@ public final class HostSessionController: @unchecked Sendable {
         guard let handle else { return nil }
         self.serverHandle = handle
         installAppActivationObserver()
+        installScreenLockObservers()
 
         var fpBuf = [CChar](repeating: 0, count: 128)
         let fpLen = vela_server_fingerprint(handle, &fpBuf, fpBuf.count)
@@ -72,6 +78,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     public func stop() {
         removeAppActivationObserver()
+        removeScreenLockObservers()
         if let pipe = capturePipeline {
             let sem = DispatchSemaphore(value: 0)
             Task {
@@ -95,6 +102,7 @@ public final class HostSessionController: @unchecked Sendable {
             case UInt32(VELA_EVENT_CLIENT_CONNECTED):
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 print("[vela-host] Client connected: \(remote)")
+                self.isClientConnected = true
                 self.pendingWindowReturnItem?.cancel()
                 self.pendingWindowReturnItem = nil
                 self.explicitDisconnectReceived = false
@@ -104,6 +112,8 @@ public final class HostSessionController: @unchecked Sendable {
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 let wasExplicit = self.explicitDisconnectReceived
                 self.explicitDisconnectReceived = false
+                self.isClientConnected = false
+                self.activeStreamTarget = nil
                 self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
                 Task { await self.capturePipeline?.stop() }
@@ -187,13 +197,23 @@ public final class HostSessionController: @unchecked Sendable {
             // Send initial window list immediately and lazily push unseen app icons
             sendWindowListAndMissingIcons()
 
-            // Start ScreenCaptureKit + VideoToolbox pipeline on the virtual display
-            Task {
-                do {
-                    try await self.capturePipeline?.start(displayID: target.0, width: target.1, height: target.2, codec: preferCodec)
-                    print("[vela-host] Streaming display \(target.0) at \(target.1)x\(target.2) (\(preferCodec.rawValue))")
-                } catch {
-                    print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
+            self.activeStreamTarget = (target.0, target.1, target.2, preferCodec)
+
+            // If Mac is currently locked, notify Android immediately so it can offer 1-tap RFB unlock
+            // and wait for `com.apple.screenIsUnlocked` before starting ScreenCaptureKit.
+            if Self.isScreenLocked() {
+                print("[vela-host] Mac screen is currently locked; notifying client for RFB remote unlock")
+                emitCurrentScreenLockState(locked: true)
+            } else {
+                emitCurrentScreenLockState(locked: false)
+                // Start ScreenCaptureKit + VideoToolbox pipeline on the virtual display
+                Task {
+                    do {
+                        try await self.capturePipeline?.start(displayID: target.0, width: target.1, height: target.2, codec: preferCodec)
+                        print("[vela-host] Streaming display \(target.0) at \(target.1)x\(target.2) (\(preferCodec.rawValue))")
+                    } catch {
+                        print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
+                    }
                 }
             }
 
@@ -206,6 +226,7 @@ public final class HostSessionController: @unchecked Sendable {
                 sendControl(changed)
             }
             let codec = self.currentCodec
+            self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
             Task {
                 do {
                     try await self.capturePipeline?.start(displayID: vd.0, width: vd.1, height: vd.2, codec: codec)
@@ -361,6 +382,143 @@ public final class HostSessionController: @unchecked Sendable {
         if let obs = appActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             appActivationObserver = nil
+        }
+    }
+
+    /// Returns true if the current macOS GUI session is locked (`loginwindow` active).
+    public static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
+            return locked
+        }
+        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return num.boolValue
+        }
+        return false
+    }
+
+    /// Fast non-blocking loopback probe (<100ms) checking whether macOS Screen Sharing (RFB :5900)
+    /// is enabled via launchd socket activation or an active `screensharingd` listener.
+    public static func isScreenSharingAvailable(timeoutMs: Int32 = 120) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(5900).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let connRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connRes != 0 && errno != EINPROGRESS {
+            return false
+        }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, timeoutMs) > 0, (pfd.revents & Int16(POLLOUT)) != 0 else {
+            return false
+        }
+        var soErr: Int32 = 0
+        var soLen = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0, soErr == 0 else {
+            return false
+        }
+
+        // Wait briefly for "RFB " banner to verify launchd really hands off to screensharingd
+        var rfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&rfd, 1, max(timeoutMs, 250)) > 0 else { return true }
+        var buf = [UInt8](repeating: 0, count: 4)
+        let n = recv(fd, &buf, 4, 0)
+        if n >= 4 {
+            return buf[0] == 0x52 && buf[1] == 0x46 && buf[2] == 0x42 && buf[3] == 0x20 // "RFB "
+        }
+        return false
+    }
+
+    private func installScreenLockObservers() {
+        removeScreenLockObservers()
+        let dnc = DistributedNotificationCenter.default()
+        screenLockedObserver = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.workQueue.async {
+                print("[vela-host] Screen locked; pausing capture & notifying connected client")
+                Task { await self.capturePipeline?.stop() }
+                if self.isClientConnected {
+                    self.emitCurrentScreenLockState(locked: true)
+                }
+            }
+        }
+        screenUnlockedObserver = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.workQueue.async {
+                print("[vela-host] Screen unlocked; resuming virtual display capture")
+                guard self.isClientConnected else { return }
+                self.emitCurrentScreenLockState(locked: false)
+                let gen = self.sessionGeneration
+                self.workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    guard let self, self.isClientConnected, self.sessionGeneration == gen,
+                          let target = self.activeStreamTarget else { return }
+                    self.sendWindowListAndMissingIcons()
+                    Task {
+                        do {
+                            try await self.capturePipeline?.start(
+                                displayID: target.displayID,
+                                width: target.width,
+                                height: target.height,
+                                codec: target.codec
+                            )
+                            print("[vela-host] Resumed streaming display \(target.displayID) at \(target.width)x\(target.height) after unlock")
+                        } catch {
+                            print("[vela-host] Failed to resume capture after unlock: \(error)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeScreenLockObservers() {
+        let dnc = DistributedNotificationCenter.default()
+        if let obs = screenLockedObserver {
+            dnc.removeObserver(obs)
+            screenLockedObserver = nil
+        }
+        if let obs = screenUnlockedObserver {
+            dnc.removeObserver(obs)
+            screenUnlockedObserver = nil
+        }
+    }
+
+    private func emitCurrentScreenLockState(locked: Bool) {
+        let user = NSUserName()
+        let gen = self.sessionGeneration
+        iconQueue.async { [weak self] in
+            let sharingOk = Self.isScreenSharingAvailable()
+            guard let payload = ProtocolCodec.screenLockState(
+                locked: locked,
+                screenSharingAvailable: sharingOk,
+                suggestedUsername: user
+            ) else { return }
+            self?.workQueue.async { [weak self] in
+                guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+                self.sendControl(payload)
+            }
         }
     }
 

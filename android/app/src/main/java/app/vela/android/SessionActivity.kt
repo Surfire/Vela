@@ -79,11 +79,14 @@ import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
+import app.vela.android.transport.VelaRfbCallback
+import app.vela.android.transport.VelaRfbClient
 import app.vela.android.ui.CapsuleAppSwitcherButton
 import app.vela.android.ui.EmptyVirtualDesktopPrompt
 import app.vela.android.ui.VelaAppSwitcherSheetContent
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaIcons
+import app.vela.android.ui.VelaLockUnlockOverlay
 import app.vela.android.ui.VelaShortcutEditorSheetContent
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
@@ -95,6 +98,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 
 data class MacWindowItem(
     val windowId: Int,
@@ -108,6 +112,7 @@ data class MacWindowItem(
 class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = VelaNativeClient()
+    private val rfbClient = VelaRfbClient()
     private var presenter: FrameSurfacePresenter? = null
     private var gestureEngine: TouchpadGestureEngine? = null
     private var imeProxyView: VelaImeProxyView? = null
@@ -145,6 +150,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var reconnectRunnable: Runnable? = null
     private var connectGeneration = 0
     private var connectCandidates: List<String> = emptyList()
+    private var rfbCandidates: List<String> = emptyList()
     private var connectPinnedFp: String = ""
     private var connectPort: Int = 47890
     private var connectHostName: String = "My Mac"
@@ -184,6 +190,16 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     // Voice preview capsule (physical-level terminal safety: never auto-Enter!)
     private var voiceCapsuleText by mutableStateOf<String?>(null)
     private var isListeningVoice by mutableStateOf(false)
+
+    // macOS Lock-Screen remote unlock & Apple RFB fallback state
+    private var isMacLocked by mutableStateOf(false)
+    private var macScreenSharingAvailable by mutableStateOf(true)
+    private var rfbSuggestedUsername by mutableStateOf("")
+    private var showRfbUnlockUi by mutableStateOf(false)
+    private var rfbConnecting by mutableStateOf(false)
+    private var rfbConnected by mutableStateOf(false)
+    private var rfbError by mutableStateOf("")
+    private var rfbFrameBitmap by mutableStateOf<ImageBitmap?>(null)
 
     private var lastSentContainerW: Int = 0
     private var lastSentContainerH: Int = 0
@@ -225,6 +241,10 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             if (lanIp.isNotBlank()) add("$lanIp:$connectPort")
             if (remoteIp.isNotBlank() && remoteIp != lanIp) add("$remoteIp:$connectPort")
         }
+        rfbCandidates = VelaRfbClient.buildRfbEndpoints(lanIp, remoteIp)
+        rfbSuggestedUsername = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+            .getString("rfb_username", "")
+            .orEmpty()
 
         ContextCompat.registerReceiver(
             this,
@@ -587,6 +607,27 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                     color = Color.White,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
+                            }
+                            if (rfbCandidates.isNotEmpty()) {
+                                Surface(
+                                    color = VelaColors.ElevatedSurface,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            rfbError = ""
+                                            showRfbUnlockUi = true
+                                        }
+                                ) {
+                                    Text(
+                                        text = "屏幕共享解锁",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = VelaColors.TextPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1097,6 +1138,45 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     }
                 )
             }
+
+            // macOS Lock-Screen Remote Unlock Overlay (Apple RFB 3.8/3.889 Security Type 30)
+            if (showRfbUnlockUi) {
+                VelaLockUnlockOverlay(
+                    hostName = connectHostName,
+                    isMacLocked = isMacLocked,
+                    screenSharingAvailable = macScreenSharingAvailable,
+                    initialUsername = rfbSuggestedUsername,
+                    isConnecting = rfbConnecting,
+                    isRfbConnected = rfbConnected,
+                    rfbError = rfbError,
+                    rfbFrame = rfbFrameBitmap,
+                    onStartUnlock = { user, pass, autoType ->
+                        startRfbUnlock(user, pass, autoType)
+                    },
+                    onRetryTypePassword = { pass ->
+                        rfbClient.typePasswordUnlock(pass)
+                    },
+                    onTapLiveScreen = { nx, ny ->
+                        rfbClient.sendClick(nx, ny)
+                    },
+                    onOpenKeyboard = {
+                        imeProxyView?.showKeyboard()
+                    },
+                    onSendEnter = {
+                        rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_RETURN)
+                    },
+                    onDisconnectRfb = {
+                        stopRfbUnlock(hideUi = !isMacLocked)
+                    },
+                    onCloseSession = {
+                        stopRfbUnlock(hideUi = true)
+                        if (isMacLocked) {
+                            markIntentionalDisconnect()
+                            finish()
+                        }
+                    }
+                )
+            }
         }
     }
 
@@ -1308,9 +1388,27 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         val imeProxy = VelaImeProxyView(
             context = ctx,
             onComposingChanged = { c -> mainHandler.post { composingPreview = c } },
-            onCommitText = { text -> client.sendTextCommit(text, bracketedPasteIfMultiline = true) },
-            onBackspace = { count -> repeat(count) { client.sendKeyTap(51 /* Mac Delete/Backspace */) } },
-            onEnter = { client.sendKeyTap(36 /* Mac Return */) }
+            onCommitText = { text ->
+                if (rfbConnected) {
+                    rfbClient.sendText(text)
+                } else {
+                    client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                }
+            },
+            onBackspace = { count ->
+                if (rfbConnected) {
+                    repeat(count) { rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_BACKSPACE) }
+                } else {
+                    repeat(count) { client.sendKeyTap(51 /* Mac Delete/Backspace */) }
+                }
+            },
+            onEnter = {
+                if (rfbConnected) {
+                    rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_RETURN)
+                } else {
+                    client.sendKeyTap(36 /* Mac Return */)
+                }
+            }
         ).apply {
             layoutParams = FrameLayout.LayoutParams(1, 1)
         }
@@ -1636,9 +1734,115 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                             updateImeViewportShift(animate = true)
                         }
                     }
+                    root.has("ScreenLockState") -> {
+                        val o = root.getJSONObject("ScreenLockState")
+                        val locked = o.optBoolean("locked", false)
+                        val sharingAvail = o.optBoolean("screen_sharing_available", true)
+                        val suggestedUser = o.optString("suggested_username").orEmpty()
+                        macScreenSharingAvailable = sharingAvail
+                        if (suggestedUser.isNotBlank() && rfbSuggestedUsername.isBlank()) {
+                            rfbSuggestedUsername = suggestedUser
+                        }
+                        if (locked) {
+                            isMacLocked = true
+                            showRfbUnlockUi = true
+                        } else {
+                            val wasLocked = isMacLocked || rfbConnected || showRfbUnlockUi
+                            isMacLocked = false
+                            if (wasLocked) {
+                                stopRfbUnlock(hideUi = true)
+                                showToast("Mac 已解锁", 1800L)
+                            }
+                        }
+                    }
                 }
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun startRfbUnlock(username: String, password: String, autoType: Boolean) {
+        if (rfbConnecting) return
+        if (rfbCandidates.isEmpty()) {
+            rfbError = "未配置 Mac 地址"
+            return
+        }
+        // Persist username only (NEVER persist password!)
+        rfbSuggestedUsername = username
+        getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+            .edit()
+            .putString("rfb_username", username)
+            .apply()
+
+        rfbConnecting = true
+        rfbError = ""
+        rfbFrameBitmap = null
+        lifecycleScope.launch(Dispatchers.IO) {
+            val cb = object : VelaRfbCallback {
+                override fun onRfbConnected(width: Int, height: Int, serverName: String) {
+                    mainHandler.post {
+                        rfbConnecting = false
+                        rfbConnected = true
+                        rfbError = ""
+                    }
+                }
+
+                override fun onRfbFrame(width: Int, height: Int, rgba: ByteArray) {
+                    if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
+                    try {
+                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+                        val img = bmp.asImageBitmap()
+                        mainHandler.post {
+                            if (rfbConnected) {
+                                rfbFrameBitmap = img
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                override fun onRfbError(message: String) {
+                    mainHandler.post {
+                        rfbConnecting = false
+                        rfbConnected = false
+                        rfbFrameBitmap = null
+                        rfbError = message
+                    }
+                }
+
+                override fun onRfbDisconnected(reason: String) {
+                    mainHandler.post {
+                        rfbConnecting = false
+                        rfbConnected = false
+                        rfbFrameBitmap = null
+                    }
+                }
+            }
+            val ok = rfbClient.connect(rfbCandidates, username, password, autoType, cb)
+            if (!ok) {
+                mainHandler.post {
+                    rfbConnecting = false
+                    rfbConnected = false
+                    if (rfbError.isBlank()) {
+                        rfbError = "无法连接到 Mac 屏幕共享 (:5900)"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopRfbUnlock(hideUi: Boolean) {
+        rfbConnecting = false
+        rfbConnected = false
+        rfbFrameBitmap = null
+        rfbError = ""
+        if (hideUi) {
+            showRfbUnlockUi = false
+        }
+        val rfb = rfbClient
+        lifecycleScope.launch(Dispatchers.IO) {
+            rfb.disconnect()
         }
     }
 
@@ -1683,7 +1887,9 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         gestureEngine?.release()
         presenter?.release()
         val nativeClient = client
+        val nativeRfb = rfbClient
         Thread {
+            nativeRfb.disconnect()
             try {
                 Thread.sleep(80L)
             } catch (_: InterruptedException) {
