@@ -1,5 +1,6 @@
 package app.vela.android
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
@@ -26,13 +27,16 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.vela.android.transport.VelaPairingPayload
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaIcons
+import app.vela.android.ui.VelaQrScannerOverlay
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaEdgeToEdge
 import java.io.File
@@ -125,6 +129,7 @@ private fun VelaHomeScreen(
     onSaveConfig: (String, String, String, String, String) -> Unit,
     onConnect: (String, String, String, String, String) -> Unit
 ) {
+    val context = LocalContext.current
     var name by remember { mutableStateOf(initialName) }
     var lanIp by remember { mutableStateOf(initialLanIp) }
     var remoteIp by remember { mutableStateOf(initialRemoteIp) }
@@ -134,6 +139,43 @@ private fun VelaHomeScreen(
     val hasAnyEndpoint = lanIp.isNotBlank() || remoteIp.isNotBlank()
     var showConfigSheet by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun applyPairingPayload(payload: VelaPairingPayload, autoConnect: Boolean) {
+        val resolvedName = payload.name.ifBlank { name.ifBlank { "My Mac" } }
+        val resolvedPort = payload.port.toString()
+        name = resolvedName
+        lanIp = payload.lanIp
+        remoteIp = payload.tailscaleIp
+        port = resolvedPort
+        fingerprint = payload.fingerprint
+        onSaveConfig(resolvedName, payload.lanIp, payload.tailscaleIp, resolvedPort, payload.fingerprint)
+        if (autoConnect) {
+            showQrScanner = false
+            showConfigSheet = false
+            onConnect(resolvedName, payload.lanIp, payload.tailscaleIp, resolvedPort, payload.fingerprint)
+        }
+    }
+
+    fun pastePairingFromClipboard(): Boolean {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val raw = cm?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            .orEmpty()
+        val parsed = VelaPairingPayload.parse(raw)
+        return if (parsed != null) {
+            applyPairingPayload(parsed, autoConnect = false)
+            sheetFeedback = "已解析配对码并自动填入所有字段" to false
+            true
+        } else {
+            sheetFeedback = "剪贴板中未找到有效的 Vela 配对码" to true
+            false
+        }
+    }
 
     val networkLabel = remember(lanIp, remoteIp) {
         when {
@@ -167,11 +209,24 @@ private fun VelaHomeScreen(
                     contentDescription = "关于与设置",
                     onClick = { showInfoSheet = true }
                 )
-                CircularIconButton(
-                    icon = VelaIcons.Plus,
-                    contentDescription = "配置主机",
-                    onClick = { showConfigSheet = true }
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularIconButton(
+                        icon = VelaIcons.QrCode,
+                        contentDescription = "扫码配对",
+                        onClick = { showQrScanner = true }
+                    )
+                    CircularIconButton(
+                        icon = VelaIcons.Plus,
+                        contentDescription = "配置主机",
+                        onClick = {
+                            sheetFeedback = null
+                            showConfigSheet = true
+                        }
+                    )
+                }
             }
 
             Spacer(Modifier.height(18.dp))
@@ -401,6 +456,85 @@ private fun VelaHomeScreen(
                     color = VelaColors.TextSecondary
                 )
 
+                // Quick 1-tap QR Scan & Paste Pairing Code actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        color = VelaColors.ElevatedSurface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                showConfigSheet = false
+                                showQrScanner = true
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.QrCode,
+                                contentDescription = null,
+                                tint = VelaColors.AccentBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "扫码配对",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = VelaColors.ElevatedSurface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { pastePairingFromClipboard() }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.Clipboard,
+                                contentDescription = null,
+                                tint = VelaColors.TextPrimary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "粘贴配对码",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                        }
+                    }
+                }
+
+                sheetFeedback?.let { (message, isError) ->
+                    Text(
+                        text = message,
+                        fontSize = 12.sp,
+                        color = if (isError) VelaColors.DestructiveRed else VelaColors.ConnectedGreen
+                    )
+                }
+
                 VelaSheetField(
                     value = name,
                     onValueChange = { name = it },
@@ -514,6 +648,20 @@ private fun VelaHomeScreen(
                 )
             }
         }
+    }
+
+    if (showQrScanner) {
+        VelaQrScannerOverlay(
+            onPairingScanned = { payload ->
+                applyPairingPayload(payload, autoConnect = true)
+            },
+            onDismiss = { showQrScanner = false },
+            onPasteInstead = {
+                showQrScanner = false
+                showConfigSheet = true
+                pastePairingFromClipboard()
+            }
+        )
     }
 }
 

@@ -377,4 +377,39 @@ object VelaIcons {
             }
         }
     }
+
+    val QrCode: ImageVector by lazy {
+        icon("QrCode") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Outer viewfinder corners
+                moveTo(3.5f, 8f); lineTo(3.5f, 5f); quadTo(3.5f, 3.5f, 5f, 3.5f); lineTo(8f, 3.5f)
+                moveTo(16f, 3.5f); lineTo(19f, 3.5f); quadTo(20.5f, 3.5f, 20.5f, 5f); lineTo(20.5f, 8f)
+                moveTo(20.5f, 16f); lineTo(20.5f, 19f); quadTo(20.5f, 20.5f, 19f, 20.5f); lineTo(16f, 20.5f)
+                moveTo(8f, 20.5f); lineTo(5f, 20.5f); quadTo(3.5f, 20.5f, 3.5f, 19f); lineTo(3.5f, 16f)
+                // Inner scan line & finder squares
+                moveTo(7.5f, 7.5f); lineTo(10.5f, 7.5f); lineTo(10.5f, 10.5f); lineTo(7.5f, 10.5f); close()
+                moveTo(13.5f, 7.5f); lineTo(16.5f, 7.5f); lineTo(16.5f, 10.5f); lineTo(13.5f, 10.5f); close()
+                moveTo(7.5f, 13.5f); lineTo(10.5f, 13.5f); lineTo(10.5f, 16.5f); lineTo(7.5f, 16.5f); close()
+                moveTo(14f, 14f); lineTo(16.5f, 14f)
+                moveTo(16.5f, 16.5f); lineTo(16.5f, 16.6f)
+            }
+        }
+    }
+
+    val Clipboard: ImageVector by lazy {
+        icon("Clipboard") {
+            path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(9f, 4.5f); lineTo(15f, 4.5f)
+                quadTo(16f, 4.5f, 16f, 5.5f); lineTo(16f, 6.5f)
+                quadTo(16f, 7.5f, 15f, 7.5f); lineTo(9f, 7.5f)
+                quadTo(8f, 7.5f, 8f, 6.5f); lineTo(8f, 5.5f)
+                quadTo(8f, 4.5f, 9f, 4.5f); close()
+                moveTo(16f, 6f); lineTo(18f, 6f)
+                quadTo(19.5f, 6f, 19.5f, 7.5f); lineTo(19.5f, 19f)
+                quadTo(19.5f, 20.5f, 18f, 20.5f); lineTo(6f, 20.5f)
+                quadTo(4.5f, 20.5f, 4.5f, 19f); lineTo(4.5f, 7.5f)
+                quadTo(4.5f, 6f, 6f, 6f); lineTo(8f, 6f)
+            }
+        }
+    }
 }

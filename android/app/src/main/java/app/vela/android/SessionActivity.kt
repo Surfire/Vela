@@ -1,8 +1,10 @@
 package app.vela.android
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -67,6 +69,8 @@ import app.vela.android.input.VelaImeProxyView
 import app.vela.android.input.VelaShortcut
 import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
+import app.vela.android.service.VelaSessionService
+import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.ui.CapsuleAppSwitcherButton
@@ -115,10 +119,33 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var lastError by mutableStateOf("")
     private var connectedAddr by mutableStateOf("")
     private var isConnected by mutableStateOf(false)
+    private var isReconnecting by mutableStateOf(false)
+    private var reconnectExhausted by mutableStateOf(false)
     private var statsResolutionMode by mutableStateOf("")
     private var statsBadge by mutableStateOf("")
     private var transientToast by mutableStateOf<String?>(null)
     private var toastHideRunnable: Runnable? = null
+
+    private val reconnectBackoff = ReconnectBackoff()
+    @Volatile
+    private var intentionalDisconnect = false
+    private var hasConnectedOnce = false
+    private var reconnectRunnable: Runnable? = null
+    private var connectGeneration = 0
+    private var connectCandidates: List<String> = emptyList()
+    private var connectPinnedFp: String = ""
+    private var connectPort: Int = 47890
+    private var connectHostName: String = "My Mac"
+    private var disconnectReceiverRegistered = false
+
+    private val disconnectReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == VelaSessionService.ACTION_DISCONNECT_REQUEST) {
+                markIntentionalDisconnect()
+                finish()
+            }
+        }
+    }
 
     private var composingPreview by mutableStateOf("")
     private var dockExpanded by mutableStateOf(true)
@@ -159,6 +186,12 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         }
     }
 
+    private val postNotificationsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Non-blocking: foreground service continues running regardless of notification visibility.
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyVelaImmersiveFullscreen()
@@ -170,36 +203,136 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         customShortcuts = VelaShortcutPrefs.load(this)
         isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
+        connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Mac" }
         val lanIp = intent.getStringExtra("lan_ip").orEmpty()
         val remoteIp = intent.getStringExtra("remote_ip").orEmpty()
-        val port = intent.getIntExtra("port", 47890)
-        val pinnedFp = intent.getStringExtra("fingerprint").orEmpty()
+        connectPort = intent.getIntExtra("port", 47890)
+        connectPinnedFp = intent.getStringExtra("fingerprint").orEmpty()
 
-        val candidates = buildList {
-            if (lanIp.isNotBlank()) add("$lanIp:$port")
-            if (remoteIp.isNotBlank() && remoteIp != lanIp) add("$remoteIp:$port")
+        connectCandidates = buildList {
+            if (lanIp.isNotBlank()) add("$lanIp:$connectPort")
+            if (remoteIp.isNotBlank() && remoteIp != lanIp) add("$remoteIp:$connectPort")
         }
 
+        ContextCompat.registerReceiver(
+            this,
+            disconnectReceiver,
+            IntentFilter(VelaSessionService.ACTION_DISCONNECT_REQUEST),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        disconnectReceiverRegistered = true
+
         setContent {
-            val scope = rememberCoroutineScope()
             LaunchedEffect(Unit) {
-                scope.launch(Dispatchers.IO) {
-                    lastError = ""
-                    val ok = client.connect(candidates, pinnedFp, this@SessionActivity)
-                    if (!ok) {
-                        mainHandler.post {
-                            if (lastError.isEmpty()) {
-                                statusText = "连接失败：请确认 Mac 已运行 vela-host (UDP $port)"
-                            }
-                        }
-                    }
-                }
+                initiateConnect(isAutoReconnect = false)
             }
 
             VelaTheme {
                 SessionRootUi()
             }
         }
+    }
+
+    override fun finish() {
+        markIntentionalDisconnect()
+        super.finish()
+    }
+
+    private fun markIntentionalDisconnect() {
+        intentionalDisconnect = true
+        reconnectBackoff.cancel()
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+
+    private fun initiateConnect(isAutoReconnect: Boolean) {
+        if (intentionalDisconnect || isDestroyed || isFinishing) return
+        val generation = ++connectGeneration
+        val effectiveFp = connectPinnedFp.ifBlank {
+            getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+                .getString("fingerprint", "")
+                .orEmpty()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (!isAutoReconnect) {
+                withContext(Dispatchers.Main) {
+                    lastError = ""
+                    reconnectExhausted = false
+                }
+            }
+            val ok = client.connect(connectCandidates, effectiveFp, this@SessionActivity)
+            if (!ok) {
+                mainHandler.post {
+                    if (generation != connectGeneration || intentionalDisconnect || isDestroyed || isFinishing) {
+                        return@post
+                    }
+                    isConnected = false
+                    if (isAutoReconnect) {
+                        scheduleAutoReconnect()
+                    } else {
+                        isReconnecting = false
+                        reconnectExhausted = true
+                        if (lastError.isEmpty()) {
+                            statusText = "连接失败：请确认 Mac 已运行 vela-host (UDP $connectPort)"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnect() {
+        if (intentionalDisconnect || isDestroyed || isFinishing) return
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        val delayMs = reconnectBackoff.nextDelayMs()
+        if (delayMs == null) {
+            isReconnecting = false
+            reconnectExhausted = true
+            statusText = "连接中断，自动重连失败"
+            return
+        }
+        isReconnecting = true
+        reconnectExhausted = false
+        val attempt = reconnectBackoff.attemptCount
+        val max = reconnectBackoff.maxAttempts
+        statusText = "连接中断，正在自动重连 ($attempt/$max)…"
+        val task = Runnable {
+            if (intentionalDisconnect || isDestroyed || isFinishing || reconnectBackoff.isCancelled) {
+                return@Runnable
+            }
+            initiateConnect(isAutoReconnect = true)
+        }
+        reconnectRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    private fun retryManualReconnect() {
+        if (intentionalDisconnect || isDestroyed || isFinishing) return
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+        reconnectBackoff.reset()
+        isReconnecting = true
+        reconnectExhausted = false
+        lastError = ""
+        statusText = "正在重新连接…"
+        initiateConnect(isAutoReconnect = false)
+    }
+
+    private fun startSessionForegroundService(remoteAddr: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                val prefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+                if (!prefs.getBoolean("asked_post_notifications", false)) {
+                    prefs.edit().putBoolean("asked_post_notifications", true).apply()
+                    postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+        VelaSessionService.start(this, remoteAddr = remoteAddr, hostName = connectHostName)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -337,7 +470,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                 .size(7.dp)
                                 .background(
                                     if (isConnected) VelaColors.ConnectedGreen
-                                    else if (lastError.isNotEmpty()) VelaColors.DestructiveRed
+                                    else if (reconnectExhausted || lastError.isNotEmpty()) VelaColors.DestructiveRed
                                     else VelaColors.AccentBlue,
                                     CircleShape
                                 )
@@ -348,6 +481,23 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextPrimary
                         )
+                        if (!isConnected && reconnectExhausted) {
+                            Surface(
+                                color = VelaColors.AccentBlue,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { retryManualReconnect() }
+                            ) {
+                                Text(
+                                    text = "重新连接",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -755,6 +905,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         tint = VelaColors.DestructiveRed,
                         onClick = {
                             showMoreSheet = false
+                            markIntentionalDisconnect()
                             finish()
                         }
                     )
@@ -1182,15 +1333,31 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     override fun onConnected(remoteAddr: String, fingerprintHex: String) {
         android.util.Log.i("Vela", "onConnected remote=$remoteAddr")
         mainHandler.post {
+            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+            reconnectRunnable = null
+            val wasReconnect = hasConnectedOnce || isReconnecting
+            hasConnectedOnce = true
+            reconnectBackoff.reset()
+            isReconnecting = false
+            reconnectExhausted = false
+            lastError = ""
+
             connectedAddr = remoteAddr
             isConnected = true
-            statusText = "已连接 $remoteAddr"
-            showToast("已连接 $remoteAddr", 1800L)
+            val connectedLabel = if (wasReconnect) "已自动重连 $remoteAddr" else "已连接 $remoteAddr"
+            statusText = connectedLabel
+            showToast(connectedLabel, 1800L)
+
             // Persist TOFU fingerprint on first pair if none saved yet
             val prefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
             if (prefs.getString("fingerprint", "").isNullOrBlank() && fingerprintHex.length == 64) {
                 prefs.edit().putString("fingerprint", fingerprintHex).apply()
+                connectPinnedFp = fingerprintHex
             }
+
+            startSessionForegroundService(remoteAddr)
+
             val (targetW, targetH) = currentTargetDisplaySize()
             val sent = client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
@@ -1200,6 +1367,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 portrait = isPortrait,
                 hevc = true
             )
+            client.requestWindows()
             android.util.Log.i("Vela", "sendHello ${targetW}x${targetH} portrait=$isPortrait ok=$sent")
         }
     }
@@ -1207,17 +1375,23 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     override fun onDisconnected(reason: String) {
         android.util.Log.w("Vela", "onDisconnected reason=$reason")
         mainHandler.post {
+            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
-            statusText = "连接已断开: $reason"
+            if (!isReconnecting) {
+                scheduleAutoReconnect()
+            }
         }
     }
 
     override fun onError(error: String) {
         android.util.Log.e("Vela", "onError error=$error")
         mainHandler.post {
+            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             lastError = error
-            statusText = "连接错误: $error"
+            if (!isReconnecting) {
+                statusText = "连接错误: $error"
+            }
         }
     }
 
@@ -1343,6 +1517,15 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     }
 
     override fun onDestroy() {
+        markIntentionalDisconnect()
+        if (disconnectReceiverRegistered) {
+            disconnectReceiverRegistered = false
+            try {
+                unregisterReceiver(disconnectReceiver)
+            } catch (_: Throwable) {
+            }
+        }
+        VelaSessionService.stop(this)
         super.onDestroy()
         orientationDebounce?.let { mainHandler.removeCallbacks(it) }
         toastHideRunnable?.let { mainHandler.removeCallbacks(it) }
