@@ -455,6 +455,76 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(tiny.scale, 2)
     }
 
+    func testAutoShowKeyboardPrecisionRejectsStaleFocusAndReadOnlyText() {
+        let winBounds = CGRect(x: 100, y: 100, width: 500, height: 900)
+        let inputBox = CGRect(x: 120, y: 920, width: 460, height: 60)
+
+        // Read-only static text & opaque web areas must NOT trigger auto-IME unless AXEditable == true
+        XCTAssertFalse(InputAndAXEngine.isEditableAXElement(role: "AXStaticText", isAXEditable: false, isSelectedTextSettable: true, hasInsertionLine: true))
+        XCTAssertFalse(InputAndAXEngine.isEditableAXElement(role: "AXWebArea", isAXEditable: false, isSelectedTextSettable: true, hasInsertionLine: true))
+        XCTAssertFalse(InputAndAXEngine.isEditableAXElement(role: "AXGroup", isAXEditable: false, isSelectedTextSettable: false, hasInsertionLine: false))
+        XCTAssertTrue(InputAndAXEngine.isEditableAXElement(role: "AXTextField", isAXEditable: false, isSelectedTextSettable: false, hasInsertionLine: false))
+        XCTAssertTrue(InputAndAXEngine.isEditableAXElement(role: "AXWebArea", isAXEditable: true, isSelectedTextSettable: false, hasInsertionLine: false))
+
+        // Tapping chat messages at top of window while bottom input box still holds focus -> MUST be false!
+        XCTAssertFalse(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 300, y: 260),
+            windowBounds: winBounds,
+            hitBundleId: "com.tencent.xinWeChat",
+            focusedPid: 42,
+            hitPid: 42,
+            focusedRect: inputBox,
+            focusedIsEditable: true,
+            directHitIsEditable: false
+        ))
+
+        // Tapping directly inside the bottom input box -> true!
+        XCTAssertTrue(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 300, y: 950),
+            windowBounds: winBounds,
+            hitBundleId: "com.tencent.xinWeChat",
+            focusedPid: 42,
+            hitPid: 42,
+            focusedRect: inputBox,
+            focusedIsEditable: true,
+            directHitIsEditable: false
+        ))
+
+        // Direct AX hit-test on a newly clicked text field -> true!
+        XCTAssertTrue(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 300, y: 200),
+            windowBounds: winBounds,
+            hitBundleId: "io.github.surfire.lumen",
+            focusedPid: 0,
+            hitPid: 99,
+            focusedRect: nil,
+            focusedIsEditable: false,
+            directHitIsEditable: true
+        ))
+
+        // Terminal titlebar tap -> false (dragging window); Terminal body tap -> true!
+        XCTAssertFalse(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 300, y: 115),
+            windowBounds: winBounds,
+            hitBundleId: "com.apple.Terminal",
+            focusedPid: 77,
+            hitPid: 77,
+            focusedRect: nil,
+            focusedIsEditable: false,
+            directHitIsEditable: false
+        ))
+        XCTAssertTrue(InputAndAXEngine.shouldAutoShowKeyboardForFocus(
+            clickPoint: CGPoint(x: 300, y: 300),
+            windowBounds: winBounds,
+            hitBundleId: "com.apple.Terminal",
+            focusedPid: 77,
+            hitPid: 77,
+            focusedRect: nil,
+            focusedIsEditable: false,
+            directHitIsEditable: false
+        ))
+    }
+
     func testFindWindowOwnerPidSkipsEmptyDesktopAndSystemChrome() {
         let windows: [[String: Any]] = [
             [

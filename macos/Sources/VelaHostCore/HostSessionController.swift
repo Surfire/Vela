@@ -22,6 +22,9 @@ public final class HostSessionController: @unchecked Sendable {
     private var explicitDisconnectReceived = false
     private var isClientConnected = false
     private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
+    private var pendingLockedDisplaySpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, codec: VelaVideoCodec)?
+    private var cachedScreenSharingAvailable: Bool = true
+    private var lastLeftDownPoint: CGPoint?
     private var pendingWindowReturnItem: DispatchWorkItem?
     private let statusLock = NSLock()
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
@@ -77,6 +80,7 @@ public final class HostSessionController: @unchecked Sendable {
         self.serverHandle = handle
         installAppActivationObserver()
         installScreenLockObservers()
+        refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration: nil, locked: false)
 
         var fpBuf = [CChar](repeating: 0, count: 128)
         let fpLen = vela_server_fingerprint(handle, &fpBuf, fpBuf.count)
@@ -186,6 +190,31 @@ public final class HostSessionController: @unchecked Sendable {
             self.currentCodec = preferCodec
             self.sessionGeneration &+= 1
             self.sentIconBundleIds.removeAll()
+
+            // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
+            // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
+            // Virtual display creation & window list sync run cleanly right after unlock.
+            if Self.isScreenLocked() {
+                print("[vela-host] Mac screen is currently locked; notifying client immediately for RFB remote unlock")
+                self.pendingLockedDisplaySpec = (w, h, scale, ori, preferCodec)
+                let existingBounds = displayManager.currentBounds
+                let ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(scale)) : w
+                let ackH = existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(scale)) : h
+                if let ack = ProtocolCodec.helloAck(
+                    hostName: Host.current().localizedName ?? "Mac",
+                    width: ackW,
+                    height: ackH,
+                    scale: scale,
+                    orientation: ori,
+                    codec: preferCodec
+                ) {
+                    sendControl(ack)
+                }
+                emitCurrentScreenLockStateImmediate(locked: true)
+                return
+            }
+
+            self.pendingLockedDisplaySpec = nil
             let target: (CGDirectDisplayID, UInt16, UInt16, UInt8)
             if let vd = displayManager.ensureDisplay(physWidth: w, physHeight: h, scale: scale, orientation: ori) {
                 target = vd
@@ -206,6 +235,7 @@ public final class HostSessionController: @unchecked Sendable {
             ) {
                 sendControl(ack)
             }
+            emitCurrentScreenLockStateImmediate(locked: false)
 
             // Emit current frontmost app right after HelloAck
             if let front = NSWorkspace.shared.frontmostApplication {
@@ -216,28 +246,20 @@ public final class HostSessionController: @unchecked Sendable {
                 }
             }
 
-            // Send initial window list immediately and lazily push unseen app icons
-            sendWindowListAndMissingIcons()
-
             self.activeStreamTarget = (target.0, target.1, target.2, preferCodec)
 
-            // If Mac is currently locked, notify Android immediately so it can offer 1-tap RFB unlock
-            // and wait for `com.apple.screenIsUnlocked` before starting ScreenCaptureKit.
-            if Self.isScreenLocked() {
-                print("[vela-host] Mac screen is currently locked; notifying client for RFB remote unlock")
-                emitCurrentScreenLockState(locked: true)
-            } else {
-                emitCurrentScreenLockState(locked: false)
-                // Start ScreenCaptureKit + VideoToolbox pipeline on the virtual display
-                Task {
-                    do {
-                        try await self.capturePipeline?.start(displayID: target.0, width: target.1, height: target.2, codec: preferCodec)
-                        print("[vela-host] Streaming display \(target.0) at \(target.1)x\(target.2) (\(preferCodec.rawValue))")
-                    } catch {
-                        print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
-                    }
+            // Start ScreenCaptureKit + VideoToolbox pipeline immediately before window icon extraction
+            Task {
+                do {
+                    try await self.capturePipeline?.start(displayID: target.0, width: target.1, height: target.2, codec: preferCodec)
+                    print("[vela-host] Streaming display \(target.0) at \(target.1)x\(target.2) (\(preferCodec.rawValue))")
+                } catch {
+                    print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
                 }
             }
+
+            // Send initial window list and lazily push unseen app icons
+            sendWindowListAndMissingIcons()
 
         case let .setOrientation(ori, w, h, scale):
             print("[vela-host] Orientation change -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
@@ -272,12 +294,26 @@ public final class HostSessionController: @unchecked Sendable {
             )
             if !ok, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
                 sendControl(notice)
-            } else if ok && btn == .left && !down {
-                let clickPt = useCur
+            } else if ok && btn == .left {
+                let pt = useCur
                     ? inputEngine.currentVirtualCursorPoint(in: bounds)
                     : inputEngine.mapNormalized(x, y, in: bounds)
-                let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
-                scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: fallbackY, displayBounds: bounds)
+                if down {
+                    lastLeftDownPoint = pt
+                } else {
+                    let draggedDistance: CGFloat
+                    if let downPt = lastLeftDownPoint {
+                        draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
+                    } else {
+                        draggedDistance = 0
+                    }
+                    lastLeftDownPoint = nil
+                    // Never summon the Android keyboard after dragging a window or selecting text (>8pt).
+                    if draggedDistance <= 8.0 {
+                        let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
+                        scheduleEditableFocusProbe(clickPoint: pt, fallbackYNorm: fallbackY, displayBounds: bounds)
+                    }
+                }
             }
 
         case let .confirmFocusBorrow(x, y, btn):
@@ -307,7 +343,9 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case .windowListRequest:
-            sendWindowListAndMissingIcons()
+            if !Self.isScreenLocked() {
+                sendWindowListAndMissingIcons()
+            }
 
         case let .windowThumbnailsRequest(maxW, maxH):
             let gen = self.sessionGeneration
@@ -478,7 +516,7 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] Screen locked; pausing capture & notifying connected client")
                 Task { await self.capturePipeline?.stop() }
                 if self.isClientConnected {
-                    self.emitCurrentScreenLockState(locked: true)
+                    self.emitCurrentScreenLockStateImmediate(locked: true)
                 }
             }
         }
@@ -492,12 +530,34 @@ public final class HostSessionController: @unchecked Sendable {
                 guard let self else { return }
                 print("[vela-host] Screen unlocked; resuming virtual display capture")
                 guard self.isClientConnected else { return }
-                self.emitCurrentScreenLockState(locked: false)
+                self.emitCurrentScreenLockStateImmediate(locked: false)
                 let gen = self.sessionGeneration
-                self.workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                    guard let self, self.isClientConnected, self.sessionGeneration == gen,
-                          let target = self.activeStreamTarget else { return }
-                    self.sendWindowListAndMissingIcons()
+                self.workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+                    if let spec = self.pendingLockedDisplaySpec {
+                        self.pendingLockedDisplaySpec = nil
+                        if let vd = self.displayManager.ensureDisplay(
+                            physWidth: spec.width,
+                            physHeight: spec.height,
+                            scale: spec.scale,
+                            orientation: spec.orientation
+                        ) {
+                            self.activeStreamTarget = (vd.0, vd.1, vd.2, spec.codec)
+                            if let changed = ProtocolCodec.displayChanged(
+                                width: vd.1,
+                                height: vd.2,
+                                scale: vd.3,
+                                orientation: spec.orientation
+                            ) {
+                                self.sendControl(changed)
+                            }
+                        } else {
+                            let mainID = CGMainDisplayID()
+                            let b = CGDisplayBounds(mainID)
+                            self.activeStreamTarget = (mainID, UInt16(b.width), UInt16(b.height), spec.codec)
+                        }
+                    }
+                    guard let target = self.activeStreamTarget else { return }
                     Task {
                         do {
                             try await self.capturePipeline?.start(
@@ -511,6 +571,7 @@ public final class HostSessionController: @unchecked Sendable {
                             print("[vela-host] Failed to resume capture after unlock: \(error)")
                         }
                     }
+                    self.sendWindowListAndMissingIcons()
                 }
             }
         }
@@ -528,19 +589,39 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    private func emitCurrentScreenLockState(locked: Bool) {
+    /// Immediately sends `ScreenLockState` on `workQueue` (<1ms) using the warmed Screen Sharing cache
+    /// instead of queueing behind serial `iconQueue` or blocking on a loopback TCP :5900 probe.
+    private func emitCurrentScreenLockStateImmediate(locked: Bool) {
         let user = NSUserName()
         let gen = self.sessionGeneration
-        iconQueue.async { [weak self] in
+        if let payload = ProtocolCodec.screenLockState(
+            locked: locked,
+            screenSharingAvailable: self.cachedScreenSharingAvailable,
+            suggestedUsername: user
+        ) {
+            self.sendControl(payload)
+        }
+        if locked {
+            refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration: gen, locked: true)
+        }
+    }
+
+    private func refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration gen: UInt64?, locked: Bool) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let sharingOk = Self.isScreenSharingAvailable()
-            guard let payload = ProtocolCodec.screenLockState(
-                locked: locked,
-                screenSharingAvailable: sharingOk,
-                suggestedUsername: user
-            ) else { return }
             self?.workQueue.async { [weak self] in
-                guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
-                self.sendControl(payload)
+                guard let self else { return }
+                let changed = (sharingOk != self.cachedScreenSharingAvailable)
+                self.cachedScreenSharingAvailable = sharingOk
+                if changed, let gen, self.isClientConnected, self.sessionGeneration == gen, locked {
+                    if let payload = ProtocolCodec.screenLockState(
+                        locked: true,
+                        screenSharingAvailable: sharingOk,
+                        suggestedUsername: NSUserName()
+                    ) {
+                        self.sendControl(payload)
+                    }
+                }
             }
         }
     }

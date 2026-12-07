@@ -139,6 +139,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var lastError by mutableStateOf("")
     private var connectedAddr by mutableStateOf("")
     private var isConnected by mutableStateOf(false)
+    private var hasFirstFrame by mutableStateOf(false)
     private var isReconnecting by mutableStateOf(false)
     private var reconnectExhausted by mutableStateOf(false)
     private var liveFps by mutableIntStateOf(0)
@@ -562,6 +563,34 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx -> buildVideoAndInputContainer(ctx) }
             )
+
+            // Calm centered connecting/loading state so the user never stares at a dead black screen
+            // during handshake or right before the first frame / lock-screen unlock prompt arrives.
+            AnimatedVisibility(
+                visible = !hasFirstFrame && !showRfbUnlockUi && !reconnectExhausted,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.padding(horizontal = 32.dp)
+                ) {
+                    app.vela.android.ui.VelaBrandMark(size = 48.dp)
+                    CircularProgressIndicator(
+                        color = VelaColors.AccentBlue,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = if (!isConnected) "正在连接 $connectHostName…" else "正在准备虚拟副屏…",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextSecondary
+                    )
+                }
+            }
 
             // Transient Status Pill: ONLY shown while connecting, on error, or briefly (2.2s) on mode/orientation switches.
             // Disappears completely during active viewing so macOS menu bar stays 100% unobstructed.
@@ -1593,7 +1622,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 portrait = spec.isPortrait,
                 hevc = true
             )
-            client.requestWindows()
             android.util.Log.i(
                 "Vela",
                 "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} ok=$sent"
@@ -1606,6 +1634,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
+            hasFirstFrame = false
             if (!isReconnecting) {
                 scheduleAutoReconnect()
             }
@@ -1634,7 +1663,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
                         updateRemoteVideoSize(w, h)
-                        client.requestWindows()
                     }
                     root.has("DisplayChanged") -> {
                         val o = root.getJSONObject("DisplayChanged")
@@ -1772,6 +1800,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         }
                         if (locked) {
                             isMacLocked = true
+                            hasFirstFrame = false
                             showRfbUnlockUi = true
                             refreshBiometricVaultState()
                             if (rfbConnected) {
@@ -2093,6 +2122,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         flags: Int,
         payload: ByteArray
     ) {
+        if (!hasFirstFrame) {
+            mainHandler.post { hasFirstFrame = true }
+        }
         presenter?.submitVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload)
     }
 
@@ -2104,6 +2136,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         format: Int,
         payload: ByteArray
     ) {
+        if (!hasFirstFrame) {
+            mainHandler.post { hasFirstFrame = true }
+        }
         presenter?.submitStillFrame(gopId, frameId, width, height, payload)
     }
 

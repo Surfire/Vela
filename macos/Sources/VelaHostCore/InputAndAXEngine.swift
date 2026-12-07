@@ -24,9 +24,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
-    private var cachedIBeamTiff: Data?
-    private var cachedIBeamSize: CGSize = .zero
-    private var cachedIBeamHotSpot: CGPoint = .zero
 
     /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
@@ -460,37 +457,69 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "AXComboBox",
     ]
 
-    /// Roles returned by Chromium/Electron/WeChat when AXManualAccessibility is intentionally off.
-    private static let opaqueAXRoles: Set<String> = [
+    /// Roles that are read-only / structural containers and must NEVER trigger auto-IME
+    /// unless explicitly flagged `AXEditable == true`.
+    private static let nonEditableAXRoles: Set<String> = [
         "",
+        "AXStaticText",
+        "AXWebArea",
+        "AXGroup",
+        "AXScrollArea",
         "AXWindow",
         "AXApplication",
-        "AXWebArea",
+        "AXButton",
+        "AXLink",
+        "AXImage",
         "AXUnknown",
     ]
 
-    /// Lightweight WindowServer I-Beam cursor check (zero AXManualAccessibility overhead) so clicking
-    /// text inputs in Electron/Antigravity/Chrome/WeChat reliably triggers auto-IME.
-    private func checkSystemCursorIsIBeamAsync(completion: @escaping @Sendable (Bool) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, NSApp != nil, let cur = NSCursor.currentSystem else {
-                completion(false)
-                return
-            }
-            if self.cachedIBeamTiff == nil {
-                let ib = NSCursor.iBeam
-                self.cachedIBeamSize = ib.image.size
-                self.cachedIBeamHotSpot = ib.hotSpot
-                self.cachedIBeamTiff = ib.image.tiffRepresentation
-            }
-            guard let ibTiff = self.cachedIBeamTiff,
-                  cur.image.size == self.cachedIBeamSize,
-                  cur.hotSpot == self.cachedIBeamHotSpot else {
-                completion(false)
-                return
-            }
-            completion(cur.image.tiffRepresentation == ibTiff)
+    /// Pure testable check determining whether an AX element is genuinely an editable input control.
+    public static func isEditableAXElement(
+        role: String,
+        isAXEditable: Bool,
+        isSelectedTextSettable: Bool,
+        hasInsertionLine: Bool
+    ) -> Bool {
+        if editableAXRoles.contains(role) {
+            return true
         }
+        if isAXEditable {
+            return true
+        }
+        if nonEditableAXRoles.contains(role) {
+            return false
+        }
+        return isSelectedTextSettable || hasInsertionLine
+    }
+
+    /// Pure testable spatial + role gate for auto-summoning Android soft keyboard after a tap.
+    /// Prevents false pops when clicking anywhere else in a window whose input box kept stale focus,
+    /// clicking read-only text (where cursor is I-Beam), or clicking a Terminal titlebar.
+    public static func shouldAutoShowKeyboardForFocus(
+        clickPoint: CGPoint,
+        windowBounds: CGRect,
+        hitBundleId: String,
+        focusedPid: pid_t,
+        hitPid: pid_t,
+        focusedRect: CGRect?,
+        focusedIsEditable: Bool,
+        directHitIsEditable: Bool
+    ) -> Bool {
+        if directHitIsEditable {
+            return true
+        }
+        if focusedIsEditable && focusedPid == hitPid {
+            if let rect = focusedRect, rect.width > 4, rect.height > 4 {
+                // Require the tap to actually land inside (or within 18pt touch slop of) the editable box.
+                if rect.insetBy(dx: -18, dy: -18).contains(clickPoint) {
+                    return true
+                }
+            }
+        }
+        if isTerminalBundleId(hitBundleId) && clickPoint.y >= windowBounds.minY + 34 {
+            return true
+        }
+        return false
     }
 
     private static let nonInteractiveWindowBundleIds: Set<String> = [
@@ -499,14 +528,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "com.apple.Wallpaper",
     ]
 
-    /// Hit-tests a CGWindowList snapshot (front-to-back) to find the owning PID of any real
-    /// interactive window (`layer 0...25`, `>= 60x40`, excluding desktop/dock/wallpaper chrome)
+    /// Hit-tests a CGWindowList snapshot (front-to-back) to find the owning PID and window frame
+    /// of any real interactive window (`layer 0...25`, `>= 60x40`, excluding desktop/dock/wallpaper chrome)
     /// containing `pt`. Returns `nil` when `pt` lands on empty desktop wallpaper.
-    public static func findWindowOwnerPid(
+    public static func findWindowOwner(
         at pt: CGPoint,
         in windowList: [[String: Any]],
         bundleIdForPid: (pid_t) -> String
-    ) -> pid_t? {
+    ) -> (pid: pid_t, bounds: CGRect)? {
         for info in windowList {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
             guard layer >= 0 && layer <= 25 else { continue }
@@ -523,17 +552,25 @@ public final class InputAndAXEngine: @unchecked Sendable {
             if nonInteractiveWindowBundleIds.contains(bundleId) || bundleId.lowercased().hasPrefix("com.apple.wallpaper") {
                 continue
             }
-            return pid
+            return (pid, rect)
         }
         return nil
     }
 
-    private func hitTestWindowOwnerPid(at pt: CGPoint) -> pid_t? {
+    public static func findWindowOwnerPid(
+        at pt: CGPoint,
+        in windowList: [[String: Any]],
+        bundleIdForPid: (pid_t) -> String
+    ) -> pid_t? {
+        findWindowOwner(at: pt, in: windowList, bundleIdForPid: bundleIdForPid)?.pid
+    }
+
+    private func hitTestWindowOwner(at pt: CGPoint) -> (pid: pid_t, bounds: CGRect)? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
         var pidBundleCache: [pid_t: String] = [:]
-        return Self.findWindowOwnerPid(at: pt, in: list) { pid in
+        return Self.findWindowOwner(at: pt, in: list) { pid in
             if let cached = pidBundleCache[pid] { return cached }
             let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
             pidBundleCache[pid] = bid
@@ -541,10 +578,56 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    /// On-demand 80ms-fused AX check run after a left click to determine whether an editable
-    /// text box or terminal on `displayBounds` just gained focus, plus its normalized Y position
-    /// so Android can auto-summon the soft keyboard and pan upward if the input is near the bottom.
-    /// Never pops Android IME on empty virtual display taps or focus held on another monitor.
+    private func queryElementEditability(_ el: AXUIElement) -> (isEditable: Bool, rect: CGRect?) {
+        AXUIElementSetMessagingTimeout(el, 0.08)
+
+        var roleRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? (roleRef as? String) : nil) ?? ""
+
+        var editableFlag = false
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, "AXEditable" as CFString, &editableRef) == .success,
+           let flag = editableRef as? Bool {
+            editableFlag = flag
+        }
+
+        var selectedSettable = DarwinBoolean(false)
+        if !Self.editableAXRoles.contains(role) && !editableFlag && !Self.nonEditableAXRoles.contains(role) {
+            _ = AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &selectedSettable)
+        }
+
+        var hasInsertionLine = false
+        if !Self.editableAXRoles.contains(role) && !editableFlag && !Self.nonEditableAXRoles.contains(role) && !selectedSettable.boolValue {
+            var lineRef: CFTypeRef?
+            hasInsertionLine = AXUIElementCopyAttributeValue(el, "AXInsertionPointLineNumber" as CFString, &lineRef) == .success
+        }
+
+        var elRect: CGRect?
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+           AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+           let pVal = posRef, let sVal = sizeRef {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
+            AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+            elRect = CGRect(origin: pt, size: sz)
+        }
+
+        let isEditable = Self.isEditableAXElement(
+            role: role,
+            isAXEditable: editableFlag,
+            isSelectedTextSettable: selectedSettable.boolValue,
+            hasInsertionLine: hasInsertionLine
+        )
+        return (isEditable, elRect)
+    }
+
+    /// On-demand 80ms-fused AX check run after a left tap (never after a drag) to determine whether
+    /// the user specifically tapped an editable text box or terminal body on `displayBounds`.
+    /// Precision-first: never falls back to `NSCursor.iBeam` (which triggers on read-only text in
+    /// Electron/Chrome/Antigravity) and requires spatial containment so stale focus never false-pops.
     public func detectEditableFocusAfterClick(
         clickPoint: CGPoint,
         fallbackYNorm: Double,
@@ -554,111 +637,82 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let clampedFallback = max(0.0, min(1.0, fallbackYNorm))
         axQueue.async {
             // 1. Hit-test real on-screen windows at the actual click coordinate.
-            //    If the tap landed on empty wallpaper, never summon Android IME.
-            guard let hitPid = self.hitTestWindowOwnerPid(at: clickPoint) else {
+            guard let hit = self.hitTestWindowOwner(at: clickPoint) else {
                 completion(false, clampedFallback)
                 return
             }
+            let hitPid = hit.pid
+            let windowBounds = hit.bounds
             let hitBundleId = NSRunningApplication(processIdentifier: hitPid)?.bundleIdentifier ?? ""
             let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
             guard AXIsProcessTrusted() else {
-                if Self.isTerminalBundleId(hitBundleId) && frontmostPid == hitPid {
-                    completion(true, clampedFallback)
-                    return
-                }
-                self.checkSystemCursorIsIBeamAsync { isIBeam in
-                    completion(isIBeam, clampedFallback)
-                }
+                let isTerminalTap = Self.isTerminalBundleId(hitBundleId) &&
+                    frontmostPid == hitPid &&
+                    clickPoint.y >= windowBounds.minY + 34
+                completion(isTerminalTap, clampedFallback)
                 return
             }
 
+            // 2. Query currently focused AX element (80ms fused).
             let sys = self.makeFusedSystemElement()
-            var focusedRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-                  let focused = focusedRef else {
-                if Self.isTerminalBundleId(hitBundleId) && frontmostPid == hitPid {
-                    completion(true, clampedFallback)
-                    return
-                }
-                self.checkSystemCursorIsIBeamAsync { isIBeam in
-                    completion(isIBeam, clampedFallback)
-                }
-                return
-            }
-            let el = focused as! AXUIElement
-            AXUIElementSetMessagingTimeout(el, 0.08)
-
             var focusedPid: pid_t = 0
-            AXUIElementGetPid(el, &focusedPid)
-            let focusedBundleId = focusedPid > 0 ? (NSRunningApplication(processIdentifier: focusedPid)?.bundleIdentifier ?? "") : ""
+            var focusedIsEditable = false
+            var focusedRect: CGRect?
 
-            var elRect: CGRect?
-            var posRef: CFTypeRef?
-            var sizeRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
-               AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-               let pVal = posRef, let sVal = sizeRef {
-                var pt = CGPoint.zero
-                var sz = CGSize.zero
-                AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
-                AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-                elRect = CGRect(origin: pt, size: sz)
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let focused = focusedRef {
+                let el = focused as! AXUIElement
+                AXUIElementSetMessagingTimeout(el, 0.08)
+                AXUIElementGetPid(el, &focusedPid)
+                if focusedPid == hitPid {
+                    let info = self.queryElementEditability(el)
+                    focusedIsEditable = info.isEditable
+                    focusedRect = info.rect
+                }
             }
 
-            // Ownership / display gate: only consider focus editable if the focused AX element belongs
-            // to the clicked window's PID OR its frame intersects the virtual display bounds.
-            let focusedOnVirtualTarget = (focusedPid == hitPid) || (elRect.map { displayBounds.intersects($0) } ?? false)
-            guard focusedOnVirtualTarget else {
+            // 3. Direct O(1) AX hit-test at clickPoint on the target app if focused element didn't match spatially.
+            var directHitIsEditable = false
+            var directHitRect: CGRect?
+            let focusedCoversClick = focusedIsEditable &&
+                focusedPid == hitPid &&
+                (focusedRect.map { $0.width > 4 && $0.height > 4 && $0.insetBy(dx: -18, dy: -18).contains(clickPoint) } ?? false)
+
+            if !focusedCoversClick {
+                let appEl = AXUIElementCreateApplication(hitPid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                var hitElRef: AXUIElement?
+                if AXUIElementCopyElementAtPosition(appEl, Float(clickPoint.x), Float(clickPoint.y), &hitElRef) == .success,
+                   let hitEl = hitElRef {
+                    let info = self.queryElementEditability(hitEl)
+                    directHitIsEditable = info.isEditable
+                    directHitRect = info.rect
+                }
+            }
+
+            let shouldPop = Self.shouldAutoShowKeyboardForFocus(
+                clickPoint: clickPoint,
+                windowBounds: windowBounds,
+                hitBundleId: hitBundleId,
+                focusedPid: focusedPid,
+                hitPid: hitPid,
+                focusedRect: focusedRect,
+                focusedIsEditable: focusedIsEditable,
+                directHitIsEditable: directHitIsEditable
+            )
+            guard shouldPop else {
                 completion(false, clampedFallback)
                 return
             }
 
-            if Self.isTerminalBundleId(hitBundleId) || Self.isTerminalBundleId(focusedBundleId) {
-                completion(true, clampedFallback)
-                return
-            }
-
-            var roleRef: CFTypeRef?
-            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? (roleRef as? String) : nil) ?? ""
-
-            var isEditable = Self.editableAXRoles.contains(role)
-            if !isEditable {
-                var editableRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, "AXEditable" as CFString, &editableRef) == .success,
-                   let flag = editableRef as? Bool, flag {
-                    isEditable = true
-                }
-            }
-            if !isEditable {
-                var settable = DarwinBoolean(false)
-                if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
-                   settable.boolValue {
-                    isEditable = true
-                }
-            }
-            if !isEditable {
-                var lineRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, "AXInsertionPointLineNumber" as CFString, &lineRef) == .success {
-                    isEditable = true
-                }
-            }
-            guard isEditable else {
-                if Self.opaqueAXRoles.contains(role) {
-                    self.checkSystemCursorIsIBeamAsync { isIBeam in
-                        completion(isIBeam, clampedFallback)
-                    }
-                } else {
-                    completion(false, clampedFallback)
-                }
-                return
-            }
-
             // Compute normalized Y from the compact text field frame when available; for large
-            // multi-line containers (web areas / code editors > 35% screen height), use the click Y.
+            // multi-line containers (code editors / terminals > 35% screen height), use the click Y.
+            let activeRect = directHitIsEditable ? directHitRect : focusedRect
             var resolvedY = clampedFallback
             if displayBounds.height > 1,
-               let rect = elRect,
+               let rect = activeRect,
                displayBounds.intersects(rect),
                rect.height > 4,
                rect.height <= displayBounds.height * 0.35 {
