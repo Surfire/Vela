@@ -1,0 +1,50 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "VelaHost",
+    platforms: [
+        .macOS(.v15)
+    ],
+    products: [
+        .library(name: "VelaHostCore", targets: ["VelaHostCore"]),
+        .executable(name: "vela-host", targets: ["VelaHostApp"])
+    ],
+    targets: [
+        .target(
+            name: "CVelaCore",
+            path: "Sources/CVelaCore",
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("include")
+            ],
+            linkerSettings: [
+                .unsafeFlags(["-L", "Sources/CVelaCore/lib", "-lvela_ffi"]),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("Security")
+            ]
+        ),
+        .target(
+            name: "VelaHostCore",
+            dependencies: ["CVelaCore"],
+            path: "Sources/VelaHostCore",
+            linkerSettings: [
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("UniformTypeIdentifiers")
+            ]
+        ),
+        .executableTarget(
+            name: "VelaHostApp",
+            dependencies: ["VelaHostCore"],
+            path: "Sources/VelaHostApp"
+        )
+    ]
+)

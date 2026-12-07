@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+
+NDK_HOME="${ANDROID_NDK_HOME:-$HOME/Library/Android/sdk/ndk/28.2.13676358}"
+TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+
+if [ ! -d "$TOOLCHAIN" ]; then
+  echo "ERROR: Android NDK toolchain not found at $TOOLCHAIN" >&2
+  exit 1
+fi
+
+export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android30-clang"
+export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android30-clang"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+echo "[vela] Cross-compiling Rust vela-ffi (Android arm64-v8a release, 16KB page aligned)..."
+cargo build --manifest-path "$ROOT/core/Cargo.toml" -p vela-ffi --target aarch64-linux-android --release
+
+OUT_DIR="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
+mkdir -p "$OUT_DIR"
+cp "$ROOT/core/target/aarch64-linux-android/release/libvela_ffi.so" "$OUT_DIR/libvela_ffi.so"
+"$TOOLCHAIN/llvm-strip" --strip-unneeded "$OUT_DIR/libvela_ffi.so" || true
+ls -lh "$OUT_DIR/libvela_ffi.so"

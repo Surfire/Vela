@@ -1,0 +1,3 @@
+-keep class app.vela.android.transport.VelaNativeClient { *; }
+-keep interface app.vela.android.transport.VelaNativeCallback { *; }
+-keep class app.vela.android.transport.VelaNativeCallback { *; }

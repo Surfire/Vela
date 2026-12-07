@@ -1,0 +1,217 @@
+package app.vela.android.transport
+
+import org.json.JSONObject
+
+interface VelaNativeCallback {
+    fun onConnected(remoteAddr: String, fingerprintHex: String)
+    fun onDisconnected(reason: String)
+    fun onError(error: String)
+    fun onControlJson(json: String)
+    fun onVideoFrame(
+        gopId: Int,
+        frameId: Int,
+        ptsUs: Long,
+        width: Int,
+        height: Int,
+        codec: Int,
+        flags: Int,
+        payload: ByteArray
+    )
+    fun onStillFrame(
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        format: Int,
+        payload: ByteArray
+    )
+}
+
+/**
+ * JNI bridge to shared Rust `libvela_ffi.so` (QUIC Stream-per-Frame, 1120B MTU,
+ * TLS 1.3 SHA-256 pinning, Happy Eyeballs LAN/Tailscale concurrent connect).
+ */
+class VelaNativeClient {
+    private var handle: Long = 0L
+
+    fun connect(endpoints: List<String>, pinnedFingerprint: String, callback: VelaNativeCallback): Boolean {
+        disconnect()
+        handle = nativeConnect(endpoints.toTypedArray(), pinnedFingerprint, callback)
+        return handle != 0L
+    }
+
+    fun sendControlJson(json: String): Boolean {
+        val h = handle
+        if (h == 0L) return false
+        return nativeSendControlJson(h, json.toByteArray(Charsets.UTF_8))
+    }
+
+    fun disconnect() {
+        val h = handle
+        handle = 0L
+        if (h != 0L) {
+            nativeDisconnect(h)
+        }
+    }
+
+    fun sendHello(
+        clientName: String,
+        width: Int,
+        height: Int,
+        scale: Int,
+        portrait: Boolean,
+        hevc: Boolean = true
+    ) {
+        val body = JSONObject().apply {
+            put("protocol_version", 1)
+            put("client_name", clientName)
+            put("width", width)
+            put("height", height)
+            put("scale", scale)
+            put("orientation", if (portrait) "Portrait" else "Landscape")
+            put("prefer_codec", if (hevc) "Hevc" else "H264")
+        }
+        sendControlJson(JSONObject().put("Hello", body).toString())
+    }
+
+    fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int) {
+        val body = JSONObject().apply {
+            put("orientation", if (portrait) "Portrait" else "Landscape")
+            put("width", width)
+            put("height", height)
+            put("scale", scale)
+        }
+        sendControlJson(JSONObject().put("SetOrientation", body).toString())
+    }
+
+    fun sendPointerMove(xNorm: Float, yNorm: Float) {
+        val ev = JSONObject().put(
+            "PointerMove",
+            JSONObject().put("x_norm", xNorm.toDouble()).put("y_norm", yNorm.toDouble())
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendPointerDelta(dx: Float, dy: Float) {
+        val ev = JSONObject().put(
+            "PointerDelta",
+            JSONObject().put("dx", dx.toDouble()).put("dy", dy.toDouble())
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendPointerButton(
+        xNorm: Float,
+        yNorm: Float,
+        button: String,
+        down: Boolean,
+        useCurrentPos: Boolean
+    ) {
+        val ev = JSONObject().put(
+            "PointerButton",
+            JSONObject()
+                .put("x_norm", xNorm.toDouble())
+                .put("y_norm", yNorm.toDouble())
+                .put("button", button)
+                .put("down", down)
+                .put("use_current_pos", useCurrentPos)
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
+        val ev = JSONObject().put(
+            "Scroll",
+            JSONObject()
+                .put("x_norm", xNorm.toDouble())
+                .put("y_norm", yNorm.toDouble())
+                .put("dx", dx.toDouble())
+                .put("dy", dy.toDouble())
+                .put("phase", phase)
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendKey(macKeycode: Int, modifiers: Int, down: Boolean) {
+        val ev = JSONObject().put(
+            "Key",
+            JSONObject()
+                .put("mac_keycode", macKeycode)
+                .put("modifiers", modifiers)
+                .put("down", down)
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendKeyTap(macKeycode: Int, modifiers: Int = 0) {
+        sendKey(macKeycode, modifiers, true)
+        sendKey(macKeycode, modifiers, false)
+    }
+
+    fun sendTextCommit(text: String, bracketedPasteIfMultiline: Boolean = true) {
+        if (text.isEmpty()) return
+        val ev = JSONObject().put(
+            "TextCommit",
+            JSONObject()
+                .put("text", text)
+                .put("bracketed_paste_if_multiline", bracketedPasteIfMultiline)
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendSemanticTap(xNorm: Float, yNorm: Float) {
+        val ev = JSONObject().put(
+            "SemanticTap",
+            JSONObject().put("x_norm", xNorm.toDouble()).put("y_norm", yNorm.toDouble())
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun sendConfirmFocusBorrow(xNorm: Float, yNorm: Float, button: String = "Left") {
+        val ev = JSONObject().put(
+            "ConfirmFocusBorrow",
+            JSONObject()
+                .put("x_norm", xNorm.toDouble())
+                .put("y_norm", yNorm.toDouble())
+                .put("button", button)
+        )
+        sendControlJson(JSONObject().put("Input", ev).toString())
+    }
+
+    fun requestWindows() = sendControlJson("\"WindowListRequest\"")
+
+    fun pullWindow(windowId: Int) =
+        sendControlJson(JSONObject().put("PullWindow", JSONObject().put("window_id", windowId)).toString())
+
+    fun returnWindow(windowId: Int) =
+        sendControlJson(JSONObject().put("ReturnWindow", JSONObject().put("window_id", windowId)).toString())
+
+    fun inspectAx(xNorm: Float, yNorm: Float) =
+        sendControlJson(
+            JSONObject().put(
+                "AxInspectRequest",
+                JSONObject().put("x_norm", xNorm.toDouble()).put("y_norm", yNorm.toDouble())
+            ).toString()
+        )
+
+    fun requestKeyframe() = sendControlJson("\"RequestKeyframe\"")
+
+    companion object {
+        init {
+            System.loadLibrary("vela_ffi")
+        }
+
+        @JvmStatic
+        private external fun nativeConnect(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            callback: VelaNativeCallback
+        ): Long
+
+        @JvmStatic
+        private external fun nativeSendControlJson(handle: Long, jsonBytes: ByteArray): Boolean
+
+        @JvmStatic
+        private external fun nativeDisconnect(handle: Long)
+    }
+}

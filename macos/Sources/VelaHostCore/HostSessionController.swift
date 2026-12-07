@@ -1,0 +1,251 @@
+import CVelaCore
+import CoreGraphics
+import Foundation
+
+/// Top-level macOS Host coordinator wiring Rust QUIC server (`libvela_ffi.a`)
+/// to VirtualDisplayManager, CapturePipeline, and InputAndAXEngine.
+public final class HostSessionController: @unchecked Sendable {
+    private var serverHandle: OpaquePointer?
+    public let displayManager = VirtualDisplayManager()
+    public let inputEngine = InputAndAXEngine()
+    private var capturePipeline: CapturePipeline?
+    private var currentCodec: VelaVideoCodec = .hevc
+    private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
+
+    public init() {
+        self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { [weak self] gopId, frameId, ptsUs, w, h, codec, flags, annexB in
+                self?.sendVideo(gopId: gopId, frameId: frameId, ptsUs: ptsUs, width: w, height: h, codec: codec, flags: flags, data: annexB)
+            },
+            onStill: { [weak self] gopId, frameId, w, h, fmt, payload in
+                self?.sendStill(gopId: gopId, frameId: frameId, width: w, height: h, format: fmt, data: payload)
+            }
+        ))
+    }
+
+    public func start(bindAddr: String = "0.0.0.0:47890", certDir: String) -> (port: UInt16, fingerprint: String)? {
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let handle = bindAddr.withCString { bindCStr in
+            certDir.withCString { certCStr in
+                vela_server_start(bindCStr, certCStr, hostEventTrampoline, selfPtr)
+            }
+        }
+        guard let handle else { return nil }
+        self.serverHandle = handle
+
+        var fpBuf = [CChar](repeating: 0, count: 128)
+        let fpLen = vela_server_fingerprint(handle, &fpBuf, fpBuf.count)
+        let fp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let port = vela_server_port(handle)
+        return (port, fp)
+    }
+
+    public func stop() {
+        if let pipe = capturePipeline {
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                await pipe.stop()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.0)
+        }
+        inputEngine.returnAllPulledWindows()
+        displayManager.teardownNow()
+        if let h = serverHandle {
+            vela_server_stop(h)
+            serverHandle = nil
+        }
+    }
+
+    fileprivate func handleFfiEvent(kind: UInt32, data: Data) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            switch kind {
+            case UInt32(VELA_EVENT_CLIENT_CONNECTED):
+                let remote = String(data: data, encoding: .utf8) ?? "?"
+                print("[vela-host] Client connected: \(remote)")
+
+            case UInt32(VELA_EVENT_CLIENT_DISCONNECTED):
+                let remote = String(data: data, encoding: .utf8) ?? "?"
+                print("[vela-host] Client disconnected: \(remote) (virtual display enters 10-min lazy cooldown)")
+                Task { await self.capturePipeline?.stop() }
+                self.displayManager.scheduleLazyTeardown(afterSeconds: 600) { [weak self] in
+                    self?.inputEngine.returnAllPulledWindows()
+                }
+
+            case UInt32(VELA_EVENT_REQUEST_KEYFRAME):
+                self.capturePipeline?.requestKeyframe()
+
+            case UInt32(VELA_EVENT_ABR_UPDATE):
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
+                   let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
+                    self.capturePipeline?.updateBitrate(kbps: kbps, fps: fps)
+                }
+
+            case UInt32(VELA_EVENT_CONTROL_JSON):
+                guard let msg = ProtocolCodec.decodeControl(data) else { return }
+                self.handleControl(msg)
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func handleControl(_ msg: IncomingControl) {
+        switch msg {
+        case let .hello(clientName, w, h, scale, ori, preferCodec):
+            print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
+            self.currentCodec = preferCodec
+            let target: (CGDirectDisplayID, UInt16, UInt16, UInt8)
+            if let vd = displayManager.ensureDisplay(physWidth: w, physHeight: h, scale: scale, orientation: ori) {
+                target = vd
+            } else {
+                let mainID = CGMainDisplayID()
+                let b = CGDisplayBounds(mainID)
+                target = (mainID, UInt16(b.width), UInt16(b.height), 1)
+                print("[vela-host] Warning: CGVirtualDisplay unavailable; falling back to main display \(mainID)")
+            }
+
+            if let ack = ProtocolCodec.helloAck(
+                hostName: Host.current().localizedName ?? "Mac",
+                width: target.1,
+                height: target.2,
+                scale: target.3,
+                orientation: ori,
+                codec: preferCodec
+            ) {
+                sendControl(ack)
+            }
+
+            // Send initial window list immediately
+            let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
+            if let wData = ProtocolCodec.windowList(wins) { sendControl(wData) }
+
+            // Start ScreenCaptureKit + VideoToolbox pipeline on the virtual display
+            Task {
+                do {
+                    try await self.capturePipeline?.start(displayID: target.0, width: target.1, height: target.2, codec: preferCodec)
+                    print("[vela-host] Streaming display \(target.0) at \(target.1)x\(target.2) (\(preferCodec.rawValue))")
+                } catch {
+                    print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
+                }
+            }
+
+        case let .setOrientation(ori, w, h, scale):
+            print("[vela-host] Orientation change -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
+            guard let vd = displayManager.ensureDisplay(physWidth: w, physHeight: h, scale: scale, orientation: ori) else { return }
+            let bounds = displayManager.currentBounds
+            inputEngine.refitPulledWindows(to: bounds)
+            if let changed = ProtocolCodec.displayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori) {
+                sendControl(changed)
+            }
+            Task {
+                try? await self.capturePipeline?.start(displayID: vd.0, width: vd.1, height: vd.2, codec: self.currentCodec)
+            }
+
+        case let .pointerMove(x, y):
+            inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds)
+
+        case let .pointerDelta(dx, dy):
+            inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
+
+        case let .pointerButton(x, y, btn, down, useCur):
+            let ok = inputEngine.handlePointerButton(
+                xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
+                displayBounds: displayManager.currentBounds, forceBorrow: false
+            )
+            if !ok, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
+                sendControl(notice)
+            }
+
+        case let .confirmFocusBorrow(x, y, btn):
+            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: displayManager.currentBounds, forceBorrow: true)
+            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: displayManager.currentBounds, forceBorrow: true)
+
+        case let .scroll(x, y, dx, dy, _):
+            inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
+
+        case let .key(code, mods, down):
+            inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down)
+
+        case let .textCommit(text, bracketed):
+            inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
+
+        case let .semanticTap(x, y):
+            let pt = inputEngine.mapNormalized(x, y, in: displayManager.currentBounds)
+            if !inputEngine.trySemanticPressSync(at: pt) {
+                if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
+                    sendControl(notice)
+                }
+            }
+
+        case .windowListRequest:
+            let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
+            if let data = ProtocolCodec.windowList(wins) { sendControl(data) }
+
+        case let .pullWindow(wid):
+            inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: displayManager.currentBounds)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self else { return }
+                let wins = self.inputEngine.listWindows(virtualDisplayID: self.displayManager.displayID)
+                if let data = ProtocolCodec.windowList(wins) { self.sendControl(data) }
+            }
+
+        case let .returnWindow(wid):
+            inputEngine.returnWindow(wid)
+
+        case let .axInspectRequest(x, y):
+            inputEngine.inspectElement(xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds) { [weak self] role, title, text, actions in
+                if let resp = ProtocolCodec.axInspectResponse(role: role, title: title, text: text, actions: actions) {
+                    self?.sendControl(resp)
+                }
+            }
+
+        case let .clipboardPush(text):
+            inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: false)
+
+        case let .ping(tsUs):
+            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 0, fps: 60, bitrateKbps: 12_000) {
+                sendControl(pong)
+            }
+        }
+    }
+
+    private func sendControl(_ data: Data) {
+        guard let h = serverHandle else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            _ = vela_server_send_control_json(h, base, data.count)
+        }
+    }
+
+    private func sendVideo(gopId: UInt32, frameId: UInt32, ptsUs: UInt64, width: UInt16, height: UInt16, codec: VelaVideoCodec, flags: UInt8, data: Data) {
+        guard let h = serverHandle else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            _ = vela_server_send_video(h, gopId, frameId, ptsUs, width, height, codec.wireId, flags, base, data.count)
+        }
+    }
+
+    private func sendStill(gopId: UInt32, frameId: UInt32, width: UInt16, height: UInt16, format: UInt8, data: Data) {
+        guard let h = serverHandle else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            _ = vela_server_send_still(h, gopId, frameId, width, height, format, base, data.count)
+        }
+    }
+}
+
+private func hostEventTrampoline(
+    userdata: UnsafeMutableRawPointer?,
+    eventKind: UInt32,
+    data: UnsafePointer<UInt8>?,
+    len: Int
+) {
+    guard let userdata else { return }
+    let ctrl = Unmanaged<HostSessionController>.fromOpaque(userdata).takeUnretainedValue()
+    let bytes = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
+    ctrl.handleFfiEvent(kind: eventKind, data: bytes)
+}

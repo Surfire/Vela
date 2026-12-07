@@ -1,0 +1,181 @@
+# Vela 项目正式开发交接文档（M0 → M0.5 / M1 Handoff）
+
+> **交接日期**：2026-12-07
+> **项目路径**：`<workspace>/Vela`（`main` 分支）
+> **开源协议**：MIT License（Copyright 2026 Surfire）
+> **必读配套文档**：[AGENTS.md](../AGENTS.md) · [docs/ARCHITECTURE.md](ARCHITECTURE.md) · [README.md](../README.md)
+
+---
+
+## 1. 项目愿景与产品北极星
+
+**Vela** 是一款面向 **Mac 多屏重度用户** 的非侵入式 Android → macOS 远程桌面（MIT 开源），核心定位是**取长补短，超越现有 Mirra / Sunshine / RustDesk 的体验短板**：
+
+1. **不黑屏、不锁屏、最小打扰**：告别 Apple Screen Sharing 高性能虚拟屏同账户强制黑屏/断连锁屏的限制；Mac 实体显示器全程正常亮屏使用。
+2. **手机横屏 / 竖屏原生比例无缝适配**：同一块 HiDPI 虚拟副屏在同 `displayID` 上原位切换竖屏与横屏，无需销毁重建，并自动重排拉入窗口。
+3. **国产/中文 Android 输入法 100% 兼容**：解决 Mirra 及传统 VNC 在微信输入法 / 搜狗 / 百度 / vivo Jovi / Gboard 下吞字、拼音组字失效、空缓冲退格失效及污染 Mac 剪贴板的痛点。
+4. **脱离外接键鼠依然丝滑（移动端原生交互）**：窗口拉取/归位 + 单入口可折叠底部交互坞 + 惯性触控板 + 按需 AX 语义直读 + 终端安全语音预览胶囊。
+5. **跨网透明直通**：基于共享 Rust QUIC 核，不依赖死板的 `100.64.0.0/10` VPN 网卡检测，原生兼容局域网、官方 Tailscale、**FlClash / mihomo 内置 Tailscale TUN**、WireGuard、IPv6。
+6. **后续兼容免装上位端（M3）**：统一双层渲染呈现器 `FrameSurfacePresenter` 已预留 `BitmapOverlay` 层，M3 阶段可直接挂接 Apple RFB 3.889 标准加密后端救急使用。
+
+---
+
+## 2. 已定型的架构决策与红线（经 Gemini 4 Carbon + MIT Axiomatic Design 双审，严禁走回头路）
+
+在进入 M0.5/M1 迭代前，以下 **8 条底线已由外部可行性评审（Gemini 4 Carbon）与 MIT Axiomatic Design 审核敲定**，切勿推翻重蹈覆辙：
+
+1. **诚实遵守 macOS Single-Seat 模型**：macOS WindowServer 全局只有一个硬件光标、一个 Frontmost App、每个 App 一个 Key Window。**禁止虚标“任意 App 后台零焦点鼠标点击”**。控制面严格锚定内核 HID 空闲遥测（`CGEventSource.secondsSinceLastEventType(.hidSystemState, ...)`）：
+   * Mac 物理键鼠空闲 `>= 1.5s` → 直接操控副屏目标窗口；
+   * Mac 物理键鼠活跃 `< 1.5s` → 默认仅尝试 Mode A（80ms 熔断单点 `AXPress`），若控件不支持则向手机发 `FocusRequiredNotice`，经用户确认后执行 `<35ms` 借还焦点（且仅在物理鼠标未移动时归还）。
+2. **严禁常驻全量 `AXObserver` 或强开 Electron `AXManualAccessibility`**：会导致 VS Code/Chrome 内存暴涨 200~500MB 与主屏掉帧。所有 AX 查询必须按需单点执行，放入独立串行队列 `app.vela.ax.serial` 并强制 `AXUIElementSetMessagingTimeout(..., 0.08)`（80ms 熔断），文本读取硬截断 16KB 防止拷贝多 MB 终端 scrollback。
+3. **主工作区坚持「会话级懒回收 HiDPI `CGVirtualDisplay` + 整副屏 `ScreenCaptureKit` 采集」**：
+   * 放弃 `SCContentFilter(desktopIndependentWindow:)` 作为默认交互路径（它会漏抓所有右键菜单、代码补全浮窗、Popover 与跨进程 `openAndSavePanelService`）。
+   * 虚拟副屏在首次连接时创建，1px 对角线角点拼接主屏防物理鼠标误滑入，断开后保活 10 分钟懒回收并在回收前归位所有拉入窗口。
+   * **本机 macOS 27.0.1 实测结论**：单个 `CGVirtualDisplay` 的初始 EDID 不会同时暴露旋转后的模式，切换横竖屏需保留 `VelaVirtualDisplayShim.m` 中的 `selectDisplayMode` → `applySettings:` 同 `displayID` 原位降级路径（已实测 `same=true` 成功切换 `1248×2800 @2x` ↔ `2800×1248 @2x`）。
+4. **视频传输严禁改回 QUIC Unreliable Datagram**：1% 丢包下会引发 150 包 IDR 关键帧雪崩。必须坚持 **QUIC Stream-per-Frame** + **锁死 `1120B` 最大 UDP payload（关闭 PMTU 探测）** 适配 5G IPv6 + FlClash TUN + Tailscale 1280B 双层封装 + **`gop_id` 纪元护栏**（仅可 `reset` 标记为 `is_disposable` 的非参考帧；参考帧排队 `>120ms` 则触发新 `gop_id` IDR 并统一 reset 旧 GOP）。
+5. **渲染层坚持「零拷贝硬解 + 静止 4:4:4 无损叠图（Hybrid Still-Sharpness）」**：Android 硬件解码器普遍不支持 HEVC 4:4:4，软解必发烫。坚持 `VideoToolbox HEVC 4:2:0 → MediaCodec SurfaceView` 零拷贝直出 + 静止 `250ms` 补发 1 帧无损 PNG/JPEG 叠在 `BitmapOverlay`，**M0~M2 不要引入 FFmpeg 软解或手搓 YUV OpenGL Shader**；M3 RFB 脏矩形直接复用 `BitmapOverlay`。
+6. **输入法坚持「哨兵缓冲 `InputConnection` + Mac 三级 Unicode 直注」**：Android 端绝不用 `TYPE_NULL`；Mac 端按 `AXSelectedText`（原生控件）→ `CGEventKeyboardSetUnicodeString`（每包 `<=20` UTF-16 码元，覆盖终端/Electron/Chrome 且零剪贴板污染）→ `org.nspasteboard.TransientType` 原子剪贴板（>100 字符大段粘贴）顺序执行。
+7. **终端语音安全红线**：识别当前窗口为 Terminal / Ghostty / iTerm2 / IDE 时，物理级禁止自动追加 `\r`/`\n`，强制走 Android 语音预览胶囊由用户显式点 `[仅填入]` 或 `[填入并回车 ↵]`，多行粘贴包裹 Bracketed Paste `\x1b[200~...\x1b[201~`。
+8. **移动端交互零冲突**：禁止左右屏幕边缘划入轮盘（撞 Android 返回手势）和三指滑动（撞 OriginOS/HyperOS/ColorOS 三指截屏）；坚持单一可折叠底部交互坞，不加多余悬浮球。
+
+---
+
+## 3. 当前代码结构与真实状态（严格区分 Verified / Built / Pending）
+
+### 3.1 代码清单
+```text
+Vela/
+├── LICENSE / README.md / AGENTS.md
+├── docs/
+│   ├── ARCHITECTURE.md                                # v2.2 架构设计定稿
+│   └── HANDOFF.md                                     # 本交接文档
+├── core/                                              # Rust Workspace (Edition 2024)
+│   ├── Cargo.toml
+│   ├── vela-protocol/src/lib.rs                       # 二进制视频/静止帧头 + postcard ControlMessage
+│   ├── vela-transport/src/
+│   │   ├── lib.rs                                     # quinn QUIC Server/Client, Happy Eyeballs, GOP-fenced Stream-per-Frame
+│   │   ├── tls.rs                                     # 自签持久化证书 + SHA-256 指纹固定 / TOFU
+│   │   └── abr.rs                                     # RTT 梯度自适应码率控制器
+│   └── vela-ffi/
+│       ├── include/vela_ffi.h                         # macOS Swift C-ABI 头文件
+│       └── src/{lib.rs, android_jni.rs}               # C-ABI + Android JNI 桥接
+├── macos/                                             # Swift 6 Package (macOS 15+)
+│   ├── Package.swift
+│   └── Sources/
+│       ├── CVelaCore/{include/, VelaVirtualDisplayShim.m, lib/libvela_ffi.a}
+│       ├── VelaHostCore/
+│       │   ├── ProtocolCodec.swift                    # Rust serde_json 精确映射
+│       │   ├── VirtualDisplayManager.swift            # 会话懒回收 + 1px 角点 + 横竖屏逻辑尺寸对齐
+│       │   ├── CapturePipeline.swift                  # ScreenCaptureKit + VideoToolbox + 250ms Still PNG
+│       │   ├── InputAndAXEngine.swift                 # HID 空闲门控 + 80ms AX + 三级 Unicode + 窗口拉取/归位
+│       │   └── HostSessionController.swift            # Rust FFI 回调总控
+│       └── VelaHostApp/main.swift                     # `vela-host` CLI 入口与 `--self-test`
+├── android/                                           # Kotlin + Jetpack Compose + Material 3 (minSdk 30, targetSdk 36)
+│   ├── gradlew / build.gradle.kts / settings.gradle.kts / local.properties
+│   └── app/
+│       ├── build.gradle.kts                           # arm64-v8a, R8 Release 仅 5.0 MB
+│       └── src/main/
+│           ├── jniLibs/arm64-v8a/libvela_ffi.so       # 3.2 MB stripped, 16KB 页对齐
+│           └── java/app/vela/android/
+│               ├── MainActivity.kt                    # 首页连接配置（本地持久化 LAN & Tailscale IP）
+│               ├── SessionActivity.kt                 # 全屏会话 + 500ms 防抖横竖屏 + 底部交互坞 + 语音胶囊 + 窗口/AX 抽屉
+│               ├── transport/VelaNativeClient.kt      # JNI 封装 + 协议构造器
+│               ├── video/FrameSurfacePresenter.kt     # MediaCodec->SurfaceView + BitmapOverlay
+│               └── input/{VelaImeBridge.kt, TouchpadGestureEngine.kt}
+└── scripts/
+    ├── build-rust-macos.sh
+    └── build-rust-android.sh
+```
+
+### 3.2 当前验证矩阵
+
+| 模块 | 状态 | 实测证据 | 剩余验证缺口 |
+| :--- | :---: | :--- | :--- |
+| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **6/6 通过**（0.12s，含真实 QUIC 回环、视频/静止帧、错误指纹拒绝、ABR） | 建议后续补 GOP stall 触发 IDR 集成测试 |
+| **Rust 双端交叉产物** | ✅ **Built** | macOS `libvela_ffi.a` 与 Android `arm64-v8a/libvela_ffi.so`（3.2 MB，16KB 页对齐）编译成功 | — |
+| **macOS `vela-host`** | ✅ **Verified（本机自检）** | macOS 27.0.1 实测 `--self-test` 全绿：UDP QUIC 绑定 + 持久化指纹 + Portrait `1248×2800 @2x` → Landscape `2800×1248 @2x`（`same=true`）+ 无残留销毁 + 发现 8 个多屏窗口 | **尚未实测真实 `ScreenCaptureKit` 推流至 Android**（需给宿主终端/App 授「录屏与系统录音」TCC 权限） |
+| **Android `Vela` APK** | ✅ **Built** | `app-debug.apk` 与 `app-release-unsigned.apk`（**5.0 MB**）均一次编译打包成功 | **尚未在 Android 真机上安装并跑通端到端串流/输入法/横竖屏实测**（打包时手机未插 USB） |
+
+---
+
+## 4. 本机开发环境与实测可用构建命令
+
+当前开发机（Apple Silicon macOS 27.0.1 / Xcode 27.0 / Swift 6.4 / Rust 1.96.0）环境路径如下：
+- **Rust**：`$HOME/.cargo/bin`（已装 `aarch64-apple-darwin`、`aarch64-linux-android`）
+- **JDK**：`/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`（系统默认 PATH 无 `java`，构建 Gradle 必须显式导出 `JAVA_HOME`）
+- **Android SDK / NDK**：`$HOME/Library/Android/sdk`（`platforms/android-36`，`ndk/28.2.13676358`）
+- **本机常用网络地址配置**（用于真机联调，按实际环境填写）：
+  - Mac 局域网 IP：`<MAC_LAN_IP>`（如 `192.168.x.x`）
+  - Mac Tailscale IP：`<MAC_TAILSCALE_IP>`（如 `100.x.y.z`）
+  - 测试手机：Android 真机（OriginOS，支持 `FlClash` 内置 Tailscale TUN）
+
+```bash
+# 1. 运行 Rust 单元测试
+PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path core/Cargo.toml --workspace
+
+# 2. 重新编译 macOS + Android Rust 库
+./scripts/build-rust-macos.sh
+./scripts/build-rust-android.sh
+
+# 3. 编译并自检 macOS Host（或直接启动监听 UDP 47890）
+(cd macos && swift build && ./.build/debug/vela-host --self-test)
+(cd macos && ./.build/debug/vela-host --port 47890)
+
+# 4. 编译 Android Debug / Release APK
+export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+(cd android && ./gradlew :app:assembleDebug)
+(cd android && ./gradlew :app:assembleRelease)
+
+# 5. 插上手机后一键安装
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+---
+
+## 5. 已知技术细节与待打磨项（接手立刻注意）
+
+1. **首次真机连入时的 `SurfaceView` 宽高比适配（高优先视觉打磨）**：
+   * 当前 `SessionActivity.kt` 中 `SurfaceView` 使用 `MATCH_PARENT`，若手机实际安全区比例与 Mac 对齐到 8pt 后的虚拟屏比例有微小差异，需根据 `HelloAck` / `DisplayChanged` 下发的 `(display_width, display_height)` 动态计算精确 AspectRatio 容器（居中 FIT，杜绝画面轻微拉伸，并把触控归一化坐标严格映射到视频显示矩形而非整屏黑边！）。
+2. **`build-rust-macos.sh` 链接版本警告**：
+   * 当前 Rust 默认按 macOS 27.0 编译 `libvela_ffi.a`，SwiftPM 链接目标为 macOS 15.0 会打印 `ld: warning: object file was built for newer 'macOS' version (27.0)`。在 `build-rust-macos.sh` 加上 `export MACOSX_DEPLOYMENT_TARGET=15.0` 即可彻底消除。
+3. **macOS `CapturePipeline` 静止图格式升级**：
+   * 当前 M0 静止图使用系统原生 `ImageIO` PNG（超过 2MB 降级 Q96 JPEG），免除了额外依赖；后续可评测 `WebP` 编码（`kUTTypeWebP` / libwebp）以进一步将跨公网静止高清图体积压缩 60%+。
+4. **macOS Host 形态演进**：
+   * M0 为便于快速验证采用 CLI 进程 `vela-host`；M1 应打包成标准 `.app` Bundle（含菜单栏常驻图标、二维码配对弹窗、清晰的「屏幕录制 + 辅助功能」TCC 引导，方便 macOS TCC 持久化授权）。
+5. **Android 侧权限与生命周期补齐**：
+   * `RECORD_AUDIO` 运行时动态申请（点击语音按钮前如未授权应弹窗申请，否则 `SpeechRecognizer` 静默报错）；
+   * 添加 `ForegroundService` 后台保活与断线自动重连状态机；
+   * 补充 `VelaNativeClient` 回调里的 `DisplayChanged` / `ActiveAppChanged` 处理（驱动底部交互坞动态切换 Terminal / IDE / Browser 快捷键！）。
+6. **Git 首次提交**：
+   * 仓库目前仅 `git init -b main`，所有 M0 代码为未追踪状态，建议接手 PM 在完成一次全量检查或 M0.5 首次真机通车后做干净的初始提交。
+
+---
+
+## 6. 接手 PM 优先执行路线图（Action Queue）
+
+### Phase M0.5 · 真机端到端通车（第一优先级，预计 1~2 天）
+1. **真机装包与首次通车**：连接 Android 真机，`adb install -r app-debug.apk`，在 Mac 启动 `vela-host`（授予 Screen Recording & Accessibility 权限）。
+2. **修通首个画面与比例精确映射**：
+   * 修复 `SurfaceView` + `BitmapOverlay` 按远端 `(width, height)` 精确 FIT 居中布局及触控坐标反向映射；
+   * 实测 **LAN (`<MAC_LAN_IP>:47890`)** 与 **FlClash Tailscale (`<MAC_TAILSCALE_IP>:47890`)** 两条链路均秒连出图；
+   * 实测 **静止 250ms 后 4:4:4 静止高清图叠层** 与运动切回无闪烁；
+   * 实测 **手机竖屏 ↔ 横屏旋转**：验证 500ms 防抖、Mac 同 `displayID` 原位切模式、Android `MediaCodec` 无黑屏切换。
+3. **实测中文输入法与三级 Unicode 注入**：
+   * 在手机微信输入法 / Jovi / Gboard 下向 Mac Terminal、VS Code、微信/备忘录输入中英混排、Emoji、长文本与连续退格，确认零吞字、零剪贴板污染。
+4. **建立 M0.5 真机实测回归记录**（严格区分实机录屏/日志验证结果，拒绝纸面验收）。
+
+### Phase M1 · 多屏生产力闭环与 macOS 菜单栏 App（1~2 周）
+- Mac Host 升级为 `.app` 菜单栏应用（含二维码配对、TCC 状态面板、一键归位所有窗口）；
+- 完善 **ActiveAppChanged** 实时推送 → Android 底部坞按 `bundleIdentifier` 自动切换 Terminal / IDE / Browser 快捷键；
+- 打磨 **一键拉窗/归位 + 底部胶囊横滑切已拉入窗口** 与 **AX 静止态磁吸/语义直读抽屉**；
+- 完善 `RECORD_AUDIO` 动态权限 + 语音预览胶囊与 Mac 本机 `type4me` / `Mira` ASR 可选桥接。
+
+### Phase M2 · 音频、双向富媒体剪贴板与文件传输（1~2 周）
+- `ScreenCaptureKit` 音频 → Opus 48kHz 低延迟编码 → Android `AudioTrack` + 前台服务保活；
+- 双向富媒体剪贴板（文字/HTML/图片）+ QUIC 可靠流断点续传文件拖拽；
+- 可选外接键盘最小权限 `KeyCaptureService`（`canRetrieveWindowContent=false`）。
+
+### Phase M3 · 免装上位端兼容（Mirra 模式）与发版打磨
+- 接入独立 `RfbBackend`（Apple Screen Sharing RFB 3.889 标准加密模式），复用 `FrameSurfacePresenter.BitmapOverlay`；
+- PiP 画中画、Baseline Profile、GitHub Releases MIT 开源发布。

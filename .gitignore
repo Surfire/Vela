@@ -1,0 +1,33 @@
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Rust
+target/
+core/target/
+**/*.rs.bk
+
+# Swift / macOS
+macos/.build/
+macos/.swiftpm/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+DerivedData/
+macos/Sources/CVelaCore/lib/
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Local runtime / logs
+*.log
+.env

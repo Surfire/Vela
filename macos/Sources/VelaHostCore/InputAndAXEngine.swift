@@ -1,0 +1,506 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// Non-intrusive Input, 3-Tier Unicode Injection, Window Pull/Return, and 80ms-Fused On-Demand AX Engine.
+/// Strictly obeys macOS Single-Seat reality via Kernel HID Idle Gate (`secondsSinceLastEventType`).
+public final class InputAndAXEngine: @unchecked Sendable {
+    private let axQueue = DispatchQueue(label: "app.vela.ax.serial", qos: .userInitiated)
+    private let stateLock = NSLock()
+
+    /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
+    private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+    private var virtualCursorPos: CGPoint = .zero
+
+    /// Bundle IDs known to be terminals or code editors where auto-CR is strictly forbidden
+    /// and Bracketed Paste is used for multi-line text.
+    private static let terminalBundleIds: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "dev.warp.Warp-Stable",
+        "com.github.wez.wezterm",
+    ]
+
+    public init() {}
+
+    /// Kernel-anchored HID idle telemetry: returns true when Mac physical keyboard/mouse was used within `thresholdSec`.
+    public func isMacPhysicalHidActive(thresholdSec: Double = 1.5) -> Bool {
+        let kbIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+        let mouseClickIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
+        return min(kbIdle, min(mouseMoveIdle, mouseClickIdle)) < thresholdSec
+    }
+
+    public func isAccessibilityTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+
+    // MARK: - Pointer / Scroll / Key inside Virtual Display
+
+    public func mapNormalized(_ xNorm: Double, _ yNorm: Double, in bounds: CGRect) -> CGPoint {
+        let cx = max(0.0, min(1.0, xNorm))
+        let cy = max(0.0, min(1.0, yNorm))
+        return CGPoint(
+            x: bounds.origin.x + cx * bounds.width,
+            y: bounds.origin.y + cy * bounds.height
+        )
+    }
+
+    public func movePointerAbsolute(xNorm: Double, yNorm: Double, displayBounds: CGRect) {
+        let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+        stateLock.lock()
+        virtualCursorPos = pt
+        stateLock.unlock()
+
+        // Do not move hardware cursor while Mac user is actively using physical mouse/keyboard.
+        guard !isMacPhysicalHidActive() else { return }
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    public func movePointerDelta(dx: Double, dy: Double, displayBounds: CGRect) {
+        stateLock.lock()
+        var pt = virtualCursorPos
+        if !displayBounds.contains(pt) {
+            pt = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+        }
+        pt.x = max(displayBounds.minX, min(displayBounds.maxX - 1, pt.x + dx))
+        pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
+        virtualCursorPos = pt
+        stateLock.unlock()
+
+        guard !isMacPhysicalHidActive() else { return }
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Handles a mouse click; returns `false` if Mac physical HID is currently active (<1.5s) and
+    /// Mode A semantic action could not complete it (caller emits FocusRequiredNotice).
+    public func handlePointerButton(
+        xNorm: Double,
+        yNorm: Double,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool,
+        displayBounds: CGRect,
+        forceBorrow: Bool = false
+    ) -> Bool {
+        let pt: CGPoint
+        if useCurrentPos {
+            stateLock.lock()
+            pt = displayBounds.contains(virtualCursorPos) ? virtualCursorPos : CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+            stateLock.unlock()
+        } else {
+            pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+            stateLock.lock()
+            virtualCursorPos = pt
+            stateLock.unlock()
+        }
+
+        // If Mac physical HID is active and caller didn't explicitly confirm Focus-Borrow:
+        // try Mode A pure AXPress on mouse-down; if unavailable, notify phone cleanly instead of stealing focus mid-typing!
+        if !forceBorrow && isMacPhysicalHidActive() {
+            if button == .left && down {
+                if trySemanticPressSync(at: pt) {
+                    return true
+                }
+                return false
+            }
+            return true
+        }
+
+        let prevCursor = CGEvent(source: nil)?.location
+        let prevApp = forceBorrow ? NSWorkspace.shared.frontmostApplication : nil
+
+        let (mType, mBtn): (CGEventType, CGMouseButton) = {
+            switch (button, down) {
+            case (.left, true): return (.leftMouseDown, .left)
+            case (.left, false): return (.leftMouseUp, .left)
+            case (.right, true): return (.rightMouseDown, .right)
+            case (.right, false): return (.rightMouseUp, .right)
+            case (.middle, true): return (.otherMouseDown, .center)
+            case (.middle, false): return (.otherMouseUp, .center)
+            }
+        }()
+
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
+            ev.post(tap: .cghidEventTap)
+        }
+
+        if forceBorrow && !down, let prevCursor {
+            // Brief focus borrow finished: restore previous app & cursor only if physical mouse didn't move.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                guard let self, !self.isMacPhysicalHidActive(thresholdSec: 0.25) else { return }
+                prevApp?.activate(options: [])
+                CGWarpMouseCursorPosition(prevCursor)
+            }
+        }
+        return true
+    }
+
+    public func handleScroll(xNorm: Double, yNorm: Double, dx: Double, dy: Double, displayBounds: CGRect) {
+        guard !isMacPhysicalHidActive() else { return }
+        let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        if let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
+            scroll.post(tap: .cghidEventTap)
+        }
+    }
+
+    public func handleKey(macKeycode: UInt16, modifiers: UInt32, down: Bool) {
+        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(macKeycode), keyDown: down) else { return }
+        var flags: CGEventFlags = []
+        if (modifiers & 0x01) != 0 { flags.insert(.maskShift) }
+        if (modifiers & 0x02) != 0 { flags.insert(.maskControl) }
+        if (modifiers & 0x04) != 0 { flags.insert(.maskAlternate) }
+        if (modifiers & 0x08) != 0 { flags.insert(.maskCommand) }
+        ev.flags = flags
+        ev.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - 3-Tier Unicode Text Injection (Fixes ALL Chinese Android IME Issues!)
+
+    /// Injects arbitrary UTF-8 (Chinese, English, Emoji, symbols) from Android IME or Voice Capsule.
+    /// Level 1: AXSelectedText on native AppKit/SwiftUI fields (zero clipboard, zero focus steal).
+    /// Level 2: Native `CGEventKeyboardSetUnicodeString` (chunked <=20 UTF-16 units, works in Terminal/VS Code/Chrome with ZERO clipboard pollution!).
+    /// Level 3: Atomic `NSPasteboard` with `org.nspasteboard.TransientType` only for bulk >100-char pastes.
+    public func injectUnicodeText(_ text: String, bracketedPasteIfMultiline: Bool) {
+        guard !text.isEmpty else { return }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let bundleId = frontApp?.bundleIdentifier ?? ""
+        let isTerminal = Self.terminalBundleIds.contains(bundleId)
+
+        // Safety invariant: sanitize bare \r/\n in terminal when bracketedPasteIfMultiline is enabled
+        // so voice/IME commits can never accidentally execute an unconfirmed shell command.
+        let safeText: String
+        if isTerminal && bracketedPasteIfMultiline && (text.contains("\n") || text.contains("\r")) {
+            let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            safeText = "\u{1B}[200~" + cleaned + "\u{1B}[201~"
+        } else {
+            safeText = text
+        }
+
+        // Level 1: Try AXSelectedText on native non-Chromium/non-terminal apps for short/medium commits
+        if !isTerminal && !bundleId.contains("Chrome") && !bundleId.contains("Electron") && !bundleId.contains("VSCode") && safeText.count <= 200 {
+            if tryAxInsertTextSync(safeText) {
+                return
+            }
+        }
+
+        // Level 2: Native macOS CGEventKeyboardSetUnicodeString (zero clipboard impact!)
+        let utf16 = Array(safeText.utf16)
+        if utf16.count <= 100 {
+            postUnicodeCGEvents(utf16)
+            return
+        }
+
+        // Level 3: Atomic TransientType Clipboard Paste for large text payloads (>100 UTF-16 units)
+        pasteWithTransientClipboard(safeText)
+    }
+
+    private func postUnicodeCGEvents(_ utf16: [UniChar]) {
+        let chunkSize = 20 // macOS CGEventKeyboardSetUnicodeString safe per-event limit
+        var idx = 0
+        while idx < utf16.count {
+            let end = min(idx + chunkSize, utf16.count)
+            var slice = Array(utf16[idx..<end])
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+            idx = end
+        }
+    }
+
+    private func pasteWithTransientClipboard(_ text: String) {
+        DispatchQueue.main.async {
+            let pb = NSPasteboard.general
+            let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
+                var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types {
+                    if let d = item.data(forType: t) { dict[t] = d }
+                }
+                return dict
+            }
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            // Mark transient so clipboard history managers (Lumen/Paste) ignore this temporary transfer
+            pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+
+            // Synthesize Cmd+V (keycode 9 = 'v')
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+                down.flags = .maskCommand
+                up.flags = .maskCommand
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+
+            // Restore original clipboard after target app consumes paste
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                pb.clearContents()
+                for dict in savedItems {
+                    let item = NSPasteboardItem()
+                    for (t, d) in dict { item.setData(d, forType: t) }
+                    pb.writeObjects([item])
+                }
+            }
+        }
+    }
+
+    // MARK: - On-Demand 80ms-Fused AX Engine (Zero Background Observer Tax)
+
+    private func makeFusedSystemElement() -> AXUIElement {
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.08) // 80ms circuit breaker
+        return sys
+    }
+
+    private func tryAxInsertTextSync(_ text: String) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        return axQueue.sync {
+            let sys = makeFusedSystemElement()
+            var focusedRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+                  let focused = focusedRef else { return false }
+            let el = focused as! AXUIElement
+            AXUIElementSetMessagingTimeout(el, 0.08)
+
+            var settable = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
+                  settable.boolValue else { return false }
+            return AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success
+        }
+    }
+
+    public func trySemanticPressSync(at pt: CGPoint) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        return axQueue.sync {
+            let sys = makeFusedSystemElement()
+            var elOut: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(sys, Float(pt.x), Float(pt.y), &elOut) == .success,
+                  let el = elOut else { return false }
+            AXUIElementSetMessagingTimeout(el, 0.08)
+
+            var actionsRef: CFArray?
+            guard AXUIElementCopyActionNames(el, &actionsRef) == .success,
+                  let actions = actionsRef as? [String],
+                  actions.contains(kAXPressAction as String) else { return false }
+            return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+        }
+    }
+
+    public func inspectElement(xNorm: Double, yNorm: Double, displayBounds: CGRect, completion: @escaping @Sendable (String, String, String, [String]) -> Void) {
+        let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+        axQueue.async {
+            guard AXIsProcessTrusted() else {
+                completion("NoPermission", "", "Grant Accessibility permission in System Settings", [])
+                return
+            }
+            let sys = self.makeFusedSystemElement()
+            var elOut: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(sys, Float(pt.x), Float(pt.y), &elOut) == .success,
+                  let el = elOut else {
+                completion("Unknown", "", "", [])
+                return
+            }
+            AXUIElementSetMessagingTimeout(el, 0.08)
+
+            func copyStr(_ attr: String) -> String {
+                var v: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return "" }
+                return (v as? String) ?? ""
+            }
+
+            let role = copyStr(kAXRoleAttribute)
+            let title = copyStr(kAXTitleAttribute)
+            let rawVal = copyStr(kAXValueAttribute)
+            // Bound text length to 16KB to avoid copying multi-MB terminal scrollback buffers!
+            let boundedText = rawVal.count > 16_384 ? String(rawVal.suffix(16_384)) : rawVal
+
+            var actionsRef: CFArray?
+            _ = AXUIElementCopyActionNames(el, &actionsRef)
+            let actions = (actionsRef as? [String]) ?? []
+            completion(role, title, boundedText, actions)
+        }
+    }
+
+    // MARK: - Multi-Display Window Listing, Pull to Phone Display & Safe Return
+
+    public func listWindows(virtualDisplayID: CGDirectDisplayID?) -> [VelaWindowInfo] {
+        var displayCount: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &displayCount)
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        CGGetActiveDisplayList(displayCount, &displays, &displayCount)
+        let displayBoundsMap: [(UInt8, CGDirectDisplayID, CGRect)] = displays.enumerated().map { (UInt8($0.offset + 1), $0.element, CGDisplayBounds($0.element)) }
+
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        let runningApps = Dictionary(
+            NSWorkspace.shared.runningApplications
+                .filter { $0.processIdentifier > 0 }
+                .map { ($0.processIdentifier, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var result: [VelaWindowInfo] = []
+
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            guard let wid = info[kCGWindowNumber as String] as? UInt32,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+
+            let rect = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 0,
+                height: boundsDict["Height"] ?? 0
+            )
+            guard rect.width >= 120 && rect.height >= 80 else { continue }
+
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let title = (info[kCGWindowName as String] as? String) ?? ownerName
+            let bundleId = runningApps[pid]?.bundleIdentifier ?? ""
+            if bundleId == "com.apple.WindowManager" || bundleId == "com.apple.dock" { continue }
+
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            var dIndex: UInt8 = 1
+            var onVirtual = false
+            for (idx, did, db) in displayBoundsMap {
+                if db.contains(center) {
+                    dIndex = idx
+                    if let vdid = virtualDisplayID, did == vdid { onVirtual = true }
+                    break
+                }
+            }
+
+            result.append(VelaWindowInfo(
+                windowId: wid,
+                pid: pid,
+                appName: ownerName,
+                bundleId: bundleId,
+                title: title.isEmpty ? ownerName : title,
+                displayIndex: dIndex,
+                isOnVirtualDisplay: onVirtual
+            ))
+        }
+        return result
+    }
+
+    public func pullWindowToVirtualDisplay(windowId: UInt32, virtualBounds: CGRect) {
+        guard AXIsProcessTrusted() else { return }
+        axQueue.async {
+            guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+                  let info = list.first,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { return }
+
+            let origRect = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 800,
+                height: boundsDict["Height"] ?? 600
+            )
+            if let axWin = self.findAXWindow(pid: pid, nearFrame: origRect) {
+                self.stateLock.lock()
+                if self.pulledWindowOriginalFrames[windowId] == nil {
+                    self.pulledWindowOriginalFrames[windowId] = (pid, origRect)
+                }
+                self.stateLock.unlock()
+
+                var targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + 24)
+                var targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - 24))
+                if let posVal = AXValueCreate(.cgPoint, &targetPos) {
+                    AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+                }
+                if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
+                    AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
+                }
+            }
+        }
+    }
+
+    public func returnWindow(_ windowId: UInt32) {
+        stateLock.lock()
+        let saved = pulledWindowOriginalFrames.removeValue(forKey: windowId)
+        stateLock.unlock()
+        guard let saved else { return }
+        restoreWindow(pid: saved.pid, originalFrame: saved.frame)
+    }
+
+    public func returnAllPulledWindows() {
+        stateLock.lock()
+        let all = pulledWindowOriginalFrames
+        pulledWindowOriginalFrames.removeAll()
+        stateLock.unlock()
+        for (_, saved) in all {
+            restoreWindow(pid: saved.pid, originalFrame: saved.frame)
+        }
+    }
+
+    /// Refits all currently pulled windows whenever phone rotates between Portrait & Landscape.
+    public func refitPulledWindows(to virtualBounds: CGRect) {
+        stateLock.lock()
+        let ids = Array(pulledWindowOriginalFrames.keys)
+        stateLock.unlock()
+        for wid in ids {
+            pullWindowToVirtualDisplay(windowId: wid, virtualBounds: virtualBounds)
+        }
+    }
+
+    private func restoreWindow(pid: pid_t, originalFrame: CGRect) {
+        guard AXIsProcessTrusted() else { return }
+        axQueue.async {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.08)
+            var winsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &winsRef) == .success,
+                  let wins = winsRef as? [AXUIElement],
+                  let win = wins.first else { return }
+            var pos = originalFrame.origin
+            var size = originalFrame.size
+            if let pVal = AXValueCreate(.cgPoint, &pos) {
+                AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+            }
+            if let sVal = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
+            }
+        }
+    }
+
+    private func findAXWindow(pid: pid_t, nearFrame: CGRect) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let wins = winsRef as? [AXUIElement] else { return nil }
+        for win in wins {
+            AXUIElementSetMessagingTimeout(win, 0.08)
+            var posRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+               let posVal = posRef {
+                var pt = CGPoint.zero
+                AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
+                if abs(pt.x - nearFrame.origin.x) < 40 && abs(pt.y - nearFrame.origin.y) < 40 {
+                    return win
+                }
+            }
+        }
+        return wins.first
+    }
+}
