@@ -38,6 +38,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("SystemConfiguration"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
         ),

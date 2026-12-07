@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreImage
 import Darwin
 import Foundation
+import SystemConfiguration
 
 /// Classification of a local IPv4 address for Vela QR pairing discovery.
 public enum VelaIPv4Kind: Sendable, Equatable {
@@ -105,6 +106,42 @@ public struct VelaPairingInfo: Sendable, Equatable {
         return .other
     }
 
+    /// Queries macOS SystemConfiguration (`State:/Network/Global/IPv4`) for the OS-designated
+    /// primary physical IPv4 interface (e.g. Ethernet `en12` when a Mac is dual-homed on Ethernet + Wi-Fi `en0`).
+    /// Immune to FlClash/mihomo TUN (`198.18.0.0/15`) and Tailscale `utun*` default-route overrides.
+    public static func primaryIPv4InterfaceName() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "app.vela.host.net" as CFString, nil, nil),
+              let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
+              let primary = dict["PrimaryInterface"] as? String,
+              !primary.isEmpty
+        else {
+            return nil
+        }
+        return primary
+    }
+
+    /// Selects the preferred LAN IPv4 address from discovered `en*` candidates.
+    /// Always prefers the OS `primaryInterface` (preventing asymmetric UDP/QUIC drops on dual-homed
+    /// Ethernet + Wi-Fi Macs), falling back deterministically to the lowest-numbered `en*` interface.
+    public static func selectPreferredLanIPv4(
+        candidates: [(iface: String, ip: String)],
+        primaryInterface: String?
+    ) -> String {
+        guard !candidates.isEmpty else { return "" }
+        let sorted = candidates.sorted { lhs, rhs in
+            if let primary = primaryInterface {
+                let lPrimary = lhs.iface == primary
+                let rPrimary = rhs.iface == primary
+                if lPrimary != rPrimary { return lPrimary && !rPrimary }
+            }
+            let lNum = Int(lhs.iface.dropFirst(2)) ?? Int.max
+            let rNum = Int(rhs.iface.dropFirst(2)) ?? Int.max
+            if lNum != rNum { return lNum < rNum }
+            return lhs.iface < rhs.iface
+        }
+        return sorted.first?.ip ?? ""
+    }
+
     /// Auto-detects live non-loopback LAN and Tailscale IPv4 addresses via `getifaddrs`.
     public static func detectLocalIPv4s() -> (lan: String, tailscale: String) {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -150,13 +187,10 @@ public struct VelaPairingInfo: Sendable, Equatable {
             }
         }
 
-        // Prefer en0 first, then lower-numbered en* interfaces deterministically
-        lanCandidates.sort { lhs, rhs in
-            let lNum = Int(lhs.iface.dropFirst(2)) ?? Int.max
-            let rNum = Int(rhs.iface.dropFirst(2)) ?? Int.max
-            if lNum != rNum { return lNum < rNum }
-            return lhs.iface < rhs.iface
-        }
+        let preferredLan = selectPreferredLanIPv4(
+            candidates: lanCandidates,
+            primaryInterface: primaryIPv4InterfaceName()
+        )
 
         // Prefer utun* for Tailscale if multiple candidates exist
         tsCandidates.sort { lhs, rhs in
@@ -166,7 +200,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
             return lhs.iface < rhs.iface
         }
 
-        return (lanCandidates.first?.ip ?? "", tsCandidates.first?.ip ?? "")
+        return (preferredLan, tsCandidates.first?.ip ?? "")
     }
 
     /// Renders a razor-sharp QR code `NSImage` using native CoreImage (`CIQRCodeGenerator`)
