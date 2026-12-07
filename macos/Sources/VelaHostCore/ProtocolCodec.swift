@@ -71,6 +71,7 @@ public enum IncomingControl: Sendable {
     case axInspectRequest(xNorm: Double, yNorm: Double)
     case clipboardPush(text: String)
     case ping(tsUs: UInt64)
+    case disconnect
 }
 
 public enum ProtocolCodec {
@@ -80,6 +81,7 @@ public enum ProtocolCodec {
             switch str {
             case "WindowListRequest": return .windowListRequest
             case "ReturnAllWindows": return .returnAllWindows
+            case "Disconnect": return .disconnect
             default: return nil
             }
         }
@@ -269,6 +271,15 @@ public enum ProtocolCodec {
                     "bundle_id": $0.bundleId,
                     "png_base64": $0.pngBase64,
                 ] }
+            ]
+        ])
+    }
+
+    public static func textInputFocus(active: Bool, yNorm: Double) -> Data? {
+        encodeJSON([
+            "TextInputFocus": [
+                "active": active,
+                "y_norm": max(0.0, min(1.0, yNorm)),
             ]
         ])
     }

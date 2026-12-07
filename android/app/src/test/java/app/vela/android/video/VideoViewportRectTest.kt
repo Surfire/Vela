@@ -127,4 +127,23 @@ class VideoViewportRectTest {
         assertFalse(rect.contains(0f, 0f))
         assertEquals(0f to 0f, rect.mapTouchToNormalized(100f, 100f))
     }
+
+    @Test
+    fun imeShiftReturnsZeroWhenKeyboardHiddenOrInputAboveKeyboard() {
+        val viewport = VideoViewportRect(left = 3, top = 0, width = 1254, height = 2666)
+        assertEquals(0f, VideoViewportRect.computeImeShiftYPx(viewport, 2666, 0, 0.90f, 200), 1e-3f)
+        // Top browser URL bar (yNorm=0.08) stays completely steady when keyboard opens
+        assertEquals(0f, VideoViewportRect.computeImeShiftYPx(viewport, 2666, 920, 0.08f, 200), 1e-3f)
+    }
+
+    @Test
+    fun imeShiftPansViewportUpwardWhenBottomInputCoveredByKeyboard() {
+        val viewport = VideoViewportRect(left = 3, top = 0, width = 1254, height = 2666)
+        // visibleBottom = 2666 - 920 - 200 = 1546; focusY = 0.85 * 2666 = 2266.1 -> shift = 720.1
+        val shift = VideoViewportRect.computeImeShiftYPx(viewport, 2666, 920, 0.85f, 200)
+        assertEquals(720.1f, shift, 0.2f)
+        // Extreme bottom (yNorm=1.0) clamps smoothly at imeBottomInsetPx (920)
+        val clamped = VideoViewportRect.computeImeShiftYPx(viewport, 2666, 920, 1.0f, 200)
+        assertEquals(920f, clamped, 1e-3f)
+    }
 }

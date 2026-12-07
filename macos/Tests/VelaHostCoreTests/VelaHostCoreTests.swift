@@ -286,7 +286,7 @@ final class VelaHostCoreTests: XCTestCase {
         let info = VelaPairingInfo(
             hostName: "MacBook-Pro",
             lanIp: "192.168.1.10",
-            tailscaleIp: "100.97.36.39",
+            tailscaleIp: "100.64.10.20",
             port: 47890,
             fingerprint: fp
         )
@@ -299,7 +299,7 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual((obj["v"] as? NSNumber)?.intValue, 1)
         XCTAssertEqual(obj["name"] as? String, "MacBook-Pro")
         XCTAssertEqual(obj["lan"] as? String, "192.168.1.10")
-        XCTAssertEqual(obj["ts"] as? String, "100.97.36.39")
+        XCTAssertEqual(obj["ts"] as? String, "100.64.10.20")
         XCTAssertEqual((obj["port"] as? NSNumber)?.uint16Value, 47890)
         XCTAssertEqual(obj["fp"] as? String, fp)
 
@@ -331,7 +331,7 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(VelaPairingInfo.classifyIPv4("192.168.1.10", ifaceName: "llw0"), .other)
 
         // Tailscale 100.64.0.0/10
-        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.97.36.39", ifaceName: "utun6"), .tailscale)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.64.10.20", ifaceName: "utun6"), .tailscale)
         XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.64.0.1", ifaceName: "utun3"), .tailscale)
         XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.127.255.254", ifaceName: "utun4"), .tailscale)
         XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.63.0.1", ifaceName: "utun6"), .other)
@@ -347,7 +347,7 @@ final class VelaHostCoreTests: XCTestCase {
         let info = VelaPairingInfo(
             hostName: "TestMac",
             lanIp: "192.168.1.10",
-            tailscaleIp: "100.97.36.39",
+            tailscaleIp: "100.64.10.20",
             port: 47890,
             fingerprint: String(repeating: "f", count: 64)
         )
@@ -383,5 +383,21 @@ final class VelaHostCoreTests: XCTestCase {
             XCTAssertEqual(encoded.format, 2)
             XCTAssertEqual(encoded.formatName, "PNG")
         }
+    }
+
+    func testDecodeDisconnectAndEncodeTextInputFocus() throws {
+        let disc = ProtocolCodec.decodeControl(Data("\"Disconnect\"".utf8))
+        if case .disconnect = disc {
+            // ok
+        } else {
+            XCTFail("Expected .disconnect, got \(String(describing: disc))")
+        }
+
+        let focusData = try XCTUnwrap(ProtocolCodec.textInputFocus(active: true, yNorm: 0.88))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: focusData) as? [String: Any])
+        let obj = try XCTUnwrap(root["TextInputFocus"] as? [String: Any])
+        XCTAssertEqual(obj["active"] as? Bool, true)
+        XCTAssertEqual((obj["y_norm"] as? NSNumber)?.doubleValue ?? -1, 0.88, accuracy: 1e-4)
+        XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.google.antigravity"))
     }
 }

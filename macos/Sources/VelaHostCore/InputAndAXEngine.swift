@@ -23,6 +23,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
+    private var cachedIBeamTiff: Data?
+    private var cachedIBeamSize: CGSize = .zero
+    private var cachedIBeamHotSpot: CGPoint = .zero
 
     /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
@@ -39,6 +42,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Bundle ID prefixes for Chromium/Electron/IDE apps where Level-1 AXSelectedText
     /// is unreliable or triggers sluggish AX bridges; these route directly to CGEvent Unicode.
     private static let axExcludedBundlePrefixes: [String] = [
+        "com.google.antigravity",
         "com.microsoft.VSCode",
         "com.todesktop",
         "com.jetbrains",
@@ -358,6 +362,147 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    public static let editableAXRoles: Set<String> = [
+        "AXTextField",
+        "AXTextArea",
+        "AXSearchField",
+        "AXComboBox",
+    ]
+
+    /// Roles returned by Chromium/Electron/WeChat when AXManualAccessibility is intentionally off.
+    private static let opaqueAXRoles: Set<String> = [
+        "",
+        "AXWindow",
+        "AXApplication",
+        "AXWebArea",
+        "AXUnknown",
+    ]
+
+    /// Lightweight WindowServer I-Beam cursor check (zero AXManualAccessibility overhead) so clicking
+    /// text inputs in Electron/Antigravity/Chrome/WeChat reliably triggers auto-IME.
+    private func checkSystemCursorIsIBeamAsync(completion: @escaping @Sendable (Bool) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, NSApp != nil, let cur = NSCursor.currentSystem else {
+                completion(false)
+                return
+            }
+            if self.cachedIBeamTiff == nil {
+                let ib = NSCursor.iBeam
+                self.cachedIBeamSize = ib.image.size
+                self.cachedIBeamHotSpot = ib.hotSpot
+                self.cachedIBeamTiff = ib.image.tiffRepresentation
+            }
+            guard let ibTiff = self.cachedIBeamTiff,
+                  cur.image.size == self.cachedIBeamSize,
+                  cur.hotSpot == self.cachedIBeamHotSpot else {
+                completion(false)
+                return
+            }
+            completion(cur.image.tiffRepresentation == ibTiff)
+        }
+    }
+
+    /// On-demand 80ms-fused AX check run after a left click to determine whether an editable
+    /// text box or terminal just gained focus, plus its normalized Y position inside `displayBounds`
+    /// so Android can auto-summon the soft keyboard and pan upward if the input is near the bottom.
+    public func detectEditableFocusAfterClick(
+        fallbackYNorm: Double,
+        displayBounds: CGRect,
+        completion: @escaping @Sendable (_ editable: Bool, _ yNorm: Double) -> Void
+    ) {
+        let clampedFallback = max(0.0, min(1.0, fallbackYNorm))
+        axQueue.async {
+            let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            if Self.isTerminalBundleId(frontBundleId) {
+                completion(true, clampedFallback)
+                return
+            }
+            guard AXIsProcessTrusted() else {
+                self.checkSystemCursorIsIBeamAsync { isIBeam in
+                    completion(isIBeam, clampedFallback)
+                }
+                return
+            }
+            let sys = self.makeFusedSystemElement()
+            var focusedRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+                  let focused = focusedRef else {
+                self.checkSystemCursorIsIBeamAsync { isIBeam in
+                    completion(isIBeam, clampedFallback)
+                }
+                return
+            }
+            let el = focused as! AXUIElement
+            AXUIElementSetMessagingTimeout(el, 0.08)
+
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? (roleRef as? String) : nil) ?? ""
+
+            var isEditable = Self.editableAXRoles.contains(role)
+            if !isEditable {
+                var editableRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, "AXEditable" as CFString, &editableRef) == .success,
+                   let flag = editableRef as? Bool, flag {
+                    isEditable = true
+                }
+            }
+            if !isEditable {
+                var settable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
+                   settable.boolValue {
+                    isEditable = true
+                }
+            }
+            if !isEditable {
+                var lineRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, "AXInsertionPointLineNumber" as CFString, &lineRef) == .success {
+                    isEditable = true
+                }
+            }
+            guard isEditable else {
+                if Self.opaqueAXRoles.contains(role) {
+                    self.checkSystemCursorIsIBeamAsync { isIBeam in
+                        completion(isIBeam, clampedFallback)
+                    }
+                } else {
+                    completion(false, clampedFallback)
+                }
+                return
+            }
+
+            // Compute normalized Y from the compact text field frame when available; for large
+            // multi-line containers (web areas / code editors > 35% screen height), use the click Y.
+            var resolvedY = clampedFallback
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            if displayBounds.height > 1,
+               AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+               AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+               let pVal = posRef, let sVal = sizeRef {
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
+                AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+                let rect = CGRect(origin: pt, size: sz)
+                if displayBounds.intersects(rect) && sz.height > 4 && sz.height <= displayBounds.height * 0.35 {
+                    let bottomY = min(displayBounds.maxY, rect.maxY)
+                    resolvedY = max(0.0, min(1.0, (bottomY - displayBounds.minY) / displayBounds.height))
+                }
+            }
+            completion(true, resolvedY)
+        }
+    }
+
+    /// Returns the current virtual cursor's normalized Y inside `displayBounds` (or 0.5 if unset).
+    public func currentCursorYNorm(in displayBounds: CGRect) -> Double {
+        guard displayBounds.height > 1 else { return 0.5 }
+        stateLock.lock()
+        let pt = virtualCursorPos
+        stateLock.unlock()
+        guard displayBounds.contains(pt) else { return 0.5 }
+        return max(0.0, min(1.0, (pt.y - displayBounds.minY) / displayBounds.height))
+    }
+
     public func inspectElement(xNorm: Double, yNorm: Double, displayBounds: CGRect, completion: @escaping @Sendable (String, String, String, [String]) -> Void) {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         axQueue.async {
@@ -669,6 +814,20 @@ public final class InputAndAXEngine: @unchecked Sendable {
         axQueue.async {
             let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
             guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: currentFrame) else { return }
+
+            // Shrink first when returning from a tall Portrait virtual display to a shorter
+            // Landscape physical display so macOS WindowServer doesn't clamp the restored origin.
+            if let cur = currentFrame,
+               cur.width > originalFrame.width + 2 || cur.height > originalFrame.height + 2 {
+                var preSize = CGSize(
+                    width: min(cur.width, originalFrame.width),
+                    height: min(cur.height, originalFrame.height)
+                )
+                if let preVal = AXValueCreate(.cgSize, &preSize) {
+                    AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, preVal)
+                }
+            }
+
             var pos = originalFrame.origin
             var size = originalFrame.size
             if let pVal = AXValueCreate(.cgPoint, &pos) {
@@ -676,6 +835,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
             if let sVal = AXValueCreate(.cgSize, &size) {
                 AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
+            }
+            var confirmPos = originalFrame.origin
+            if let pVal2 = AXValueCreate(.cgPoint, &confirmPos) {
+                AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal2)
             }
         }
     }

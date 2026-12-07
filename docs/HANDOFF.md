@@ -87,14 +87,14 @@ Vela/
     └── build-rust-android.sh
 ```
 
-### 3.2 当前验证矩阵（2026-12-07 Phase M0.5 真机闭环）
+### 3.2 当前验证矩阵（2026-12-07 Phase M1 交付基线）
 
 | 模块 | 状态 | 实测证据 | 剩余验证缺口 |
 | :--- | :---: | :--- | :--- |
-| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **8/8 通过**（含真实 QUIC 回环、视频/静止帧、错误指纹拒连、ABR、坏握手存活、死会话并发秒切） | 建议后续补 GOP stall 触发 IDR 集成测试 |
+| **Rust `core/`** | ✅ **Verified** | `cargo test --workspace` **8/8 通过**（含真实 QUIC 回环、视频/静止帧、错误指纹拒连、ABR、坏握手存活、死会话并发秒切、`Disconnect`/`TextInputFocus` 协议往返） | 建议后续补 GOP stall 触发 IDR 集成测试 |
 | **Rust 双端交叉产物** | ✅ **Built & Verified** | macOS `libvela_ffi.a`（`MACOSX_DEPLOYMENT_TARGET=15.0`，0 链接警告）与 Android `arm64-v8a/libvela_ffi.so`（3.2 MB，16KB 页对齐） | — |
-| **macOS `vela-host`** | ✅ **Verified（真机端到端）** | `swift test` **11/11 通过**、`--self-test` 全绿；真机联调验证 `ScreenCaptureKit` + `VideoToolbox` HEVC 57fps 推流、250ms 静止无损 PNG/JPEG 叠图、`displayID` 原位竖屏↔横屏切换、`.privateState`+`.cgSessionEventTap` 内核 HID 零自锁、三级 Unicode 注入（TextEdit Tier 1 / Terminal Tier 2 / 444 字 Tier 3 均零剪贴板污染） | M1 升级 `.app` 菜单栏应用 + WebP 静止帧体积压缩 |
-| **Android `Vela` APK** | ✅ **Verified（真机端到端）** | `:app:testDebugUnitTest` **17/17 通过**；Android 真机实测纯 LAN 与纯 FlClash Tailscale (`:47890`) 均 57fps 硬解出图、Happy Eyeballs 固定指纹秒切、`VideoViewportRect` 像素级 FIT 居中与连续 3 点直触 0.0pt 误差、竖↔横↔竖原位无黑屏切换、水杉输入法（`app.msime.android`）中英/Emoji/退格/长文粘贴全通过 | 即将进入 **M0.5+ UI/交互精修**（沉浸式隐藏系统栏、OLED 极简顶部安全区工具栏、首页主机预览卡、底部丝滑交互坞） |
+| **macOS `vela-host` / `VelaHost.app`** | ✅ **Verified（真机端到端）** | `swift test` **20/20 通过**、`--self-test` 全绿、`scripts/build-macos-app.sh` 签名 `.app` 通过 `codesign --deep --strict`；真机验证 HEVC 57fps + 250ms 静止叠图、`--menubar` 菜单栏二维码/TCC 面板、`_AXUIElementGetWindow` 多窗精确拉取与焦点切换、48×48 真应用图标缓存、显式 `Disconnect` 0ms 窗口像素级归位（`0.0pt` 漂移）、意外断线 15s 宽限自动归位、`ActiveAppChanged` 实时推送、80ms AX + I-Beam 光标自动聚焦探测 | `VelaHost.app` 独立包双击启动需用户在 macOS 系统设置中为其首次授予 TCC 屏幕录制与辅助功能权限；当前 macOS ImageIO 运行时自动回退 PNG/JPEG 静止帧 |
+| **Android `Vela` APK** | ✅ **Verified（真机端到端）** | `:app:testDebugUnitTest` **34/34 通过**，Release APK **5.4 MB**；Android 真机实测纯 LAN + 纯 FlClash Tailscale (`:47890`) 57fps 出图、OLED 沉浸式隐藏系统栏、首页自动预览卡 + 扫码入口、多屏真图标应用切换器 + 空副屏引导、自定义快捷键（默认首位 `⌘Space` + 固定右侧 `+ 自定义` + App-Aware 智能芯片）、`VelaSessionService` 前台保活、`ReconnectBackoff` 主机重启 4s 内零触控自动重连、点击输入框自动弹起水杉输入法 + 120Hz 智能视口上推避让（底部输入框完全不被键盘遮挡） | Camera2 + ZXing 二维码扫描界面与解析逻辑已单测覆盖，待真机对准 Mac 菜单栏二维码实拍验一次 |
 
 ---
 
@@ -165,13 +165,15 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
   3. `VelaNativeClient` 消除 `handle == 0L` 与 `onConnected -> sendHello` 的跨线程竞态；
   4. `InputAndAXEngine` 合成事件改用 `CGEventSource(stateID: .privateState)` + `.cgSessionEventTap`，彻底消除 Vela 点击重置 `.hidSystemState` 导致的 1.5s 连点自锁。
 
-### Phase M1 · 多屏生产力闭环与 macOS 菜单栏 App（1~2 周）
-- Mac Host 升级为 `.app` 菜单栏应用（含二维码配对、TCC 状态面板、一键归位所有窗口）；
-- 完善 **ActiveAppChanged** 实时推送 → Android 底部坞按 `bundleIdentifier` 自动切换 Terminal / IDE / Browser 快捷键；
-- 打磨 **一键拉窗/归位 + 底部胶囊横滑切已拉入窗口** 与 **AX 静止态磁吸/语义直读抽屉**；
-- 完善 `RECORD_AUDIO` 动态权限 + 语音预览胶囊与 Mac 本机 `type4me` / `Mira` ASR 可选桥接。
+### Phase M1 · 沉浸式 OLED 体验、多屏生产力闭环与 macOS 菜单栏 App（✅ 已于 2026-12-07 完成主体落地与真机闭环）
+- ✅ **沉浸式 OLED UI 重构**：纯黑 `#000000` 画布、100% 隐藏 Android 系统状态栏与导航栏（挖孔安全区保护 macOS 菜单栏）、14dp 圆角桌面画面、首页主机 Hero 预览卡（15s 节流自动保存桌面缩略图）、Liquid Glass 底部胶囊 + 独立圆形 `>` 收起键 + 窗口内 `ImmersiveOledSheet`（杜绝弹出系统栏）。
+- ✅ **多屏真图标应用切换与可靠拉窗/归位**：`_AXUIElementGetWindow` 精准匹配同应用多窗口（如双 Antigravity 窗口）、shrink→move→re-size→raise 跨屏拉取、48×48 真 Mac 应用图标缓存推送、空副屏引导条、以及 **显式断开 0ms 立即归位（跨竖横屏防截断还原）+ 意外掉线 15s 宽限自动归位**。
+- ✅ **自定义快捷键 + App-Aware 智能感知**：`ActiveAppChanged` 实时推送，`⌘Space`（适配 Lumen/Spotlight）置顶首位、固定右侧 `+ 自定义` 编辑器（65 键目录 + 修饰键持久化）+ 按应用自动附带终端/IDE/浏览器智能快捷键。
+- ✅ **断线自动重连与后台保活**：`VelaSessionService` (`dataSync` ForegroundService) + `ReconnectBackoff`（1s/2s/4s/8s/12s 退避），真机实测重启主机 4s 内自动恢复连接与推流。
+- ✅ **智能点击弹键盘 + 底部输入框防遮挡上推**：80ms 熔断 AX + WindowServer I-Beam 光标探测（覆盖原生 App、终端及 Electron/Antigravity/Chrome/微信且零 `AXManualAccessibility` 开销）→ `TextInputFocus` 同步焦点 Y 轴，Compose `WindowInsets.ime` 120Hz 驱动 `VideoViewportRect.computeImeShiftYPx` 平滑上推视口并同步补偿触控坐标，同时自动隐藏底部胶囊防冲突。
+- ✅ **macOS 菜单栏 `.app` 与扫码配对**：`VelaMenuBarApp`（CoreImage 二维码弹窗、实时 TCC 权限引导、一键归位/释放副屏）+ `scripts/build-macos-app.sh` 签名包；Android 原生 Camera2 + ZXing 扫码配对与剪贴板粘贴配对，动态 `RECORD_AUDIO` 麦克风权限。
 
-### Phase M2 · 音频、双向富媒体剪贴板与文件传输（1~2 周）
+### Phase M2 · 音频、双向富媒体剪贴板与文件传输（下一步）
 - `ScreenCaptureKit` 音频 → Opus 48kHz 低延迟编码 → Android `AudioTrack` + 前台服务保活；
 - 双向富媒体剪贴板（文字/HTML/图片）+ QUIC 可靠流断点续传文件拖拽；
 - 可选外接键盘最小权限 `KeyCaptureService`（`canRetrieveWindowContent=false`）。

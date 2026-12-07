@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -114,6 +115,12 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var remoteVideoHeight: Int = 0
     @Volatile
     private var currentViewportRect: VideoViewportRect = VideoViewportRect(0, 0, 0, 0)
+    @Volatile
+    private var lastFocusYNorm: Float = 0.5f
+    @Volatile
+    private var currentImeBottomPx: Int = 0
+    @Volatile
+    private var currentViewportShiftY: Float = 0f
 
     private var statusText by mutableStateOf("正在通过 QUIC 并发连接…")
     private var lastError by mutableStateOf("")
@@ -186,12 +193,6 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         }
     }
 
-    private val postNotificationsPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        // Non-blocking: foreground service continues running regardless of notification visibility.
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyVelaImmersiveFullscreen()
@@ -239,10 +240,14 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     }
 
     private fun markIntentionalDisconnect() {
+        val alreadyMarked = intentionalDisconnect
         intentionalDisconnect = true
         reconnectBackoff.cancel()
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
+        if (!alreadyMarked) {
+            client.sendDisconnect()
+        }
     }
 
     private fun initiateConnect(isAutoReconnect: Boolean) {
@@ -319,19 +324,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     }
 
     private fun startSessionForegroundService(remoteAddr: String) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                val prefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
-                if (!prefs.getBoolean("asked_post_notifications", false)) {
-                    prefs.edit().putBoolean("asked_post_notifications", true).apply()
-                    postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            }
-        }
+        // Start dataSync foreground service silently (no intrusive notification dialog on first connect).
         VelaSessionService.start(this, remoteAddr = remoteAddr, hostName = connectHostName)
     }
 
@@ -405,6 +398,34 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         }
     }
 
+    private fun updateImeViewportShift(animate: Boolean) {
+        val root = videoRootContainer ?: return
+        val clearancePx = (72f * resources.displayMetrics.density).toInt()
+        val targetShift = VideoViewportRect.computeImeShiftYPx(
+            viewport = currentViewportRect,
+            containerHeight = root.height,
+            imeBottomInsetPx = currentImeBottomPx,
+            focusYNorm = lastFocusYNorm,
+            clearancePx = clearancePx
+        )
+        if (targetShift != currentViewportShiftY) {
+            android.util.Log.i(
+                "Vela",
+                "imeShift imeBottom=$currentImeBottomPx focusY=${"%.3f".format(lastFocusYNorm)} shiftY=${targetShift.toInt()} containerH=${root.height}"
+            )
+        }
+        currentViewportShiftY = targetShift
+        val targetTy = -targetShift
+        listOfNotNull(videoSurfaceView, videoStillOverlay).forEach { v ->
+            v.animate().cancel()
+            if (animate) {
+                v.animate().translationY(targetTy).setDuration(180L).start()
+            } else {
+                v.translationY = targetTy
+            }
+        }
+    }
+
     private fun savePreviewThumbnailAsync(src: Bitmap) {
         try {
             val maxSide = 540
@@ -426,6 +447,19 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun SessionRootUi() {
+        // Observe live Android IME height directly from Compose WindowInsets (immune to AndroidView inset interception)
+        // and smoothly pan the video canvas upward whenever the focused text input would be covered.
+        val density = LocalDensity.current
+        val imeBottomPx = WindowInsets.ime.getBottom(density)
+        val imeVisible = imeBottomPx > 0
+        LaunchedEffect(imeBottomPx) {
+            if (imeBottomPx != currentImeBottomPx) {
+                currentImeBottomPx = imeBottomPx
+                // WindowInsets.ime already streams every 120Hz keyboard frame; track 1:1 with zero lag.
+                updateImeViewportShift(animate = false)
+            }
+        }
+
         // Pure OLED black canvas; displayCutoutPadding protects macOS menu bar from punch-holes
         // while keeping Android system status bar and navigation bar completely hidden.
         Box(
@@ -538,7 +572,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .imePadding()
-                        .padding(bottom = 76.dp)
+                        .padding(bottom = 10.dp)
                 ) {
                     Text(
                         text = composingPreview,
@@ -559,7 +593,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .imePadding()
-                        .padding(bottom = 80.dp, start = 14.dp, end = 14.dp)
+                        .padding(bottom = if (imeVisible) 12.dp else 80.dp, start = 14.dp, end = 14.dp)
                         .fillMaxWidth()
                 ) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -611,9 +645,9 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled)
+                // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled or IME is open)
                 AnimatedVisibility(
-                    visible = isConnected && windowsList.isNotEmpty() && windowsList.none { it.onVirtual } && dockExpanded && !showShortcutStrip,
+                    visible = isConnected && windowsList.isNotEmpty() && windowsList.none { it.onVirtual } && dockExpanded && !showShortcutStrip && !imeVisible,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 }
                 ) {
@@ -627,7 +661,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     )
                 }
 
-                // Expandable ⌘ Shortcut Strip (App-Aware smart keys + user shortcuts + "+ 自定义")
+                // Expandable ⌘ Shortcut Strip (user shortcuts first incl. ⌘Space, then App-Aware chips, pinned "+ 自定义")
                 val smartShortcuts = remember(activeAppBundleId, activeAppIsTerminal, customShortcuts) {
                     AppAwareShortcutPresets.forApp(
                         bundleId = activeAppBundleId,
@@ -636,7 +670,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     )
                 }
                 AnimatedVisibility(
-                    visible = dockExpanded && showShortcutStrip,
+                    visible = dockExpanded && showShortcutStrip && !imeVisible,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 }
                 ) {
@@ -646,31 +680,43 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         border = BorderStroke(1.dp, VelaColors.Hairline)
                     ) {
                         Row(
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            smartShortcuts.forEach { s ->
-                                KeycapChip(label = s.label, smartIndicator = true) {
-                                    client.sendKeyTap(s.macKeycode, s.modifiers)
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                customShortcuts.forEach { s ->
+                                    KeycapChip(label = s.label) {
+                                        client.sendKeyTap(s.macKeycode, s.modifiers)
+                                    }
+                                }
+                                if (customShortcuts.isNotEmpty() && smartShortcuts.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(horizontal = 2.dp)
+                                            .width(1.dp)
+                                            .height(18.dp)
+                                            .background(VelaColors.Divider)
+                                    )
+                                }
+                                smartShortcuts.forEach { s ->
+                                    KeycapChip(label = s.label, smartIndicator = true) {
+                                        client.sendKeyTap(s.macKeycode, s.modifiers)
+                                    }
                                 }
                             }
-                            if (smartShortcuts.isNotEmpty() && customShortcuts.isNotEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(horizontal = 2.dp)
-                                        .width(1.dp)
-                                        .height(18.dp)
-                                        .background(VelaColors.Divider)
-                                )
-                            }
-                            customShortcuts.forEach { s ->
-                                KeycapChip(label = s.label) {
-                                    client.sendKeyTap(s.macKeycode, s.modifiers)
-                                }
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(18.dp)
+                                    .background(VelaColors.Divider)
+                            )
                             Surface(
                                 color = VelaColors.AccentBlue.copy(alpha = 0.18f),
                                 shape = RoundedCornerShape(10.dp),
@@ -684,7 +730,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                     color = VelaColors.AccentBlue,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
                                 )
                             }
                         }
@@ -693,7 +739,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
 
                 // Main Liquid Glass Pill + Detached Right Collapse Circle `>`
                 AnimatedVisibility(
-                    visible = dockExpanded,
+                    visible = dockExpanded && !imeVisible,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 }
                 ) {
@@ -793,7 +839,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
 
             // Collapsed Expand Handle: anchored safely inset from bottom-right edge (zero edge-back conflict)
             AnimatedVisibility(
-                visible = !dockExpanded,
+                visible = !dockExpanded && !imeVisible,
                 enter = fadeIn() + slideInHorizontally { it / 2 },
                 exit = fadeOut() + slideOutHorizontally { it / 2 },
                 modifier = Modifier
@@ -901,7 +947,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     SheetActionRow(
                         icon = VelaIcons.CloseX,
                         title = "断开连接",
-                        subtitle = "返回主机列表，Mac 副屏保活 10 分钟",
+                        subtitle = "返回主机列表，已拉入窗口自动归位原屏",
                         tint = VelaColors.DestructiveRed,
                         onClick = {
                             showMoreSheet = false
@@ -1218,6 +1264,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             val oldH = oldBottom - oldTop
             if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH || currentViewportRect.width <= 0)) {
                 relayoutVideoViews()
+                updateImeViewportShift(animate = false)
             }
         }
 
@@ -1255,13 +1302,23 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         val engine = TouchpadGestureEngine(
             isDirectMode = { directTouchMode },
             getViewportRect = {
-                val rect = currentViewportRect
-                if (rect.width > 0 && rect.height > 0) rect
-                else VideoViewportRect(0, 0, root.width, root.height)
+                val base = currentViewportRect.let {
+                    if (it.width > 0 && it.height > 0) it else VideoViewportRect(0, 0, root.width, root.height)
+                }
+                val shift = currentViewportShiftY.toInt()
+                if (shift > 0) base.copy(top = base.top - shift) else base
             },
             onMoveDelta = { dx, dy -> client.sendPointerDelta(dx, dy) },
-            onMoveAbsolute = { x, y -> client.sendPointerMove(x, y) },
-            onButton = { x, y, btn, down, cur -> client.sendPointerButton(x, y, btn, down, cur) },
+            onMoveAbsolute = { x, y ->
+                lastFocusYNorm = y
+                client.sendPointerMove(x, y)
+            },
+            onButton = { x, y, btn, down, cur ->
+                if (!cur && down) {
+                    lastFocusYNorm = y
+                }
+                client.sendPointerButton(x, y, btn, down, cur)
+            },
             onScroll = { x, y, dx, dy, ph -> client.sendScroll(x, y, dx, dy, ph) },
             onLongPressInspect = { x, y -> client.inspectAx(x, y) }
         )
@@ -1479,6 +1536,17 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         activeAppName = o.optString("app_name")
                         activeAppIsTerminal = o.optBoolean("is_terminal", false)
                     }
+                    root.has("TextInputFocus") -> {
+                        val o = root.getJSONObject("TextInputFocus")
+                        val active = o.optBoolean("active", false)
+                        lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat()
+                        if (active) {
+                            updateImeViewportShift(animate = true)
+                            imeProxyView?.showKeyboard()
+                        } else if (currentImeBottomPx > 0) {
+                            updateImeViewportShift(animate = true)
+                        }
+                    }
                     root.has("AxInspectResponse") -> {
                         val o = root.getJSONObject("AxInspectResponse")
                         val role = o.optString("role")
@@ -1532,6 +1600,13 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         speechRecognizer?.destroy()
         gestureEngine?.release()
         presenter?.release()
-        client.disconnect()
+        val nativeClient = client
+        Thread {
+            try {
+                Thread.sleep(80L)
+            } catch (_: InterruptedException) {
+            }
+            nativeClient.disconnect()
+        }.start()
     }
 }

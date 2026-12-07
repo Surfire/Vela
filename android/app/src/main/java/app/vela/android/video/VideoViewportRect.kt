@@ -81,5 +81,29 @@ data class VideoViewportRect(
             val top = (containerH - fitH) / 2
             return VideoViewportRect(left = left, top = top, width = fitW, height = fitH)
         }
+
+        /**
+         * Computes the upward pixel translation (`>= 0f`) needed so a text input located at
+         * normalized vertical position `focusYNorm` inside `viewport` remains clearly visible
+         * above the soft keyboard (`imeBottomInsetPx`) with `clearancePx` breathing room.
+         * Returns `0f` when the keyboard is closed or the input is already above the keyboard.
+         */
+        fun computeImeShiftYPx(
+            viewport: VideoViewportRect,
+            containerHeight: Int,
+            imeBottomInsetPx: Int,
+            focusYNorm: Float,
+            clearancePx: Int
+        ): Float {
+            if (imeBottomInsetPx <= 0 || !viewport.isValid || containerHeight <= 0) return 0f
+            val clampedY = focusYNorm.coerceIn(0f, 1f)
+            val focusYPx = viewport.top.toFloat() + clampedY * viewport.height.toFloat()
+            val safeClearance = clearancePx.coerceAtLeast(0)
+            val visibleBottom = (containerHeight - imeBottomInsetPx - safeClearance)
+                .coerceAtLeast(viewport.top)
+                .toFloat()
+            if (focusYPx <= visibleBottom) return 0f
+            return (focusYPx - visibleBottom).coerceIn(0f, imeBottomInsetPx.toFloat())
+        }
     }
 }

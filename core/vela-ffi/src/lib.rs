@@ -149,7 +149,12 @@ pub unsafe extern "C" fn vela_server_start(
                 // Control receive loop
                 loop {
                     match session.recv_control().await {
-                        Ok(ControlMessage::Disconnect) => break,
+                        Ok(ControlMessage::Disconnect) => {
+                            if let Ok(json) = serde_json::to_vec(&ControlMessage::Disconnect) {
+                                cb.emit(VELA_EVENT_CONTROL_JSON, &json);
+                            }
+                            break;
+                        }
                         Ok(ControlMessage::RequestKeyframe) => {
                             cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
                         }

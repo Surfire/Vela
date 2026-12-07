@@ -16,6 +16,8 @@ public final class HostSessionController: @unchecked Sendable {
     private var appActivationObserver: NSObjectProtocol?
     private var sentIconBundleIds: Set<String> = []
     private var sessionGeneration: UInt64 = 0
+    private var explicitDisconnectReceived = false
+    private var pendingWindowReturnItem: DispatchWorkItem?
     private let statusLock = NSLock()
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
 
@@ -93,13 +95,30 @@ public final class HostSessionController: @unchecked Sendable {
             case UInt32(VELA_EVENT_CLIENT_CONNECTED):
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 print("[vela-host] Client connected: \(remote)")
+                self.pendingWindowReturnItem?.cancel()
+                self.pendingWindowReturnItem = nil
+                self.explicitDisconnectReceived = false
                 self.onStatusChange?(remote)
 
             case UInt32(VELA_EVENT_CLIENT_DISCONNECTED):
                 let remote = String(data: data, encoding: .utf8) ?? "?"
-                print("[vela-host] Client disconnected: \(remote) (virtual display enters 10-min lazy cooldown)")
+                let wasExplicit = self.explicitDisconnectReceived
+                self.explicitDisconnectReceived = false
                 self.onStatusChange?(nil)
                 Task { await self.capturePipeline?.stop() }
+                if wasExplicit {
+                    print("[vela-host] Client cleanly disconnected: \(remote) (pulled windows returned immediately; virtual display lazy cooldown 10m)")
+                    self.inputEngine.returnAllPulledWindows()
+                } else {
+                    print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return windows in 15s unless reconnected)")
+                    self.pendingWindowReturnItem?.cancel()
+                    let returnItem = DispatchWorkItem { [weak self] in
+                        print("[vela-host] Reconnect grace elapsed; returning pulled windows to physical displays")
+                        self?.inputEngine.returnAllPulledWindows()
+                    }
+                    self.pendingWindowReturnItem = returnItem
+                    self.workQueue.asyncAfter(deadline: .now() + 15.0, execute: returnItem)
+                }
                 self.displayManager.scheduleLazyTeardown(afterSeconds: 600) { [weak self] in
                     self?.inputEngine.returnAllPulledWindows()
                 }
@@ -128,6 +147,9 @@ public final class HostSessionController: @unchecked Sendable {
         switch msg {
         case let .hello(clientName, w, h, scale, ori, preferCodec):
             print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
+            self.pendingWindowReturnItem?.cancel()
+            self.pendingWindowReturnItem = nil
+            self.explicitDisconnectReceived = false
             self.currentCodec = preferCodec
             self.sessionGeneration &+= 1
             self.sentIconBundleIds.removeAll()
@@ -199,17 +221,25 @@ public final class HostSessionController: @unchecked Sendable {
             inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
 
         case let .pointerButton(x, y, btn, down, useCur):
+            let bounds = displayManager.currentBounds
             let ok = inputEngine.handlePointerButton(
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: displayManager.currentBounds, forceBorrow: false
+                displayBounds: bounds, forceBorrow: false
             )
             if !ok, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
                 sendControl(notice)
+            } else if ok && btn == .left && !down {
+                let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
+                scheduleEditableFocusProbe(fallbackYNorm: fallbackY, displayBounds: bounds)
             }
 
         case let .confirmFocusBorrow(x, y, btn):
-            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: displayManager.currentBounds, forceBorrow: true)
-            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: displayManager.currentBounds, forceBorrow: true)
+            let bounds = displayManager.currentBounds
+            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
+            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
+            if btn == .left {
+                scheduleEditableFocusProbe(fallbackYNorm: y, displayBounds: bounds)
+            }
 
         case let .scroll(x, y, dx, dy, _):
             inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
@@ -260,6 +290,27 @@ public final class HostSessionController: @unchecked Sendable {
         case let .ping(tsUs):
             if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 0, fps: 60, bitrateKbps: 12_000) {
                 sendControl(pong)
+            }
+
+        case .disconnect:
+            self.explicitDisconnectReceived = true
+            self.pendingWindowReturnItem?.cancel()
+            self.pendingWindowReturnItem = nil
+            self.inputEngine.returnAllPulledWindows()
+        }
+    }
+
+    private func scheduleEditableFocusProbe(fallbackYNorm: Double, displayBounds: CGRect) {
+        let gen = self.sessionGeneration
+        workQueue.asyncAfter(deadline: .now() + 0.07) { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
+            self.inputEngine.detectEditableFocusAfterClick(fallbackYNorm: fallbackYNorm, displayBounds: displayBounds) { [weak self] editable, yNorm in
+                guard let self else { return }
+                // Always report resolved Y so Trackpad Mode stays synced for smart IME upward panning;
+                // Android auto-summons the soft keyboard only when `active == true`.
+                if let msg = ProtocolCodec.textInputFocus(active: editable, yNorm: yNorm) {
+                    self.sendControl(msg)
+                }
             }
         }
     }

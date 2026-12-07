@@ -372,6 +372,12 @@ pub enum ControlMessage {
     AppIconsResponse {
         icons: Vec<AppIconEntry>,
     },
+    /// Host informs Android after a click when an editable text input or terminal gains focus,
+    /// along with its normalized Y position [0, 1] inside the virtual display for auto-IME & panning.
+    TextInputFocus {
+        active: bool,
+        y_norm: f32,
+    },
 }
 
 pub const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
@@ -471,6 +477,10 @@ mod tests {
                     bundle_id: "com.apple.Terminal".into(),
                     png_base64: "iVBORw0KGgo=".into(),
                 }],
+            },
+            ControlMessage::TextInputFocus {
+                active: true,
+                y_norm: 0.88,
             },
         ];
         for m in msgs {

@@ -382,6 +382,17 @@ fun VelaAppSwitcherSheetContent(
                             textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        if (w.title.isNotBlank() && w.title != w.appName) {
+                            Text(
+                                text = w.title,
+                                fontSize = 9.sp,
+                                color = VelaColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
 
                         Surface(
                             color = VelaColors.ElevatedSurface,

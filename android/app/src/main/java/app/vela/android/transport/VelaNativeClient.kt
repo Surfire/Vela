@@ -235,6 +235,8 @@ class VelaNativeClient {
 
     fun requestKeyframe() = sendControlJson("\"RequestKeyframe\"")
 
+    fun sendDisconnect() = sendControlJson("\"Disconnect\"")
+
     companion object {
         init {
             System.loadLibrary("vela_ffi")
