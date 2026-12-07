@@ -7,6 +7,8 @@
 @property (nonatomic, readwrite) CGDirectDisplayID displayID;
 @property (nonatomic, readwrite) uint32_t currentWidth;
 @property (nonatomic, readwrite) uint32_t currentHeight;
+@property (nonatomic, readwrite) uint32_t currentLogicalWidth;
+@property (nonatomic, readwrite) uint32_t currentLogicalHeight;
 @property (nonatomic, readwrite) uint8_t currentScale;
 @property (nonatomic) BOOL hasDisplayModeOverride;
 @end
@@ -96,11 +98,18 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
 
     self.currentWidth = initLogW * s;
     self.currentHeight = initLogH * s;
+    self.currentLogicalWidth = initLogW;
+    self.currentLogicalHeight = initLogH;
     self.currentScale = (uint8_t)s;
 
-    // Select exact starting HiDPI mode (verifying actual CoreGraphics mode so currentScale never lies)
-    // and corner-pin to main display.
-    if (![self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s]) {
+    // Select exact starting HiDPI mode (retrying briefly if WindowServer is still synthesizing
+    // the 2x HiDPI mode list right after lock-screen unlock) and corner-pin to main display.
+    BOOL modeLocked = [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s];
+    for (int attempt = 0; !modeLocked && attempt < 4; attempt++) {
+        usleep(40000); // 40ms bounded wait for WindowServer HiDPI mode publication
+        modeLocked = [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s];
+    }
+    if (!modeLocked) {
         [self refreshCurrentModeFromDisplay];
     }
     [self pinToMainDisplayCorner];
@@ -112,12 +121,15 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.displayID);
     if (!cur) return;
     size_t mw = CGDisplayModeGetWidth(cur);
+    size_t mh = CGDisplayModeGetHeight(cur);
     size_t pw = CGDisplayModeGetPixelWidth(cur);
     size_t ph = CGDisplayModeGetPixelHeight(cur);
     if (pw > 0 && ph > 0) {
         self.currentWidth = (uint32_t)pw;
         self.currentHeight = (uint32_t)ph;
-        self.currentScale = (pw > mw) ? 2 : 1;
+        self.currentLogicalWidth = (uint32_t)mw;
+        self.currentLogicalHeight = (uint32_t)mh;
+        self.currentScale = (mw > 0 && pw > mw) ? 2 : 1;
     }
     CGDisplayModeRelease(cur);
 }
@@ -140,7 +152,9 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
         if (cmw == logW && cmh == logH && cpw == targetPixW && cph == targetPixH) {
             self.currentWidth = (uint32_t)cpw;
             self.currentHeight = (uint32_t)cph;
-            self.currentScale = (cpw > cmw) ? 2 : 1;
+            self.currentLogicalWidth = (uint32_t)cmw;
+            self.currentLogicalHeight = (uint32_t)cmh;
+            self.currentScale = (cmw > 0 && cpw > cmw) ? 2 : 1;
             return YES;
         }
     }
@@ -174,9 +188,15 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
         CGError err = CGDisplaySetDisplayMode(self.displayID, best, NULL);
         if (err == kCGErrorSuccess) {
             self.hasDisplayModeOverride = YES;
-            self.currentWidth = (uint32_t)CGDisplayModeGetPixelWidth(best);
-            self.currentHeight = (uint32_t)CGDisplayModeGetPixelHeight(best);
-            self.currentScale = (CGDisplayModeGetPixelWidth(best) > CGDisplayModeGetWidth(best)) ? 2 : 1;
+            size_t bw = CGDisplayModeGetWidth(best);
+            size_t bh = CGDisplayModeGetHeight(best);
+            size_t bpw = CGDisplayModeGetPixelWidth(best);
+            size_t bph = CGDisplayModeGetPixelHeight(best);
+            self.currentWidth = (uint32_t)bpw;
+            self.currentHeight = (uint32_t)bph;
+            self.currentLogicalWidth = (uint32_t)bw;
+            self.currentLogicalHeight = (uint32_t)bh;
+            self.currentScale = (bw > 0 && bpw > bw) ? 2 : 1;
             ok = YES;
         }
     }

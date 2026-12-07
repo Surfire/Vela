@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) CGDirectDisplayID displayID;
 @property (nonatomic, readonly) uint32_t currentWidth;
 @property (nonatomic, readonly) uint32_t currentHeight;
+@property (nonatomic, readonly) uint32_t currentLogicalWidth;
+@property (nonatomic, readonly) uint32_t currentLogicalHeight;
 @property (nonatomic, readonly) uint8_t currentScale;
 
 /// Creates a virtual display supporting both landscape and portrait HiDPI modes.
@@ -27,6 +29,10 @@ NS_ASSUME_NONNULL_BEGIN
                      logicalLong:(uint32_t)logicalLong
                     logicalShort:(uint32_t)logicalShort
                            scale:(uint8_t)scale;
+
+/// Refreshes `currentWidth`, `currentHeight`, `currentLogicalWidth`, `currentLogicalHeight`,
+/// and `currentScale` directly from live CoreGraphics (`CGDisplayCopyDisplayMode`).
+- (void)refreshCurrentModeFromDisplay;
 
 /// Positions this virtual display at a 1px diagonal corner touch of the main display
 /// so the physical Mac mouse does not accidentally wander off into the virtual screen.

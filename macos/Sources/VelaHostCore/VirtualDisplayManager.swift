@@ -59,11 +59,18 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         let dims = Self.computeLogicalDims(physWidth: physWidth, physHeight: physHeight, scale: scale)
 
         if let existing = shim, existing.displayID != kCGNullDirectDisplay {
+            // Always query LIVE CoreGraphics mode: WindowServer can silently reset a virtual display
+            // from 2x HiDPI (e.g. 528x1120 @2x) down to 1x (1056x2240 @1x) after lock/unlock cycles!
+            existing.refreshCurrentModeFromDisplay()
+            let targetLogW = orientation == .portrait ? dims.short : dims.long
+            let targetLogH = orientation == .portrait ? dims.long : dims.short
             let needsApply = (
                 dims.long != logicalLong
                 || dims.short != logicalShort
                 || dims.scale != currentScale
                 || dims.scale != existing.currentScale
+                || existing.currentLogicalWidth != targetLogW
+                || existing.currentLogicalHeight != targetLogH
                 || orientation != currentOrientation
             )
             if needsApply {
@@ -106,6 +113,46 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         let res = (created.displayID, UInt16(created.currentWidth), UInt16(created.currentHeight), created.currentScale)
         lock.unlock()
         return res
+    }
+
+    /// Verifies the live CoreGraphics mode of the active virtual display against the desired HiDPI
+    /// target and repairs it in-place if WindowServer silently drifted to 1x after lock/unlock.
+    public func verifyAndRepairHiDPI() -> (repaired: Bool, displayID: CGDirectDisplayID, pixelWidth: UInt16, pixelHeight: UInt16, scale: UInt8)? {
+        lock.lock()
+        guard let existing = shim, existing.displayID != kCGNullDirectDisplay else {
+            lock.unlock()
+            return nil
+        }
+        existing.refreshCurrentModeFromDisplay()
+        let targetLogW = currentOrientation == .portrait ? logicalShort : logicalLong
+        let targetLogH = currentOrientation == .portrait ? logicalLong : logicalShort
+        let drifted = (
+            existing.currentScale != currentScale
+            || existing.currentLogicalWidth != targetLogW
+            || existing.currentLogicalHeight != targetLogH
+        )
+        var repaired = false
+        if drifted {
+            let ok = existing.applyOrientationPortrait(
+                currentOrientation == .portrait,
+                logicalLong: logicalLong,
+                logicalShort: logicalShort,
+                scale: currentScale
+            )
+            if ok {
+                _ = existing.pinToMainDisplayCorner()
+                repaired = true
+            }
+        }
+        let result = (
+            repaired: repaired,
+            displayID: existing.displayID,
+            pixelWidth: UInt16(existing.currentWidth),
+            pixelHeight: UInt16(existing.currentHeight),
+            scale: existing.currentScale
+        )
+        lock.unlock()
+        return result
     }
 
     /// Schedules lazy teardown (default 10 minutes) after client disconnects; invokes `beforeTeardown`

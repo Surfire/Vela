@@ -556,8 +556,14 @@ public final class HostSessionController: @unchecked Sendable {
                             let b = CGDisplayBounds(mainID)
                             self.activeStreamTarget = (mainID, UInt16(b.width), UInt16(b.height), spec.codec)
                         }
+                    } else if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
+                        print("[vela-host] Repaired post-unlock virtual display \(check.displayID) back to \(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
+                        if let existing = self.activeStreamTarget {
+                            self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, existing.codec)
+                        }
                     }
                     guard let target = self.activeStreamTarget else { return }
+                    let liveBounds = self.displayManager.currentBounds
                     Task {
                         do {
                             try await self.capturePipeline?.start(
@@ -566,12 +572,34 @@ public final class HostSessionController: @unchecked Sendable {
                                 height: target.height,
                                 codec: target.codec
                             )
-                            print("[vela-host] Resumed streaming display \(target.displayID) at \(target.width)x\(target.height) after unlock")
+                            print("[vela-host] Resumed streaming display \(target.displayID) logical=\(Int(liveBounds.width))x\(Int(liveBounds.height)) pix=\(target.width)x\(target.height) after unlock")
                         } catch {
                             print("[vela-host] Failed to resume capture after unlock: \(error)")
                         }
                     }
                     self.sendWindowListAndMissingIcons()
+
+                    // Secondary guard at +1.25s: macOS WindowServer + screensharingd can finish
+                    // restoring display configuration slightly after screenIsUnlocked and silently
+                    // revert a virtual display from 2x HiDPI down to 1x. Repair immediately if drifted.
+                    self.workQueue.asyncAfter(deadline: .now() + 0.90) { [weak self] in
+                        guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+                        if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
+                            let repairedBounds = self.displayManager.currentBounds
+                            print("[vela-host] Post-unlock HiDPI guard repaired display \(check.displayID) to logical=\(Int(repairedBounds.width))x\(Int(repairedBounds.height)) pix=\(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
+                            self.inputEngine.refitPulledWindows(to: repairedBounds)
+                            if let t = self.activeStreamTarget {
+                                Task {
+                                    try? await self.capturePipeline?.start(
+                                        displayID: check.displayID,
+                                        width: check.pixelWidth,
+                                        height: check.pixelHeight,
+                                        codec: t.codec
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

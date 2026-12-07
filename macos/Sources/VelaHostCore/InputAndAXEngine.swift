@@ -955,15 +955,38 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
 
             if let axWin = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) {
-                var minRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success,
-                   let isMin = minRef as? Bool, isMin {
-                    AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                }
-                AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                self.bringWindowToFront(pid: info.pid, axWin: axWin)
+            } else {
+                let appEl = AXUIElementCreateApplication(info.pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                NSRunningApplication(processIdentifier: info.pid)?.activate()
             }
-            NSRunningApplication(processIdentifier: info.pid)?.activate()
         }
+    }
+
+    /// Reliably elevates a target application's window to the absolute front of the Z-order
+    /// across different apps (e.g. raising WeChat above a full-screen Antigravity window).
+    /// On macOS 14+, cooperative `NSRunningApplication.activate()` from an accessory agent
+    /// (`LSUIElement=true`) is silently ignored unless AX `kAXFrontmostAttribute` + `kAXMainAttribute`
+    /// are also asserted via our Accessibility-trusted connection.
+    private func bringWindowToFront(pid: pid_t, axWin: AXUIElement) {
+        AXUIElementSetMessagingTimeout(axWin, 0.08)
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let isMin = minRef as? Bool, isMin {
+            AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.08)
+        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        NSRunningApplication(processIdentifier: pid)?.activate()
+        // Raise once more after frontmost promotion so multi-window apps keep THIS window on top.
+        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
     }
 
     private func windowInfoSnapshot(windowId: UInt32) -> (pid: pid_t, frame: CGRect)? {
@@ -1044,8 +1067,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         // Step 1 (t=0ms): Move position to virtual display FIRST (breaks tiling & triggers 1x->2x scale update)
         setAXPosition(axWin, targetPos)
-        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-        NSRunningApplication(processIdentifier: info.pid)?.activate()
+        bringWindowToFront(pid: info.pid, axWin: axWin)
 
         // Step 2 (t=80ms): Fit size to virtual display usable bounds
         axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
@@ -1054,24 +1076,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
             guard let win = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: curFrame) else { return }
             self.setAXSize(win, targetSize)
 
-            // Step 3 (t=160ms): Always end on AXPosition so Qt/WeChat/Electron cannot bounce back
+            // Step 3 (t=160ms): Always end on AXPosition + unconditional frontmost elevation
+            // so Qt/WeChat/Electron cannot bounce back or stay buried under another full-screen app.
             self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self, self.isWindowStillPulled(windowId) else { return }
                 let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
                 guard let win2 = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: cur2) else { return }
                 self.setAXPosition(win2, targetPos)
-                AXUIElementPerformAction(win2, kAXRaiseAction as CFString)
-                NSRunningApplication(processIdentifier: info.pid)?.activate()
+                self.bringWindowToFront(pid: info.pid, axWin: win2)
 
-                // Step 4 (t=320ms): Final guard if an app untiled asynchronously after Step 3
+                // Step 4 (t=320ms): Final position guard + unconditional Z-order raise
                 self.axQueue.asyncAfter(deadline: .now() + 0.16) { [weak self] in
                     guard let self, self.isWindowStillPulled(windowId),
                           let post = self.windowInfoSnapshot(windowId: windowId),
-                          !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds),
-                          let retryWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) else { return }
-                    self.setAXPosition(retryWin, targetPos)
-                    AXUIElementPerformAction(retryWin, kAXRaiseAction as CFString)
-                    NSRunningApplication(processIdentifier: post.pid)?.activate()
+                          let finalWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) else { return }
+                    if !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds) {
+                        self.setAXPosition(finalWin, targetPos)
+                    }
+                    self.bringWindowToFront(pid: post.pid, axWin: finalWin)
                 }
             }
         }
