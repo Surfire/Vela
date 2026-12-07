@@ -20,6 +20,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     private var virtualCursorPos: CGPoint = .zero
+    private var pressedMouseButton: VelaMouseButton?
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
@@ -108,15 +109,49 @@ public final class InputAndAXEngine: @unchecked Sendable {
         )
     }
 
+    /// Maps currently held mouse button state to the proper macOS CGEventType so window
+    /// titlebar dragging and text selection work natively across all apps.
+    public static func motionEventSpec(for pressed: VelaMouseButton?) -> (CGEventType, CGMouseButton) {
+        switch pressed {
+        case .left: return (.leftMouseDragged, .left)
+        case .right: return (.rightMouseDragged, .right)
+        case .middle: return (.otherMouseDragged, .center)
+        case nil: return (.mouseMoved, .left)
+        }
+    }
+
+    public func resetPressedButtons() {
+        stateLock.lock()
+        let prev = pressedMouseButton
+        let pt = virtualCursorPos
+        pressedMouseButton = nil
+        stateLock.unlock()
+
+        if let prev {
+            let (upType, btn): (CGEventType, CGMouseButton) = {
+                switch prev {
+                case .left: return (.leftMouseUp, .left)
+                case .right: return (.rightMouseUp, .right)
+                case .middle: return (.otherMouseUp, .center)
+                }
+            }()
+            if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
+                ev.post(tap: .cgSessionEventTap)
+            }
+        }
+    }
+
     public func movePointerAbsolute(xNorm: Double, yNorm: Double, displayBounds: CGRect) {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         stateLock.lock()
         virtualCursorPos = pt
+        let pressed = pressedMouseButton
         stateLock.unlock()
 
         // Do not move hardware cursor while Mac user is actively using physical mouse/keyboard.
         guard !isMacPhysicalHidActive() else { return }
-        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        let (evType, evBtn) = Self.motionEventSpec(for: pressed)
+        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
             ev.post(tap: .cgSessionEventTap)
         }
     }
@@ -130,10 +165,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
         pt.x = max(displayBounds.minX, min(displayBounds.maxX - 1, pt.x + dx))
         pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
         virtualCursorPos = pt
+        let pressed = pressedMouseButton
         stateLock.unlock()
 
         guard !isMacPhysicalHidActive() else { return }
-        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        let (evType, evBtn) = Self.motionEventSpec(for: pressed)
+        if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
             ev.post(tap: .cgSessionEventTap)
         }
     }
@@ -197,6 +234,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
             ev.post(tap: .cgSessionEventTap)
         }
+
+        stateLock.lock()
+        if down {
+            pressedMouseButton = button
+        } else if pressedMouseButton == button {
+            pressedMouseButton = nil
+        }
+        stateLock.unlock()
 
         if forceBorrow && !down, let prevCursor {
             // Brief focus borrow finished: restore previous app & cursor only if physical mouse didn't move.
@@ -719,10 +764,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
             if bundleId == "com.apple.WindowManager" || bundleId == "com.apple.dock" { continue }
 
             let center = CGPoint(x: rect.midX, y: rect.midY)
+            let anchor = CGPoint(x: rect.minX + min(24, rect.width * 0.25), y: rect.minY + min(40, rect.height * 0.25))
             var dIndex: UInt8 = 1
             var onVirtual = false
             for (idx, did, db) in displayBoundsMap {
-                if db.contains(center) {
+                if db.contains(center) || (virtualDisplayID != nil && did == virtualDisplayID && db.contains(anchor)) {
                     dIndex = idx
                     if let vdid = virtualDisplayID, did == vdid { onVirtual = true }
                     break
@@ -882,6 +928,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (pid, rect)
     }
 
+    /// Returns true if a window's frame is meaningfully anchored inside `displayBounds`
+    /// (handles wide min-width apps like WeChat whose right edge may extend past a narrow portrait display).
+    public static func isWindowFrameOnDisplay(_ frame: CGRect, displayBounds: CGRect) -> Bool {
+        guard frame.width > 1, frame.height > 1, displayBounds.width > 1, displayBounds.height > 1 else { return false }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        if displayBounds.contains(center) { return true }
+        let topLeftAnchor = CGPoint(
+            x: frame.minX + min(24, frame.width * 0.25),
+            y: frame.minY + min(40, frame.height * 0.25)
+        )
+        return displayBounds.contains(topLeftAnchor)
+    }
+
+    private func applyWindowPlacement(axWin: AXUIElement, pid: pid_t, targetPos: CGPoint, targetSize: CGSize) {
+        var pos1 = targetPos
+        var size1 = targetSize
+        if let posVal = AXValueCreate(.cgPoint, &pos1) {
+            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
+        }
+        if let sizeVal = AXValueCreate(.cgSize, &size1) {
+            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
+        }
+        var pos2 = targetPos
+        var size2 = targetSize
+        if let posVal2 = AXValueCreate(.cgPoint, &pos2) {
+            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal2)
+        }
+        if let sizeVal2 = AXValueCreate(.cgSize, &size2) {
+            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal2)
+        }
+        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+        NSRunningApplication(processIdentifier: pid)?.activate()
+    }
+
     private func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect) {
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) else { return }
@@ -892,32 +972,39 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        // Unminimize before resizing/moving
+        // Exit native full-screen or minimized state before moving across displays
+        var fsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success,
+           let isFs = fsRef as? Bool, isFs {
+            AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanFalse)
+        }
         var minRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success,
            let isMin = minRef as? Bool, isMin {
             AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
 
-        // Reliable macOS cross-monitor fit sequence:
-        // 1. Shrink size FIRST so window fits target display
-        // 2. Move position onto virtual display (below 26pt menu bar)
-        // 3. Re-apply size (Electron/Chromium windows clamp during cross-monitor hops)
-        // 4. Raise window & activate owning app
-        var targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - 26))
-        var targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + 26)
-        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
-            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal)
+        // Reliable macOS cross-monitor fit sequence (handles Sequoia/Tahoe tiled & Lumen split-screen windows):
+        // 1. Move position FIRST to break tiling on the source monitor, then size, then confirm position + size.
+        // 2. Verify 140ms later: if macOS Tiling/app asynchronously untiled and snapped back to the source monitor
+        //    on the first AX mutation, automatically re-apply placement once so the first pull always succeeds.
+        let targetSize = CGSize(width: virtualBounds.width, height: max(200, virtualBounds.height - 26))
+        let targetPos = CGPoint(x: virtualBounds.origin.x, y: virtualBounds.origin.y + 26)
+        applyWindowPlacement(axWin: axWin, pid: info.pid, targetPos: targetPos, targetSize: targetSize)
+
+        axQueue.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillPulled = self.pulledWindowOriginalFrames[windowId] != nil
+            self.stateLock.unlock()
+            guard stillPulled else { return }
+            guard let post = self.windowInfoSnapshot(windowId: windowId) else { return }
+            if !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds) {
+                if let retryWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) {
+                    self.applyWindowPlacement(axWin: retryWin, pid: post.pid, targetPos: targetPos, targetSize: targetSize)
+                }
+            }
         }
-        if let posVal = AXValueCreate(.cgPoint, &targetPos) {
-            AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, posVal)
-        }
-        var reapplySize = targetSize
-        if let sizeVal2 = AXValueCreate(.cgSize, &reapplySize) {
-            AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sizeVal2)
-        }
-        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-        NSRunningApplication(processIdentifier: info.pid)?.activate()
     }
 
     public func returnWindow(_ windowId: UInt32) {

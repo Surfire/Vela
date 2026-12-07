@@ -10,8 +10,11 @@ import kotlin.math.hypot
 /**
  * Silky mobile touchpad & direct-touch gesture engine:
  * - Trackpad mode: 1-finger move, 1-finger tap left-click, 2-finger tap right-click,
- *   2-finger drag scroll with ballistic momentum decay (tap stops fling), hold-0.4s drag.
- * - Direct mode: tap-to-click at exact normalized coordinate, long-press to inspect AX / right-click.
+ *   2-finger drag scroll with ballistic momentum decay (tap stops fling),
+ *   hold-0.35s OR double-tap-and-hold drag (for window dragging & text selection).
+ * - Direct mode: tap-to-click at exact normalized coordinate, 1-finger drag for direct
+ *   window dragging & text selection, stationary long-press (0.42s) for native right-click menu,
+ *   2-finger drag scroll & 2-finger tap right-click.
  * - Zero conflict with Android 10+ edge back gestures or Chinese ROM 3-finger screenshot gestures.
  */
 class TouchpadGestureEngine(
@@ -21,18 +24,28 @@ class TouchpadGestureEngine(
     private val onMoveAbsolute: (xNorm: Float, yNorm: Float) -> Unit,
     private val onButton: (xNorm: Float, yNorm: Float, button: String, down: Boolean, useCurrentPos: Boolean) -> Unit,
     private val onScroll: (xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) -> Unit,
-    private val onLongPressInspect: (xNorm: Float, yNorm: Float) -> Unit
+    private val onHapticFeedback: () -> Unit = {}
 ) {
     private val handler = Handler(Looper.getMainLooper())
 
     private var downX = 0f
     private var downY = 0f
+    private var downNx = 0f
+    private var downNy = 0f
     private var lastX = 0f
     private var lastY = 0f
     private var downTimeMs = 0L
     private var maxPointerCount = 0
     private var movedBeyondSlop = false
     private var isDragging = false
+    private var dragUseCurrentPos = true
+    private var longPressConsumed = false
+
+    // Trackpad double-tap-and-hold drag ergonomics (MacBook tap-to-drag)
+    private var lastTapUpTimeMs = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
+    private var tapDragArmed = false
 
     // Ballistic scroll momentum state
     private var scrollVelX = 0f
@@ -56,26 +69,47 @@ class TouchpadGestureEngine(
                 maxPointerCount = 1
                 movedBeyondSlop = false
                 isDragging = false
+                longPressConsumed = false
 
                 val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
+                downNx = nx
+                downNy = ny
 
+                val direct = isDirectMode()
+                tapDragArmed = !direct &&
+                    (event.eventTime - lastTapUpTimeMs) in 1L..280L &&
+                    hypot((event.x - lastTapUpX).toDouble(), (event.y - lastTapUpY).toDouble()) < 54.0
+
+                val holdDelayMs = if (direct) 420L else 350L
                 longPressRunnable = Runnable {
                     if (!movedBeyondSlop && maxPointerCount == 1) {
                         if (isDirectMode()) {
-                            onLongPressInspect(nx, ny)
+                            // Direct mode stationary long-press -> native macOS Right-Click context menu
+                            longPressConsumed = true
+                            onHapticFeedback()
+                            onButton(nx, ny, "Right", true, false)
+                            onButton(nx, ny, "Right", false, false)
                         } else {
-                            // Hold 0.4s in trackpad mode initiates smooth left-button drag
+                            // Trackpad hold-0.35s -> smooth left-button drag (window drag / text select)
                             isDragging = true
+                            dragUseCurrentPos = true
+                            onHapticFeedback()
                             onButton(nx, ny, "Left", true, true)
                         }
                     }
                 }
-                handler.postDelayed(longPressRunnable!!, 380L)
+                handler.postDelayed(longPressRunnable!!, holdDelayMs)
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 cancelLongPress()
+                tapDragArmed = false
+                if (isDragging) {
+                    isDragging = false
+                    val (nx, ny) = viewport.mapTouchToNormalized(lastX, lastY)
+                    onButton(nx, ny, "Left", false, dragUseCurrentPos)
+                }
                 maxPointerCount = maxOf(maxPointerCount, event.pointerCount)
                 if (event.pointerCount == 2) {
                     lastX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -86,6 +120,8 @@ class TouchpadGestureEngine(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (longPressConsumed) return true
+
                 if (event.pointerCount == 2) {
                     val cx = (event.getX(0) + event.getX(1)) * 0.5f
                     val cy = (event.getY(0) + event.getY(1)) * 0.5f
@@ -115,9 +151,23 @@ class TouchpadGestureEngine(
                     }
                     if (movedBeyondSlop) {
                         if (isDirectMode()) {
+                            // Direct Touch 1-finger slide -> native Left-Button Drag (window drag & text select!)
+                            if (!isDragging) {
+                                isDragging = true
+                                dragUseCurrentPos = false
+                                onButton(downNx, downNy, "Left", true, false)
+                            }
                             val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
                             onMoveAbsolute(nx, ny)
                         } else {
+                            // Trackpad double-tap-and-hold -> instant zero-wait Left-Button Drag
+                            if (tapDragArmed && !isDragging) {
+                                tapDragArmed = false
+                                isDragging = true
+                                dragUseCurrentPos = true
+                                onHapticFeedback()
+                                onButton(downNx, downNy, "Left", true, true)
+                            }
                             // Subtle velocity acceleration curve for silky thumb trackpad feel
                             val speed = hypot(dx.toDouble(), dy.toDouble()).toFloat()
                             val gain = if (speed > 18f) 1.65f else if (speed > 6f) 1.15f else 0.85f
@@ -132,12 +182,18 @@ class TouchpadGestureEngine(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 cancelLongPress()
+                tapDragArmed = false
                 val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
                 val elapsed = event.eventTime - downTimeMs
 
+                if (longPressConsumed) {
+                    longPressConsumed = false
+                    return true
+                }
+
                 if (isDragging) {
                     isDragging = false
-                    onButton(nx, ny, "Left", false, true)
+                    onButton(nx, ny, "Left", false, dragUseCurrentPos)
                     return true
                 }
 
@@ -155,6 +211,11 @@ class TouchpadGestureEngine(
                         val useCur = !isDirectMode()
                         onButton(nx, ny, "Left", true, useCur)
                         onButton(nx, ny, "Left", false, useCur)
+                        if (useCur) {
+                            lastTapUpTimeMs = event.eventTime
+                            lastTapUpX = event.x
+                            lastTapUpY = event.y
+                        }
                     }
                 }
                 return true

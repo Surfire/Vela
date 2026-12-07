@@ -505,4 +505,19 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual((obj["y_norm"] as? NSNumber)?.doubleValue ?? -1, 0.88, accuracy: 1e-4)
         XCTAssertTrue(InputAndAXEngine.shouldSkipAXTextInsert(bundleId: "com.google.antigravity"))
     }
+
+    func testMotionEventSpecAndWindowDisplayCheck() {
+        XCTAssertEqual(InputAndAXEngine.motionEventSpec(for: nil).0, .mouseMoved)
+        XCTAssertEqual(InputAndAXEngine.motionEventSpec(for: .left).0, .leftMouseDragged)
+        XCTAssertEqual(InputAndAXEngine.motionEventSpec(for: .right).0, .rightMouseDragged)
+        XCTAssertEqual(InputAndAXEngine.motionEventSpec(for: .middle).0, .otherMouseDragged)
+
+        let portraitVirtual = CGRect(x: 1800, y: 1169, width: 528, height: 1120)
+        // Wide min-width window (e.g. WeChat 740pt) anchored on narrow portrait virtual display
+        let widePulled = CGRect(x: 1800, y: 1195, width: 740, height: 1094)
+        XCTAssertTrue(InputAndAXEngine.isWindowFrameOnDisplay(widePulled, displayBounds: portraitVirtual))
+        // Tiled window snapped back on physical vertical display
+        let snappedBack = CGRect(x: -1080, y: -960, width: 1080, height: 960)
+        XCTAssertFalse(InputAndAXEngine.isWindowFrameOnDisplay(snappedBack, displayBounds: portraitVirtual))
+    }
 }

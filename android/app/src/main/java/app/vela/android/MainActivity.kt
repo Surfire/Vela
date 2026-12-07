@@ -635,20 +635,30 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 4. Quiet minimal footer with Vela Origami Sail mark + version
-                Row(
+                // 4. Quiet minimal footer with Vela Origami Sail mark + version + slogan
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    VelaBrandMark(size = 20.dp)
-                    Spacer(Modifier.width(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VelaBrandMark(size = 20.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Vela 0.1",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextSecondary
+                        )
+                    }
                     Text(
-                        text = "Vela 0.1",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "用爱和 Gemini 打造",
+                        fontSize = 11.sp,
                         color = VelaColors.TextTertiary
                     )
                 }

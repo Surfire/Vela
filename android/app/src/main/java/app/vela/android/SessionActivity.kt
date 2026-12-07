@@ -19,6 +19,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Base64
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -179,7 +180,6 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var activeAppName by mutableStateOf("")
     private var activeAppIsTerminal by mutableStateOf(false)
     private var customShortcuts by mutableStateOf<List<VelaShortcut>>(VelaShortcutCodec.defaultShortcuts())
-    private var axReaderContent by mutableStateOf<Pair<String, String>?>(null)
 
     // Voice preview capsule (physical-level terminal safety: never auto-Enter!)
     private var voiceCapsuleText by mutableStateOf<String?>(null)
@@ -1097,36 +1097,6 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     }
                 )
             }
-
-            // Semantic Text Reader In-Window OLED Sheet (on-demand AX inspection)
-            ImmersiveOledSheet(
-                visible = axReaderContent != null,
-                onDismiss = { axReaderContent = null }
-            ) {
-                axReaderContent?.let { (header, body) ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
-                            .padding(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(header, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.TextPrimary)
-                        Column(
-                            modifier = Modifier
-                                .heightIn(max = 340.dp)
-                                .verticalScroll(rememberScrollState())
-                        ) {
-                            Text(
-                                text = body.ifEmpty { "(无纯文本内容)" },
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
-                                color = VelaColors.TextSecondary
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1386,7 +1356,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 client.sendPointerButton(x, y, btn, down, cur)
             },
             onScroll = { x, y, dx, dy, ph -> client.sendScroll(x, y, dx, dy, ph) },
-            onLongPressInspect = { x, y -> client.inspectAx(x, y) }
+            onHapticFeedback = { root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
         )
         this.gestureEngine = engine
         root.setOnTouchListener { _, ev -> engine.onTouchEvent(ev) }
@@ -1665,13 +1635,6 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         } else if (currentImeBottomPx > 0) {
                             updateImeViewportShift(animate = true)
                         }
-                    }
-                    root.has("AxInspectResponse") -> {
-                        val o = root.getJSONObject("AxInspectResponse")
-                        val role = o.optString("role")
-                        val title = o.optString("title")
-                        val text = o.optString("text")
-                        axReaderContent = "$role · $title" to text
                     }
                 }
             } catch (_: Throwable) {

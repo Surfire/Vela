@@ -104,6 +104,7 @@ public final class HostSessionController: @unchecked Sendable {
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 let wasExplicit = self.explicitDisconnectReceived
                 self.explicitDisconnectReceived = false
+                self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
                 Task { await self.capturePipeline?.stop() }
                 if wasExplicit {
@@ -279,6 +280,10 @@ public final class HostSessionController: @unchecked Sendable {
         case let .pullWindow(wid):
             inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: displayManager.currentBounds)
             scheduleWindowListRefresh()
+            // Follow-up refresh after split-screen/tiled window retry pass (140ms) completes.
+            workQueue.asyncAfter(deadline: .now() + 0.42) { [weak self] in
+                self?.sendWindowListAndMissingIcons()
+            }
 
         case let .returnWindow(wid):
             inputEngine.returnWindow(wid)

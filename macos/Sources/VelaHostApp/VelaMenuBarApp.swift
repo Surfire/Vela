@@ -273,10 +273,16 @@ private struct VelaMenuBarPopoverView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.small)
+
+                Text("用爱和 Gemini 打造")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 2)
             }
         }
         .padding(12)
-        .frame(width: 320, height: 470, alignment: .top)
+        .frame(width: 320, height: 492, alignment: .top)
     }
 
     @ViewBuilder
@@ -323,7 +329,7 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem = item
 
-        popover.contentSize = NSSize(width: 320, height: 470)
+        popover.contentSize = NSSize(width: 320, height: 492)
         popover.behavior = .transient
         popover.animates = true
         popover.contentViewController = NSHostingController(rootView: VelaMenuBarPopoverView(model: model))
