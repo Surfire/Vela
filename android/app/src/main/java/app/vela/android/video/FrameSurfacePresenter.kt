@@ -10,6 +10,9 @@ import android.os.Looper
 import android.view.Surface
 import android.view.View
 import android.widget.ImageView
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -20,19 +23,26 @@ import java.util.concurrent.atomic.AtomicLong
  * or whose generation has been superseded by a newer video frame.
  */
 internal class StillFrameGuard {
+    @Volatile
     var hasVideoFrame: Boolean = false
         private set
+    @Volatile
     var latestVideoGopId: Int = 0
         private set
+    @Volatile
     var latestVideoFrameId: Int = 0
         private set
+    @Volatile
     var activeWidth: Int = 0
         private set
+    @Volatile
     var activeHeight: Int = 0
         private set
+    @Volatile
     var videoGeneration: Long = 0L
         private set
 
+    @Synchronized
     fun onVideoFrame(gopId: Int, frameId: Int, width: Int, height: Int): Long {
         if (!hasVideoFrame) {
             latestVideoGopId = gopId
@@ -56,6 +66,7 @@ internal class StillFrameGuard {
         return videoGeneration
     }
 
+    @Synchronized
     fun onCodecReleased(): Long {
         activeWidth = 0
         activeHeight = 0
@@ -63,6 +74,7 @@ internal class StillFrameGuard {
         return videoGeneration
     }
 
+    @Synchronized
     fun shouldAcceptStillFrame(
         gopId: Int,
         frameId: Int,
@@ -85,12 +97,68 @@ internal class StillFrameGuard {
         }
         return true
     }
+
+    @Synchronized
+    fun snapshotIfAccepted(gopId: Int, frameId: Int, width: Int, height: Int): Long? {
+        val gen = videoGeneration
+        return if (shouldAcceptStillFrame(gopId, frameId, width, height, gen)) gen else null
+    }
+}
+
+internal data class PendingVideoFrame(
+    val ptsUs: Long,
+    val isKeyframe: Boolean,
+    val payload: ByteArray
+)
+
+/**
+ * Bounded input queue for asynchronous MediaCodec feeding:
+ * - Always prioritizes incoming keyframes (clearing stale backlog from obsolete GOPs).
+ * - When backlog exceeds [maxFrames], drops the oldest stale non-keyframe first so
+ *   real-time interactive clicks never pile up behind queued frames.
+ */
+internal class BoundedVideoFrameQueue(private val maxFrames: Int = 4) {
+    private val deque = ArrayDeque<PendingVideoFrame>(maxFrames + 1)
+
+    val size: Int
+        get() = deque.size
+
+    fun isEmpty(): Boolean = deque.isEmpty()
+
+    fun clear() {
+        deque.clear()
+    }
+
+    fun enqueue(frame: PendingVideoFrame) {
+        if (frame.isKeyframe) {
+            // A fresh IDR supersedes any queued frames waiting for decode.
+            deque.clear()
+            deque.addLast(frame)
+            return
+        }
+        while (deque.size >= maxFrames) {
+            val nonKeyIdx = deque.indexOfFirst { !it.isKeyframe }
+            if (nonKeyIdx >= 0) {
+                deque.removeAt(nonKeyIdx)
+            } else {
+                // Only keyframes remain; keep the latest keyframe and drop this stale delta.
+                return
+            }
+        }
+        deque.addLast(frame)
+    }
+
+    fun pollFirst(): PendingVideoFrame? = deque.removeFirstOrNull()
 }
 
 /**
  * Unified 2-layer zero-copy presenter (MIT Axiomatic Convergence):
- * 1) VideoStream: Hardware MediaCodec directly bound to SurfaceView (zero GPU copy, low-latency vendor flags, Display P3).
- * 2) BitmapOverlay: Crisp 4:4:4 lossless still frame overlay after 250ms idle (also reused by M3 RFB backend).
+ * 1) VideoStream: Asynchronous MediaCodec.Callback directly bound to SurfaceView
+ *    (zero GPU copy, immediate releaseOutputBuffer on decode completion so single-frame
+ *    clicks are never trapped in the decoder, low-latency vendor flags, Display P3).
+ * 2) BitmapOverlay: Crisp 4:4:4 lossless still frame overlay decoded off the video thread
+ *    on a dedicated low-priority single-thread executor so still decode & preview thumbnail
+ *    disk I/O never stall 60fps video.
  */
 class FrameSurfacePresenter(
     private val stillOverlayView: ImageView,
@@ -102,10 +170,17 @@ class FrameSurfacePresenter(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeThread = HandlerThread("vela-decode").apply { start() }
     private val decodeHandler = Handler(decodeThread.looper)
+    private val stillExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "vela-still").apply {
+            priority = Thread.MIN_PRIORITY
+            isDaemon = true
+        }
+    }
 
     @Volatile
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
+    private var codecSessionId: Long = 0L
     private var configuredWidth = 0
     private var configuredHeight = 0
     private var configuredCodecId = 0
@@ -113,8 +188,13 @@ class FrameSurfacePresenter(
     private var lastReportedVideoWidth = 0
     private var lastReportedVideoHeight = 0
 
+    private val pendingFrames = BoundedVideoFrameQueue(maxFrames = 4)
+    private val availableInputIndices = ArrayDeque<Int>(8)
+
     private val stillGuard = StillFrameGuard()
     private val currentVideoGeneration = AtomicLong(0L)
+    private val stillOverlayVisible = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
 
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
@@ -123,7 +203,9 @@ class FrameSurfacePresenter(
     private var currentFps = 0
 
     fun attachSurface(newSurface: Surface) {
+        if (released.get()) return
         decodeHandler.post {
+            if (released.get()) return@post
             val sameSurface = (surface === newSurface)
             surface = newSurface
             try {
@@ -144,6 +226,7 @@ class FrameSurfacePresenter(
     }
 
     fun detachSurface() {
+        if (released.get()) return
         decodeHandler.post {
             releaseCodecLocked()
             surface = null
@@ -160,7 +243,9 @@ class FrameSurfacePresenter(
         flags: Int,
         payload: ByteArray
     ) {
+        if (released.get()) return
         decodeHandler.post {
+            if (released.get()) return@post
             val s = surface ?: return@post
             if (!s.isValid) return@post
 
@@ -196,42 +281,22 @@ class FrameSurfacePresenter(
             }
 
             // Hide still overlay immediately when motion video resumes.
-            mainHandler.post {
-                if (stillOverlayView.visibility == View.VISIBLE) {
-                    stillOverlayView.visibility = View.GONE
+            if (stillOverlayVisible.compareAndSet(true, false)) {
+                mainHandler.post {
+                    if (stillOverlayView.visibility == View.VISIBLE) {
+                        stillOverlayView.visibility = View.GONE
+                    }
                 }
             }
 
-            val mc = codec ?: return@post
-            try {
-                val inIdx = mc.dequeueInputBuffer(8_000L)
-                if (inIdx >= 0) {
-                    val buf = mc.getInputBuffer(inIdx)
-                    if (buf != null && buf.capacity() >= payload.size) {
-                        buf.clear()
-                        buf.put(payload)
-                        val mcFlags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        mc.queueInputBuffer(inIdx, 0, payload.size, ptsUs, mcFlags)
-                    } else {
-                        mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
-                    }
-                }
-
-                val info = MediaCodec.BufferInfo()
-                while (true) {
-                    val outIdx = mc.dequeueOutputBuffer(info, 0L)
-                    if (outIdx >= 0) {
-                        mc.releaseOutputBuffer(outIdx, true)
-                        recordDecodedFrame(width, height, false)
-                    } else {
-                        break
-                    }
-                }
-            } catch (_: Throwable) {
-                releaseCodecLocked()
-                waitingForKeyframe = true
-                onRequestKeyframe()
-            }
+            pendingFrames.enqueue(
+                PendingVideoFrame(
+                    ptsUs = ptsUs,
+                    isKeyframe = isKeyframe,
+                    payload = payload
+                )
+            )
+            drainInputQueueLocked()
         }
     }
 
@@ -242,26 +307,58 @@ class FrameSurfacePresenter(
         height: Int,
         payload: ByteArray
     ) {
-        decodeHandler.post {
-            val genSnapshot = stillGuard.videoGeneration
-            if (!stillGuard.shouldAcceptStillFrame(gopId, frameId, width, height, genSnapshot)) {
-                return@post
-            }
-            val bmp: Bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return@post
-            if (currentVideoGeneration.get() != genSnapshot) return@post
-            val nowMs = System.currentTimeMillis()
-            if (onPreviewBitmapReady != null && nowMs - lastPreviewSavedMs >= 15_000L) {
-                lastPreviewSavedMs = nowMs
-                try {
-                    onPreviewBitmapReady.invoke(bmp)
-                } catch (_: Throwable) {
+        if (released.get()) return
+        try {
+            stillExecutor.execute {
+                if (released.get()) return@execute
+                val genSnapshot = stillGuard.snapshotIfAccepted(gopId, frameId, width, height) ?: return@execute
+                if (currentVideoGeneration.get() != genSnapshot) return@execute
+
+                val bmp: Bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return@execute
+                if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
+
+                val nowMs = System.currentTimeMillis()
+                if (onPreviewBitmapReady != null && nowMs - lastPreviewSavedMs >= 15_000L) {
+                    lastPreviewSavedMs = nowMs
+                    try {
+                        onPreviewBitmapReady.invoke(bmp)
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
+                mainHandler.post {
+                    if (currentVideoGeneration.get() != genSnapshot || released.get()) return@post
+                    stillOverlayVisible.set(true)
+                    stillOverlayView.setImageBitmap(bmp)
+                    stillOverlayView.visibility = View.VISIBLE
+                    onStatsUpdate(0, width, height, true)
                 }
             }
-            mainHandler.post {
-                if (currentVideoGeneration.get() != genSnapshot) return@post
-                stillOverlayView.setImageBitmap(bmp)
-                stillOverlayView.visibility = View.VISIBLE
-                onStatsUpdate(currentFps, width, height, true)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun drainInputQueueLocked() {
+        val mc = codec ?: return
+        while (availableInputIndices.isNotEmpty() && !pendingFrames.isEmpty()) {
+            val inIdx = availableInputIndices.removeFirst()
+            val frame = pendingFrames.pollFirst() ?: break
+            try {
+                val buf = mc.getInputBuffer(inIdx)
+                if (buf != null && buf.capacity() >= frame.payload.size) {
+                    buf.clear()
+                    buf.put(frame.payload)
+                    val mcFlags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    mc.queueInputBuffer(inIdx, 0, frame.payload.size, frame.ptsUs, mcFlags)
+                } else {
+                    mc.queueInputBuffer(inIdx, 0, 0, frame.ptsUs, 0)
+                }
+            } catch (_: Throwable) {
+                releaseCodecLocked()
+                waitingForKeyframe = true
+                onRequestKeyframe()
+                return
             }
         }
     }
@@ -282,6 +379,7 @@ class FrameSurfacePresenter(
     private fun reconfigureCodecLocked(s: Surface, width: Int, height: Int, codecId: Int): Boolean {
         releaseCodecLocked()
         val mime = if (codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val sessionId = ++codecSessionId
         return try {
             val mc = MediaCodec.createDecoderByType(mime)
             val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
@@ -293,6 +391,43 @@ class FrameSurfacePresenter(
                 setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
             }
+            mc.setCallback(
+                object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(activeCodec: MediaCodec, index: Int) {
+                        if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                        availableInputIndices.addLast(index)
+                        drainInputQueueLocked()
+                    }
+
+                    override fun onOutputBufferAvailable(
+                        activeCodec: MediaCodec,
+                        index: Int,
+                        info: MediaCodec.BufferInfo
+                    ) {
+                        if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                        try {
+                            activeCodec.releaseOutputBuffer(index, true)
+                            recordDecodedFrame(configuredWidth, configuredHeight, false)
+                        } catch (_: Throwable) {
+                            releaseCodecLocked()
+                            waitingForKeyframe = true
+                            onRequestKeyframe()
+                        }
+                    }
+
+                    override fun onError(activeCodec: MediaCodec, e: MediaCodec.CodecException) {
+                        if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                        releaseCodecLocked()
+                        waitingForKeyframe = true
+                        onRequestKeyframe()
+                    }
+
+                    override fun onOutputFormatChanged(activeCodec: MediaCodec, format: MediaFormat) {
+                        // Dimensions are authoritatively tracked from VideoFrameHeader.
+                    }
+                },
+                decodeHandler
+            )
             mc.configure(fmt, s, null, 0)
             mc.start()
             codec = mc
@@ -307,6 +442,9 @@ class FrameSurfacePresenter(
     }
 
     private fun releaseCodecLocked() {
+        codecSessionId += 1L
+        pendingFrames.clear()
+        availableInputIndices.clear()
         try {
             codec?.stop()
         } catch (_: Throwable) {
@@ -318,10 +456,13 @@ class FrameSurfacePresenter(
         codec = null
         configuredWidth = 0
         configuredHeight = 0
+        configuredCodecId = 0
         currentVideoGeneration.set(stillGuard.onCodecReleased())
     }
 
     fun release() {
+        if (!released.compareAndSet(false, true)) return
+        stillExecutor.shutdownNow()
         decodeHandler.post {
             releaseCodecLocked()
             surface = null

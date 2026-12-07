@@ -33,7 +33,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.vela.android.prefs.DisplayZoomPreset
+import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.transport.VelaPairingPayload
+import app.vela.android.ui.VelaBrandMark
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaIcons
 import app.vela.android.ui.VelaQrScannerOverlay
@@ -136,9 +139,13 @@ private fun VelaHomeScreen(
     var port by remember { mutableStateOf(initialPort) }
     var fingerprint by remember { mutableStateOf(initialFingerprint) }
 
+    var zoomPreset by remember { mutableStateOf(VelaAppPrefs.loadDisplayZoomPreset(context)) }
+    var defaultDirectTouch by remember { mutableStateOf(VelaAppPrefs.loadDefaultDirectTouch(context)) }
+    var autoShowKeyboard by remember { mutableStateOf(VelaAppPrefs.loadAutoShowKeyboard(context)) }
+
     val hasAnyEndpoint = lanIp.isNotBlank() || remoteIp.isNotBlank()
     var showConfigSheet by remember { mutableStateOf(false) }
-    var showInfoSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
@@ -169,33 +176,47 @@ private fun VelaHomeScreen(
         val parsed = VelaPairingPayload.parse(raw)
         return if (parsed != null) {
             applyPairingPayload(parsed, autoConnect = false)
-            sheetFeedback = "已解析配对码并自动填入所有字段" to false
+            sheetFeedback = "已解析配对码并自动填入" to false
             true
         } else {
-            sheetFeedback = "剪贴板中未找到有效的 Vela 配对码" to true
+            sheetFeedback = "剪贴板中未找到有效的配对码" to true
             false
         }
     }
 
     val networkLabel = remember(lanIp, remoteIp) {
         when {
-            lanIp.isNotBlank() && remoteIp.isNotBlank() -> "LAN · Tailscale"
+            lanIp.isNotBlank() && remoteIp.isNotBlank() -> "局域网 · 远程"
             lanIp.isNotBlank() -> "局域网 · $lanIp"
-            remoteIp.isNotBlank() -> "Tailscale · $remoteIp"
+            remoteIp.isNotBlank() -> "远程 · $remoteIp"
             else -> "未配置连接地址"
         }
     }
 
-    Box(
+    val onPrimaryAction: () -> Unit = {
+        if (hasAnyEndpoint) onConnect(name, lanIp, remoteIp, port, fingerprint)
+        else {
+            sheetFeedback = null
+            showConfigSheet = true
+        }
+    }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(VelaColors.OledBlack)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
     ) {
+        // Balanced 2-pane hero on Tablets & Unfolded Foldables; centered column on tall/narrow screens.
+        val isTwoPaneLandscape = maxWidth >= 600.dp && maxHeight < maxWidth * 1.15f
+        val containerMaxWidth = if (isTwoPaneLandscape) 980.dp else 540.dp
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .widthIn(max = containerMaxWidth)
                 .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
             // Top minimal circular icon buttons
@@ -206,8 +227,8 @@ private fun VelaHomeScreen(
             ) {
                 CircularIconButton(
                     icon = VelaIcons.Settings,
-                    contentDescription = "关于与设置",
-                    onClick = { showInfoSheet = true }
+                    contentDescription = "设置",
+                    onClick = { showSettingsSheet = true }
                 )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -229,13 +250,14 @@ private fun VelaHomeScreen(
                 }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(if (isTwoPaneLandscape) 14.dp else 18.dp))
 
-            // Large bold header matching sleek minimalist OLED hierarchy
+            // Brand mark + large bold header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                VelaBrandMark(size = 34.dp)
                 Text(
                     text = "电脑",
                     fontSize = 34.sp,
@@ -243,188 +265,82 @@ private fun VelaHomeScreen(
                     color = VelaColors.TextPrimary,
                     letterSpacing = (-0.5).sp
                 )
-                Surface(
-                    color = VelaColors.ElevatedSurface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, VelaColors.Hairline)
-                ) {
-                    Text(
-                        text = "Vela",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = VelaColors.TextSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
             }
 
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (isTwoPaneLandscape) 18.dp else 22.dp))
 
-            // Hero Rounded Host Preview Card
-            Surface(
-                color = VelaColors.CardSurface,
-                shape = RoundedCornerShape(28.dp),
-                border = BorderStroke(1.dp, VelaColors.Hairline),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .heightIn(min = 260.dp, max = 380.dp)
-                    .clickable {
-                        if (hasAnyEndpoint) onConnect(name, lanIp, remoteIp, port, fingerprint)
-                        else showConfigSheet = true
-                    }
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(vertical = 22.dp, horizontal = 24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (previewBitmap != null) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .aspectRatio(
-                                    (previewBitmap.width.toFloat() / previewBitmap.height.toFloat())
-                                        .coerceIn(0.42f, 1.85f)
-                                )
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, VelaColors.HairlineStrong, RoundedCornerShape(12.dp))
-                        ) {
-                            Image(
-                                bitmap = previewBitmap,
-                                contentDescription = "上次会话画面预览",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    } else {
-                        MinimalMacWorkspacePlaceholder()
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(24.dp))
-
-            // Centered Host Title & Subtitle
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = name.ifBlank { "My Mac" },
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = VelaColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            if (isTwoPaneLandscape) {
+                // 2-pane landscape hero for Tablet & Unfolded Foldable
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = VelaIcons.MacMonitor,
-                        contentDescription = null,
-                        tint = VelaColors.TextSecondary,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = "Mac",
-                        fontSize = 14.sp,
-                        color = VelaColors.TextSecondary
-                    )
-                    Text(
-                        text = "·",
-                        fontSize = 14.sp,
-                        color = VelaColors.TextTertiary
-                    )
-                    Icon(
-                        imageVector = VelaIcons.WifiSignal,
-                        contentDescription = null,
-                        tint = if (hasAnyEndpoint) VelaColors.ConnectedGreen else VelaColors.TextTertiary,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = networkLabel,
-                        fontSize = 14.sp,
-                        color = VelaColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(26.dp))
-
-            // Primary Connect Pill CTA + Circular `...` Config Trigger
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    color = if (hasAnyEndpoint) VelaColors.PrimaryPillButton else VelaColors.AccentBlue,
-                    shape = RoundedCornerShape(28.dp),
-                    border = BorderStroke(1.dp, VelaColors.HairlineStrong),
                     modifier = Modifier
-                        .weight(1f)
-                        .height(56.dp)
-                        .clip(RoundedCornerShape(28.dp))
-                        .clickable {
-                            if (hasAnyEndpoint) {
-                                onConnect(name, lanIp, remoteIp, port, fingerprint)
-                            } else {
+                        .fillMaxWidth()
+                        .weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HostPreviewCard(
+                        previewBitmap = previewBitmap,
+                        onClick = onPrimaryAction,
+                        modifier = Modifier
+                            .weight(0.55f)
+                            .fillMaxHeight(0.84f)
+                            .heightIn(min = 240.dp, max = 440.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(0.45f),
+                        verticalArrangement = Arrangement.spacedBy(22.dp),
+                        horizontalAlignment = Alignment.Start
+                    ) {
+                        HostIdentityBlock(
+                            hostName = name,
+                            networkLabel = networkLabel,
+                            hasAnyEndpoint = hasAnyEndpoint,
+                            alignment = Alignment.Start
+                        )
+                        HostPrimaryActionsRow(
+                            hasAnyEndpoint = hasAnyEndpoint,
+                            onConnectClick = onPrimaryAction,
+                            onConfigClick = {
+                                sheetFeedback = null
                                 showConfigSheet = true
                             }
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (hasAnyEndpoint) "连接" else "配置 Mac 地址",
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = VelaColors.TextPrimary
                         )
                     }
                 }
-
-                Surface(
-                    color = VelaColors.CircleButton,
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, VelaColors.Hairline),
+            } else {
+                // Centered single-column hero for Phone & Portrait Tablet
+                HostPreviewCard(
+                    previewBitmap = previewBitmap,
+                    onClick = onPrimaryAction,
                     modifier = Modifier
-                        .size(56.dp)
-                        .clip(CircleShape)
-                        .clickable { showConfigSheet = true }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = VelaIcons.MoreHorizontal,
-                            contentDescription = "编辑主机配置",
-                            tint = VelaColors.TextPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(min = 260.dp, max = 380.dp)
+                )
+
+                Spacer(Modifier.height(24.dp))
+
+                HostIdentityBlock(
+                    hostName = name,
+                    networkLabel = networkLabel,
+                    hasAnyEndpoint = hasAnyEndpoint,
+                    alignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(Modifier.height(26.dp))
+
+                HostPrimaryActionsRow(
+                    hasAnyEndpoint = hasAnyEndpoint,
+                    onConnectClick = onPrimaryAction,
+                    onConfigClick = {
+                        sheetFeedback = null
+                        showConfigSheet = true
                     }
-                }
+                )
+
+                Spacer(Modifier.weight(1f, fill = true))
             }
-
-            Spacer(Modifier.weight(1f, fill = true))
-
-            // Quiet single-line status footer
-            Text(
-                text = if (fingerprint.length == 64) {
-                    "mTLS 1.3 指纹已固定 · UDP :${port.ifBlank { "47890" }}"
-                } else {
-                    "QUIC 并发直通 LAN / Tailscale / FlClash · 首次连接自动 TOFU"
-                },
-                fontSize = 12.sp,
-                color = VelaColors.TextTertiary,
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .padding(bottom = 8.dp)
-            )
         }
     }
 
@@ -451,12 +367,11 @@ private fun VelaHomeScreen(
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = "同时填写局域网与 Tailscale IP 时，Vela 通过 Happy Eyeballs 并发竞速直通，无需关闭 FlClash。",
+                    text = "扫码或填写 Mac 连接地址，支持局域网与远程自动择优。",
                     fontSize = 13.sp,
                     color = VelaColors.TextSecondary
                 )
 
-                // Quick 1-tap QR Scan & Paste Pairing Code actions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -539,30 +454,30 @@ private fun VelaHomeScreen(
                     value = name,
                     onValueChange = { name = it },
                     label = "Mac 名称",
-                    placeholder = "例如 M4 MacBook Pro"
+                    placeholder = "例如 MacBook Pro"
                 )
                 VelaSheetField(
                     value = lanIp,
                     onValueChange = { lanIp = it },
-                    label = "局域网 IP（优先竞速）",
+                    label = "局域网 IP",
                     placeholder = "例如 192.168.1.100"
                 )
                 VelaSheetField(
                     value = remoteIp,
                     onValueChange = { remoteIp = it },
-                    label = "Tailscale / 远程 IP（兼容 FlClash TUN）",
+                    label = "远程 / Tailscale IP",
                     placeholder = "例如 100.64.x.x"
                 )
                 VelaSheetField(
                     value = port,
                     onValueChange = { port = it },
-                    label = "QUIC UDP 端口",
+                    label = "端口",
                     placeholder = "47890"
                 )
                 VelaSheetField(
                     value = fingerprint,
                     onValueChange = { fingerprint = it },
-                    label = "TLS 指纹 SHA-256（首次留空自动记录）",
+                    label = "安全指纹（首次留空自动绑定）",
                     placeholder = "64 位十六进制指纹"
                 )
 
@@ -571,7 +486,7 @@ private fun VelaHomeScreen(
                         onClick = { fingerprint = "" },
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                     ) {
-                        Text("清除已固定指纹（重新 TOFU 配对）", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                        Text("清除已保存指纹", color = VelaColors.DestructiveRed, fontSize = 13.sp)
                     }
                 }
 
@@ -616,10 +531,10 @@ private fun VelaHomeScreen(
         }
     }
 
-    // Minimal About / Setup Info Sheet
-    if (showInfoSheet) {
+    // Real, Ultra-Clean Settings Sheet
+    if (showSettingsSheet) {
         ModalBottomSheet(
-            onDismissRequest = { showInfoSheet = false },
+            onDismissRequest = { showSettingsSheet = false },
             containerColor = VelaColors.SheetSurface,
             contentColor = VelaColors.TextPrimary,
             dragHandle = { BottomSheetDefaults.DragHandle(color = VelaColors.HairlineStrong) }
@@ -629,23 +544,107 @@ private fun VelaHomeScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                Text("Vela · 非侵入式远程 Mac", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "• 虚拟 HiDPI 副屏全程不黑屏、不锁屏，物理键鼠与远程操控内核级隔离。\n" +
-                        "• 旋转手机自动 500ms 防抖并在同一虚拟屏原位切换横竖屏比例。\n" +
-                        "• 哨兵缓冲原生 IME 直通水杉 / 微信 / Jovi / Gboard，Mac 三级 Unicode 零剪贴板污染。\n" +
-                        "• 运动态 MediaCodec 零拷贝硬解 + 静止 250ms 无损锐化叠图。",
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
-                    color = VelaColors.TextSecondary
+                    text = "设置",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VelaColors.TextPrimary
                 )
-                Text(
-                    "Mac 端启动命令：./vela-host --port ${port.ifBlank { "47890" }}",
-                    fontSize = 12.sp,
-                    color = VelaColors.TextTertiary
-                )
+
+                // 1. 副屏字号 — 3-pill segmented selector
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "副屏字号",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextSecondary
+                    )
+                    SegmentedPillSelector(
+                        options = DisplayZoomPreset.entries,
+                        selected = zoomPreset,
+                        labelOf = { it.label },
+                        onSelect = { preset ->
+                            zoomPreset = preset
+                            VelaAppPrefs.saveDisplayZoomPreset(context, preset)
+                        }
+                    )
+                }
+
+                // 2. 默认操控 — 2-pill selector
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "默认操控",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextSecondary
+                    )
+                    SegmentedPillSelector(
+                        options = listOf(false, true),
+                        selected = defaultDirectTouch,
+                        labelOf = { if (it) "直触" else "触控板" },
+                        onSelect = { direct ->
+                            defaultDirectTouch = direct
+                            VelaAppPrefs.saveDefaultDirectTouch(context, direct)
+                        }
+                    )
+                }
+
+                // 3. 点击输入框自动弹键盘 — Material 3 Switch
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "点击输入框自动弹键盘",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextPrimary
+                        )
+                        Switch(
+                            checked = autoShowKeyboard,
+                            onCheckedChange = { enabled ->
+                                autoShowKeyboard = enabled
+                                VelaAppPrefs.saveAutoShowKeyboard(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VelaColors.AccentBlue,
+                                uncheckedThumbColor = VelaColors.TextSecondary,
+                                uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                uncheckedBorderColor = VelaColors.HairlineStrong
+                            )
+                        )
+                    }
+                }
+
+                // 4. Quiet minimal footer with Vela Origami Sail mark + version
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VelaBrandMark(size = 20.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Vela 0.1",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextTertiary
+                    )
+                }
             }
         }
     }
@@ -662,6 +661,206 @@ private fun VelaHomeScreen(
                 pastePairingFromClipboard()
             }
         )
+    }
+}
+
+@Composable
+private fun <T> SegmentedPillSelector(
+    options: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit
+) {
+    Surface(
+        color = VelaColors.CardSurface,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, VelaColors.Hairline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { option ->
+                val isSelected = option == selected
+                Surface(
+                    color = if (isSelected) VelaColors.AccentBlue else Color.Transparent,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelect(option) }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = labelOf(option),
+                            fontSize = 14.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) Color.White else VelaColors.TextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostPreviewCard(
+    previewBitmap: ImageBitmap?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = VelaColors.CardSurface,
+        shape = RoundedCornerShape(28.dp),
+        border = BorderStroke(1.dp, VelaColors.Hairline),
+        modifier = modifier
+            .clip(RoundedCornerShape(28.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 22.dp, horizontal = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (previewBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(
+                            (previewBitmap.width.toFloat() / previewBitmap.height.toFloat())
+                                .coerceIn(0.42f, 1.85f)
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(1.dp, VelaColors.HairlineStrong, RoundedCornerShape(12.dp))
+                ) {
+                    Image(
+                        bitmap = previewBitmap,
+                        contentDescription = "上次会话画面预览",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            } else {
+                MinimalMacWorkspacePlaceholder()
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostIdentityBlock(
+    hostName: String,
+    networkLabel: String,
+    hasAnyEndpoint: Boolean,
+    alignment: Alignment.Horizontal,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = alignment,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = hostName.ifBlank { "My Mac" },
+            fontSize = 26.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = VelaColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = VelaIcons.MacMonitor,
+                contentDescription = null,
+                tint = VelaColors.TextSecondary,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = "Mac",
+                fontSize = 14.sp,
+                color = VelaColors.TextSecondary
+            )
+            Text(
+                text = "·",
+                fontSize = 14.sp,
+                color = VelaColors.TextTertiary
+            )
+            Icon(
+                imageVector = VelaIcons.WifiSignal,
+                contentDescription = null,
+                tint = if (hasAnyEndpoint) VelaColors.ConnectedGreen else VelaColors.TextTertiary,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = networkLabel,
+                fontSize = 14.sp,
+                color = VelaColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun HostPrimaryActionsRow(
+    hasAnyEndpoint: Boolean,
+    onConnectClick: () -> Unit,
+    onConfigClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            color = if (hasAnyEndpoint) VelaColors.PrimaryPillButton else VelaColors.AccentBlue,
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+            modifier = Modifier
+                .weight(1f)
+                .height(56.dp)
+                .clip(RoundedCornerShape(28.dp))
+                .clickable(onClick = onConnectClick)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (hasAnyEndpoint) "连接" else "配置 Mac 地址",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VelaColors.TextPrimary
+                )
+            }
+        }
+
+        Surface(
+            color = VelaColors.CircleButton,
+            shape = CircleShape,
+            border = BorderStroke(1.dp, VelaColors.Hairline),
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onConfigClick)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = VelaIcons.MoreHorizontal,
+                    contentDescription = "编辑主机配置",
+                    tint = VelaColors.TextPrimary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
     }
 }
 
@@ -703,7 +902,6 @@ private fun MinimalMacWorkspacePlaceholder() {
             .padding(14.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Minimal macOS traffic lights + menu bar hint
         Row(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -715,16 +913,11 @@ private fun MinimalMacWorkspacePlaceholder() {
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = VelaIcons.MacMonitor,
-                contentDescription = null,
-                tint = VelaColors.TextTertiary,
-                modifier = Modifier.size(34.dp)
-            )
+            VelaBrandMark(size = 44.dp)
             Text(
-                text = "HiDPI 虚拟副屏",
+                text = "副屏就绪",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 color = VelaColors.TextSecondary,
@@ -732,14 +925,13 @@ private fun MinimalMacWorkspacePlaceholder() {
                 maxLines = 1
             )
             Text(
-                text = "连接后自动展示实时预览",
+                text = "连接后显示桌面预览",
                 fontSize = 11.sp,
                 color = VelaColors.TextTertiary,
                 textAlign = TextAlign.Center,
-                maxLines = 2
+                maxLines = 1
             )
         }
-        // Subtle bottom dock bar hint
         Box(
             modifier = Modifier
                 .align(Alignment.CenterHorizontally)

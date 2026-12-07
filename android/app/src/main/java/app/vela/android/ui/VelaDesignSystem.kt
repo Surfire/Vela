@@ -3,16 +3,27 @@ package app.vela.android.ui
 import android.app.Activity
 import android.os.Build
 import android.view.WindowManager
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -409,6 +420,80 @@ object VelaIcons {
                 quadTo(19.5f, 20.5f, 18f, 20.5f); lineTo(6f, 20.5f)
                 quadTo(4.5f, 20.5f, 4.5f, 19f); lineTo(4.5f, 7.5f)
                 quadTo(4.5f, 6f, 6f, 6f); lineTo(8f, 6f)
+            }
+        }
+    }
+
+    val ReturnWindows: ImageVector by lazy {
+        icon("ReturnWindows") {
+            path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(9f, 7f); lineTo(4.5f, 11.5f); lineTo(9f, 16f)
+                moveTo(5.5f, 11.5f); lineTo(15f, 11.5f)
+                quadTo(19.5f, 11.5f, 19.5f, 15.5f)
+                quadTo(19.5f, 19f, 15.5f, 19f)
+                lineTo(11f, 19f)
+            }
+        }
+    }
+}
+
+private data class OrigamiFacet(val color: Color, val points: FloatArray)
+
+private val VelaOrigamiFacets: List<OrigamiFacet> = listOf(
+    // Backing silhouettes (eliminate subpixel seams between adjacent origami triangles)
+    OrigamiFacet(Color(0xFF17C2D6), floatArrayOf(420f, 178f, 624f, 354f, 754f, 536f, 650f, 672f, 488f, 636f, 334f, 622f, 404f, 376f)),
+    OrigamiFacet(Color(0xFF0E88A1), floatArrayOf(224f, 718f, 534f, 728f, 804f, 686f, 706f, 784f, 580f, 814f, 348f, 822f)),
+    // 13-facet swept Origami Wing-Sail & Foil (exact coordinates from docs/brand/vela-logo.svg)
+    OrigamiFacet(Color(0xFFB4FAFF), floatArrayOf(420f, 178f, 518f, 412f, 404f, 376f)),
+    OrigamiFacet(Color(0xFF50E5F2), floatArrayOf(420f, 178f, 624f, 354f, 518f, 412f)),
+    OrigamiFacet(Color(0xFF7AF0FA), floatArrayOf(404f, 376f, 518f, 412f, 334f, 622f)),
+    OrigamiFacet(Color(0xFF2AD1E3), floatArrayOf(518f, 412f, 560f, 548f, 334f, 622f)),
+    OrigamiFacet(Color(0xFF17B5CA), floatArrayOf(518f, 412f, 624f, 354f, 560f, 548f)),
+    OrigamiFacet(Color(0xFF0F91AB), floatArrayOf(624f, 354f, 754f, 536f, 560f, 548f)),
+    OrigamiFacet(Color(0xFF159FB8), floatArrayOf(334f, 622f, 560f, 548f, 488f, 636f)),
+    OrigamiFacet(Color(0xFF0D7991), floatArrayOf(488f, 636f, 560f, 548f, 650f, 672f)),
+    OrigamiFacet(Color(0xFF085970), floatArrayOf(560f, 548f, 754f, 536f, 650f, 672f)),
+    OrigamiFacet(Color(0xFF6CEBF7), floatArrayOf(224f, 718f, 534f, 728f, 348f, 822f)),
+    OrigamiFacet(Color(0xFF1CB8CE), floatArrayOf(534f, 728f, 580f, 814f, 348f, 822f)),
+    OrigamiFacet(Color(0xFF118CA6), floatArrayOf(534f, 728f, 804f, 686f, 580f, 814f)),
+    OrigamiFacet(Color(0xFF08576E), floatArrayOf(804f, 686f, 706f, 784f, 580f, 814f))
+)
+
+/**
+ * Official Vela Brand Mark: Deep Abyssal Teal (#052028) rounded tile + 13-facet Cyan Origami Wing-Sail.
+ */
+@Composable
+fun VelaBrandMark(
+    size: Dp,
+    modifier: Modifier = Modifier,
+    showTileBackground: Boolean = true
+) {
+    val shape = RoundedCornerShape(size * 0.24f)
+    val tileModifier = if (showTileBackground) {
+        modifier
+            .size(size)
+            .clip(shape)
+            .background(Color(0xFF052028))
+            .border(0.75.dp, Color(0x336CEBF7), shape)
+    } else {
+        modifier.size(size)
+    }
+    Box(modifier = tileModifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val scaleX = this.size.width / 824f
+            val scaleY = this.size.height / 824f
+            val path = Path()
+            for (facet in VelaOrigamiFacets) {
+                val pts = facet.points
+                path.reset()
+                path.moveTo((pts[0] - 100f) * scaleX, (pts[1] - 100f) * scaleY)
+                var i = 2
+                while (i < pts.size) {
+                    path.lineTo((pts[i] - 100f) * scaleX, (pts[i + 1] - 100f) * scaleY)
+                    i += 2
+                }
+                path.close()
+                drawPath(path = path, color = facet.color)
             }
         }
     }

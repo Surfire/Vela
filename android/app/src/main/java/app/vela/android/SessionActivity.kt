@@ -59,6 +59,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -70,6 +71,9 @@ import app.vela.android.input.VelaImeProxyView
 import app.vela.android.input.VelaShortcut
 import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
+import app.vela.android.prefs.TargetDisplaySpec
+import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.prefs.VelaDisplayProfile
 import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeCallback
@@ -122,14 +126,14 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     @Volatile
     private var currentViewportShiftY: Float = 0f
 
-    private var statusText by mutableStateOf("正在通过 QUIC 并发连接…")
+    private var statusText by mutableStateOf("正在连接…")
     private var lastError by mutableStateOf("")
     private var connectedAddr by mutableStateOf("")
     private var isConnected by mutableStateOf(false)
     private var isReconnecting by mutableStateOf(false)
     private var reconnectExhausted by mutableStateOf(false)
-    private var statsResolutionMode by mutableStateOf("")
-    private var statsBadge by mutableStateOf("")
+    private var liveFps by mutableIntStateOf(0)
+    private var liveStillActive by mutableStateOf(false)
     private var transientToast by mutableStateOf<String?>(null)
     private var toastHideRunnable: Runnable? = null
 
@@ -170,6 +174,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var showShortcutEditorSheet by mutableStateOf(false)
     private var windowsList by mutableStateOf<List<MacWindowItem>>(emptyList())
     private var appIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
+    private var windowThumbnails by mutableStateOf<Map<Int, ImageBitmap>>(emptyMap())
     private var activeAppBundleId by mutableStateOf("")
     private var activeAppName by mutableStateOf("")
     private var activeAppIsTerminal by mutableStateOf(false)
@@ -180,7 +185,12 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var voiceCapsuleText by mutableStateOf<String?>(null)
     private var isListeningVoice by mutableStateOf(false)
 
-    private var orientationDebounce: Runnable? = null
+    private var lastSentContainerW: Int = 0
+    private var lastSentContainerH: Int = 0
+    private var lastSentDisplayW: Int = 0
+    private var lastSentDisplayH: Int = 0
+    private var lastSentPortrait: Boolean = true
+    private var geometryResizeDebounce: Runnable? = null
 
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -202,6 +212,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         }
 
         customShortcuts = VelaShortcutPrefs.load(this)
+        directTouchMode = VelaAppPrefs.loadDefaultDirectTouch(this)
         isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Mac" }
@@ -338,20 +349,8 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyVelaImmersiveFullscreen()
-        val nowPortrait = newConfig.orientation == Configuration.ORIENTATION_PORTRAIT
-        if (nowPortrait == isPortrait) return
-        isPortrait = nowPortrait
-        if (orientationLocked) return
-
-        // 500ms debounce so accidental phone tilts don't flap Mac VirtualDisplay orientation.
-        orientationDebounce?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable {
-            val (targetW, targetH) = currentTargetDisplaySize()
-            client.sendOrientation(nowPortrait, targetW, targetH, 2)
-            showToast(if (nowPortrait) "已切换竖屏 HiDPI" else "已切换横屏 HiDPI")
-        }
-        orientationDebounce = task
-        mainHandler.postDelayed(task, 500L)
+        val (cw, ch) = currentContainerSize()
+        scheduleGeometryResizeCheck(cw, ch)
     }
 
     private fun showToast(message: String, durationMs: Long = 2200L) {
@@ -362,13 +361,71 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         mainHandler.postDelayed(hide, durationMs)
     }
 
-    private fun currentTargetDisplaySize(): Pair<Int, Int> {
+    private fun currentContainerSize(): Pair<Int, Int> {
         val root = videoRootContainer
         if (root != null && root.width > 0 && root.height > 0) {
             return root.width to root.height
         }
         val dm = resources.displayMetrics
         return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun currentTargetDisplaySpec(): TargetDisplaySpec {
+        val (cw, ch) = currentContainerSize()
+        val density = resources.displayMetrics.density
+        val preset = VelaAppPrefs.loadDisplayZoomPreset(this)
+        return VelaDisplayProfile.computeTargetVirtualDisplay(cw, ch, density, preset)
+    }
+
+    private fun isLikelyImeOnlyHeightChange(newW: Int, newH: Int): Boolean {
+        if (currentImeBottomPx <= 0 || lastSentContainerW <= 0) return false
+        val widthDelta = kotlin.math.abs(newW - lastSentContainerW).toFloat() / lastSentContainerW.toFloat()
+        return widthDelta <= 0.05f && newH != lastSentContainerH
+    }
+
+    private fun scheduleGeometryResizeCheck(newW: Int, newH: Int) {
+        if (!isConnected || orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) return
+        if (newW <= 0 || newH <= 0 || lastSentContainerW <= 0 || lastSentContainerH <= 0) return
+        if (isLikelyImeOnlyHeightChange(newW, newH)) return
+        if (!VelaDisplayProfile.hasMeaningfulGeometryChange(lastSentContainerW, lastSentContainerH, newW, newH)) {
+            return
+        }
+
+        // 500ms debounce so accidental tilts or split-screen drags don't flap Mac VirtualDisplay.
+        geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            if (!isConnected || orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) {
+                return@Runnable
+            }
+            val (cw, ch) = currentContainerSize()
+            if (isLikelyImeOnlyHeightChange(cw, ch)) return@Runnable
+            val spec = currentTargetDisplaySpec()
+            val orientationChanged = spec.isPortrait != lastSentPortrait
+            val sizeChanged = spec.pixelWidth != lastSentDisplayW || spec.pixelHeight != lastSentDisplayH
+            lastSentContainerW = cw
+            lastSentContainerH = ch
+            if (!orientationChanged && !sizeChanged) return@Runnable
+
+            lastSentDisplayW = spec.pixelWidth
+            lastSentDisplayH = spec.pixelHeight
+            lastSentPortrait = spec.isPortrait
+            isPortrait = spec.isPortrait
+            client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
+            val toastMsg = if (orientationChanged) {
+                if (spec.isPortrait) "已切换竖屏" else "已切换横屏"
+            } else {
+                "已适配新屏幕尺寸"
+            }
+            showToast(toastMsg)
+        }
+        geometryResizeDebounce = task
+        mainHandler.postDelayed(task, 500L)
+    }
+
+    private fun openWindowsOverview() {
+        client.requestWindows()
+        client.requestWindowThumbnails()
+        showWindowsSheet = true
     }
 
     private fun updateRemoteVideoSize(width: Int, height: Int) {
@@ -654,10 +711,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     EmptyVirtualDesktopPrompt(
                         windowsList = windowsList,
                         appIcons = appIcons,
-                        onClick = {
-                            client.requestWindows()
-                            showWindowsSheet = true
-                        }
+                        onClick = { openWindowsOverview() }
                     )
                 }
 
@@ -782,10 +836,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                     appIcons = appIcons,
                                     activeAppBundleId = activeAppBundleId,
                                     activeAppName = activeAppName,
-                                    onClick = {
-                                        client.requestWindows()
-                                        showWindowsSheet = true
-                                    }
+                                    onClick = { openWindowsOverview() }
                                 )
                                 CapsuleIconButton(
                                     icon = VelaIcons.CommandKey,
@@ -871,8 +922,15 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             // so Android system status bar and navigation bar stay 100% hidden!).
             ImmersiveOledSheet(
                 visible = showMoreSheet,
+                maxWidth = 520.dp,
                 onDismiss = { showMoreSheet = false }
             ) {
+                val hasPulledWindows = windowsList.any { it.onVirtual }
+                val primaryStatusLine = if (isConnected) {
+                    if (!liveStillActive && liveFps > 0) "已连接 · ${liveFps}fps" else "已连接"
+                } else {
+                    statusText
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -880,7 +938,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Live connection & stream telemetry card (clean 2-line hierarchy, zero awkward wraps)
+                    // Clean connection status card (zero protocol/codec jargon)
                     Surface(
                         color = VelaColors.CardSurface,
                         shape = RoundedCornerShape(16.dp),
@@ -902,7 +960,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                             )
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = statsResolutionMode.ifEmpty { statusText },
+                                    text = primaryStatusLine,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = VelaColors.TextPrimary,
@@ -910,10 +968,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = buildString {
-                                        if (connectedAddr.isNotEmpty()) append("$connectedAddr · ")
-                                        append(if (isPortrait) "竖屏 HiDPI" else "横屏 HiDPI")
-                                    },
+                                    text = "$connectHostName · ${if (isPortrait) "竖屏" else "横屏"}",
                                     fontSize = 12.sp,
                                     color = VelaColors.TextSecondary,
                                     maxLines = 1,
@@ -925,29 +980,29 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
 
                     SheetActionRow(
                         icon = VelaIcons.Lock,
-                        title = if (orientationLocked) "取消方向锁定" else "锁定当前屏幕方向",
-                        subtitle = if (orientationLocked) "已锁定，旋转手机不切换副屏方向" else "自动 500ms 防抖原位切换横竖屏",
+                        title = if (orientationLocked) "取消方向锁定" else "锁定屏幕方向",
                         tint = if (orientationLocked) VelaColors.AccentBlue else VelaColors.TextPrimary,
                         onClick = {
                             orientationLocked = !orientationLocked
                             showMoreSheet = false
-                            showToast(if (orientationLocked) "已锁定屏幕方向" else "已恢复自动横竖屏", 1500L)
+                            showToast(if (orientationLocked) "已锁定屏幕方向" else "已取消方向锁定", 1500L)
                         }
                     )
-                    SheetActionRow(
-                        icon = VelaIcons.Refresh,
-                        title = "刷新画面关键帧",
-                        subtitle = "立即向 Mac 请求全新 HEVC IDR",
-                        onClick = {
-                            client.requestKeyframe()
-                            showMoreSheet = false
-                            showToast("已请求刷新关键帧", 1200L)
-                        }
-                    )
+                    if (hasPulledWindows) {
+                        SheetActionRow(
+                            icon = VelaIcons.ReturnWindows,
+                            title = "全部窗口归位",
+                            onClick = {
+                                client.returnAllWindows()
+                                showMoreSheet = false
+                                showToast("已将副屏窗口全部归位", 1600L)
+                                mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                            }
+                        )
+                    }
                     SheetActionRow(
                         icon = VelaIcons.CloseX,
                         title = "断开连接",
-                        subtitle = "返回主机列表，已拉入窗口自动归位原屏",
                         tint = VelaColors.DestructiveRed,
                         onClick = {
                             showMoreSheet = false
@@ -958,16 +1013,21 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 }
             }
 
-            // Window Pull / Return / Focus In-Window OLED Sheet
+            // Mission Control Visual Window Overview In-Window OLED Sheet
             ImmersiveOledSheet(
                 visible = showWindowsSheet,
+                maxWidth = 780.dp,
                 onDismiss = { showWindowsSheet = false }
             ) {
                 VelaAppSwitcherSheetContent(
                     windowsList = windowsList,
                     appIcons = appIcons,
+                    windowThumbnails = windowThumbnails,
                     activeAppBundleId = activeAppBundleId,
-                    onRefresh = { client.requestWindows() },
+                    onRefresh = {
+                        client.requestWindows()
+                        client.requestWindowThumbnails()
+                    },
                     onReturnAll = {
                         client.returnAllWindows()
                         showWindowsSheet = false
@@ -993,6 +1053,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             // Custom Shortcut Editor In-Window OLED Sheet (zero system bar flash)
             ImmersiveOledSheet(
                 visible = showShortcutEditorSheet,
+                maxWidth = 520.dp,
                 onDismiss = { showShortcutEditorSheet = false }
             ) {
                 VelaShortcutEditorSheetContent(
@@ -1072,6 +1133,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     @Composable
     private fun BoxScope.ImmersiveOledSheet(
         visible: Boolean,
+        maxWidth: Dp = 520.dp,
         onDismiss: () -> Unit,
         content: @Composable () -> Unit
     ) {
@@ -1095,6 +1157,8 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .wrapContentWidth(Alignment.CenterHorizontally)
+                .widthIn(max = maxWidth)
         ) {
             Surface(
                 color = VelaColors.SheetSurface,
@@ -1190,7 +1254,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private fun SheetActionRow(
         icon: ImageVector,
         title: String,
-        subtitle: String,
+        subtitle: String? = null,
         tint: Color = VelaColors.TextPrimary,
         onClick: () -> Unit
     ) {
@@ -1204,7 +1268,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 .clickable(onClick = onClick)
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1216,7 +1280,9 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 )
                 Column(Modifier.weight(1f)) {
                     Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = tint)
-                    Text(subtitle, fontSize = 12.sp, color = VelaColors.TextSecondary)
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(subtitle, fontSize = 12.sp, color = VelaColors.TextSecondary)
+                    }
                 }
             }
         }
@@ -1265,6 +1331,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
             if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH || currentViewportRect.width <= 0)) {
                 relayoutVideoViews()
                 updateImeViewportShift(animate = false)
+                scheduleGeometryResizeCheck(newW, newH)
             }
         }
 
@@ -1281,10 +1348,9 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
 
         val p = FrameSurfacePresenter(
             stillOverlayView = stillOverlay,
-            onStatsUpdate = { fps, w, h, still ->
-                val mode = if (still) "4:4:4 静止锐化" else "${fps}fps 硬解"
-                statsResolutionMode = "${w}×${h} · $mode"
-                statsBadge = "${w}×${h} · $mode · $connectedAddr"
+            onStatsUpdate = { fps, _, _, still ->
+                liveFps = fps
+                liveStillActive = still
             },
             onRequestKeyframe = { client.requestKeyframe() },
             onVideoSizeChanged = { w, h -> updateRemoteVideoSize(w, h) },
@@ -1415,17 +1481,28 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
 
             startSessionForegroundService(remoteAddr)
 
-            val (targetW, targetH) = currentTargetDisplaySize()
+            val (cw, ch) = currentContainerSize()
+            val spec = currentTargetDisplaySpec()
+            lastSentContainerW = cw
+            lastSentContainerH = ch
+            lastSentDisplayW = spec.pixelWidth
+            lastSentDisplayH = spec.pixelHeight
+            lastSentPortrait = spec.isPortrait
+            isPortrait = spec.isPortrait
+
             val sent = client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                width = targetW,
-                height = targetH,
-                scale = 2,
-                portrait = isPortrait,
+                width = spec.pixelWidth,
+                height = spec.pixelHeight,
+                scale = spec.scale,
+                portrait = spec.isPortrait,
                 hevc = true
             )
             client.requestWindows()
-            android.util.Log.i("Vela", "sendHello ${targetW}x${targetH} portrait=$isPortrait ok=$sent")
+            android.util.Log.i(
+                "Vela",
+                "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} ok=$sent"
+            )
         }
     }
 
@@ -1495,6 +1572,44 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                             )
                         }
                         windowsList = items
+                        val activeIds = items.mapTo(HashSet(items.size)) { it.windowId }
+                        if (windowThumbnails.keys.any { it !in activeIds }) {
+                            windowThumbnails = windowThumbnails.filterKeys { it in activeIds }
+                        }
+                    }
+                    root.has("WindowThumbnailsResponse") -> {
+                        val arr = root.getJSONObject("WindowThumbnailsResponse").optJSONArray("thumbnails")
+                        if (arr != null && arr.length() > 0) {
+                            val entries = ArrayList<Pair<Int, String>>(arr.length())
+                            for (i in 0 until arr.length()) {
+                                val item = arr.optJSONObject(i) ?: continue
+                                val winId = item.optInt("window_id", -1)
+                                val jpegBase64 = item.optString("jpeg_base64")
+                                if (winId > 0 && jpegBase64.isNotBlank()) {
+                                    entries.add(winId to jpegBase64)
+                                }
+                            }
+                            if (entries.isNotEmpty()) {
+                                lifecycleScope.launch(Dispatchers.Default) {
+                                    val decoded = HashMap<Int, ImageBitmap>(entries.size)
+                                    for ((winId, jpegBase64) in entries) {
+                                        try {
+                                            val bytes = Base64.decode(jpegBase64, Base64.DEFAULT)
+                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                            if (bmp != null) {
+                                                decoded[winId] = bmp.asImageBitmap()
+                                            }
+                                        } catch (_: Throwable) {
+                                        }
+                                    }
+                                    if (decoded.isNotEmpty()) {
+                                        withContext(Dispatchers.Main) {
+                                            windowThumbnails = windowThumbnails + decoded
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     root.has("AppIconsResponse") -> {
                         val arr = root.getJSONObject("AppIconsResponse").optJSONArray("icons")
@@ -1541,8 +1656,12 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         val active = o.optBoolean("active", false)
                         lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat()
                         if (active) {
-                            updateImeViewportShift(animate = true)
-                            imeProxyView?.showKeyboard()
+                            if (VelaAppPrefs.loadAutoShowKeyboard(this@SessionActivity)) {
+                                updateImeViewportShift(animate = true)
+                                imeProxyView?.showKeyboard()
+                            } else if (currentImeBottomPx > 0) {
+                                updateImeViewportShift(animate = true)
+                            }
                         } else if (currentImeBottomPx > 0) {
                             updateImeViewportShift(animate = true)
                         }
@@ -1595,7 +1714,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         }
         VelaSessionService.stop(this)
         super.onDestroy()
-        orientationDebounce?.let { mainHandler.removeCallbacks(it) }
+        geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         toastHideRunnable?.let { mainHandler.removeCallbacks(it) }
         speechRecognizer?.destroy()
         gestureEngine?.release()

@@ -214,6 +214,16 @@ class VelaNativeClient {
 
     fun requestWindows() = sendControlJson("\"WindowListRequest\"")
 
+    fun requestWindowThumbnails(maxWidth: Int = 360, maxHeight: Int = 260) =
+        sendControlJson(
+            JSONObject().put(
+                "WindowThumbnailsRequest",
+                JSONObject()
+                    .put("max_width", maxWidth)
+                    .put("max_height", maxHeight)
+            ).toString()
+        )
+
     fun pullWindow(windowId: Int) =
         sendControlJson(JSONObject().put("PullWindow", JSONObject().put("window_id", windowId)).toString())
 
