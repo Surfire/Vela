@@ -40,6 +40,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var stillWorkItem: DispatchWorkItem?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
+    /// Checked once per process whether this macOS ImageIO runtime supports native WebP encoding.
+    public static let supportsWebPEncoding: Bool = {
+        let types = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
+        return types.contains("org.webmproject.webp")
+    }()
+
     public init(callbacks: EncodedVideoCallback) {
         self.callbacks = callbacks
         super.init()
@@ -228,7 +234,42 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stillQueue.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
-    /// Emits a 4:4:4 PNG/JPEG-Q95 still frame after 250ms idle so text stays razor-sharp without 4:4:4 SW decode.
+    /// Encodes a crisp still frame preferring native WebP (`format=1`, Q94) when supported by
+    /// ImageIO, falling back cleanly to lossless PNG (`format=2`, <=2MB) or JPEG Q96 (`format=3`).
+    public static func encodeStillImage(_ cgImage: CGImage) -> (format: UInt8, formatName: String, data: Data)? {
+        if supportsWebPEncoding {
+            let webpData = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(webpData, "org.webmproject.webp" as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.94] as CFDictionary)
+                if CGImageDestinationFinalize(dest), webpData.length > 0 {
+                    return (1, "WebP", webpData as Data)
+                }
+            }
+        }
+
+        let pngData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+
+        let data = pngData as Data
+        if data.count <= 2 * 1024 * 1024 {
+            return (2, "PNG", data)
+        }
+
+        let jpgData = NSMutableData()
+        if let jdest = CGImageDestinationCreateWithData(jpgData, UTType.jpeg.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(jdest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
+            if CGImageDestinationFinalize(jdest), jpgData.length > 0 {
+                return (3, "JPEG", jpgData as Data)
+            }
+        }
+        return nil
+    }
+
+    /// Emits a crisp 4:4:4 WebP/PNG/JPEG still frame after 250ms idle so text stays razor-sharp without 4:4:4 SW decode.
     private func emitCrispStillFrame(gopId: UInt32, frameId: UInt32) {
         stateLock.lock()
         guard self.gopId == gopId, self.frameId == frameId, let pb = latestPixelBuffer else {
@@ -240,29 +281,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.unlock()
 
         let ciImage = CIImage(cvPixelBuffer: pb)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+              let encoded = Self.encodeStillImage(cgImage)
+        else { return }
 
-        let outData = NSMutableData()
-        // Use PNG (format=2, 100% lossless 4:4:4) or high-quality JPEG fallback if oversized.
-        guard let dest = CGImageDestinationCreateWithData(outData, UTType.png.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return }
-
-        let data = outData as Data
-        if data.count <= 2 * 1024 * 1024 {
-            callbacks.onStill(gopId, frameId, w, h, 2 /* PNG */, data)
-            print("[vela-capture] Still frame sent gop=\(gopId) frame=\(frameId) \(w)x\(h) fmt=PNG bytes=\(data.count)")
-        } else {
-            let jpgData = NSMutableData()
-            if let jdest = CGImageDestinationCreateWithData(jpgData, UTType.jpeg.identifier as CFString, 1, nil) {
-                CGImageDestinationAddImage(jdest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary)
-                if CGImageDestinationFinalize(jdest) {
-                    let jpeg = jpgData as Data
-                    callbacks.onStill(gopId, frameId, w, h, 3 /* JPEG */, jpeg)
-                    print("[vela-capture] Still frame sent gop=\(gopId) frame=\(frameId) \(w)x\(h) fmt=JPEG bytes=\(jpeg.count)")
-                }
-            }
-        }
+        callbacks.onStill(gopId, frameId, w, h, encoded.format, encoded.data)
+        print("[vela-capture] Still frame sent gop=\(gopId) frame=\(frameId) \(w)x\(h) fmt=\(encoded.formatName) bytes=\(encoded.data.count)")
     }
 
     fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {

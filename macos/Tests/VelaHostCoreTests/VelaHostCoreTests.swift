@@ -278,4 +278,110 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(second[0].bundleId, "com.apple.finder")
         XCTAssertEqual(second[0].pngBase64, entry.pngBase64)
     }
+
+    // MARK: - VelaPairingInfo (QR Contract, IPv4 Classification, QR Image)
+
+    func testPairingInfoQRJSONContract() throws {
+        let fp = String(repeating: "a1b2c3d4", count: 8)
+        let info = VelaPairingInfo(
+            hostName: "MacBook-Pro",
+            lanIp: "192.168.1.10",
+            tailscaleIp: "100.97.36.39",
+            port: 47890,
+            fingerprint: fp
+        )
+        let json = info.toQRJSONString()
+        XCTAssertFalse(json.contains("\n"))
+
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(obj.keys), Set(["v", "name", "lan", "ts", "port", "fp"]))
+        XCTAssertEqual((obj["v"] as? NSNumber)?.intValue, 1)
+        XCTAssertEqual(obj["name"] as? String, "MacBook-Pro")
+        XCTAssertEqual(obj["lan"] as? String, "192.168.1.10")
+        XCTAssertEqual(obj["ts"] as? String, "100.97.36.39")
+        XCTAssertEqual((obj["port"] as? NSNumber)?.uint16Value, 47890)
+        XCTAssertEqual(obj["fp"] as? String, fp)
+
+        // Verify empty LAN/TS still serialize with exact keys and empty strings
+        let minimal = VelaPairingInfo(
+            hostName: "Studio",
+            lanIp: "",
+            tailscaleIp: "",
+            port: 47890,
+            fingerprint: fp
+        )
+        let minObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(minimal.toQRJSONString().utf8)) as? [String: Any])
+        XCTAssertEqual(Set(minObj.keys), Set(["v", "name", "lan", "ts", "port", "fp"]))
+        XCTAssertEqual(minObj["lan"] as? String, "")
+        XCTAssertEqual(minObj["ts"] as? String, "")
+    }
+
+    func testClassifyIPv4() {
+        // LAN RFC 1918 on physical en*
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("192.168.1.10", ifaceName: "en0"), .lan)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("10.0.0.42", ifaceName: "en1"), .lan)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("172.16.5.8", ifaceName: "en0"), .lan)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("172.31.255.1", ifaceName: "en5"), .lan)
+
+        // Ignored virtual/bridge/tunnel interfaces must not classify as LAN
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("192.168.1.10", ifaceName: "bridge0"), .other)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("192.168.1.10", ifaceName: "utun2"), .other)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("192.168.1.10", ifaceName: "awdl0"), .other)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("192.168.1.10", ifaceName: "llw0"), .other)
+
+        // Tailscale 100.64.0.0/10
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.97.36.39", ifaceName: "utun6"), .tailscale)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.64.0.1", ifaceName: "utun3"), .tailscale)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.127.255.254", ifaceName: "utun4"), .tailscale)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.63.0.1", ifaceName: "utun6"), .other)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("100.128.0.1", ifaceName: "utun6"), .other)
+
+        // Loopback & link-local
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("127.0.0.1", ifaceName: "lo0"), .other)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("169.254.1.1", ifaceName: "en0"), .other)
+        XCTAssertEqual(VelaPairingInfo.classifyIPv4("not-an-ip", ifaceName: "en0"), .other)
+    }
+
+    func testMakeQRImageReturnsCrispSquareImage() throws {
+        let info = VelaPairingInfo(
+            hostName: "TestMac",
+            lanIp: "192.168.1.10",
+            tailscaleIp: "100.97.36.39",
+            port: 47890,
+            fingerprint: String(repeating: "f", count: 64)
+        )
+        let image = try XCTUnwrap(VelaPairingInfo.makeQRImage(from: info.toQRJSONString(), scale: 8))
+        XCTAssertEqual(image.size.width, image.size.height)
+        XCTAssertGreaterThan(image.size.width, 100)
+        XCTAssertGreaterThan(image.size.height, 100)
+    }
+
+    func testCapturePipelineEncodeStillImageWebPOrPNGFallback() throws {
+        let width = 64
+        let height = 64
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+
+        let encoded = try XCTUnwrap(CapturePipeline.encodeStillImage(cgImage))
+        XCTAssertGreaterThan(encoded.data.count, 16)
+        if CapturePipeline.supportsWebPEncoding {
+            XCTAssertEqual(encoded.format, 1)
+            XCTAssertEqual(encoded.formatName, "WebP")
+        } else {
+            XCTAssertEqual(encoded.format, 2)
+            XCTAssertEqual(encoded.formatName, "PNG")
+        }
+    }
 }

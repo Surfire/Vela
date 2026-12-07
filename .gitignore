@@ -12,6 +12,7 @@ core/target/
 # Swift / macOS
 macos/.build/
 macos/.swiftpm/
+macos/build/
 *.xcworkspace/xcuserdata/
 *.xcodeproj/xcuserdata/
 DerivedData/

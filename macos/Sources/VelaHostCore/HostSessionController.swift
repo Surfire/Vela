@@ -16,6 +16,22 @@ public final class HostSessionController: @unchecked Sendable {
     private var appActivationObserver: NSObjectProtocol?
     private var sentIconBundleIds: Set<String> = []
     private var sessionGeneration: UInt64 = 0
+    private let statusLock = NSLock()
+    private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
+
+    /// Optional status callback invoked immediately on client connect (`remote`) and disconnect (`nil`).
+    public var onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)? {
+        get {
+            statusLock.lock()
+            defer { statusLock.unlock() }
+            return _onStatusChange
+        }
+        set {
+            statusLock.lock()
+            _onStatusChange = newValue
+            statusLock.unlock()
+        }
+    }
 
     public init() {
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
@@ -46,6 +62,12 @@ public final class HostSessionController: @unchecked Sendable {
         return (port, fp)
     }
 
+    public func teardownVirtualDisplayNow() {
+        Task { await self.capturePipeline?.stop() }
+        inputEngine.returnAllPulledWindows()
+        displayManager.teardownNow()
+    }
+
     public func stop() {
         removeAppActivationObserver()
         if let pipe = capturePipeline {
@@ -71,10 +93,12 @@ public final class HostSessionController: @unchecked Sendable {
             case UInt32(VELA_EVENT_CLIENT_CONNECTED):
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 print("[vela-host] Client connected: \(remote)")
+                self.onStatusChange?(remote)
 
             case UInt32(VELA_EVENT_CLIENT_DISCONNECTED):
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 print("[vela-host] Client disconnected: \(remote) (virtual display enters 10-min lazy cooldown)")
+                self.onStatusChange?(nil)
                 Task { await self.capturePipeline?.stop() }
                 self.displayManager.scheduleLazyTeardown(afterSeconds: 600) { [weak self] in
                     self?.inputEngine.returnAllPulledWindows()

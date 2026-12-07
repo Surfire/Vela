@@ -1,0 +1,211 @@
+import AppKit
+import CoreGraphics
+import CoreImage
+import Darwin
+import Foundation
+
+/// Classification of a local IPv4 address for Vela QR pairing discovery.
+public enum VelaIPv4Kind: Sendable, Equatable {
+    case lan
+    case tailscale
+    case other
+}
+
+/// Compact QR pairing payload shared byte-for-byte with the Android client:
+/// `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>"}`
+public struct VelaPairingInfo: Sendable, Equatable {
+    public let hostName: String
+    public let lanIp: String
+    public let tailscaleIp: String
+    public let port: UInt16
+    public let fingerprint: String
+
+    public init(
+        hostName: String,
+        lanIp: String,
+        tailscaleIp: String,
+        port: UInt16,
+        fingerprint: String
+    ) {
+        self.hostName = hostName
+        self.lanIp = lanIp
+        self.tailscaleIp = tailscaleIp
+        self.port = port
+        self.fingerprint = fingerprint
+    }
+
+    private struct QRPayload: Encodable {
+        let v: Int
+        let name: String
+        let lan: String
+        let ts: String
+        let port: UInt16
+        let fp: String
+    }
+
+    /// Serializes pairing metadata into the exact compact JSON contract expected by Android.
+    public func toQRJSONString() -> String {
+        let payload = QRPayload(
+            v: 1,
+            name: hostName,
+            lan: lanIp,
+            ts: tailscaleIp,
+            port: port,
+            fp: fingerprint
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(payload),
+              let str = String(data: data, encoding: .utf8)
+        else {
+            return #"{"v":1,"name":"","lan":"","ts":"","port":\#(port),"fp":""}"#
+        }
+        return str
+    }
+
+    /// Classifies an IPv4 address and interface name as LAN (RFC 1918 on physical `en*`),
+    /// Tailscale (RFC 6598 `100.64.0.0/10`), or `.other` (loopback, link-local, virtual bridges, etc.).
+    public static func classifyIPv4(_ ip: String, ifaceName: String) -> VelaIPv4Kind {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              let a = UInt8(parts[0]),
+              let b = UInt8(parts[1]),
+              UInt8(parts[2]) != nil,
+              UInt8(parts[3]) != nil
+        else {
+            return .other
+        }
+
+        // Reject loopback (127.0.0.0/8) and link-local (169.254.0.0/16)
+        if a == 127 || (a == 169 && b == 254) {
+            return .other
+        }
+
+        // Tailscale IPv4: 100.64.0.0/10 (RFC 6598 CGNAT: 100.64..127.x.x)
+        if a == 100 && b >= 64 && b <= 127 {
+            return .tailscale
+        }
+
+        // Ignore loopback/tunnel/peer-to-peer/bridge interfaces for LAN discovery
+        let ignoredPrefixes = ["lo", "utun", "awdl", "llw", "bridge"]
+        if ignoredPrefixes.contains(where: { ifaceName.hasPrefix($0) }) {
+            return .other
+        }
+
+        // Prefer private RFC 1918 addresses on physical macOS `en*` interfaces
+        let isPrivateRFC1918 =
+            (a == 192 && b == 168) ||
+            (a == 10) ||
+            (a == 172 && b >= 16 && b <= 31)
+
+        if isPrivateRFC1918 && ifaceName.hasPrefix("en") {
+            return .lan
+        }
+
+        return .other
+    }
+
+    /// Auto-detects live non-loopback LAN and Tailscale IPv4 addresses via `getifaddrs`.
+    public static func detectLocalIPv4s() -> (lan: String, tailscale: String) {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return ("", "")
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var lanCandidates: [(iface: String, ip: String)] = []
+        var tsCandidates: [(iface: String, ip: String)] = []
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let rc = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard rc == 0 else { continue }
+
+            let nullIdx = hostBuf.firstIndex(of: 0) ?? hostBuf.count
+            let ip = String(decoding: hostBuf.prefix(nullIdx).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let ifaceName = String(cString: ptr.pointee.ifa_name)
+
+            switch classifyIPv4(ip, ifaceName: ifaceName) {
+            case .lan:
+                lanCandidates.append((ifaceName, ip))
+            case .tailscale:
+                tsCandidates.append((ifaceName, ip))
+            case .other:
+                break
+            }
+        }
+
+        // Prefer en0 first, then lower-numbered en* interfaces deterministically
+        lanCandidates.sort { lhs, rhs in
+            let lNum = Int(lhs.iface.dropFirst(2)) ?? Int.max
+            let rNum = Int(rhs.iface.dropFirst(2)) ?? Int.max
+            if lNum != rNum { return lNum < rNum }
+            return lhs.iface < rhs.iface
+        }
+
+        // Prefer utun* for Tailscale if multiple candidates exist
+        tsCandidates.sort { lhs, rhs in
+            let lUtun = lhs.iface.hasPrefix("utun")
+            let rUtun = rhs.iface.hasPrefix("utun")
+            if lUtun != rUtun { return lUtun && !rUtun }
+            return lhs.iface < rhs.iface
+        }
+
+        return (lanCandidates.first?.ip ?? "", tsCandidates.first?.ip ?? "")
+    }
+
+    /// Renders a razor-sharp QR code `NSImage` using native CoreImage (`CIQRCodeGenerator`)
+    /// with error-correction level `M` and nearest-neighbor scaling.
+    public static func makeQRImage(from payload: String, scale: CGFloat = 8) -> NSImage? {
+        guard !payload.isEmpty, scale > 0 else { return nil }
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+
+        guard let outputImage = filter.outputImage else { return nil }
+        let extent = outputImage.extent.integral
+        guard extent.width > 0, extent.height > 0 else { return nil }
+
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let baseCG = context.createCGImage(outputImage, from: extent) else { return nil }
+
+        let targetWidth = max(1, Int((extent.width * scale).rounded()))
+        let targetHeight = max(1, Int((extent.height * scale).rounded()))
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let cgCtx = CGContext(
+                data: nil,
+                width: targetWidth,
+                height: targetHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else {
+            return nil
+        }
+
+        cgCtx.interpolationQuality = .none
+        cgCtx.setShouldAntialias(false)
+        cgCtx.draw(baseCG, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+
+        guard let scaledCG = cgCtx.makeImage() else { return nil }
+        return NSImage(cgImage: scaledCG, size: NSSize(width: targetWidth, height: targetHeight))
+    }
+}

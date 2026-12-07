@@ -10,6 +10,10 @@ struct VelaHostMain {
             idx + 1 < args.count ? UInt16(args[idx + 1]) : nil
         } ?? 47890
         let selfTest = args.contains("--self-test")
+        let cliMode = args.contains("--cli")
+        let menubarMode = args.contains("--menubar")
+        let launchedFromAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+        let shouldRunMenuBar = !selfTest && !cliMode && (menubarMode || launchedFromAppBundle)
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("VelaHost", isDirectory: true)
@@ -46,6 +50,13 @@ struct VelaHostMain {
             controller.stop()
             print("[self-test] ALL CHECKS PASSED")
             exit(0)
+        }
+
+        if shouldRunMenuBar {
+            MainActor.assumeIsolated {
+                VelaMenuBarApp.run(controller: controller, port: info.port, fingerprint: info.fingerprint)
+            }
+            return
         }
 
         signal(SIGINT) { _ in
