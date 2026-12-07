@@ -108,7 +108,9 @@ impl RfbClientHandle {
 
     pub fn type_unlock_password(&self, password: String) {
         if !self.closed.load(Ordering::Relaxed) && !password.is_empty() {
-            let _ = self.cmd_tx.send(RfbCommand::TypeUnlockPassword { password });
+            let _ = self
+                .cmd_tx
+                .send(RfbCommand::TypeUnlockPassword { password });
         }
     }
 
@@ -158,7 +160,7 @@ pub fn build_apple_dh_response(
     password: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), RfbError> {
     let key_len = prime_be.len();
-    if key_len < 64 || key_len > 1024 || server_pub_be.len() != key_len {
+    if !(64..=1024).contains(&key_len) || server_pub_be.len() != key_len {
         return Err(RfbError::InvalidDhParams(key_len));
     }
 
@@ -302,7 +304,7 @@ where
     if chosen == 30 {
         let generator = stream.read_u16().await?;
         let key_len = stream.read_u16().await? as usize;
-        if key_len < 64 || key_len > 1024 {
+        if !(64..=1024).contains(&key_len) {
             return Err(RfbError::InvalidDhParams(key_len));
         }
         let mut prime = vec![0u8; key_len];
@@ -417,9 +419,11 @@ where
                     let packed = writer_dims.load(Ordering::Relaxed);
                     let w = (packed >> 16) as u16;
                     let h = (packed & 0xFFFF) as u16;
-                    let px = ((x_norm.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f32).round() as u16)
+                    let px = ((x_norm.clamp(0.0, 1.0) * (w.saturating_sub(1)) as f32).round()
+                        as u16)
                         .min(w.saturating_sub(1));
-                    let py = ((y_norm.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f32).round() as u16)
+                    let py = ((y_norm.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f32).round()
+                        as u16)
                         .min(h.saturating_sub(1));
                     let mut buf = [0u8; 6];
                     buf[0] = 5;
@@ -469,7 +473,10 @@ where
                 RfbCommand::RequestKeepalivePixel => {
                     // 1x1 incremental keepalive request (<10 bytes every 25s) prevents TCP idle timeout
                     // without transferring any desktop frames while QUIC virtual display is active.
-                    if send_fb_update_request(&mut writer, true, 1, 1).await.is_err() {
+                    if send_fb_update_request(&mut writer, true, 1, 1)
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -478,7 +485,10 @@ where
                         let packed = writer_dims.load(Ordering::Relaxed);
                         let w = (packed >> 16) as u16;
                         let h = (packed & 0xFFFF) as u16;
-                        if send_fb_update_request(&mut writer, false, w, h).await.is_err() {
+                        if send_fb_update_request(&mut writer, false, w, h)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -596,7 +606,11 @@ where
                         match enc {
                             -223 => {
                                 // DesktopSize pseudo-encoding
-                                if rw > 0 && rh > 0 && rw <= MAX_FB_DIMENSION && rh <= MAX_FB_DIMENSION {
+                                if rw > 0
+                                    && rh > 0
+                                    && rw <= MAX_FB_DIMENSION
+                                    && rh <= MAX_FB_DIMENSION
+                                {
                                     fb_w = rw;
                                     fb_h = rh;
                                     fb.resize(fb_w * fb_h * 4, 0);
@@ -604,9 +618,8 @@ where
                                         ((fb_w as u32) << 16) | (fb_h as u32),
                                         Ordering::Relaxed,
                                     );
-                                    let _ = reader_cmd_tx.send(RfbCommand::RequestUpdate {
-                                        incremental: false,
-                                    });
+                                    let _ = reader_cmd_tx
+                                        .send(RfbCommand::RequestUpdate { incremental: false });
                                 }
                             }
                             0 => {
@@ -687,7 +700,8 @@ where
                         break;
                     }
 
-                    if had_pixels && fb_w > 0 && fb_h > 0 && !reader_paused.load(Ordering::Relaxed) {
+                    if had_pixels && fb_w > 0 && fb_h > 0 && !reader_paused.load(Ordering::Relaxed)
+                    {
                         let (ow, oh, rgba) = downscale_rgba(&fb, fb_w, fb_h, MAX_OUTPUT_DIMENSION);
                         cb(RfbEvent::Frame {
                             width: ow as u16,
@@ -699,18 +713,19 @@ where
                     if !reader_paused.load(Ordering::Relaxed) {
                         tokio::time::sleep(Duration::from_millis(60)).await;
                         if !reader_paused.load(Ordering::Relaxed) {
-                            let _ = reader_cmd_tx.send(RfbCommand::RequestUpdate { incremental: true });
+                            let _ =
+                                reader_cmd_tx.send(RfbCommand::RequestUpdate { incremental: true });
                         }
                     }
                 }
                 1 => {
                     // SetColourMapEntries
-                    if reader.read_u8().await.is_err()
-                        || reader.read_u16().await.is_err()
-                    {
+                    if reader.read_u8().await.is_err() || reader.read_u16().await.is_err() {
                         break;
                     }
-                    let Ok(n) = reader.read_u16().await else { break };
+                    let Ok(n) = reader.read_u16().await else {
+                        break;
+                    };
                     let mut skip = vec![0u8; (n as usize) * 6];
                     if reader.read_exact(&mut skip).await.is_err() {
                         break;
@@ -725,7 +740,9 @@ where
                     if reader.read_exact(&mut pad).await.is_err() {
                         break;
                     }
-                    let Ok(len) = reader.read_u32().await else { break };
+                    let Ok(len) = reader.read_u32().await else {
+                        break;
+                    };
                     let mut skip = vec![0u8; (len as usize).min(1024 * 1024)];
                     if reader.read_exact(&mut skip).await.is_err() {
                         break;
@@ -781,7 +798,11 @@ fn inflate_rect(
         let before_in = zlib.total_in();
         let before_out = zlib.total_out();
         let status = zlib
-            .decompress(&compressed[in_pos..], &mut out[out_pos..], FlushDecompress::Sync)
+            .decompress(
+                &compressed[in_pos..],
+                &mut out[out_pos..],
+                FlushDecompress::Sync,
+            )
             .map_err(|e| RfbError::Decode(e.to_string()))?;
         let consumed = (zlib.total_in() - before_in) as usize;
         let produced = (zlib.total_out() - before_out) as usize;
@@ -799,6 +820,7 @@ fn inflate_rect(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_rgba(
     fb: &mut [u8],
     fb_w: usize,
@@ -825,6 +847,7 @@ fn blit_rgba(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_rect(
     fb: &mut [u8],
     fb_w: usize,
@@ -856,7 +879,12 @@ fn copy_rect(
 }
 
 /// Downscales large multi-monitor framebuffers cleanly so max(w, h) <= `max_side`.
-pub fn downscale_rgba(fb: &[u8], fb_w: usize, fb_h: usize, max_side: usize) -> (usize, usize, Vec<u8>) {
+pub fn downscale_rgba(
+    fb: &[u8],
+    fb_w: usize,
+    fb_h: usize,
+    max_side: usize,
+) -> (usize, usize, Vec<u8>) {
     let max_dim = fb_w.max(fb_h);
     if max_dim <= max_side {
         return (fb_w, fb_h, fb.to_vec());
@@ -975,7 +1003,10 @@ mod tests {
             s.read_exact(&mut cpub).await.unwrap();
 
             // Verify credentials decrypt to ("bob", "ab1")
-            let shared = pad_biguint_be(&BigUint::from_bytes_be(&cpub).modpow(&srv_priv, &p), key_len);
+            let shared = pad_biguint_be(
+                &BigUint::from_bytes_be(&cpub).modpow(&srv_priv, &p),
+                key_len,
+            );
             let key: [u8; 16] = Md5::digest(&shared).into();
             let cipher = Aes128::new(GenericArray::from_slice(&key));
             for blk in creds.chunks_exact_mut(16) {
@@ -1028,12 +1059,13 @@ mod tests {
             s.write_all(&fbu).await.unwrap();
 
             // Read KeyEvents from auto-type unlock
-            loop {
-                let Ok(mt) = s.read_u8().await else { break };
+            while let Ok(mt) = s.read_u8().await {
                 match mt {
                     4 => {
                         let mut rest = [0u8; 7];
-                        if s.read_exact(&mut rest).await.is_err() { break; }
+                        if s.read_exact(&mut rest).await.is_err() {
+                            break;
+                        }
                         let down = rest[0] != 0;
                         let ks = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
                         let _ = keys_tx.send((ks, down));
@@ -1098,13 +1130,15 @@ mod tests {
         for _ in 0..10 {
             if let Ok(Some((ks, down))) =
                 tokio::time::timeout(Duration::from_secs(2), keys_rx.recv()).await
+                && down
             {
-                if down {
-                    keydowns.push(ks);
-                }
+                keydowns.push(ks);
             }
         }
-        assert_eq!(keydowns, vec![0xFFE1, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D]);
+        assert_eq!(
+            keydowns,
+            vec![0xFFE1, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D]
+        );
         handle.close();
     }
 }

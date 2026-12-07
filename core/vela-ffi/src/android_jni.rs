@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jlong, JNI_FALSE, JNI_TRUE};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jlong};
 use tokio::runtime::Runtime;
 use vela_protocol::ControlMessage;
 use vela_transport::{ReceivedMedia, VelaSession, connect_race};
@@ -65,9 +65,8 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
         Some(fp_str.as_str())
     };
 
-    let connect_res = rt.block_on(async {
-        connect_race(&candidates, pin_opt, Duration::from_secs(5)).await
-    });
+    let connect_res =
+        rt.block_on(async { connect_race(&candidates, pin_opt, Duration::from_secs(5)).await });
 
     let (session, connected_addr, observed_fp) = match connect_res {
         Ok(ok) => ok,

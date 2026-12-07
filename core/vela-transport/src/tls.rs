@@ -14,6 +14,8 @@ static CRYPTO_INIT: Once = Once::new();
 
 pub fn install_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
+        // Keep `ring` for lightweight cross-compilation to macOS & Android NDK without aws-lc build tooling.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -56,8 +58,8 @@ impl HostIdentity {
         fs::write(&cert_path, &id.cert_der)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -87,7 +89,10 @@ pub fn format_fingerprint_hex(fp: &[u8; 32]) -> String {
 }
 
 pub fn parse_fingerprint_hex(hex: &str) -> Result<[u8; 32], String> {
-    let clean: String = hex.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
+    let clean: String = hex
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
     if clean.len() != 64 {
         return Err(format!("expected 64 hex chars, got {}", clean.len()));
     }
@@ -131,14 +136,14 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let actual = sha256_fingerprint(end_entity.as_ref());
-        if let Some(expected) = self.expected_fp {
-            if actual != expected {
-                return Err(TlsError::General(format!(
-                    "certificate fingerprint mismatch: expected {}, got {}",
-                    format_fingerprint_hex(&expected),
-                    format_fingerprint_hex(&actual)
-                )));
-            }
+        if let Some(expected) = self.expected_fp
+            && actual != expected
+        {
+            return Err(TlsError::General(format!(
+                "certificate fingerprint mismatch: expected {}, got {}",
+                format_fingerprint_hex(&expected),
+                format_fingerprint_hex(&actual)
+            )));
         }
         *self.observed_fp.lock().unwrap() = Some(actual);
         Ok(ServerCertVerified::assertion())
@@ -167,14 +172,18 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
+pub type ObservedFingerprint = Arc<Mutex<Option<[u8; 32]>>>;
+
 pub fn build_client_config(
     pinned: Option<[u8; 32]>,
-) -> Result<(quinn::ClientConfig, Arc<Mutex<Option<[u8; 32]>>>), TransportError> {
+) -> Result<(quinn::ClientConfig, ObservedFingerprint), TransportError> {
     let observed = Arc::new(Mutex::new(None));
+    #[allow(deprecated)]
+    let supported = rustls::crypto::ring::default_provider().signature_verification_algorithms;
     let verifier = Arc::new(PinnedCertVerifier {
         expected_fp: pinned,
         observed_fp: observed.clone(),
-        supported: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        supported,
     });
 
     let mut crypto = rustls::ClientConfig::builder()

@@ -261,7 +261,11 @@ pub enum InputEvent {
     /// On-demand Mode A semantic tap at normalized coordinate (80ms timeout AX hit-test).
     SemanticTap { x_norm: f32, y_norm: f32 },
     /// Explicit user confirmation to borrow focus while Mac HID is active.
-    ConfirmFocusBorrow { x_norm: f32, y_norm: f32, button: MouseButton },
+    ConfirmFocusBorrow {
+        x_norm: f32,
+        y_norm: f32,
+        button: MouseButton,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

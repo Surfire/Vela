@@ -83,9 +83,10 @@ impl IncomingClient {
         let conn = tokio::time::timeout(Duration::from_secs(10), self.0)
             .await
             .map_err(|_| TransportError::Tls("incoming QUIC handshake timed out".into()))??;
-        let (ctrl_send, ctrl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
-            .await
-            .map_err(|_| TransportError::Tls("incoming control stream timed out".into()))??;
+        let (ctrl_send, ctrl_recv) =
+            tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+                .await
+                .map_err(|_| TransportError::Tls("incoming control stream timed out".into()))??;
         Ok(VelaSession::new(conn, ctrl_send, ctrl_recv))
     }
 }
@@ -157,10 +158,9 @@ pub async fn connect_race(
     };
 
     let mut handles = Vec::with_capacity(candidates.len());
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<(VelaSession, SocketAddr, String), String>>(
-            candidates.len(),
-        );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<
+        Result<(VelaSession, SocketAddr, String), String>,
+    >(candidates.len());
 
     for (idx, &addr) in candidates.iter().enumerate() {
         let tx = tx.clone();
@@ -170,9 +170,7 @@ pub async fn connect_race(
                 tokio::time::sleep(Duration::from_millis(120 * idx as u64)).await;
             }
             let res = connect_single(addr, pinned, connect_timeout).await;
-            let _ = tx
-                .send(res.map_err(|e| format!("{addr}: {e}")))
-                .await;
+            let _ = tx.send(res.map_err(|e| format!("{addr}: {e}"))).await;
         }));
     }
     drop(tx);
@@ -523,13 +521,10 @@ mod tests {
         });
 
         // Happy Eyeballs with 1 bogus port + real loopback address, pinned to exact server FP
-        let (client, connected_addr, observed_fp) = connect_race(
-            &[addr],
-            Some(&fp),
-            Duration::from_secs(3),
-        )
-        .await
-        .expect("client connect");
+        let (client, connected_addr, observed_fp) =
+            connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("client connect");
         assert_eq!(connected_addr, addr);
         assert_eq!(observed_fp, fp);
 
@@ -658,19 +653,19 @@ mod tests {
             while let Some(incoming) = srv_ref.accept_incoming().await {
                 accepted += 1;
                 tokio::spawn(async move {
-                    if let Ok(sess) = incoming.accept().await {
-                        if let Ok(ControlMessage::Ping { ts_us }) = sess.recv_control().await {
-                            let _ = sess
-                                .send_control(&ControlMessage::Pong {
-                                    ts_us,
-                                    rtt_us: 10,
-                                    fps: 60,
-                                    bitrate_kbps: 12_000,
-                                })
-                                .await;
-                            // Keep session alive until client closes or drains Pong
-                            let _ = sess.recv_control().await;
-                        }
+                    if let Ok(sess) = incoming.accept().await
+                        && let Ok(ControlMessage::Ping { ts_us }) = sess.recv_control().await
+                    {
+                        let _ = sess
+                            .send_control(&ControlMessage::Pong {
+                                ts_us,
+                                rtt_us: 10,
+                                fps: 60,
+                                bitrate_kbps: 12_000,
+                            })
+                            .await;
+                        // Keep session alive until client closes or drains Pong
+                        let _ = sess.recv_control().await;
                     }
                 });
                 if accepted == 2 {
@@ -683,14 +678,18 @@ mod tests {
         let (c1, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(2))
             .await
             .unwrap();
-        c1.send_control(&ControlMessage::Ping { ts_us: 1 }).await.unwrap();
+        c1.send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
         let _ = c1.recv_control().await.unwrap();
 
         // Client 2 must connect immediately without waiting for c1's 20s idle timeout
         let (c2, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(2))
             .await
             .expect("client 2 must connect immediately while client 1 is still open");
-        c2.send_control(&ControlMessage::Ping { ts_us: 2 }).await.unwrap();
+        c2.send_control(&ControlMessage::Ping { ts_us: 2 })
+            .await
+            .unwrap();
         let pong = c2.recv_control().await.unwrap();
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 2, .. }));
 

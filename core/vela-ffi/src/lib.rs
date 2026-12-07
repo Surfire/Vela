@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
-use vela_protocol::{
-    ControlMessage, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader,
-};
+use vela_protocol::{ControlMessage, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader};
 use vela_transport::{AbrController, VelaServer, VelaSession};
 
 pub const VELA_EVENT_CLIENT_CONNECTED: u32 = 1;
@@ -53,6 +51,11 @@ pub struct VelaServerHandle {
     cb: CallbackCtx,
 }
 
+/// Starts the Vela QUIC host server on `bind_addr` using certificates in `cert_dir`.
+///
+/// # Safety
+/// `bind_addr` (and `cert_dir` when non-null) must be valid NUL-terminated C strings.
+/// `userdata` must remain valid for the lifetime of the server until `vela_server_stop` returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_start(
     bind_addr: *const c_char,
@@ -199,6 +202,10 @@ pub unsafe extern "C" fn vela_server_start(
     }))
 }
 
+/// Copies the host TLS SHA-256 hex fingerprint into `out_buf` (NUL-terminated).
+///
+/// # Safety
+/// `handle` must be a live handle returned by `vela_server_start`; `out_buf` must be writable for `out_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_fingerprint(
     handle: *const VelaServerHandle,
@@ -218,6 +225,10 @@ pub unsafe extern "C" fn vela_server_fingerprint(
     n
 }
 
+/// Returns the bound UDP port of the server.
+///
+/// # Safety
+/// `handle` must be null or a live handle returned by `vela_server_start`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_port(handle: *const VelaServerHandle) -> u16 {
     if handle.is_null() {
@@ -226,6 +237,10 @@ pub unsafe extern "C" fn vela_server_port(handle: *const VelaServerHandle) -> u1
     (unsafe { &*handle }).port
 }
 
+/// Sends a JSON-encoded `ControlMessage` to the active client session.
+///
+/// # Safety
+/// `handle` must be a live server handle; `json_utf8` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_send_control_json(
     handle: *const VelaServerHandle,
@@ -249,6 +264,10 @@ pub unsafe extern "C" fn vela_server_send_control_json(
     true
 }
 
+/// Enqueues a single encoded video frame on a unidirectional QUIC stream.
+///
+/// # Safety
+/// `handle` must be a live server handle; `payload` must be readable for `payload_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_send_video(
     handle: *const VelaServerHandle,
@@ -285,17 +304,21 @@ pub unsafe extern "C" fn vela_server_send_video(
     let abr = h.abr.clone();
     let cb = h.cb;
     h.rt.spawn(async move {
-        if let Ok(stalled) = sess.send_video_frame(header, data).await {
-            if stalled {
-                let rtt = sess.rtt();
-                let _ = abr.lock().unwrap().on_sample(rtt, true);
-                cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
-            }
+        if let Ok(stalled) = sess.send_video_frame(header, data).await
+            && stalled
+        {
+            let rtt = sess.rtt();
+            let _ = abr.lock().unwrap().on_sample(rtt, true);
+            cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
         }
     });
     true
 }
 
+/// Enqueues a crisp still-sharpness frame on a unidirectional QUIC stream.
+///
+/// # Safety
+/// `handle` must be a live server handle; `payload` must be readable for `payload_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_send_still(
     handle: *const VelaServerHandle,
@@ -331,6 +354,10 @@ pub unsafe extern "C" fn vela_server_send_still(
     true
 }
 
+/// Stops and frees a server handle returned by `vela_server_start`.
+///
+/// # Safety
+/// `handle` must be null or a unique pointer previously returned by `vela_server_start` and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
     if handle.is_null() {
