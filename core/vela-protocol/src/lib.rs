@@ -275,6 +275,12 @@ pub struct WindowInfo {
     pub is_on_virtual_display: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppIconEntry {
+    pub bundle_id: String,
+    pub png_base64: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -356,6 +362,16 @@ pub enum ControlMessage {
         bitrate_kbps: u32,
     },
     Disconnect,
+    /// Return all windows previously pulled onto the virtual display back to their physical displays.
+    ReturnAllWindows,
+    /// Raise and activate an already-pulled window on the virtual display.
+    FocusWindow {
+        window_id: u32,
+    },
+    /// Cached macOS app icons (48x48 PNG base64) keyed by bundle_id, pushed lazily once per app.
+    AppIconsResponse {
+        icons: Vec<AppIconEntry>,
+    },
 }
 
 pub const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
@@ -448,6 +464,14 @@ mod tests {
                 text: "你好 Vela 🚀 git status".into(),
                 bracketed_paste_if_multiline: true,
             }),
+            ControlMessage::ReturnAllWindows,
+            ControlMessage::FocusWindow { window_id: 74978 },
+            ControlMessage::AppIconsResponse {
+                icons: vec![AppIconEntry {
+                    bundle_id: "com.apple.Terminal".into(),
+                    png_base64: "iVBORw0KGgo=".into(),
+                }],
+            },
         ];
         for m in msgs {
             let wire = encode_control(&m).unwrap();
