@@ -6,15 +6,23 @@ import android.view.WindowManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
@@ -23,8 +31,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -434,6 +446,125 @@ object VelaIcons {
                 lineTo(11f, 19f)
             }
         }
+    }
+
+    val HeartFilled: ImageVector by lazy {
+        icon("HeartFilled") {
+            path(fill = stroke, pathFillType = PathFillType.NonZero) {
+                moveTo(12f, 20.6f)
+                curveTo(11.7f, 20.6f, 11.4f, 20.5f, 11.15f, 20.3f)
+                curveTo(6.1f, 16.2f, 3f, 13.05f, 3f, 9.1f)
+                curveTo(3f, 6.1f, 5.3f, 3.8f, 8.2f, 3.8f)
+                curveTo(9.85f, 3.8f, 11.3f, 4.6f, 12f, 5.85f)
+                curveTo(12.7f, 4.6f, 14.15f, 3.8f, 15.8f, 3.8f)
+                curveTo(18.7f, 3.8f, 21f, 6.1f, 21f, 9.1f)
+                curveTo(21f, 13.05f, 17.9f, 16.2f, 12.85f, 20.3f)
+                curveTo(12.6f, 20.5f, 12.3f, 20.6f, 12f, 20.6f)
+                close()
+            }
+        }
+    }
+
+    val Sparkles: ImageVector by lazy {
+        icon("Sparkles") {
+            // Primary 4-point star
+            path(fill = stroke, pathFillType = PathFillType.NonZero) {
+                moveTo(10.5f, 2.5f)
+                lineTo(12.35f, 8.65f)
+                lineTo(18.5f, 10.5f)
+                lineTo(12.35f, 12.35f)
+                lineTo(10.5f, 18.5f)
+                lineTo(8.65f, 12.35f)
+                lineTo(2.5f, 10.5f)
+                lineTo(8.65f, 8.65f)
+                close()
+            }
+            // Secondary upper-right sparkle
+            path(fill = stroke, pathFillType = PathFillType.NonZero) {
+                moveTo(18.2f, 3.2f)
+                lineTo(18.95f, 5.45f)
+                lineTo(21.2f, 6.2f)
+                lineTo(18.95f, 6.95f)
+                lineTo(18.2f, 9.2f)
+                lineTo(17.45f, 6.95f)
+                lineTo(15.2f, 6.2f)
+                lineTo(17.45f, 5.45f)
+                close()
+            }
+            // Subtle lower-right twinkle
+            path(fill = stroke, pathFillType = PathFillType.NonZero) {
+                moveTo(17.6f, 15.2f)
+                lineTo(18.25f, 17.15f)
+                lineTo(20.2f, 17.8f)
+                lineTo(18.25f, 18.45f)
+                lineTo(17.6f, 20.4f)
+                lineTo(16.95f, 18.45f)
+                lineTo(15f, 17.8f)
+                lineTo(16.95f, 17.15f)
+                close()
+            }
+        }
+    }
+}
+
+private val ColophonRose = Color(0xFFDB5466)
+private val ColophonAmber = Color(0xFFE09843)
+private val ColophonPillBrush = Brush.horizontalGradient(
+    colors = listOf(Color(0x18DB5466), Color(0x1AE09843))
+)
+
+/**
+ * Editorial heart + sparkles colophon pill matching Lumen / Vela macOS About badge.
+ */
+@Composable
+fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(ColophonPillBrush, CircleShape)
+            .border(1.dp, VelaColors.Hairline, CircleShape)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clearAndSetSemantics {
+                contentDescription = "用爱和 Gemini 打造"
+            },
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = VelaIcons.HeartFilled,
+            contentDescription = null,
+            tint = ColophonRose,
+            modifier = Modifier.size(12.dp)
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "用爱和",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = VelaColors.TextSecondary
+            )
+            Text(
+                text = "Gemini",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ColophonAmber
+            )
+            Text(
+                text = "打造",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = VelaColors.TextSecondary
+            )
+        }
+        Icon(
+            imageVector = VelaIcons.Sparkles,
+            contentDescription = null,
+            tint = ColophonAmber.copy(alpha = 0.85f),
+            modifier = Modifier.size(12.dp)
+        )
     }
 }
 

@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -33,18 +32,31 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.vela.android.prefs.DisplayZoomPreset
 import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.security.VelaCredentialVault
+import app.vela.android.transport.DiscoveredVelaHost
+import app.vela.android.transport.VelaMdnsBrowser
 import app.vela.android.transport.VelaPairingPayload
+import app.vela.android.transport.detectLanIpRefresh
 import app.vela.android.ui.VelaBrandMark
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaIcons
+import app.vela.android.ui.VelaLoveGeminiColophon
 import app.vela.android.ui.VelaQrScannerOverlay
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaEdgeToEdge
+import app.vela.android.update.VelaAndroidRelease
+import app.vela.android.update.VelaUpdateChannel
+import app.vela.android.update.VelaUpdateChecker
+import kotlinx.coroutines.launch
 import java.io.File
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private var previewRefreshNonce by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -133,6 +145,8 @@ private fun VelaHomeScreen(
     onConnect: (String, String, String, String, String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
     var name by remember { mutableStateOf(initialName) }
     var lanIp by remember { mutableStateOf(initialLanIp) }
     var remoteIp by remember { mutableStateOf(initialRemoteIp) }
@@ -143,11 +157,181 @@ private fun VelaHomeScreen(
     var defaultDirectTouch by remember { mutableStateOf(VelaAppPrefs.loadDefaultDirectTouch(context)) }
     var autoShowKeyboard by remember { mutableStateOf(VelaAppPrefs.loadAutoShowKeyboard(context)) }
 
+    // R1.2: Lifecycle-scoped LAN mDNS discovery (active ONLY while Home screen is resumed)
+    val mdnsBrowser = remember(context) { VelaMdnsBrowser(context) }
+    val discoveredHosts by mdnsBrowser.hosts.collectAsState()
+    DisposableEffect(lifecycleOwner, mdnsBrowser) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mdnsBrowser.start()
+                Lifecycle.Event.ON_PAUSE -> mdnsBrowser.stop()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            mdnsBrowser.start()
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mdnsBrowser.stop()
+        }
+    }
+
+    // Silently refresh saved host LAN IP when mDNS discovers a matching certificate fingerprint
+    LaunchedEffect(discoveredHosts, fingerprint, lanIp) {
+        val match = detectLanIpRefresh(
+            savedFingerprint = fingerprint,
+            currentLanIp = lanIp,
+            discoveredHosts = discoveredHosts
+        )
+        if (match != null) {
+            lanIp = match.lanIp
+            onSaveConfig(name, match.lanIp, remoteIp, port, fingerprint)
+        }
+    }
+
+    // R1.4: Update channel & 24h throttled background check (zero startup hot-path blocking)
+    var updateChannel by remember {
+        mutableStateOf(VelaUpdateChannel.fromKey(VelaAppPrefs.loadUpdateChannelKey(context)))
+    }
+    var availableRelease by remember { mutableStateOf<VelaAndroidRelease?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+    var updateStatusIsError by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var downloadedApk by remember { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(Unit) {
+        if (VelaAppPrefs.shouldRunBackgroundUpdateCheck(context)) {
+            val result = VelaUpdateChecker.checkForUpdate(
+                channel = updateChannel,
+                currentVersion = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE
+            )
+            result.onSuccess { release ->
+                VelaAppPrefs.saveLastUpdateCheckMs(context, System.currentTimeMillis())
+                availableRelease = release
+            }
+        }
+    }
+
+    fun checkUpdateManually(channel: VelaUpdateChannel) {
+        if (isCheckingUpdate || isDownloadingUpdate) return
+        isCheckingUpdate = true
+        updateStatusMessage = null
+        updateStatusIsError = false
+        coroutineScope.launch {
+            val result = VelaUpdateChecker.checkForUpdate(
+                channel = channel,
+                currentVersion = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE
+            )
+            isCheckingUpdate = false
+            result.onSuccess { release ->
+                VelaAppPrefs.saveLastUpdateCheckMs(context, System.currentTimeMillis())
+                if (availableRelease?.version != release?.version) {
+                    downloadedApk = null
+                }
+                availableRelease = release
+                if (release != null) {
+                    updateStatusMessage = "发现新版本 v${release.version}"
+                    updateStatusIsError = false
+                } else {
+                    updateStatusMessage = "已是最新版本 (v${BuildConfig.VERSION_NAME})"
+                    updateStatusIsError = false
+                }
+            }.onFailure { err ->
+                updateStatusMessage = "检查更新失败：${err.message ?: "网络异常"}"
+                updateStatusIsError = true
+            }
+        }
+    }
+
+    fun downloadUpdate(release: VelaAndroidRelease) {
+        if (isDownloadingUpdate) return
+        isDownloadingUpdate = true
+        downloadProgress = 0f
+        updateStatusMessage = "正在下载 v${release.version} 并校验 SHA-256…"
+        updateStatusIsError = false
+        coroutineScope.launch {
+            try {
+                val apkFile = VelaUpdateChecker.downloadAndVerifyApk(
+                    context = context,
+                    release = release,
+                    onProgress = { progress -> downloadProgress = progress }
+                )
+                downloadedApk = apkFile
+                updateStatusMessage = "校验通过，点击安装更新"
+                updateStatusIsError = false
+            } catch (t: Throwable) {
+                downloadedApk = null
+                updateStatusMessage = t.message ?: "下载或校验失败"
+                updateStatusIsError = true
+            } finally {
+                isDownloadingUpdate = false
+            }
+        }
+    }
+
+    fun installDownloadedApk(apkFile: File) {
+        if (!apkFile.isFile) {
+            downloadedApk = null
+            updateStatusMessage = "安装包已过期，请重新下载"
+            updateStatusIsError = true
+            return
+        }
+        if (!VelaUpdateChecker.canRequestPackageInstalls(context)) {
+            updateStatusMessage = "请在系统设置中允许 Vela 安装应用后返回重试"
+            updateStatusIsError = false
+            try {
+                context.startActivity(VelaUpdateChecker.buildUnknownSourcesSettingsIntent(context))
+            } catch (_: Throwable) {
+            }
+            return
+        }
+        try {
+            context.startActivity(VelaUpdateChecker.buildInstallIntent(context, apkFile))
+        } catch (t: Throwable) {
+            updateStatusMessage = "无法拉起系统安装器：${t.message.orEmpty()}"
+            updateStatusIsError = true
+        }
+    }
+
     val hasAnyEndpoint = lanIp.isNotBlank() || remoteIp.isNotBlank()
     var showConfigSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    val vaultHostKey = remember(fingerprint, lanIp, remoteIp, name) {
+        VelaCredentialVault.resolveHostKey(fingerprint, lanIp, remoteIp, name)
+    }
+    var hasSavedBiometric by remember { mutableStateOf(false) }
+    LaunchedEffect(showConfigSheet, vaultHostKey) {
+        if (showConfigSheet) {
+            hasSavedBiometric = VelaCredentialVault.hasSavedCredential(context, vaultHostKey)
+        }
+    }
+
+    fun applyDiscoveredHost(host: DiscoveredVelaHost, saveImmediately: Boolean) {
+        val resolvedName = host.hostName.ifBlank { name.ifBlank { "My Mac" } }
+        val resolvedPort = host.port.toString()
+        val resolvedFp = when {
+            host.fullFingerprint.isNotBlank() -> host.fullFingerprint
+            host.matchesSavedFingerprint(fingerprint) -> fingerprint
+            else -> ""
+        }
+        name = resolvedName
+        lanIp = host.lanIp
+        remoteIp = host.tailscaleIp
+        port = resolvedPort
+        fingerprint = resolvedFp
+        if (saveImmediately) {
+            onSaveConfig(resolvedName, host.lanIp, host.tailscaleIp, resolvedPort, resolvedFp)
+        }
+    }
 
     fun applyPairingPayload(payload: VelaPairingPayload, autoConnect: Boolean) {
         val resolvedName = payload.name.ifBlank { name.ifBlank { "My Mac" } }
@@ -228,6 +412,7 @@ private fun VelaHomeScreen(
                 CircularIconButton(
                     icon = VelaIcons.Settings,
                     contentDescription = "设置",
+                    showBadgeDot = availableRelease != null,
                     onClick = { showSettingsSheet = true }
                 )
                 Row(
@@ -305,6 +490,14 @@ private fun VelaHomeScreen(
                                 showConfigSheet = true
                             }
                         )
+                        if (!hasAnyEndpoint && discoveredHosts.isNotEmpty()) {
+                            DiscoveredHostsSection(
+                                hosts = discoveredHosts,
+                                onSelectHost = { host ->
+                                    applyDiscoveredHost(host, saveImmediately = true)
+                                }
+                            )
+                        }
                     }
                 }
             } else {
@@ -338,6 +531,16 @@ private fun VelaHomeScreen(
                         showConfigSheet = true
                     }
                 )
+
+                if (!hasAnyEndpoint && discoveredHosts.isNotEmpty()) {
+                    Spacer(Modifier.height(16.dp))
+                    DiscoveredHostsSection(
+                        hosts = discoveredHosts,
+                        onSelectHost = { host ->
+                            applyDiscoveredHost(host, saveImmediately = true)
+                        }
+                    )
+                }
 
                 Spacer(Modifier.weight(1f, fill = true))
             }
@@ -454,6 +657,16 @@ private fun VelaHomeScreen(
                     )
                 }
 
+                if (discoveredHosts.isNotEmpty()) {
+                    DiscoveredHostsSection(
+                        hosts = discoveredHosts,
+                        onSelectHost = { host ->
+                            applyDiscoveredHost(host, saveImmediately = false)
+                            sheetFeedback = "已自动填入局域网发现的 ${host.hostName}" to false
+                        }
+                    )
+                }
+
                 VelaSheetField(
                     value = name,
                     onValueChange = { name = it },
@@ -485,12 +698,32 @@ private fun VelaHomeScreen(
                     placeholder = "64 位十六进制指纹"
                 )
 
-                if (fingerprint.isNotBlank()) {
-                    TextButton(
-                        onClick = { fingerprint = "" },
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                if (fingerprint.isNotBlank() || hasSavedBiometric) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("清除已保存指纹", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                        if (fingerprint.isNotBlank()) {
+                            TextButton(
+                                onClick = { fingerprint = "" },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("清除已保存指纹", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                            }
+                        }
+                        if (hasSavedBiometric) {
+                            TextButton(
+                                onClick = {
+                                    VelaCredentialVault.clearCredential(context, vaultHostKey)
+                                    hasSavedBiometric = false
+                                    sheetFeedback = "已清除已保存的解锁密码" to false
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("清除已保存的解锁密码", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                            }
+                        }
                     }
                 }
 
@@ -549,6 +782,7 @@ private fun VelaHomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -635,13 +869,177 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 4. Quiet minimal footer with Vela Origami Sail mark + version + slogan
+                // 4. 版本与更新 — Channel selector, check, verified APK download & install
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "版本与更新",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextSecondary
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextTertiary
+                        )
+                    }
+
+                    SegmentedPillSelector(
+                        options = VelaUpdateChannel.entries,
+                        selected = updateChannel,
+                        labelOf = { it.label },
+                        onSelect = { channel ->
+                            updateChannel = channel
+                            VelaAppPrefs.saveUpdateChannelKey(context, channel.key)
+                            availableRelease = null
+                            downloadedApk = null
+                            updateStatusMessage = null
+                        }
+                    )
+
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            val release = availableRelease
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = if (release != null) {
+                                            "发现新版本 v${release.version}"
+                                        } else {
+                                            "当前版本 v${BuildConfig.VERSION_NAME}"
+                                        },
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VelaColors.TextPrimary
+                                    )
+                                    val subText = updateStatusMessage ?: if (release != null) {
+                                        release.notes.ifBlank { "包含体验优化与问题修复" }
+                                    } else {
+                                        "来源：GitHub Releases (${updateChannel.label})"
+                                    }
+                                    Text(
+                                        text = subText,
+                                        fontSize = 12.sp,
+                                        color = if (updateStatusIsError) VelaColors.DestructiveRed else VelaColors.TextSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Spacer(Modifier.width(12.dp))
+
+                                val readyApk = downloadedApk
+                                when {
+                                    isDownloadingUpdate -> {
+                                        CircularProgressIndicator(
+                                            color = VelaColors.AccentBlue,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    readyApk != null -> {
+                                        Button(
+                                            onClick = { installDownloadedApk(readyApk) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.ConnectedGreen),
+                                            shape = RoundedCornerShape(16.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                            modifier = Modifier.height(34.dp)
+                                        ) {
+                                            Text("安装更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                        }
+                                    }
+                                    release != null -> {
+                                        Button(
+                                            onClick = { downloadUpdate(release) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
+                                            shape = RoundedCornerShape(16.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                            modifier = Modifier.height(34.dp)
+                                        ) {
+                                            Text("下载更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                        }
+                                    }
+                                    else -> {
+                                        OutlinedButton(
+                                            onClick = { checkUpdateManually(updateChannel) },
+                                            enabled = !isCheckingUpdate,
+                                            shape = RoundedCornerShape(16.dp),
+                                            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            modifier = Modifier.height(34.dp)
+                                        ) {
+                                            if (isCheckingUpdate) {
+                                                CircularProgressIndicator(
+                                                    color = VelaColors.AccentBlue,
+                                                    strokeWidth = 2.dp,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("检查中…", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                            } else {
+                                                Text("检查更新", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (isDownloadingUpdate) {
+                                if (downloadProgress in 0f..1f) {
+                                    LinearProgressIndicator(
+                                        progress = { downloadProgress },
+                                        color = VelaColors.AccentBlue,
+                                        trackColor = VelaColors.ElevatedSurface,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(CircleShape)
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        color = VelaColors.AccentBlue,
+                                        trackColor = VelaColors.ElevatedSurface,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(CircleShape)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Quiet minimal footer with Vela Origami Sail mark + version + Lumen-style colophon
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.Center,
@@ -650,17 +1048,13 @@ private fun VelaHomeScreen(
                         VelaBrandMark(size = 20.dp)
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Vela 0.1",
+                            text = "Vela v${BuildConfig.VERSION_NAME}",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextSecondary
                         )
                     }
-                    Text(
-                        text = "用爱和 Gemini 打造",
-                        fontSize = 11.sp,
-                        color = VelaColors.TextTertiary
-                    )
+                    VelaLoveGeminiColophon()
                 }
             }
         }
@@ -885,24 +1279,129 @@ private fun HostPrimaryActionsRow(
 private fun CircularIconButton(
     icon: ImageVector,
     contentDescription: String,
+    showBadgeDot: Boolean = false,
     onClick: () -> Unit
 ) {
-    Surface(
-        color = VelaColors.CircleButton,
-        shape = CircleShape,
-        border = BorderStroke(1.dp, VelaColors.Hairline),
-        modifier = Modifier
-            .size(44.dp)
-            .clip(CircleShape)
-            .clickable(onClick = onClick)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = VelaColors.TextPrimary,
-                modifier = Modifier.size(20.dp)
+    Box(modifier = Modifier.size(44.dp)) {
+        Surface(
+            color = VelaColors.CircleButton,
+            shape = CircleShape,
+            border = BorderStroke(1.dp, VelaColors.Hairline),
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape)
+                .clickable(onClick = onClick)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = VelaColors.TextPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        if (showBadgeDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 2.dp, end = 2.dp)
+                    .size(9.dp)
+                    .background(VelaColors.AccentBlue, CircleShape)
+                    .border(1.5.dp, VelaColors.OledBlack, CircleShape)
             )
+        }
+    }
+}
+
+@Composable
+private fun DiscoveredHostsSection(
+    hosts: List<DiscoveredVelaHost>,
+    onSelectHost: (DiscoveredVelaHost) -> Unit
+) {
+    Surface(
+        color = VelaColors.CardSurface,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, VelaColors.Hairline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(VelaColors.ConnectedGreen, CircleShape)
+                )
+                Text(
+                    text = "局域网发现的电脑",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VelaColors.TextSecondary
+                )
+            }
+            hosts.forEach { host ->
+                Surface(
+                    color = VelaColors.ElevatedSurface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelectHost(host) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = host.hostName,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = host.lanIp,
+                                fontSize = 12.sp,
+                                color = VelaColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (host.tailscaleIp.isNotBlank()) {
+                            Surface(
+                                color = VelaColors.AccentBlue.copy(alpha = 0.16f),
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, VelaColors.AccentBlue.copy(alpha = 0.35f))
+                            ) {
+                                Text(
+                                    text = "Tailscale",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.AccentBlue,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

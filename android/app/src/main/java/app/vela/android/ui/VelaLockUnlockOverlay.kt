@@ -6,10 +6,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -48,7 +50,11 @@ fun VelaLockUnlockOverlay(
     isRfbConnected: Boolean,
     rfbError: String,
     rfbFrame: ImageBitmap?,
-    onStartUnlock: (username: String, password: String, autoType: Boolean) -> Unit,
+    biometricAvailable: Boolean = false,
+    hasSavedBiometricCredential: Boolean = false,
+    onStartUnlock: (username: String, password: String, autoType: Boolean, rememberBiometric: Boolean) -> Unit,
+    onBiometricUnlockClick: () -> Unit = {},
+    onClearSavedCredential: () -> Unit = {},
     onRetryTypePassword: (password: String) -> Unit,
     onTapLiveScreen: (xNorm: Float, yNorm: Float) -> Unit,
     onOpenKeyboard: () -> Unit,
@@ -58,6 +64,7 @@ fun VelaLockUnlockOverlay(
 ) {
     var username by remember(initialUsername) { mutableStateOf(initialUsername) }
     var password by remember { mutableStateOf("") }
+    var rememberBiometric by remember(hasSavedBiometricCredential) { mutableStateOf(false) }
 
     // Clear in-memory password automatically if overlay leaves composition
     DisposableEffect(Unit) {
@@ -239,12 +246,14 @@ fun VelaLockUnlockOverlay(
                 border = BorderStroke(1.dp, VelaColors.Hairline),
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(horizontal = 20.dp)
+                    .padding(horizontal = 20.dp, vertical = 16.dp)
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(22.dp),
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
@@ -284,6 +293,57 @@ fun VelaLockUnlockOverlay(
                         textAlign = TextAlign.Center
                     )
 
+                    if (biometricAvailable && hasSavedBiometricCredential) {
+                        Button(
+                            onClick = onBiometricUnlockClick,
+                            enabled = !isConnecting,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VelaColors.AccentBlue,
+                                disabledContainerColor = VelaColors.ElevatedSurface
+                            ),
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                        ) {
+                            if (isConnecting) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text("正在验证并解锁…", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            } else {
+                                Icon(
+                                    imageVector = VelaIcons.Lock,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "指纹 / 面容一键解锁",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        TextButton(
+                            onClick = onClearSavedCredential,
+                            enabled = !isConnecting,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = "清除已保存密码",
+                                color = VelaColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
@@ -316,7 +376,12 @@ fun VelaLockUnlockOverlay(
                         keyboardActions = KeyboardActions(
                             onDone = {
                                 if (username.isNotBlank() && password.isNotEmpty() && !isConnecting) {
-                                    onStartUnlock(username.trim(), password, true)
+                                    onStartUnlock(
+                                        username.trim(),
+                                        password,
+                                        true,
+                                        biometricAvailable && !hasSavedBiometricCredential && rememberBiometric
+                                    )
                                 }
                             }
                         ),
@@ -332,6 +397,36 @@ fun VelaLockUnlockOverlay(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    if (biometricAvailable && !hasSavedBiometricCredential) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = !isConnecting) {
+                                    rememberBiometric = !rememberBiometric
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Checkbox(
+                                checked = rememberBiometric,
+                                onCheckedChange = { if (!isConnecting) rememberBiometric = it },
+                                enabled = !isConnecting,
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = VelaColors.AccentBlue,
+                                    uncheckedColor = VelaColors.HairlineStrong,
+                                    checkmarkColor = Color.White
+                                )
+                            )
+                            Text(
+                                text = "用指纹 / 面容记住解锁密码",
+                                fontSize = 13.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                        }
+                    }
+
                     if (rfbError.isNotBlank()) {
                         Text(
                             text = rfbError,
@@ -343,13 +438,19 @@ fun VelaLockUnlockOverlay(
                         )
                     }
 
+                    val manualCtaPrimary = !(biometricAvailable && hasSavedBiometricCredential)
                     Button(
                         onClick = {
-                            onStartUnlock(username.trim(), password, true)
+                            onStartUnlock(
+                                username.trim(),
+                                password,
+                                true,
+                                biometricAvailable && !hasSavedBiometricCredential && rememberBiometric
+                            )
                         },
                         enabled = !isConnecting && username.isNotBlank() && password.isNotEmpty(),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = VelaColors.AccentBlue,
+                            containerColor = if (manualCtaPrimary) VelaColors.AccentBlue else VelaColors.PrimaryPillButton,
                             disabledContainerColor = VelaColors.ElevatedSurface
                         ),
                         shape = RoundedCornerShape(24.dp),
@@ -357,7 +458,7 @@ fun VelaLockUnlockOverlay(
                             .fillMaxWidth()
                             .height(50.dp)
                     ) {
-                        if (isConnecting) {
+                        if (isConnecting && manualCtaPrimary) {
                             CircularProgressIndicator(
                                 color = Color.White,
                                 strokeWidth = 2.dp,
@@ -366,7 +467,12 @@ fun VelaLockUnlockOverlay(
                             Spacer(Modifier.width(10.dp))
                             Text("正在验证并解锁…", color = Color.White, fontWeight = FontWeight.SemiBold)
                         } else {
-                            Text("解锁 Mac", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (manualCtaPrimary) "解锁 Mac" else "使用手动密码解锁",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
 
@@ -378,7 +484,7 @@ fun VelaLockUnlockOverlay(
                         TextButton(
                             onClick = {
                                 if (username.isNotBlank() && password.isNotEmpty()) {
-                                    onStartUnlock(username.trim(), password, false)
+                                    onStartUnlock(username.trim(), password, false, false)
                                 }
                             },
                             enabled = !isConnecting && username.isNotBlank() && password.isNotEmpty()

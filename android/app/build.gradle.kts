@@ -15,8 +15,39 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
+        ((project.findProperty("VELA_VERSION_CODE") as String?)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("VELA_VERSION_CODE")?.takeIf { it.isNotBlank() })
+            ?.toIntOrNull()
+            ?.takeIf { it > 0 }
+            ?.let { versionCode = it }
+
+        ((project.findProperty("VELA_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("VELA_VERSION_NAME")?.takeIf { it.isNotBlank() })
+            ?.let { versionName = it }
+
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    val releaseKeystorePath = System.getenv("VELA_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val releaseKeystorePassword = System.getenv("VELA_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val releaseKeyAlias = System.getenv("VELA_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val releaseKeyPassword = System.getenv("VELA_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val hasReleaseSigning = releaseKeystorePath != null &&
+        releaseKeystorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null &&
+        file(releaseKeystorePath).isFile
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -24,6 +55,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -43,6 +77,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     packaging {
         jniLibs {
@@ -56,6 +91,8 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

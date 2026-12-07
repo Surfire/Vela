@@ -27,9 +27,11 @@ import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -75,6 +77,7 @@ import app.vela.android.input.VelaShortcutPrefs
 import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
+import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeCallback
@@ -109,7 +112,7 @@ data class MacWindowItem(
     val onVirtual: Boolean
 )
 
-class SessionActivity : ComponentActivity(), VelaNativeCallback {
+class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = VelaNativeClient()
     private val rfbClient = VelaRfbClient()
@@ -152,6 +155,8 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var connectCandidates: List<String> = emptyList()
     private var rfbCandidates: List<String> = emptyList()
     private var connectPinnedFp: String = ""
+    private var connectLanIp: String = ""
+    private var connectRemoteIp: String = ""
     private var connectPort: Int = 47890
     private var connectHostName: String = "My Mac"
     private var disconnectReceiverRegistered = false
@@ -200,6 +205,10 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
     private var rfbConnected by mutableStateOf(false)
     private var rfbError by mutableStateOf("")
     private var rfbFrameBitmap by mutableStateOf<ImageBitmap?>(null)
+    private var biometricAvailable by mutableStateOf(false)
+    private var hasSavedBiometricCredential by mutableStateOf(false)
+    private var biometricAttemptedThisLock = false
+    private var biometricPromptInFlight = false
 
     private var lastSentContainerW: Int = 0
     private var lastSentContainerH: Int = 0
@@ -234,8 +243,11 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Mac" }
         val lanIp = intent.getStringExtra("lan_ip").orEmpty()
         val remoteIp = intent.getStringExtra("remote_ip").orEmpty()
+        connectLanIp = lanIp.trim()
+        connectRemoteIp = remoteIp.trim()
         connectPort = intent.getIntExtra("port", 47890)
         connectPinnedFp = intent.getStringExtra("fingerprint").orEmpty()
+        refreshBiometricVaultState()
 
         connectCandidates = buildList {
             if (lanIp.isNotBlank()) add("$lanIp:$connectPort")
@@ -1150,8 +1162,22 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     isRfbConnected = rfbConnected,
                     rfbError = rfbError,
                     rfbFrame = rfbFrameBitmap,
-                    onStartUnlock = { user, pass, autoType ->
-                        startRfbUnlock(user, pass, autoType)
+                    biometricAvailable = biometricAvailable,
+                    hasSavedBiometricCredential = hasSavedBiometricCredential,
+                    onStartUnlock = { user, pass, autoType, rememberBiometric ->
+                        if (rememberBiometric && biometricAvailable) {
+                            triggerBiometricEncryptAndUnlock(user, pass, autoType)
+                        } else {
+                            startRfbUnlock(user, pass, autoType)
+                        }
+                    },
+                    onBiometricUnlockClick = {
+                        triggerBiometricDecryptUnlock()
+                    },
+                    onClearSavedCredential = {
+                        VelaCredentialVault.clearCredential(this@SessionActivity, currentVaultHostKey())
+                        hasSavedBiometricCredential = false
+                        showToast("已清除已保存的解锁密码", 1600L)
                     },
                     onRetryTypePassword = { pass ->
                         rfbClient.typePasswordUnlock(pass)
@@ -1546,6 +1572,7 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                 prefs.edit().putString("fingerprint", fingerprintHex).apply()
                 connectPinnedFp = fingerprintHex
             }
+            refreshBiometricVaultState()
 
             startSessionForegroundService(remoteAddr)
 
@@ -1746,13 +1773,24 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                         if (locked) {
                             isMacLocked = true
                             showRfbUnlockUi = true
+                            refreshBiometricVaultState()
                             if (rfbConnected) {
                                 // Resume RFB live lock-screen view if the idle keepalive socket is already open
                                 rfbClient.setPaused(false)
+                            } else if (
+                                hasSavedBiometricCredential &&
+                                biometricAvailable &&
+                                !biometricAttemptedThisLock &&
+                                !rfbConnecting &&
+                                !biometricPromptInFlight
+                            ) {
+                                biometricAttemptedThisLock = true
+                                triggerBiometricDecryptUnlock()
                             }
                         } else {
                             val wasLocked = isMacLocked || showRfbUnlockUi
                             isMacLocked = false
+                            biometricAttemptedThisLock = false
                             if (wasLocked) {
                                 // CRITICAL: Keep the RFB TCP :5900 session silently alive in 0-CPU paused hold!
                                 // Closing screensharingd immediately after unlocking a locked Mac causes macOS
@@ -1774,13 +1812,194 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
         }
     }
 
+    private fun currentVaultHostKey(): String = VelaCredentialVault.resolveHostKey(
+        fingerprint = connectPinnedFp,
+        lanIp = connectLanIp,
+        remoteIp = connectRemoteIp,
+        hostName = connectHostName
+    )
+
+    private fun refreshBiometricVaultState() {
+        val hostKey = currentVaultHostKey()
+        biometricAvailable = VelaCredentialVault.canUseStrongBiometric(this)
+        hasSavedBiometricCredential = VelaCredentialVault.hasSavedCredential(this, hostKey)
+        if (rfbSuggestedUsername.isBlank()) {
+            VelaCredentialVault.getSavedUsername(this, hostKey)?.let { savedUser ->
+                rfbSuggestedUsername = savedUser
+            }
+        }
+    }
+
+    private fun triggerBiometricDecryptUnlock() {
+        if (biometricPromptInFlight || rfbConnecting || isFinishing || isDestroyed) return
+        val hostKey = currentVaultHostKey()
+        val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
+        if (cipher == null) {
+            hasSavedBiometricCredential = false
+            rfbError = "生物识别密钥已失效，请重新输入密码"
+            return
+        }
+
+        biometricPromptInFlight = true
+        rfbError = ""
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    biometricPromptInFlight = false
+                    val authedCipher = result.cryptoObject?.cipher
+                    if (authedCipher == null) {
+                        rfbError = "生物识别校验失败，请手动输入密码"
+                        return
+                    }
+                    val decryptedChars = VelaCredentialVault.decryptPassword(
+                        this@SessionActivity,
+                        hostKey,
+                        authedCipher
+                    )
+                    if (decryptedChars == null || decryptedChars.isEmpty()) {
+                        VelaCredentialVault.wipeChars(decryptedChars)
+                        hasSavedBiometricCredential = false
+                        rfbError = "已保存密码解密失败，请重新输入"
+                        return
+                    }
+                    val user = VelaCredentialVault.getSavedUsername(this@SessionActivity, hostKey)
+                        ?: rfbSuggestedUsername.ifBlank {
+                            getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+                                .getString("rfb_username", "")
+                                .orEmpty()
+                        }
+                    if (user.isBlank()) {
+                        VelaCredentialVault.wipeChars(decryptedChars)
+                        rfbError = "请先填写 Mac 用户名"
+                        return
+                    }
+                    startRfbUnlockWithChars(user, decryptedChars, autoType = true)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    biometricPromptInFlight = false
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        rfbError = "生物识别失败：$errString"
+                    }
+                }
+            }
+        )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("解锁 $connectHostName")
+            .setSubtitle("验证指纹或面容以自动填入 Mac 登录密码")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButtonText("手动输入密码")
+            .build()
+
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (t: Throwable) {
+            biometricPromptInFlight = false
+            rfbError = "无法启动生物识别：${t.message.orEmpty()}"
+        }
+    }
+
+    private fun triggerBiometricEncryptAndUnlock(
+        username: String,
+        password: String,
+        autoType: Boolean
+    ) {
+        if (biometricPromptInFlight || rfbConnecting || isFinishing || isDestroyed) return
+        val hostKey = currentVaultHostKey()
+        val passChars = password.toCharArray()
+        val cipher = try {
+            VelaCredentialVault.createEncryptCipher(hostKey)
+        } catch (t: Throwable) {
+            VelaCredentialVault.wipeChars(passChars)
+            rfbError = "无法初始化安全密钥：${t.message.orEmpty()}"
+            return
+        }
+
+        biometricPromptInFlight = true
+        rfbError = ""
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    biometricPromptInFlight = false
+                    val authedCipher = result.cryptoObject?.cipher
+                    if (authedCipher == null) {
+                        VelaCredentialVault.wipeChars(passChars)
+                        rfbError = "生物识别加密失败，请重试"
+                        return
+                    }
+                    try {
+                        VelaCredentialVault.persistEncryptedCredential(
+                            context = this@SessionActivity,
+                            hostKey = hostKey,
+                            username = username,
+                            passwordChars = passChars,
+                            authenticatedCipher = authedCipher
+                        )
+                        hasSavedBiometricCredential = true
+                    } catch (t: Throwable) {
+                        VelaCredentialVault.wipeChars(passChars)
+                        rfbError = "保存加密凭据失败：${t.message.orEmpty()}"
+                        return
+                    }
+                    startRfbUnlockWithChars(username, passChars, autoType)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    biometricPromptInFlight = false
+                    VelaCredentialVault.wipeChars(passChars)
+                    if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        showToast("已取消保存密码，可取消勾选后直接解锁", 2000L)
+                    } else {
+                        rfbError = "生物识别验证失败：$errString"
+                    }
+                }
+            }
+        )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("记住 $connectHostName 解锁密码")
+            .setSubtitle("密码仅通过系统硬件密钥加密保存，永不存明文")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButtonText("取消")
+            .build()
+
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (t: Throwable) {
+            biometricPromptInFlight = false
+            VelaCredentialVault.wipeChars(passChars)
+            rfbError = "无法启动生物识别：${t.message.orEmpty()}"
+        }
+    }
+
     private fun startRfbUnlock(username: String, password: String, autoType: Boolean) {
-        if (rfbConnecting) return
+        startRfbUnlockWithChars(username, password.toCharArray(), autoType)
+    }
+
+    private fun startRfbUnlockWithChars(username: String, passwordChars: CharArray, autoType: Boolean) {
+        if (rfbConnecting) {
+            VelaCredentialVault.wipeChars(passwordChars)
+            return
+        }
         if (rfbCandidates.isEmpty()) {
+            VelaCredentialVault.wipeChars(passwordChars)
             rfbError = "未配置 Mac 地址"
             return
         }
-        // Persist username only (NEVER persist password!)
+        // Persist username only (NEVER persist plaintext password!)
         rfbSuggestedUsername = username
         getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
             .edit()
@@ -1832,7 +2051,12 @@ class SessionActivity : ComponentActivity(), VelaNativeCallback {
                     }
                 }
             }
-            val ok = rfbClient.connect(rfbCandidates, username, password, autoType, cb)
+            val ok = try {
+                val ephemeralPass = String(passwordChars)
+                rfbClient.connect(rfbCandidates, username, ephemeralPass, autoType, cb)
+            } finally {
+                VelaCredentialVault.wipeChars(passwordChars)
+            }
             if (!ok) {
                 mainHandler.post {
                     rfbConnecting = false
