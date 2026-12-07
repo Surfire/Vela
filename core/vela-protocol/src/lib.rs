@@ -281,6 +281,14 @@ pub struct AppIconEntry {
     pub png_base64: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowThumbnailEntry {
+    pub window_id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub jpeg_base64: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -377,6 +385,15 @@ pub enum ControlMessage {
     TextInputFocus {
         active: bool,
         y_norm: f32,
+    },
+    /// Android -> Mac: on-demand request for compressed JPEG visual previews of active Mac windows.
+    WindowThumbnailsRequest {
+        max_width: u16,
+        max_height: u16,
+    },
+    /// Mac -> Android: batch of compressed JPEG visual previews keyed by window_id.
+    WindowThumbnailsResponse {
+        thumbnails: Vec<WindowThumbnailEntry>,
     },
 }
 
@@ -481,6 +498,18 @@ mod tests {
             ControlMessage::TextInputFocus {
                 active: true,
                 y_norm: 0.88,
+            },
+            ControlMessage::WindowThumbnailsRequest {
+                max_width: 360,
+                max_height: 260,
+            },
+            ControlMessage::WindowThumbnailsResponse {
+                thumbnails: vec![WindowThumbnailEntry {
+                    window_id: 74978,
+                    width: 360,
+                    height: 225,
+                    jpeg_base64: "/9j/4AAQ".into(),
+                }],
             },
         ];
         for m in msgs {
