@@ -59,18 +59,44 @@ def read_android_version(gradle_path: Path) -> str:
     raise RuntimeError(f"Could not find versionName in {gradle_path}")
 
 
+def read_windows_version(cargo_toml: Path) -> str:
+    text = cargo_toml.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        data = tomllib.loads(text)
+        version = data.get("package", {}).get("version")
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+    except ModuleNotFoundError:
+        pass
+
+    in_pkg = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_pkg = stripped == "[package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1).strip()
+    raise RuntimeError(f"Could not find [package] version in {cargo_toml}")
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Verify Vela cross-platform version sync.")
     parser.add_argument(
         "--tag",
         default="",
-        help="Optional release tag (e.g. v0.1.0 or v0.1.0-rc.1) to validate against manifests.",
+        help="Optional release tag (e.g. v0.3.0 or v0.3.0-rc.1) to validate against manifests.",
     )
     args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parent.parent
     versions = {
         "core/Cargo.toml": read_rust_version(root / "core/Cargo.toml"),
+        "windows/Cargo.toml": read_windows_version(root / "windows/Cargo.toml"),
         "scripts/build-macos-app.sh": read_macos_version(root / "scripts/build-macos-app.sh"),
         "android/app/build.gradle.kts": read_android_version(root / "android/app/build.gradle.kts"),
     }

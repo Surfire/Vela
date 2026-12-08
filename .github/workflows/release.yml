@@ -7,13 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-rc.1)'
+        description: 'Release tag (e.g. v0.3.0-rc.1)'
         required: true
         type: string
       release_notes:
         description: 'Optional release summary line'
         required: false
         type: string
+      include_windows:
+        description: 'Include Windows Host release installer (enable once WGC/MF streaming is live-verified)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -279,6 +284,8 @@ jobs:
           retention-days: 5
 
   build-windows:
+    # Enable on tag pushes once Windows WGC/MF video streaming is wired and live-verified.
+    if: ${{ inputs.include_windows == true }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -380,6 +387,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [build-macos, build-android, build-windows]
+    if: ${{ always() && !cancelled() && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
     steps:
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
@@ -394,6 +402,7 @@ jobs:
           path: stage/android
 
       - name: Download Windows artifacts
+        if: ${{ needs.build-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: windows-dist
@@ -404,6 +413,7 @@ jobs:
           rm -rf release-assets
           mkdir -p release-assets
           for dir in stage/macos stage/android stage/windows; do
+            [ -d "$dir" ] || continue
             for f in "$dir"/*; do
               [ -f "$f" ] || continue
               base="$(basename "$f")"
@@ -438,6 +448,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
           MACOS_SIGNED: ${{ needs.build-macos.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
+          WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
           INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
           {
@@ -463,7 +474,11 @@ jobs:
             if [ "$ANDROID_SIGNED" != "true" ]; then
               printf '\n> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。\n'
             fi
-            printf '\n#### Windows Host\n- **系统要求 / Requirements**：Windows 10 2004+ / Windows 11 (`x64`), WebView2 Runtime\n- **安装包 / Artifacts**：`Vela-%s-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json`\n' "$VERSION"
+            if [ "$WINDOWS_INCLUDED" = "true" ]; then
+              printf '\n#### Windows Host\n- **系统要求 / Requirements**：Windows 10 2004+ / Windows 11 (`x64`), WebView2 Runtime\n- **安装包 / Artifacts**：`Vela-%s-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json`\n' "$VERSION"
+            else
+              printf '\n#### Windows Host\n- 🚧 **开发中 / In Progress**：Windows 原生 Host 正在补齐 WGC + Media Foundation 硬件推流与 v0.3 特性，将在实机验证完成后于后续版本发布安装包。\n'
+            fi
             printf '\n#### 完整性校验 / Verification\n```sh\nshasum -a 256 -c SHA256SUMS.txt\n```\n'
           } > /tmp/release-body.md
 

@@ -244,8 +244,8 @@ private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unch
 // MARK: - Updater Core
 
 public final class VelaUpdater: Sendable {
-    public static let defaultVersion = "0.1.0-rc.1"
-    public static let defaultBuild = "1"
+    public static let defaultVersion = "0.3.0-rc.1"
+    public static let defaultBuild = "3"
     public static let manifestAssetName = "vela-update-macos.json"
     public static let stableFeedURL = URL(string: "https://github.com/Surfire/Vela/releases/latest/download/vela-update-macos.json")!
     public static let releasesAPIURL = URL(string: "https://api.github.com/repos/Surfire/Vela/releases?per_page=10")!

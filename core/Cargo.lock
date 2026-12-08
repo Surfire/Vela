@@ -3326,7 +3326,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vela-ffi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "jni 0.21.1",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "vela-protocol"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "vela-rfb"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "flate2",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "vela-transport"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "iroh",
