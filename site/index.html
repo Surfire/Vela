@@ -8,7 +8,7 @@
   <meta name="color-scheme" content="light dark">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Vela — 120Hz 原生无线副屏与远程桌面（macOS / Windows / Android）">
-  <meta property="og:description" content="不黑屏、不锁屏、横竖屏原位自适应。共享 Rust QUIC/iroh 内核，原生覆盖 macOS 15+、Windows 11/10 与 Android 11+，MIT 开源免费。">
+  <meta property="og:description" content="不黑屏、不锁屏、横竖屏原位自适应。共享 Rust QUIC/iroh 内核，原生覆盖 macOS 15+、Windows 11/10 与 Android 10+，MIT 开源免费。">
   <meta property="og:url" content="https://surfire.github.io/Vela/">
   <meta property="og:image" content="https://surfire.github.io/Vela/assets/video/poster-teaser.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -85,7 +85,7 @@
           <div class="hero-meta">
             <img src="./assets/brand/vela-favicon.svg" alt="Vela icon" width="46" height="46" class="hero-logo">
             <div class="meta-text">
-              <span class="meta-badge" data-i18n="heroBadge">v0.3.0 · macOS 15+ · Windows 11/10 · Android 11+ · MIT 开源</span>
+              <span class="meta-badge" data-i18n="heroBadge">v0.3.0 · macOS 15+ · Windows 11/10 · Android 10+ · MIT 开源</span>
               <span class="meta-stack" data-i18n="heroStack">三端全原生架构 · 共享 Rust QUIC / iroh P2P 传输核</span>
             </div>
           </div>
@@ -121,7 +121,7 @@
             <div class="platform-tabs" role="tablist" aria-label="Setup platform">
               <button type="button" class="platform-tab is-active" id="tab-macos" role="tab" aria-selected="true" data-platform="macos">macOS 15+ (Apple Silicon)</button>
               <button type="button" class="platform-tab" id="tab-windows" role="tab" aria-selected="false" data-platform="windows">Windows 11 / 10 (x64)</button>
-              <button type="button" class="platform-tab" id="tab-android" role="tab" aria-selected="false" data-platform="android">Android 11+ (arm64)</button>
+              <button type="button" class="platform-tab" id="tab-android" role="tab" aria-selected="false" data-platform="android">Android 10+ (arm64)</button>
             </div>
             <div class="brew-row">
               <span class="brew-prompt" id="install-prompt" aria-hidden="true">$</span>
@@ -331,7 +331,7 @@
           <article class="platform-card">
             <div class="shortcut-row">
               <span class="kbd-combo">Kotlin + NDK Zero-GC</span>
-              <span class="role-tag" data-i18n="platAndroidTag">Android 11+ · 手机 / 平板 / 折叠屏</span>
+              <span class="role-tag" data-i18n="platAndroidTag">Android 10+ · 手机 / 平板 / 折叠屏</span>
             </div>
             <h3 data-i18n="platAndroidTitle">Android 沉浸式客户端</h3>
             <p data-i18n="platAndroidBody">120Hz 零拷贝硬件解码直出屏幕、多台 Mac &amp; Windows 一键切换、独立高刷光标、手写笔压感倾角、防误触双击返回与指纹解锁保险库。</p>
@@ -461,7 +461,7 @@
             <article class="deep-dive-item">
               <div class="boundary-tag">quinn · BBR3 · MTU 1120B</div>
               <h3 data-i18n="dd1Title">QUIC Stream-per-Frame + 不可靠数据报混合调度</h3>
-              <p data-i18n="dd1Body">视频帧走独立单向流并配合 gop_id 纪元围栏（绝不静默丢弃参考 P 帧，仅丢弃非参考帧或整代无缝切新 IDR），彻底消除 5G/代理 TUN 下的大关键帧雪崩；高频光标与输入/音频支持 QUIC Unreliable Datagram（0x05/0x06）零队头阻塞直达，ABR 2.0 结合滑动窗口 min-RTT 与 BBR3 在直连与 iroh P2P 下平滑降升码率。</p>
+              <p data-i18n="dd1Body">视频帧走独立单向流并配合 gop_id 纪元围栏（绝不静默丢弃参考 P 帧，仅丢弃非参考帧或整代无缝切新 IDR），彻底消除 5G/代理 TUN 下的大关键帧雪崩；高频指针/滚轮/手写笔（0x05 FastInput）与 120Hz 光标（0x06 CursorPosition）走 QUIC Unreliable Datagram 零队头阻塞直达，Opus 音频走独立单向流（0x03），ABR 2.0 结合滑动窗口 min-RTT 与 BBR3 在直连与 iroh P2P 下平滑降升码率。</p>
             </article>
 
             <article class="deep-dive-item">
@@ -473,7 +473,7 @@
             <article class="deep-dive-item">
               <div class="boundary-tag">mTLS 1.3 · AuthorizedClientsStore · Apple DH</div>
               <h3 data-i18n="dd3Title">双向 Ed25519 认证与加固级远程解锁</h3>
-              <p data-i18n="dd3Body">配对采用一次性令牌与双向 Ed25519 证书指纹固定（AuthorizedClientsStore 持久化鉴权），未授权客户端在 TLS 1.3 握手层即被拒绝；macOS 锁屏解锁通过纯 Rust vela-rfb 加固 4096-bit Apple DH 通道，Windows 通过加固的 VelaHostService（LocalSystem）执行原生 SendSAS 与 Winlogon 硬件扫描码直输。</p>
+              <p data-i18n="dd3Body">TLS 1.3 握手校验双向 Ed25519 证书，并在 Stream 0 通过 AuthorizedClientsStore 白名单或一次性 Hello.pairing_token 执行准入控制（未授权以 QUIC 401 拒绝）；macOS 锁屏解锁通过纯 Rust vela-rfb 加固 Apple DH（128–4096-bit 模数上界），Windows 通过加固的 VelaHostService（LocalSystem）派生 --session-agent 并执行原生 SendSAS 与 Winlogon 硬件扫描码直输。</p>
             </article>
 
             <article class="deep-dive-item">

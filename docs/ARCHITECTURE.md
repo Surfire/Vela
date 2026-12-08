@@ -1,6 +1,6 @@
 # Vela 架构设计文档（v0.3 → v0.5 三端原生架构 · MIT 开源）
 
-> 本文档描述 Vela 的实时线上架构（覆盖 **macOS 15+ Apple Silicon**、**Windows 11/10 x64** 与 **Android 11+ arm64** 三端原生实现及共享 Rust 内核）。所有核心决策遵循 **MIT Axiomatic Design（Independence Axiom + Information Axiom）**，坚持 **零臃肿原生系统 API**、**端到端 mTLS 1.3 零信任认证**、**120Hz 硬件零拷贝推流 + 250ms 4:4:4 无损锐化** 与 **跨网透明直连**。
+> 本文档描述 Vela 的实时线上架构（覆盖 **macOS 15+ Apple Silicon**、**Windows 11/10 x64** 与 **Android 10+ arm64** 三端原生实现及共享 Rust 内核）。所有核心决策遵循 **MIT Axiomatic Design（Independence Axiom + Information Axiom）**，坚持 **零臃肿原生系统 API**、**端到端 mTLS 1.3 零信任认证**、**120Hz 硬件零拷贝推流 + 250ms 4:4:4 无损锐化** 与 **跨网透明直连**。
 
 ---
 
@@ -12,8 +12,8 @@
 | **FR2** | 手机/平板横竖屏原位无缝切换、无外设丝滑操作 | 同 `displayID` 原位 `apply(settings)` / VDD 旋转秒切（不销毁显示器）+ 窗口自动重排 + Android 单入口可折叠 OLED 底部交互坞（避让边缘返回与 ROM 三指手势） |
 | **FR3** | 国产/中英文 Android 输入法 100% 兼容、语音安全直输 | Android 哨兵缓冲原生 `InputConnection` + 120Hz 本地组字预览 → 主机三级 Unicode 直注（`AXSelectedText` → `CGEventKeyboardSetUnicodeString` / `SendInput` UTF-16 → `TransientType` 原子剪贴板）+ 终端防自动回车语音预览胶囊 |
 | **FR4** | 120Hz 超低延迟流畅 + 视网膜级 4:4:4 静止文字锐度 | 双层呈现器 `FrameSurfacePresenter`：运动态 `VideoToolbox` / `NVENC` (8/10-bit HEVC) → Android `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView`；静止 `>250ms` 0fps 节能并叠加无损 4:4:4 `BitmapOverlay` |
-| **FR5** | 弱网/双层 TUN 零花屏 + 多路低延迟直连 | 共享 Rust `quinn` 内核：`QUIC Stream-per-Frame`（`gop_id` 纪元围栏、`1120B` 安全 MTU）+ `QUIC Unreliable Datagrams (0x05/0x06)`（高频光标/输入/音频）+ **ABR 2.0**（滑动窗口 `min-RTT` + **BBR3** 覆盖直连与 `iroh` P2P）+ Happy Eyeballs 并发竞速 |
-| **FR6** | 零信任端到端安全、加固级远程解锁与可观测性 | 双向 Ed25519 TLS 1.3 客户端认证（`AuthorizedClientsStore` + 一次性配对令牌）、纯 Rust `vela-rfb` 加固 4096-bit Apple DH 解锁、Windows 加固 `VelaHostService`（`LocalSystem` `SendSAS`）、`AndroidKeyStore` 生物识别保险库与 `SessionTelemetry` |
+| **FR5** | 弱网/双层 TUN 零花屏 + 多路低延迟直连 | 共享 Rust `quinn` 内核：`QUIC Stream-per-Frame`（`gop_id` 纪元围栏、`1120B` 安全 MTU）+ `QUIC Unreliable Datagrams (0x05 FastInput / 0x06 CursorPosition)` + 独立音频单向流 `UniStreamKind::Audio (0x03)` + **ABR 2.0**（滑动窗口 `min-RTT` + **BBR3** 覆盖直连与 `iroh` P2P）+ Happy Eyeballs 并发竞速 |
+| **FR6** | 零信任端到端安全、加固级远程解锁与可观测性 | 双向 Ed25519 TLS 1.3 认证（握手校验客户端证书 + Stream 0 `AuthorizedClientsStore` / `Hello.pairing_token` 准入控制，未授权以 QUIC `401` 拒绝）、纯 Rust `vela-rfb` 加固 Apple DH（`128–4096-bit` 模数上界）、Windows 加固 `VelaHostService`（`LocalSystem` 派生 `--session-agent` + `SendSAS`）、`AndroidKeyStore` 生物识别保险库与 `SessionTelemetry` |
 
 ---
 
@@ -32,11 +32,11 @@ flowchart LR
     end
 
     subgraph Net["透明传输层 (LAN mDNS / USB adb / Tailscale / FlClash TUN / iroh P2P)"]
-        Q["QUIC over UDP (Max Payload 1120B · BBR3)\nUni-Stream per Video Frame (gop_id 纪元围栏)\nUnreliable Datagrams (0x05 Input/Cursor · 0x06 Audio)\nBi-Stream: Control / IME / AX / Windows / Still 4:4:4 / File"]
+        Q["QUIC over UDP (Max Payload 1120B · BBR3)\nUni-Stream per Video Frame (gop_id 纪元围栏) & Audio (0x03)\nUnreliable Datagrams (0x05 FastInput 28B · 0x06 CursorPosition 14B)\nBi-Stream: Control / IME / AX / Windows / Still 4:4:4 / File"]
     end
 
     subgraph Mac["macOS Host (Swift 6 + libvela_ffi.a)"]
-        RustM["Rust vela-transport\nAuthorizedClientsStore / ABR 2.0 / vela-rfb (4096-bit DH)"]
+        RustM["Rust vela-transport\nAuthorizedClientsStore / ABR 2.0 / vela-rfb (128-4096-bit DH)"]
         MacDisp["VirtualDisplayManager + WorkspaceProfileStore\n2x HiDPI CGVirtualDisplay 原位旋转"]
         MacCap["CapturePipeline + SessionTelemetry\nSCK 120fps + VideoToolbox HEVC + 250ms Still"]
         MacCtrl["InputAndAXEngine\n1.5s HID 仲裁 + 80ms AX + 三级 Unicode"]
@@ -49,7 +49,7 @@ flowchart LR
         RustW["Rust vela-transport\nAuthorizedClientsStore / ABR 2.0 / iroh P2P"]
         WinCap["WGC → DXGI Duplication → GDI\nNVENC / MF 3-Slot Ring (8/10-bit HEVC) + 250ms PNG"]
         WinDisp["MTT VDD / SudoVDA 虚拟屏 + WASAPI 音频"]
-        WinSvc["Hardened VelaHostService (LocalSystem)\nSendSAS 锁屏解锁 / Winlogon / UAC"]
+        WinSvc["Hardened VelaHostService (LocalSystem)\n--session-agent / SendSAS 锁屏解锁 / UAC"]
         RustW <--> WinCap
         RustW <--> WinDisp
         RustW <--> WinSvc
@@ -66,13 +66,13 @@ flowchart LR
 
 ### 3.1 零信任双向认证（mTLS 1.3 + `AuthorizedClientsStore`）
 - **双向 Ed25519 证书认证**：主机与客户端均生成持久化 Ed25519 自签证书；配对阶段通过二维码或一次性配对令牌（Pairing Token）完成首次信任绑定。
-- **`AuthorizedClientsStore`**：主机端将已授权客户端的证书 SHA-256 指纹持久化至受保护本地存储；未在白名单且无有效一次性配对令牌的连接在 TLS 1.3 握手阶段直接拒绝，杜绝未授权局域网扫描或越权接入。
+- **`AuthorizedClientsStore`**：主机端在 TLS 1.3 握手阶段校验客户端 Ed25519 证书，并在 Stream 0 会话准入前校验 `AuthorizedClientsStore` 持久化指纹白名单或一次性 `Hello.pairing_token`；未授权连接在会话建立前直接以 QUIC 错误码 `401` 拒绝，杜绝未授权局域网扫描或越权接入。
 - **硬件级锁屏解锁保险库**：Android 端可选保存的主机解锁密码绑定 `AndroidKeyStore` AES-256-GCM 与 `BiometricPrompt CryptoObject`，仅在实时生物识别通过后解密并在发送完毕立即清零内存。
 
 ### 3.2 传输内核：QUIC Stream-per-Frame + Datagrams (`0x05`/`0x06`) + ABR 2.0
 - **安全 MTU 锁死 `1120B`**：关闭 PMTU 探测，稳定穿透 5G IPv6、Tailscale 与 FlClash 双层 TUN 封装（1280B 边界），杜绝分片黑洞。
 - **视频帧独立单向流 + `gop_id` 纪元围栏**：每帧视频分配独立 QUIC Uni-Stream；绝不静默丢弃普通参考 P 帧，仅丢弃可抛弃非参考帧，或在拥塞超限时推进 `gop_id` 切发新 IDR 并统一 reset 旧 GOP，兼顾弱网零花屏与低延迟。
-- **不可靠数据报通道（`0x05` / `0x06`）**：高频鼠标/光标移动与实时音频包支持通过 QUIC Unreliable Datagrams（类型 `0x05` / `0x06`）零队头阻塞直达，单包丢弃自动被最新状态覆盖。
+- **不可靠数据报通道（`0x05` / `0x06`）与独立音频流（`0x03`）**：高频指针/滚轮/手写笔事件走 `0x05`（`FastInputDatagram`，28B），120Hz 实时光标位置走 `0x06`（`CursorPositionDatagram`，14B），实现零队头阻塞直达且单包丢弃自动被最新状态覆盖；Opus 实时音频帧走独立单向流 `UniStreamKind::Audio = 0x03`。
 - **ABR 2.0（滑动窗口 `min-RTT` + BBR3）**：在直连 QUIC 与 `iroh` P2P 链路均启用 BBR3 拥塞控制与滑动窗口 `min-RTT` 排队延迟估算，实现平滑的码率/帧率自适应调节。
 
 ### 3.3 渲染与采集管线（120Hz 零拷贝 + 250ms 4:4:4 锐化）
@@ -82,8 +82,8 @@ flowchart LR
 - **Windows Host（纯 Rust Win32）**：`WGC → 零拷贝 DXGI Desktop Duplication → GDI` 三级自适应采集，配合 **NVENC / Media Foundation 3 槽环形缓冲（3-Slot Ring）** 实现 8/10-bit HEVC 低延迟硬编；集成 `MTT VDD` / `SudoVDA` 动态虚拟屏、`WASAPI` 系统音频回传，以及加固的 `VelaHostService`（`LocalSystem`）支持原生 `SendSAS` 锁屏解锁与 UAC 管理员窗口操控。
 
 ### 3.4 加固远程解锁（`vela-rfb` & `VelaHostService`）
-- **macOS (`core/vela-rfb`)**：纯 Rust 实现加固的 Apple RFB 3.889 Security Type 30（4096-bit Apple DH 密钥交换 + AES 加密认证 + Zlib 解码），配合 30s 自动唤醒保活防止 `screensharingd` 自动回锁。
-- **Windows (`VelaHostService`)**：独立受限权限边界的 `LocalSystem` 服务，通过受校验本地 IPC 接收解锁指令，调用原生 `SendSAS` 与 Winlogon 硬件扫描码安全输入，解锁后立即恢复用户会话。
+- **macOS (`core/vela-rfb`)**：纯 Rust 实现加固的 Apple RFB 3.889 Security Type 30（安全约束 `128–4096-bit` 模数上界的 Apple DH 密钥交换 + AES 加密认证 + Zlib 解码），配合 30s 自动唤醒保活防止 `screensharingd` 自动回锁。
+- **Windows (`VelaHostService`)**：以受限权限边界运行的 `LocalSystem` 系统服务，通过 `WTSQueryUserToken` / `CreateEnvironmentBlock` 将加固的 `--session-agent` 直接派生至当前活动交互会话中执行采集与输入，并在锁屏场景调用原生 `SendSAS` 与 Winlogon 硬件扫描码安全解锁。
 
 ### 3.5 统一视觉设计体系（Vela Design Language 2.0）
 - 单一规范文件位于 [docs/brand/design-tokens.json](brand/design-tokens.json)，由 `scripts/check-design-tokens.py` 自动校验所有主题文字与表面对比度均满足 **WCAG AA ≥ 4.5:1**（次要/弱化文字 ≥ 4.6:1）：
@@ -98,4 +98,5 @@ flowchart LR
 - **控制双向流（Stream 0）**：大端二进制帧头 + `postcard` 紧凑序列化，承载 `Hello / HelloAck`、`OrientationRequest`、`InputEvent`（Pointer / Scroll / Key / TextCommit / SemanticAction）、`WindowList / PullWindow / ReturnWindow`、`AxHitTestRequest / Response`、`ClipboardSync`、`FileTransfer`、`Heartbeat / Stats`。
 - **视频单向流（Uni-Stream per Frame）**：`VideoFrameHeader { gop_id, frame_id, pts_us, width, height, codec, flags (KEYFRAME | DISPOSABLE) } + Annex-B NAL`。
 - **静止高清图单向流**：`StillFrameHeader { gop_id, frame_id, width, height, format (WebP | PNG) } + encoded bytes`。
-- **低延迟数据报（QUIC Datagrams）**：`0x05`（高频指针/触控/光标位置）、`0x06`（Opus 音频帧，不可用时无缝回退单向流）。
+- **音频单向流（`UniStreamKind::Audio = 0x03`）**：`AudioPacket { seq, pts_us, sample_rate, channels, opus_bytes }`。
+- **低延迟不可靠数据报（QUIC Datagrams）**：`0x05`（`FastInputDatagram`，28B 高频指针/滚轮/手写笔事件）、`0x06`（`CursorPositionDatagram`，14B 120Hz 光标位置）。
