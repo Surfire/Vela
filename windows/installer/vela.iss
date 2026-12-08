@@ -54,12 +54,20 @@ Name: "zh_Hans"; MessagesFile: "languages\ChineseSimplified.isl"
 [CustomMessages]
 en.StartupGroup=Startup:
 en.LaunchOnLogin=Launch Vela Host automatically when signing in to Windows
+en.ServiceGroup=System Integration:
+en.InstallService=Install Vela System Service (remote lock-screen unlock & Admin/UAC control)
+en.InstallingService=Installing Vela System Service...
+en.VddGuideTask=Open Virtual Display Driver (SudoVDA) download page for adaptive virtual screen
 en.UninstallVela=Uninstall Vela
 en.WebView2MissingLine1=Microsoft Edge WebView2 Evergreen Runtime was not detected on this system.
 en.WebView2MissingLine2=Vela uses WebView2 to display its pairing QR and Settings UI. Installation will proceed normally, and you can install WebView2 afterwards via:
 
 zh_Hans.StartupGroup=启动项：
 zh_Hans.LaunchOnLogin=登录 Windows 时自动启动 Vela Host
+zh_Hans.ServiceGroup=系统集成：
+zh_Hans.InstallService=安装 Vela 系统服务（支持远程锁屏解锁与管理员/UAC 窗口控制）
+zh_Hans.InstallingService=正在安装 Vela 系统服务...
+zh_Hans.VddGuideTask=打开虚拟显示器驱动 (SudoVDA) 下载页以启用自适应虚拟屏
 zh_Hans.UninstallVela=卸载 Vela
 zh_Hans.WebView2MissingLine1=未检测到 Microsoft Edge WebView2 Evergreen 运行时。
 zh_Hans.WebView2MissingLine2=Vela 需要 WebView2 运行时来显示配对二维码与设置界面。安装将继续进行，完成后你可运行以下命令安装：
@@ -67,6 +75,8 @@ zh_Hans.WebView2MissingLine2=Vela 需要 WebView2 运行时来显示配对二维
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "launchonlogin"; Description: "{cm:LaunchOnLogin}"; GroupDescription: "{cm:StartupGroup}"; Flags: checkedonce
+Name: "installservice"; Description: "{cm:InstallService}"; GroupDescription: "{cm:ServiceGroup}"; Flags: checkedonce
+Name: "vddguide"; Description: "{cm:VddGuideTask}"; GroupDescription: "{cm:ServiceGroup}"; Flags: unchecked
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "vela-win.exe"; Flags: ignoreversion
@@ -80,7 +90,12 @@ Name: "{userdesktop}\Vela Host"; Filename: "{app}\vela-win.exe"; WorkingDir: "{a
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Vela"; ValueData: """{app}\vela-win.exe"" --background"; Flags: uninsdeletevalue createvalueifdoesntexist; Tasks: launchonlogin
 
 [Run]
+Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Tasks: installservice
+Filename: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases"; Flags: shellexec nowait skipifsilent; Tasks: vddguide
 Filename: "{app}\vela-win.exe"; Description: "{cm:LaunchProgram,Vela Host}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\vela-win.exe"; Parameters: "--uninstall-service"; RunOnceId: "UninstallVelaHostService"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Check: IsVelaServiceInstalled
 
 [UninstallDelete]
 ; Clean up staging files in {app} while preserving user config & TLS certs in %APPDATA%\Vela.
@@ -129,6 +144,11 @@ begin
     Result := True;
     Exit;
   end;
+end;
+
+function IsVelaServiceInstalled(): Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VelaHostService');
 end;
 
 function InitializeSetup(): Boolean;

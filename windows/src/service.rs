@@ -1,0 +1,1057 @@
+//! Unified single-binary Windows `LocalSystem` Service (`VelaHostService`).
+//!
+//! When installed via `vela-win.exe --install-service`, Windows starts `vela-win.exe --service`
+//! as `LocalSystem` in Session 0. The service supervisor tracks the active interactive desktop
+//! session (local console or active RDP session) and launches `vela-win.exe --session-agent`
+//! inside that interactive session while retaining `LocalSystem` token privileges — enabling:
+//! - `WinSta0\Winlogon` lock-screen capture and remote unlock (`SendSAS`),
+//! - Seamless `SendInput` across UAC prompts and elevated Administrator windows,
+//! - Automatic respawn when the active Windows session changes or the agent exits.
+
+use anyhow::Result;
+use std::path::Path;
+use vela_protocol::DEFAULT_PORT;
+
+/// Windows Service Control Manager internal service name.
+pub const VELA_SERVICE_NAME: &str = "VelaHostService";
+
+/// Human-readable display name shown in `services.msc`.
+pub const VELA_SERVICE_DISPLAY: &str = "Vela Remote Desktop Host Service";
+
+/// Service description registered with SCM.
+pub const VELA_SERVICE_DESCRIPTION: &str =
+    "Keeps Vela Remote Desktop Host active across lock screen, UAC prompts, and user sessions.";
+
+/// Windows Firewall rule name created during service installation.
+pub const VELA_FIREWALL_RULE_NAME: &str = "Vela Remote Desktop Host (UDP 47890)";
+
+/// Registry policy key enabling `sas.dll!SendSAS` from Windows services.
+pub const SOFTWARE_SAS_POLICY_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+
+/// Registry DWORD value name for Software SAS generation policy.
+pub const SOFTWARE_SAS_POLICY_VALUE: &str = "SoftwareSASGeneration";
+
+/// Policy value `3`: allow both Windows services and Ease of Access applications to invoke `SendSAS`.
+pub const SOFTWARE_SAS_GENERATION_ALL: u32 = 3;
+
+/// CLI flag passed by SCM to run the Session 0 service supervisor.
+pub const SERVICE_MODE_FLAG: &str = "--service";
+
+/// CLI flag passed by the service supervisor when spawning the privileged interactive session agent.
+pub const SESSION_AGENT_FLAG: &str = "--session-agent";
+
+/// Sentinel returned by `WTSGetActiveConsoleSessionId` when no console session is attached.
+pub const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
+
+/// Builds the SCM binary command line (`"<exe_path>" --service`) for `CreateServiceW` / `ChangeServiceConfigW`.
+pub fn build_service_command_line(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    format!("\"{trimmed}\" {SERVICE_MODE_FLAG}")
+}
+
+/// Returns the argument vector passed to the spawned interactive `LocalSystem` session agent.
+pub fn build_session_agent_args() -> Vec<String> {
+    vec![SESSION_AGENT_FLAG.to_string()]
+}
+
+/// Builds the full Win32 command line for `CreateProcessAsUserW` (`"<exe_path>" --session-agent`).
+pub fn build_session_agent_command_line(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    let args = build_session_agent_args().join(" ");
+    if args.is_empty() {
+        format!("\"{trimmed}\"")
+    } else {
+        format!("\"{trimmed}\" {args}")
+    }
+}
+
+/// Builds `netsh advfirewall` arguments that allow inbound UDP traffic on `port` (default `47890`).
+pub fn build_firewall_netsh_args(port: u16) -> Vec<String> {
+    let effective_port = if port == 0 { DEFAULT_PORT } else { port };
+    vec![
+        "advfirewall".to_string(),
+        "firewall".to_string(),
+        "add".to_string(),
+        "rule".to_string(),
+        format!("name={VELA_FIREWALL_RULE_NAME}"),
+        "dir=in".to_string(),
+        "action=allow".to_string(),
+        "protocol=UDP".to_string(),
+        format!("localport={effective_port}"),
+        "profile=any".to_string(),
+    ]
+}
+
+/// Minimal session descriptor extracted from `WTSEnumerateSessionsW` for pure-Rust selection logic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WtsSessionCandidate {
+    pub session_id: u32,
+    pub is_active: bool,
+}
+
+/// Selects the target interactive Windows session for spawning the privileged session agent:
+/// 1. Prefers `active_console_session_id` when valid (`!= 0xFFFF_FFFF`) and active (or when
+///    no enumerated session list is available).
+/// 2. Otherwise falls back to the first `WTSActive` non-zero session (e.g. an active RDP session
+///    while the physical console is disconnected).
+/// 3. Finally falls back to `active_console_session_id` if valid (e.g. boot/pre-login lock screen).
+pub fn select_target_interactive_session(
+    active_console_session_id: u32,
+    enumerated_sessions: &[WtsSessionCandidate],
+) -> Option<u32> {
+    let console_valid = active_console_session_id != INVALID_SESSION_ID;
+    if console_valid
+        && (enumerated_sessions.is_empty()
+            || enumerated_sessions
+                .iter()
+                .any(|s| s.session_id == active_console_session_id && s.is_active))
+    {
+        return Some(active_console_session_id);
+    }
+
+    if let Some(active_rdp) = enumerated_sessions
+        .iter()
+        .find(|s| s.is_active && s.session_id != 0 && s.session_id != INVALID_SESSION_ID)
+    {
+        return Some(active_rdp.session_id);
+    }
+
+    console_valid.then_some(active_console_session_id)
+}
+
+/// Supervisor state-machine decision for managing the interactive `--session-agent` child process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceSessionDecision {
+    /// SCM requested stop or shutdown; terminate any running child agent and exit cleanly.
+    Stop,
+    /// No interactive session is attached yet; terminate any stale child and sleep before retrying.
+    WaitNoActiveSession { terminate_existing: bool },
+    /// Existing child agent is alive and bound to the current active session; keep monitoring.
+    KeepRunning { session_id: u32 },
+    /// Spawn a new session agent in `session_id` (optionally stopping a previous session's agent).
+    SpawnAgent {
+        session_id: u32,
+        terminate_existing: bool,
+    },
+}
+
+/// Pure-Rust decision function driving the Session 0 Windows Service supervisor loop.
+pub fn decide_service_session_action(
+    stop_requested: bool,
+    active_session_id: Option<u32>,
+    running_agent_session_id: Option<u32>,
+    agent_alive: bool,
+) -> ServiceSessionDecision {
+    if stop_requested {
+        return ServiceSessionDecision::Stop;
+    }
+
+    let valid_active = active_session_id.filter(|&sid| sid != INVALID_SESSION_ID);
+    let has_live_agent = agent_alive && running_agent_session_id.is_some();
+
+    match valid_active {
+        None => ServiceSessionDecision::WaitNoActiveSession {
+            terminate_existing: has_live_agent,
+        },
+        Some(sid) => {
+            if has_live_agent && running_agent_session_id == Some(sid) {
+                ServiceSessionDecision::KeepRunning { session_id: sid }
+            } else {
+                ServiceSessionDecision::SpawnAgent {
+                    session_id: sid,
+                    terminate_existing: has_live_agent,
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when the current process token runs as `NT AUTHORITY\SYSTEM` (`WinLocalSystemSid`).
+/// Always returns `false` on non-Windows platforms.
+pub fn is_running_as_system() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::is_running_as_system_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Installs (or updates) `VelaHostService` as a `LocalSystem` auto-start service, enables
+/// `SoftwareSASGeneration = 3` for `SendSAS`, opens Windows Firewall inbound UDP `47890`,
+/// and starts the service cleanly.
+pub fn install_service(exe_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_impl::install_service_win32(exe_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = build_service_command_line(exe_path);
+        anyhow::bail!("Windows service installation is only supported on Windows")
+    }
+}
+
+/// Stops and removes `VelaHostService` cleanly from the Windows Service Control Manager.
+pub fn uninstall_service() -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_impl::uninstall_service_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("Windows service uninstallation is only supported on Windows")
+    }
+}
+
+/// Connects to the Windows Service Control Manager via `StartServiceCtrlDispatcherW` and runs
+/// the `VelaHostService` Session 0 supervisor loop until stopped.
+pub fn run_windows_service() -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_impl::run_windows_service_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("Windows service dispatcher is only supported on Windows")
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{
+        SOFTWARE_SAS_GENERATION_ALL, SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE,
+        ServiceSessionDecision, VELA_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
+        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WtsSessionCandidate, build_firewall_netsh_args,
+        build_service_command_line, build_session_agent_command_line,
+        decide_service_session_action, select_target_interactive_session,
+    };
+    use anyhow::{Context, Result};
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tracing::{error, info, warn};
+    use vela_protocol::DEFAULT_PORT;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
+        ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_TIMEOUT,
+    };
+    use windows::Win32::Security::{
+        CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation, PSID,
+        SECURITY_MAX_SID_SIZE, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TOKEN_USER,
+        TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW,
+        WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    };
+    use windows::Win32::System::Services::{
+        ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+        CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
+        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+        SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
+        NORMAL_PRIORITY_CLASS, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
+        TerminateProcess, WaitForSingleObject,
+    };
+    use windows::core::{HRESULT, PCWSTR, PWSTR};
+
+    static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static SESSION_CHANGE_SIGNALED: AtomicBool = AtomicBool::new(false);
+    static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct ScHandleGuard(SC_HANDLE);
+
+    impl Drop for ScHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct RegKeyGuard(HKEY);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn is_running_as_system_win32() -> bool {
+        let mut token = HANDLE::default();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return false;
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                needed,
+                &mut needed,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+
+        let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut sys_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut sys_sid_len = sys_sid.len() as u32;
+        if unsafe {
+            CreateWellKnownSid(
+                WinLocalSystemSid,
+                None,
+                Some(PSID(sys_sid.as_mut_ptr() as *mut c_void)),
+                &mut sys_sid_len,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+
+        unsafe {
+            EqualSid(
+                token_user.User.Sid,
+                PSID(sys_sid.as_mut_ptr() as *mut c_void),
+            )
+        }
+        .is_ok()
+    }
+
+    fn set_software_sas_policy() -> Result<()> {
+        let subkey_wide = to_wide_null(SOFTWARE_SAS_POLICY_SUBKEY);
+        let value_wide = to_wide_null(SOFTWARE_SAS_POLICY_VALUE);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey_wide.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                status.0,
+            )))
+            .context("RegCreateKeyExW failed for HKLM Policies\\System");
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let dword_bytes = SOFTWARE_SAS_GENERATION_ALL.to_le_bytes();
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR::from_raw(value_wide.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&dword_bytes),
+            )
+        };
+        if set_status != ERROR_SUCCESS {
+            return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                set_status.0,
+            )))
+            .context("RegSetValueExW failed for SoftwareSASGeneration");
+        }
+        Ok(())
+    }
+
+    fn configure_windows_firewall(allow: bool) {
+        // Always delete any previous rule with the same name first to avoid duplicate entries.
+        let delete_res = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={VELA_FIREWALL_RULE_NAME}"),
+            ])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output();
+        if let Err(err) = delete_res {
+            warn!("netsh firewall delete rule failed to execute: {err}");
+            return;
+        }
+
+        if allow {
+            let add_args = build_firewall_netsh_args(DEFAULT_PORT);
+            match Command::new("netsh")
+                .args(&add_args)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    info!("Configured Windows Firewall rule '{VELA_FIREWALL_RULE_NAME}'");
+                }
+                Ok(out) => {
+                    warn!(
+                        "netsh firewall add rule exited with status {:?}: {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(err) => {
+                    warn!("netsh firewall add rule failed to execute: {err}");
+                }
+            }
+        }
+    }
+
+    pub fn install_service_win32(exe_path: &Path) -> Result<()> {
+        let scm_raw =
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                .context("OpenSCManagerW failed (Administrator privileges required)")?;
+        let scm = ScHandleGuard(scm_raw);
+
+        let name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let display_wide = to_wide_null(VELA_SERVICE_DISPLAY);
+        let bin_cmd = build_service_command_line(exe_path);
+        let bin_wide = to_wide_null(&bin_cmd);
+
+        let svc = match unsafe {
+            CreateServiceW(
+                scm.0,
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                PCWSTR::from_raw(display_wide.as_ptr()),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR::from_raw(bin_wide.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(), // LocalSystem
+                PCWSTR::null(),
+            )
+        } {
+            Ok(handle) => ScHandleGuard(handle),
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_SERVICE_EXISTS.0) => {
+                let existing = unsafe {
+                    OpenServiceW(
+                        scm.0,
+                        PCWSTR::from_raw(name_wide.as_ptr()),
+                        SERVICE_ALL_ACCESS,
+                    )
+                }
+                .context("OpenServiceW failed for existing VelaHostService")?;
+                let guard = ScHandleGuard(existing);
+                unsafe {
+                    ChangeServiceConfigW(
+                        guard.0,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR::from_raw(bin_wide.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR::from_raw(display_wide.as_ptr()),
+                    )
+                }
+                .context("ChangeServiceConfigW failed for existing VelaHostService")?;
+                guard
+            }
+            Err(err) => return Err(err).context("CreateServiceW failed for VelaHostService"),
+        };
+
+        let mut desc_wide = to_wide_null(VELA_SERVICE_DESCRIPTION);
+        let desc = SERVICE_DESCRIPTIONW {
+            lpDescription: PWSTR(desc_wide.as_mut_ptr()),
+        };
+        let _ = unsafe {
+            ChangeServiceConfig2W(
+                svc.0,
+                SERVICE_CONFIG_DESCRIPTION,
+                Some(&desc as *const SERVICE_DESCRIPTIONW as *const c_void),
+            )
+        };
+
+        set_software_sas_policy()?;
+        configure_windows_firewall(true);
+
+        match unsafe { StartServiceW(svc.0, None) } {
+            Ok(()) => info!("Installed and started {VELA_SERVICE_NAME} ({bin_cmd})"),
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_SERVICE_ALREADY_RUNNING.0) => {
+                info!("{VELA_SERVICE_NAME} is already running (config updated: {bin_cmd})");
+            }
+            Err(err) => return Err(err).context("StartServiceW failed for VelaHostService"),
+        }
+
+        Ok(())
+    }
+
+    pub fn uninstall_service_win32() -> Result<()> {
+        let scm_raw =
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                .context("OpenSCManagerW failed (Administrator privileges required)")?;
+        let scm = ScHandleGuard(scm_raw);
+
+        let name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let svc = match unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                SERVICE_ALL_ACCESS,
+            )
+        } {
+            Ok(handle) => ScHandleGuard(handle),
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0) => {
+                configure_windows_firewall(false);
+                return Ok(());
+            }
+            Err(err) => return Err(err).context("OpenServiceW failed for VelaHostService"),
+        };
+
+        let mut status = SERVICE_STATUS::default();
+        match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Ok(()) => {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_ok()
+                        && status.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_SERVICE_NOT_ACTIVE.0) => {}
+            Err(err) => {
+                warn!("ControlService(STOP) returned warning: {err}");
+            }
+        }
+
+        unsafe { DeleteService(svc.0) }.context("DeleteService failed for VelaHostService")?;
+        configure_windows_firewall(false);
+        info!("Uninstalled {VELA_SERVICE_NAME}");
+        Ok(())
+    }
+
+    fn report_service_status(
+        handle: SERVICE_STATUS_HANDLE,
+        state: SERVICE_STATUS_CURRENT_STATE,
+        exit_code: u32,
+        wait_hint_ms: u32,
+    ) {
+        if handle.is_invalid() {
+            return;
+        }
+        let controls_accepted = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+        } else {
+            0
+        };
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls_accepted,
+            dwWin32ExitCode: exit_code,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: wait_hint_ms,
+        };
+        unsafe {
+            let _ = SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        control: u32,
+        event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                SERVICE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+                let raw = SERVICE_STATUS_HANDLE_RAW.load(Ordering::SeqCst);
+                let handle = SERVICE_STATUS_HANDLE(raw as *mut c_void);
+                report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR.0, 4000);
+                NO_ERROR.0
+            }
+            SERVICE_CONTROL_SESSIONCHANGE => {
+                SESSION_CHANGE_SIGNALED.store(true, Ordering::SeqCst);
+                info!("SCM session change event received (type={event_type})");
+                NO_ERROR.0
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+            _ => ERROR_CALL_NOT_IMPLEMENTED.0,
+        }
+    }
+
+    fn query_active_interactive_session() -> Option<u32> {
+        let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let mut candidates = Vec::new();
+
+        if unsafe {
+            WTSEnumerateSessionsW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                0,
+                1,
+                &mut sessions_ptr,
+                &mut count,
+            )
+        }
+        .is_ok()
+        {
+            if !sessions_ptr.is_null() && count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(sessions_ptr, count as usize) };
+                for entry in slice {
+                    candidates.push(WtsSessionCandidate {
+                        session_id: entry.SessionId,
+                        is_active: entry.State == WTSActive,
+                    });
+                }
+            }
+            if !sessions_ptr.is_null() {
+                unsafe {
+                    WTSFreeMemory(sessions_ptr as *mut c_void);
+                }
+            }
+        }
+
+        select_target_interactive_session(console_sid, &candidates)
+    }
+
+    fn spawn_system_session_agent(exe_path: &Path, target_session_id: u32) -> Result<HandleGuard> {
+        let mut proc_token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }
+            .context("OpenProcessToken failed for LocalSystem service")?;
+        let proc_token_guard = HandleGuard(proc_token);
+
+        let mut dup_token = HANDLE::default();
+        unsafe {
+            DuplicateTokenEx(
+                proc_token_guard.0,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut dup_token,
+            )
+        }
+        .context("DuplicateTokenEx failed for session agent token")?;
+        let dup_token_guard = HandleGuard(dup_token);
+
+        unsafe {
+            SetTokenInformation(
+                dup_token_guard.0,
+                TokenSessionId,
+                &target_session_id as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .with_context(|| {
+            format!("SetTokenInformation(TokenSessionId={target_session_id}) failed")
+        })?;
+
+        let mut desktop_wide = to_wide_null(r"winsta0\default");
+        let cmd_line = build_session_agent_command_line(exe_path);
+        let mut cmd_wide = to_wide_null(&cmd_line);
+
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+
+        unsafe {
+            CreateProcessAsUserW(
+                Some(dup_token_guard.0),
+                PCWSTR::null(),
+                Some(PWSTR(cmd_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            )
+        }
+        .with_context(|| {
+            format!("CreateProcessAsUserW failed for session {target_session_id} ({cmd_line})")
+        })?;
+
+        if !pi.hThread.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(pi.hThread);
+            }
+        }
+        info!(
+            "Spawned privileged session agent pid={} in Windows session {}",
+            pi.dwProcessId, target_session_id
+        );
+        Ok(HandleGuard(pi.hProcess))
+    }
+
+    fn terminate_child(child: &mut Option<(u32, HandleGuard)>) {
+        if let Some((sid, handle)) = child.take() {
+            info!("Stopping session agent for Windows session {sid}");
+            unsafe {
+                let _ = TerminateProcess(handle.0, 0);
+                let _ = WaitForSingleObject(handle.0, 2000);
+            }
+        }
+    }
+
+    fn sleep_interruptible(duration: Duration) {
+        let step = Duration::from_millis(100);
+        let mut waited = Duration::ZERO;
+        while waited < duration
+            && !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst)
+            && !SESSION_CHANGE_SIGNALED.swap(false, Ordering::SeqCst)
+        {
+            let slice = (duration - waited).min(step);
+            std::thread::sleep(slice);
+            waited += slice;
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+        SERVICE_STOP_REQUESTED.store(false, Ordering::SeqCst);
+        SESSION_CHANGE_SIGNALED.store(false, Ordering::SeqCst);
+
+        let name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let status_handle = match unsafe {
+            RegisterServiceCtrlHandlerExW(
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                Some(service_ctrl_handler),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(err) => {
+                error!("RegisterServiceCtrlHandlerExW failed: {err}");
+                return;
+            }
+        };
+
+        SERVICE_STATUS_HANDLE_RAW.store(status_handle.0 as isize, Ordering::SeqCst);
+        report_service_status(status_handle, SERVICE_START_PENDING, NO_ERROR.0, 3000);
+
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                error!("Failed to resolve current_exe inside Windows service: {err}");
+                report_service_status(status_handle, SERVICE_STOPPED, 1, 0);
+                return;
+            }
+        };
+
+        report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR.0, 0);
+        info!("{VELA_SERVICE_NAME} running (exe={})", exe_path.display());
+
+        let mut running_child: Option<(u32, HandleGuard)> = None;
+        let mut last_spawn_at: Option<Instant> = None;
+
+        loop {
+            let stop_requested = SERVICE_STOP_REQUESTED.load(Ordering::SeqCst);
+            let active_session = query_active_interactive_session();
+            let (running_sid, agent_alive) = match running_child.as_ref() {
+                Some((sid, guard)) => {
+                    let alive = unsafe { WaitForSingleObject(guard.0, 0) } == WAIT_TIMEOUT;
+                    (Some(*sid), alive)
+                }
+                None => (None, false),
+            };
+
+            match decide_service_session_action(
+                stop_requested,
+                active_session,
+                running_sid,
+                agent_alive,
+            ) {
+                ServiceSessionDecision::Stop => {
+                    terminate_child(&mut running_child);
+                    break;
+                }
+                ServiceSessionDecision::WaitNoActiveSession { terminate_existing } => {
+                    if terminate_existing || !agent_alive {
+                        terminate_child(&mut running_child);
+                    }
+                    sleep_interruptible(Duration::from_millis(500));
+                }
+                ServiceSessionDecision::KeepRunning { .. } => {
+                    if let Some((_, guard)) = running_child.as_ref() {
+                        let _ = unsafe { WaitForSingleObject(guard.0, 500) };
+                    } else {
+                        sleep_interruptible(Duration::from_millis(500));
+                    }
+                }
+                ServiceSessionDecision::SpawnAgent {
+                    session_id,
+                    terminate_existing,
+                } => {
+                    if terminate_existing || !agent_alive {
+                        terminate_child(&mut running_child);
+                    }
+                    // Prevent tight crash-respawn loops if the child exits immediately.
+                    if let Some(prev) = last_spawn_at
+                        && prev.elapsed() < Duration::from_secs(2)
+                    {
+                        sleep_interruptible(Duration::from_millis(1500));
+                        if SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    last_spawn_at = Some(Instant::now());
+                    match spawn_system_session_agent(&exe_path, session_id) {
+                        Ok(guard) => {
+                            running_child = Some((session_id, guard));
+                        }
+                        Err(err) => {
+                            error!("Failed to launch session agent in session {session_id}: {err}");
+                            sleep_interruptible(Duration::from_millis(1500));
+                        }
+                    }
+                }
+            }
+        }
+
+        SERVICE_STATUS_HANDLE_RAW.store(0, Ordering::SeqCst);
+        report_service_status(status_handle, SERVICE_STOPPED, NO_ERROR.0, 0);
+        info!("{VELA_SERVICE_NAME} stopped cleanly");
+    }
+
+    pub fn run_windows_service_win32() -> Result<()> {
+        let mut name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR(name_wide.as_mut_ptr()),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR::null(),
+                lpServiceProc: None,
+            },
+        ];
+
+        unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
+            .context("StartServiceCtrlDispatcherW failed (must be started by Windows SCM)")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn builds_quoted_service_and_session_agent_command_lines() {
+        let path = PathBuf::from(r"C:\Program Files\Vela\vela-win.exe");
+        assert_eq!(
+            build_service_command_line(&path),
+            r#""C:\Program Files\Vela\vela-win.exe" --service"#
+        );
+        assert_eq!(build_session_agent_args(), vec!["--session-agent"]);
+        assert_eq!(
+            build_session_agent_command_line(&path),
+            r#""C:\Program Files\Vela\vela-win.exe" --session-agent"#
+        );
+    }
+
+    #[test]
+    fn strips_redundant_outer_quotes_in_service_command_line() {
+        let already_quoted = PathBuf::from(r#""C:\Vela\vela-win.exe""#);
+        assert_eq!(
+            build_service_command_line(&already_quoted),
+            r#""C:\Vela\vela-win.exe" --service"#
+        );
+    }
+
+    #[test]
+    fn builds_firewall_netsh_args_for_udp_port() {
+        let args = build_firewall_netsh_args(DEFAULT_PORT);
+        assert!(args.contains(&"protocol=UDP".to_string()));
+        assert!(args.contains(&"localport=47890".to_string()));
+        assert!(args.contains(&"dir=in".to_string()));
+        assert!(args.contains(&"action=allow".to_string()));
+
+        // Port 0 safely defaults back to DEFAULT_PORT.
+        let fallback = build_firewall_netsh_args(0);
+        assert!(fallback.contains(&format!("localport={DEFAULT_PORT}")));
+    }
+
+    #[test]
+    fn selects_active_console_or_falls_back_to_active_rdp_session() {
+        // Active local console session preferred.
+        let local = [
+            WtsSessionCandidate {
+                session_id: 0,
+                is_active: false,
+            },
+            WtsSessionCandidate {
+                session_id: 1,
+                is_active: true,
+            },
+        ];
+        assert_eq!(select_target_interactive_session(1, &local), Some(1));
+
+        // Disconnected console with active RDP session 2 -> pick RDP session 2.
+        let rdp = [
+            WtsSessionCandidate {
+                session_id: 0,
+                is_active: false,
+            },
+            WtsSessionCandidate {
+                session_id: 1,
+                is_active: false,
+            },
+            WtsSessionCandidate {
+                session_id: 2,
+                is_active: true,
+            },
+        ];
+        assert_eq!(select_target_interactive_session(1, &rdp), Some(2));
+        assert_eq!(
+            select_target_interactive_session(INVALID_SESSION_ID, &rdp),
+            Some(2)
+        );
+
+        // Pre-login console session (no WTSActive yet) -> still attach to console session 1.
+        let pre_login = [WtsSessionCandidate {
+            session_id: 1,
+            is_active: false,
+        }];
+        assert_eq!(select_target_interactive_session(1, &pre_login), Some(1));
+
+        // Completely headless / no session at all -> None.
+        assert_eq!(
+            select_target_interactive_session(INVALID_SESSION_ID, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn service_session_state_machine_handles_spawn_keep_switch_crash_and_stop() {
+        // Initial boot with active session 1 -> spawn without terminating.
+        assert_eq!(
+            decide_service_session_action(false, Some(1), None, false),
+            ServiceSessionDecision::SpawnAgent {
+                session_id: 1,
+                terminate_existing: false,
+            }
+        );
+
+        // Agent running in session 1 -> keep running.
+        assert_eq!(
+            decide_service_session_action(false, Some(1), Some(1), true),
+            ServiceSessionDecision::KeepRunning { session_id: 1 }
+        );
+
+        // Agent crashed in session 1 -> respawn cleanly without terminating.
+        assert_eq!(
+            decide_service_session_action(false, Some(1), Some(1), false),
+            ServiceSessionDecision::SpawnAgent {
+                session_id: 1,
+                terminate_existing: false,
+            }
+        );
+
+        // User switched from session 1 to session 2 (Fast User Switch / RDP) -> terminate old + spawn in 2.
+        assert_eq!(
+            decide_service_session_action(false, Some(2), Some(1), true),
+            ServiceSessionDecision::SpawnAgent {
+                session_id: 2,
+                terminate_existing: true,
+            }
+        );
+
+        // Active session disappears -> wait and clean up old agent.
+        assert_eq!(
+            decide_service_session_action(false, None, Some(1), true),
+            ServiceSessionDecision::WaitNoActiveSession {
+                terminate_existing: true,
+            }
+        );
+        assert_eq!(
+            decide_service_session_action(false, Some(INVALID_SESSION_ID), None, false),
+            ServiceSessionDecision::WaitNoActiveSession {
+                terminate_existing: false,
+            }
+        );
+
+        // Stop requested always overrides everything.
+        assert_eq!(
+            decide_service_session_action(true, Some(1), Some(1), true),
+            ServiceSessionDecision::Stop
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_is_not_running_as_system() {
+        assert!(!is_running_as_system());
+    }
+}
