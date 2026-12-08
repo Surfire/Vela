@@ -1,0 +1,60 @@
+# 发布与分发指南（Releasing Vela）
+
+Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）与 GitHub Pages 工作流（[`.github/workflows/pages.yml`](../.github/workflows/pages.yml)）完成 **macOS 15+ Apple Silicon**、**Windows 11/10 x64**、**Android 11+ arm64** 三端构建、校验和合并、GitHub Release 发布与官网同步。
+
+---
+
+## 1. 发布前检查清单（Pre-Release Checklist）
+
+在推送正式标签（如 `v0.3.0`）之前，逐项确认：
+
+1. **三端版本同步**：确认 `core/Cargo.toml`、`windows/Cargo.toml`、`scripts/build-macos-app.sh`、`android/app/build.gradle.kts`（及 `windows/installer/vela.iss` 默认版本）一致，且已递增 `versionCode` / `VELA_BUILD_NUMBER`：
+   ```sh
+   python3 -B scripts/check-version-sync.py --tag v0.3.0
+   ```
+2. **隐私与凭据红线扫描**：确认零本机路径、IP、私钥、keystore 泄漏：
+   ```sh
+   ./scripts/privacy-scan.sh
+   ```
+3. **全平台自动化测试与 Lint 门禁**：
+   - Rust Core：`cargo fmt --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo test --locked --workspace`
+   - macOS：`./scripts/build-rust-macos.sh` + `(cd macos && swift test)`
+   - Windows：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（在真实 Windows 10/11 MSVC 环境验证）
+   - Android：`./scripts/build-rust-android.sh` + `(cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)`
+4. **文档与官网同步**：更新 `CHANGELOG.md`、`README.md`、`README.en.md` 与 `site/` 版本文案、下载链接及媒体资产，并在浏览器实测浅/深色及中/英文渲染。
+
+---
+
+## 2. 触发三平台自动发版
+
+推送 `main` 并确认 CI 全绿后，打签名/附注标签并推送：
+
+```sh
+git tag -a v0.3.0 -m "Vela v0.3.0 (macOS, Windows & Android)"
+git push origin v0.3.0
+```
+
+`Release` 工作流将并行产出以下全部正式附件并自动生成合并的 **`SHA256SUMS.txt`**：
+
+| 平台 | 发布产物 | 签名状态 |
+| :--- | :--- | :--- |
+| **macOS 15+ (`arm64`)** | `Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json`（Path A 含 `.cms`） | Path B 社区 Ad-hoc（默认）或 Path A Developer ID 公证 |
+| **Windows 11/10 (`x64`)** | `Vela-<version>-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json` | Inno Setup 6 安装版 + 零残留便携版 |
+| **Android 11+ (`arm64-v8a`)** | `Vela-android-arm64.apk`、`vela-update-android.json` | 已配置 Release Keystore 自动通过 `apksigner` 签名校验 |
+
+---
+
+## 3. 可选签名与分发密钥（GitHub Repository Secrets）
+
+| 分组 | Secret 名称 | 说明 |
+| :--- | :--- | :--- |
+| **Android Release 签名** | `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` | 自动签名 `Vela-android-arm64.apk` 并执行 `apksigner verify` |
+| **macOS Path A 公证（可选）** | `APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`、`VELA_SIGN_IDENTITY`、`VELA_MANIFEST_KEY_PEM`（及 `APPLE_NOTARY_*`） | 配置后自动切换为 Developer ID 签名、公证与 CMS 更新清单签名 |
+| **Homebrew Tap 自动同步（可选）** | `HOMEBREW_TAP_TOKEN` | 正式版（非 prerelease）发布后自动同步 `Surfire/homebrew-tap` `Casks/vela.rb`（未配置时安全跳过） |
+
+---
+
+## 4. 官网部署（GitHub Pages）
+
+- 推送 `site/**`、`docs/brand/**`、`.github/workflows/pages.yml` 或发布新 GitHub Release 时，`.github/workflows/pages.yml` 自动打包发布至 <https://surfire.github.io/Vela/>。
+- 首次启用 Pages 时可在仓库 Settings → Pages 选择 **GitHub Actions** 作为构建来源。

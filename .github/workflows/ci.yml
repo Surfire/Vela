@@ -153,7 +153,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             windows/target
-          key: ${{ runner.os }}-cargo-windows-${{ hashFiles('windows/Cargo.toml', 'core/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-windows-${{ hashFiles('windows/Cargo.toml', 'windows/Cargo.lock', 'core/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-windows-
 
       - name: Verify Windows Host formatting, lints, tests, and release build
@@ -162,7 +162,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path windows/Cargo.toml --check
-          cargo clippy --manifest-path windows/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path windows/Cargo.toml
-          cargo build --manifest-path windows/Cargo.toml --release
+          cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path windows/Cargo.toml --locked
+          cargo build --manifest-path windows/Cargo.toml --locked --release
           .\windows\target\release\vela-win.exe --smoke

@@ -1,0 +1,5 @@
+# Repository Code Owners
+# All pull requests—especially changes to workflows, shared Rust QUIC/RFB core,
+# native macOS/Windows hosts, Android client, and release packaging—require maintainer review.
+
+* @Surfire

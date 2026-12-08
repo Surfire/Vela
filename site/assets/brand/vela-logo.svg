@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Vela Brand Mark (Concept C): Deep Abyssal Teal Squircle (#052028) + 13-Facet Swept Origami Wing-Sail & Foil -->
+  <path d="M 629.07 100.00 C 732.31 100.00 783.92 100.00 823.35 120.09 A 184.33 184.33 0 0 1 903.91 200.65 C 924.00 240.08 924.00 291.69 924.00 394.93 L 924.00 629.07 C 924.00 732.31 924.00 783.92 903.91 823.35 A 184.33 184.33 0 0 1 823.35 903.91 C 783.92 924.00 732.31 924.00 629.07 924.00 L 394.93 924.00 C 291.69 924.00 240.08 924.00 200.65 903.91 A 184.33 184.33 0 0 1 120.09 823.35 C 100.00 783.92 100.00 732.31 100.00 629.07 L 100.00 394.93 C 100.00 291.69 100.00 240.08 120.09 200.65 A 184.33 184.33 0 0 1 200.65 120.09 C 240.08 100.00 291.69 100.00 394.93 100.00 Z" fill="#052028"/>
+  <g id="vela-origami-sail" shape-rendering="geometricPrecision">
+    <polygon id="sail-backing" points="420.0,178.0 624.0,354.0 754.0,536.0 650.0,672.0 488.0,636.0 334.0,622.0 404.0,376.0" fill="#17C2D6"/>
+    <polygon id="hull-backing" points="224.0,718.0 534.0,728.0 804.0,686.0 706.0,784.0 580.0,814.0 348.0,822.0" fill="#0E88A1"/>
+    <polygon id="sail-crown" points="420.0,178.0 518.0,412.0 404.0,376.0" fill="#B4FAFF"/>
+    <polygon id="sail-upper-leech" points="420.0,178.0 624.0,354.0 518.0,412.0" fill="#50E5F2"/>
+    <polygon id="sail-luff-lit" points="404.0,376.0 518.0,412.0 334.0,622.0" fill="#7AF0FA"/>
+    <polygon id="sail-core-lit" points="518.0,412.0 560.0,548.0 334.0,622.0" fill="#2AD1E3"/>
+    <polygon id="sail-belly-mid" points="518.0,412.0 624.0,354.0 560.0,548.0" fill="#17B5CA"/>
+    <polygon id="sail-belly-outer" points="624.0,354.0 754.0,536.0 560.0,548.0" fill="#0F91AB"/>
+    <polygon id="sail-foot-fold" points="334.0,622.0 560.0,548.0 488.0,636.0" fill="#159FB8"/>
+    <polygon id="sail-clew-mid" points="488.0,636.0 560.0,548.0 650.0,672.0" fill="#0D7991"/>
+    <polygon id="sail-clew-shadow" points="560.0,548.0 754.0,536.0 650.0,672.0" fill="#085970"/>
+    <polygon id="hull-stern-lit" points="224.0,718.0 534.0,728.0 348.0,822.0" fill="#6CEBF7"/>
+    <polygon id="hull-mid-bevel" points="534.0,728.0 580.0,814.0 348.0,822.0" fill="#1CB8CE"/>
+    <polygon id="hull-prow-lit" points="534.0,728.0 804.0,686.0 580.0,814.0" fill="#118CA6"/>
+    <polygon id="hull-prow-shade" points="804.0,686.0 706.0,784.0 580.0,814.0" fill="#08576E"/>
+  </g>
+</svg>

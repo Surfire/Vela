@@ -1,0 +1,32 @@
+name: Feature Request
+description: Suggest an improvement to streaming, virtual displays, input/IME, lock-screen unlock, or multi-host UX
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an open-ended idea or want to brainstorm a workflow first? Feel free to post in [GitHub Discussions](https://github.com/Surfire/Vela/discussions).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Workflow Problem
+      description: Describe the friction or missing capability in your daily multi-screen or remote desktop workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: How should Vela behave across macOS/Windows Host and Android Client?
+    validations:
+      required: true
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: Project Alignment
+      options:
+        - label: I checked existing Issues and Discussions to avoid duplicates.
+          required: true
+        - label: This fits Vela's non-intrusive, zero-telemetry, zero-bundled-VPN, real-OS-boundary design.
+          required: true

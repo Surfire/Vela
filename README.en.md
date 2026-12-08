@@ -1,0 +1,125 @@
+<p align="center">
+  <img src="docs/brand/vela-favicon.svg" width="68" alt="Vela Logo">
+</p>
+
+<h1 align="center">Vela</h1>
+
+<p align="center">
+  <strong>Turn your Android phone or tablet into a 120Hz native wireless display &amp; remote desktop for Mac and Windows.</strong><br>
+  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 11+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming, 250ms 4:4:4 still-frame sharpness, zero-garble CJK input, and biometric remote unlock.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Surfire/Vela/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0c7c94&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_11%2B-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Stack-Rust_QUIC_%2B_Swift_6_%2B_Win32%2FDXGI_%2B_Kotlin-052028?style=flat-square" alt="Stack">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d8a4e?style=flat-square" alt="MIT License"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> ·
+  <strong>English</strong> ·
+  <a href="https://surfire.github.io/Vela/?lang=en">Website &amp; Teaser Film</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/RELEASING.md">Releasing</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p align="center">
+  <a href="https://surfire.github.io/Vela/?lang=en#film">
+    <img src="site/assets/video/poster-teaser.jpg" width="96%" alt="Vela — Fluid Remote Workspace (click to watch the 15s teaser film on the website)">
+  </a>
+</p>
+
+| **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1120 B** · Double-TUN safe MTU | **$0 · MIT** · 100% open source |
+| :---: | :---: | :---: | :---: |
+| Zero-GC Android NDK decode to `SurfaceView` | 10-bit HEVC + 250ms 4:4:4 still sharpness | Clears 5G IPv6 / Tailscale / FlClash TUNs | Zero accounts, telemetry, or VPN hijacking |
+
+---
+
+## 30-Second Quick Tour
+
+| Workflow | What Vela Does Immediately |
+| :--- | :--- |
+| **1-Tap LAN Discovery & QR Pairing** | Automatic mDNS (`_vela._udp`) host discovery + QR pairing, with instant multi-host switching across Macs and Windows PCs |
+| **Wired USB-C Ultra-Low Latency** | Optional `adb reverse tcp:47891 tcp:47890` wired tunnel saturates 120Hz with zero Wi-Fi jitter |
+| **Off-LAN Access Without VPN Conflict** | Transparently reuses existing **Tailscale / FlClash TUN** setups and races built-in **iroh P2P** NAT traversal via Happy Eyeballs |
+| **Non-Intrusive Virtual Display** | Dynamic virtual monitor on Mac (`CGVirtualDisplay`) and Windows (`MTT VDD` / `SudoVDA`); physical screens stay bright, rotation resizes in place, and new windows follow your active display |
+| **Biometric Remote Unlock** | Unlocks sleeping Macs via pure-Rust Apple RFB 3.889 4096-bit DH and locked Windows PCs via `VelaHostService` `SendSAS` + Winlogon hardware scancodes |
+| **Zero-Garble CJK Input & Stylus** | Sentinel-buffered Android `InputConnection` + native UTF-16 Unicode injection (no clipboard pollution), 120Hz local cursor, full stylus pressure/tilt, and terminal-safe voice capsules |
+
+---
+
+## Six Flagship Capabilities
+
+### 01 · Non-Intrusive Virtual Displays & Instant Rotation (macOS + Windows)
+- **macOS 15+ (Apple Silicon)**: Session-scoped 2x HiDPI `CGVirtualDisplay` (side-by-side placement or 1px diagonal corner isolation) with physical displays staying active; pulled windows return automatically on disconnect.
+- **Windows 11 / 10 (x64)**: Pure-Rust Win32 host with 3-tier adaptive capture (`WGC → zero-copy DXGI Duplication → GDI`). When paired with an open-source Virtual Display Driver (**MTT VDD** / **SudoVDA** / Parsec VDD), Vela configures dynamic resolution, 120Hz refresh rate, CCD DPI scaling, and fast portrait↔landscape rotation matching macOS.
+- **Cross-OS Active-Screen Window Following**: Newly opened desktop windows automatically follow onto the active virtual display after recent remote input, paired with live multi-monitor Mission Control thumbnails for 1-tap pull/return.
+
+### 02 · True 120Hz Zero-Copy Decode & 250ms 4:4:4 Still Sharpness
+- **Fluid Motion**: Hardware HEVC (8/10-bit, 60/90/120Hz) via `VideoToolbox` on macOS and `NVENC` / Media Foundation on Windows, decoded directly onto `SurfaceView` via `dlopen` zero-GC Android NDK `AMediaCodec`.
+- **Crisp Static Text**: After `250ms` idle, Vela drops to 0fps power saving and overlays a lossless **4:4:4 still frame** (`BitmapOverlay`), eliminating 4:2:0 chroma fringes on small code and typography.
+
+### 03 · Zero-Garble CJK IME & Pro Peripherals
+- **Universal Android IME Compatibility**: Sentinel-buffered native `InputConnection` with 120Hz local composition preview works reliably across Gboard, Sogou, WeChat, and Jovi IMEs without dropped characters or broken empty-buffer backspaces.
+- **Direct UTF-16 Unicode Injection**: 3-tier macOS pipeline (`AXSelectedText → CGEventKeyboardSetUnicodeString → TransientType` atomic clipboard) and native Windows `SendInput(KEYEVENTF_UNICODE)` with terminal/IDE detection, Bracketed Paste (`\x1b[200~...\x1b[201~`), and terminal-safe voice preview capsules (never auto-appending Enter).
+- **120Hz Local Cursor & Stylus**: Dedicated binary fast-input (`0x05`) and delta cursor (`0x06`, FNV-1a dedup + 32-slot LRU cache) channels, plus Android `TOOL_TYPE_STYLUS` pressure, tilt, hover, and eraser mapping.
+
+### 04 · Biometric Lock-Screen Unlock (Mac & Windows)
+- **macOS**: Built-in pure-Rust Apple RFB 3.8 / 3.889 (Security Type 30 4096-bit DH) with 30s display-wake assertion and zero-CPU keepalive so `screensharingd` never re-locks on handoff.
+- **Windows**: Optional `VelaHostService` (`LocalSystem`) installed by the Windows installer invokes `sas.dll` `SendSAS`, switches into `WinSta0\Winlogon`, types credentials via hardware scancodes, and enables UAC/admin window control.
+- **Hardware Credential Vault**: Optional saved passwords stay strictly inside `AndroidKeyStore` AES-256-GCM bound to `BiometricPrompt`, decrypted on demand and wiped from memory immediately after use.
+
+### 05 · Multi-Path Transport: LAN / USB / Tailscale / iroh P2P
+- Shared Rust `quinn` **QUIC Stream-per-Frame** transport with BBR congestion control, `gop_id` epoch fencing (never silently resetting mid-GOP reference P-frames), and `max_udp_payload_size <= 1120` bytes for double-encapsulated 5G IPv6 + FlClash + Tailscale MTUs.
+- Races LAN mDNS, USB-C `adb reverse`, Tailscale, and `iroh` P2P automatically via Happy Eyeballs—**never embedding a conflicting VPN that steals Android's single `VpnService` slot**.
+
+### 06 · Multi-Host Management & Complete Productivity Loop
+- Manage and switch between multiple paired Macs and Windows PCs from the Android home screen (`VelaHostStore`).
+- Includes low-latency system audio streaming (macOS SCK / Windows WASAPI), anti-loop bidirectional clipboard sync, SHA-256-verified file transfer, Stable/RC update channels, and accidental-disconnect Back-key protection (dismisses drawers/sheets first; requires double Back within 2s to disconnect).
+
+---
+
+## Four Hard Privacy & OS Boundaries
+
+1. **Zero-Trust mTLS 1.3 Pinning**: QR/code pairing pins mutual Ed25519 certificates; all media, input, clipboard, and file streams travel end-to-end encrypted with zero plaintext relay servers.
+2. **Hardware-Backed Unlock Vault**: Optional lock-screen credentials live strictly inside `AndroidKeyStore` AES-256-GCM + `BiometricPrompt` and are wiped from memory immediately after unlock.
+3. **Zero Telemetry & Zero VPN Hijacking**: No accounts or analytics; coexists cleanly with FlClash, Tailscale, and WireGuard.
+4. **Honest Single-Seat & 80ms Circuit Breaker**: Anchors focus arbitration to OS HID idle telemetry (`1.5s`) and runs all AX/UIA probes on a dedicated serial queue with an `80ms` timeout.
+
+---
+
+## Quick Install
+
+Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) or the [Vela Website](https://surfire.github.io/Vela/?lang=en):
+
+### 1. macOS Host (Apple Silicon · macOS 15.0+)
+1. Download **`Vela-macos-arm64.dmg`** (or `.zip`) and drag `VelaHost.app` into `/Applications`.
+2. For community ad-hoc builds, clear quarantine once:
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/VelaHost.app
+   ```
+3. Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
+
+### 2. Windows Host (Windows 11 / 10 2004+ · x64)
+- **Installer (Recommended)**: **`Vela-0.3.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
+- **Portable ZIP**: **`Vela-windows-x64-portable.zip`** — unzip and run with zero registry footprint.
+- **Adaptive Virtual Display (Recommended)**: Install an open-source driver such as [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA; Vela auto-detects it for dynamic Mac-like virtual screens.
+
+### 3. Android Client (Android 11+ · `arm64-v8a`)
+1. Install **`Vela-android-arm64.apk`** on any Android 11+ phone, tablet, or foldable.
+2. Tap a LAN-discovered computer or scan the host QR code to pair; optionally run `adb reverse tcp:47891 tcp:47890` over USB-C for wired low-latency streaming.
+
+---
+
+## Build from Source & Docs
+
+- **Verification Commands**: See [CONTRIBUTING.md](CONTRIBUTING.md) for full `core`, `macos`, `windows`, and `android` test & packaging commands.
+- **Documentation**: [Website](https://surfire.github.io/Vela/?lang=en) · [Architecture](docs/ARCHITECTURE.md) · [Releasing Guide](docs/RELEASING.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY.md) · [Changelog](CHANGELOG.md)
+
+## License & Trademark Notice
+
+- **Source Code**: Licensed under the [MIT License](LICENSE) · Built with ♥ and **Gemini** ✨
+- **Name & Official Icon**: The MIT License applies to the source code and does not grant trademark or branding rights. The **Vela** name and official origami wing-sail icon/logo assets (`docs/brand/`, `windows/assets/vela.ico`, `site/assets/brand/`) are reserved for official releases published from `Surfire/Vela`. Third-party forks, redistributions, or commercial derivatives must use a distinct name and icon and must not imply official endorsement.

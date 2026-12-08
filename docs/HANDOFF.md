@@ -1,9 +1,10 @@
-# Vela 项目正式开发交接文档（M0 → M0.5 / M1 Handoff）
+# Vela 项目工程交接与演进记录（v0.3.0 三端 GA）
 
-> **交接日期**：2026-12-07
+> **最后更新**：2026-12-08（v0.3.0 三端正式版：macOS 15+ · Windows 11/10 x64 · Android 11+）
 > **项目路径**：`<workspace>/Vela`（`main` 分支）
 > **开源协议**：MIT License（Copyright 2026 Surfire）
-> **必读配套文档**：[AGENTS.md](../AGENTS.md) · [docs/ARCHITECTURE.md](ARCHITECTURE.md) · [README.md](../README.md)
+> **官网主页**：<https://surfire.github.io/Vela/>
+> **必读配套文档**：[AGENTS.md](../AGENTS.md) · [docs/ARCHITECTURE.md](ARCHITECTURE.md) · [docs/RELEASING.md](RELEASING.md) · [README.md](../README.md)
 
 ---
 
@@ -187,14 +188,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - ✅ **零配置局域网发现（mDNS `_vela._udp`）**：macOS Bonjour 广播 + Android `NsdManager` 顺序队列发现、一键配对与按证书指纹自动修正变更后的局域网 IP。
 - ✅ **macOS & Android 双端更新系统 + CI/Release 流水线**：移植 Lumen SemVer + Stable/RC 双通道 + SHA-256 校验更新器（macOS 原子替换/跳转 + Android `FileProvider` 原生安装器）；新增 `.github/workflows/{ci,release}.yml`、`scripts/package-{macos,android}-release.sh`、`scripts/check-version-sync.py`、`scripts/privacy-scan.sh` 与 `CHANGELOG.md`。
 
-### Phase R2 · 手机/平板实机验收与 v0.1.0-rc.1 → v0.1.0 发布（下一步）
-- 手机端实测新 R1 功能（指纹一键解锁 Mac、mDNS 局域网自动发现、新爱心星星胶囊、检查更新）；
-- 接入真实 Android 平板完成 11"–13" 大屏双栏/4 列全览/2x HiDPI/外接键盘实机验收；
-- 打标发布 `v0.1.0-rc.1` 并验证 GitHub Releases 在线升级闭环，随后发布 `v0.1.0`。
-
-### Phase R3（v0.2.0）· Windows 10/11 原生宿主与双系统合流
-- 复用 `core/` QUIC/mTLS/mDNS 核 + WGC/Media Foundation 硬件编码 + IddCx 虚拟副屏（可优雅降级现有屏）+ Win32 `SendInput` Unicode 注入 + Win32 托盘/WebView2 Editorial UI + Inno Setup 安装包 + CI `verify-windows`。
-
-### Phase M2 · 音频、双向富媒体剪贴板与文件传输（后续规划）
-- `ScreenCaptureKit` 音频 → Opus 48kHz 低延迟编码 → Android `AudioTrack`；
-- 双向富媒体剪贴板（文字/HTML/图片）+ QUIC 可靠流断点续传文件拖拽。
+### Phase v0.3.0 · 三端全原生正式版与官网发布（✅ 已于 2026-12-08 全部真机验收闭环）
+- ✅ **Windows 11/10 原生宿主 GA（`windows/`）**：`WGC → 零拷贝 DXGI Duplication → GDI` 三级采集 + `NVENC`/MF 8/10-bit HEVC + `MTT VDD`/`SudoVDA` 动态虚拟副屏与旋转秒切 + `250ms` 4:4:4 PNG 静止帧 + WASAPI 音频 + `VelaHostService`（`LocalSystem` `SendSAS` + Winlogon 硬件扫描码解锁）+ 官方 7 尺寸 `vela.ico` + Inno Setup 6 安装包与便携版。
+- ✅ **三端真机体验对齐**：Android 多主机库（`VelaHostStore`）、Mac 30s 防休眠唤醒 + RFB 可靠解锁、Windows 自动唤醒与生物识别指纹解锁、跨 OS 新开窗口智能跟随活跃副屏、精准本地光标缩放、以及 `SessionBackGuard` 抽屉优先关闭与双击返回防误触。
+- ✅ **官网与开源治理**：上线双语/浅深色官网（`site/` + `.github/workflows/pages.yml`，内嵌 15 秒折纸概念短片），完善 `README.md` / `README.en.md` / `SECURITY.md` / `CONTRIBUTING.md` / `THIRD_PARTY.md` / `docs/RELEASING.md` 与全平台自动发版流水线。

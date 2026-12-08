@@ -1,6 +1,6 @@
-# Vela 架构设计文档（v2.2 · MIT 开源基线）
+# Vela 架构设计文档（v0.3.0 三端正式版 · MIT 开源基线）
 
-> 本架构经 **Gemini 4 Carbon** 底层可行性评审与 **MIT Axiomatic Design（Independence + Information Axiom）** 双重审定，并合入 **Android 全输入法兼容（中英混输/国产 IME 零吞字）** 与 **横屏/竖屏原生比例无缝切换** 规范。
+> 本架构经 **Gemini 4 Carbon** 底层可行性评审与 **MIT Axiomatic Design（Independence + Information Axiom）** 双重审定，已完整落地覆盖 **macOS 15+ Apple Silicon**、**Windows 11/10 x64** 与 **Android 11+ arm64** 三端原生架构，坚持 **120Hz 硬件零拷贝推流**、**Android 全输入法兼容（中英混输/国产 IME 零吞字）** 与 **横屏/竖屏原生比例无缝切换**。
 
 ---
 
@@ -79,12 +79,14 @@ flowchart LR
 
 ---
 
-## 4. 里程碑与验证门禁
+## 4. 演进里程碑与当前实现状态（v0.3.0 三端 GA）
 
-- **M0（当前执行）**：
-  - `core/`：`vela-protocol` + `vela-transport`（`quinn` QUIC Stream-per-Frame + `1120B` MTU + mTLS 自签配对）+ `vela-ffi`（C-ABI + JNI），`cargo test` 全绿并双平台交叉编译成功（`aarch64-apple-darwin` + `aarch64-linux-android`）。
-  - `macos/`：`VelaHost` Swift 6 可运行二进制（含 `CGVirtualDisplay` 横竖屏成对 HiDPI 实测、`ScreenCaptureKit` 整副屏采集、`VideoToolbox` HEVC 硬件编码 + 静止 WebP 4:4:4 截帧、三级 Unicode 注入 + HID 门控鼠标/滚动输入、Rust QUIC Server）。
-  - `android/`：`Vela` Kotlin Compose APK（加载 `libvela_ffi.so`、Happy Eyeballs LAN/Tailscale 连通、`MediaCodec → SurfaceView` + `BitmapOverlay` 静止高清叠图、横竖屏自适应防抖切换、哨兵缓冲中文输入法直通栏、丝滑惯性触控板 + 可折叠底部交互坞）。
-- **M1**：多屏窗口拉取/归位管理、80ms 熔断按需单点 AX 语义动作与语义直读抽屉、App 感知动态快捷键、语音预览胶囊。
-- **M2**：Opus 48kHz 低延迟音频、双向富媒体剪贴板、文件断点续传、Mac 本地 `type4me`/`Mira` ASR 桥接。
-- **M3**：免装宿主 `RfbBackend`（Apple RFB 3.889 标准加密模式复用 `BitmapOverlay`）、PiP 画中画、Baseline Profile。
+- **✅ M0 / M1 / M1.5（已完成并真机验证）**：
+  - `core/`：`vela-protocol` + `vela-transport`（`quinn` QUIC Stream-per-Frame + BBR + `1120B` MTU + mTLS 1.3 + `iroh` P2P）+ `vela-rfb`（Apple RFB 3.889 4096-bit DH 远程解锁）+ `vela-ffi`（C-ABI + 16KB 页对齐 Android JNI）。
+  - `macos/`：Swift 6 原生菜单栏与设置 App、120Hz `CGVirtualDisplay`（左右拼接 / 1px 角点隔离 + 原位旋转切换 + 自动归位）、`ScreenCaptureKit` + `VideoToolbox` HEVC + 250ms 无损静止帧、三级 Unicode 注入、80ms 熔断按需 AX、30s 防回锁唤醒保活与自动更新器。
+  - `android/`：Kotlin + Compose 沉浸式客户端、`dlopen` 零 GC NDK `AMediaCodec` 120Hz 硬解 + `BitmapOverlay`、哨兵缓冲 IME 桥接、120Hz 独立本地光标、手写笔压感倾角、多主机库（`VelaHostStore`）、`AndroidKeyStore` 生物识别锁屏保险库、多屏实时窗口缩略图全览与 `SessionBackGuard` 防误触双击返回。
+- **✅ M2 & v0.3 Windows 10/11 原生宿主 GA（已完成并真机验证）**：
+  - `windows/`：纯 Rust Win32 原生宿主，`WGC → 零拷贝 DXGI Desktop Duplication → GDI` 三级自适应采集 + `NVENC` / Media Foundation 8/10-bit HEVC、MTT VDD / SudoVDA 动态虚拟副屏与旋转秒切、WASAPI 系统音频、250ms 4:4:4 PNG 静止帧、80ms 熔断 UIA 探测与 1.5s HID 仲裁、`VelaHostService`（`LocalSystem`）原生 `SendSAS` + Winlogon 硬件扫描码锁屏解锁、官方 7 尺寸 `vela.ico`、Inno Setup 6 安装包与免安装便携版。
+  - 双端系统音频、防回环双向剪贴板、SHA-256 校验文件互传与 `adb reverse` USB-C 有线隧道均已闭环。
+- **后续方向**：
+  - 完整实机宣传片与多场景功能视频上线官网、Homebrew Cask 官方通道同步、以及更多平板外设/无宿主场景增强。

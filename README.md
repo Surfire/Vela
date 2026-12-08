@@ -1,47 +1,166 @@
-<p align="left">
-  <img src="docs/brand/vela-favicon.svg" alt="Vela" width="56" height="56" />
+<p align="center">
+  <img src="docs/brand/vela-favicon.svg" width="68" alt="Vela Logo">
 </p>
 
-# Vela
+<h1 align="center">Vela</h1>
 
-<p align="left">
-  <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://github.com/Surfire/Vela/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Surfire/Vela/releases"><img src="https://img.shields.io/github/v/release/Surfire/Vela?include_prereleases&style=flat-square&color=0f91ab&label=Release" alt="Release"></a>
+<p align="center">
+  <strong>把手机和平板，变成 Mac 与 Windows 的 120Hz 原生无线副屏与远程桌面。</strong><br>
+  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 11+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解、静止 4:4:4 锐化、国产中文输入法零吞字与刷指纹远程解锁。
+</p>
+
+<p align="center">
+  <a href="https://github.com/Surfire/Vela/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0c7c94&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_11%2B-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Stack-Rust_QUIC_%2B_Swift_6_%2B_Win32%2FDXGI_%2B_Kotlin-052028?style=flat-square" alt="Stack">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d8a4e?style=flat-square" alt="MIT License"></a>
 </p>
 
-**非侵入式 Android → Mac 原生远程桌面：不黑屏、不锁屏、横竖屏自适应、国产输入法零吞字、无外设依然丝滑。**
+<p align="center">
+  <strong>简体中文</strong> ·
+  <a href="README.en.md">English</a> ·
+  <a href="https://surfire.github.io/Vela/">官网主页与概念短片</a> ·
+  <a href="docs/ARCHITECTURE.md">架构设计</a> ·
+  <a href="docs/RELEASING.md">发布指南</a> ·
+  <a href="CHANGELOG.md">更新日志</a>
+</p>
 
-> MIT License · 面向 Mac 多屏重度用户打造的移动端原生跨屏工作台（支持 Android 手机 / 平板 / 折叠屏；Windows 原生宿主将在 v0.2 接入）。
+<p align="center">
+  <a href="https://surfire.github.io/Vela/#film">
+    <img src="site/assets/video/poster-teaser.jpg" width="96%" alt="Vela — Fluid Remote Workspace（点击前往官网观看 15 秒折纸概念短片）">
+  </a>
+</p>
 
-## 核心亮点
+| **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1120 B** · 双层 TUN 安全 MTU | **0 元 · MIT** · 开源零订阅 |
+| :---: | :---: | :---: | :---: |
+| Android NDK 零 GC 解码直出 | 10-bit HEVC + 250ms 4:4:4 锐化 | 穿透 5G IPv6 / Tailscale / FlClash | 无账号无遥测，绝不抢占系统 VPN |
 
-- **不黑屏、不锁屏、最小打扰**：Mac 端基于会话级懒回收 HiDPI `CGVirtualDisplay`（1px 对角角点拼接防物理鼠标滑入）+ `ScreenCaptureKit` 整副屏采集，Mac 实体显示器全程保持亮屏可用；控制面按内核 HID 空闲遥测自动切换「按需单点 AX 语义动作（零焦点抢占）」与「毫秒级借还焦点」。
-- **横屏 & 竖屏原生比例无缝切换（支持平板与折叠屏）**：同一块 `CGVirtualDisplay` 锁死真 `2x` HiDPI（最高支持 13" 平板 `1920×1200 @2x`），旋转与折叠屏展开自动 500ms 防抖原位切换分辨率并重排已拉入窗口，避免热插拔闪黑风暴。
-- **国产/中文输入法零兼容性痛点**：Android 端采用带哨兵缓冲区的原生 `InputConnection` + 120Hz 本地拼音预览；Mac 端采用 **Tier 1 `AXSelectedText` → Tier 2 `CGEventKeyboardSetUnicodeString`（原生 UTF-16 键盘事件直注中文/Emoji，零剪贴板污染）→ Tier 3 `TransientType` 原子剪贴板** 三级写入管线；自动聚焦弹键盘并 120Hz 智能上推底部输入框防遮挡。
-- **零拷贝 60fps 硬解 + 静止 4:4:4 锐度 + 窗口全览**：异步 `MediaCodec.Callback → SurfaceView` 零拷贝直出 + 静止 `>250ms` 零帧节能补发高清静止帧；内置多屏实时缩略图「窗口全览」，一键把其他屏幕上的微信/IDE/浏览器拉入虚拟副屏，断开连接自动归位。
-- **零配置局域网发现 + 已有 Tailscale 透明复用**：同 Wi-Fi 通过 Bonjour / mDNS（`_vela._udp`）自动发现并一键配对（或扫码配对）；跨网自动复用系统已安装的 Tailscale / FlClash TUN（绝不内置 VPN 抢占 Android `VpnService` 通道），基于共享 Rust `quinn` QUIC 传输核（`1120B` 双层 TUN 安全 MTU + Happy Eyeballs 并发竞速）。
-- **远程安全解锁锁屏 Mac（支持手机指纹 / 面容）**：内置纯 Rust Apple RFB 3.8/3.889（Security Type 30 4096-bit DH 加密）远程解锁通道，解锁后自动切回 60fps 虚拟副屏并静默保活防系统自动回锁；支持通过 Android 硬件级 `AndroidKeyStore` AES-256-GCM + `BiometricPrompt` 可选保存密码，刷指纹/面容一键解锁。
-- **双端自动检查更新与优雅原生界面**：macOS 端采用暖纸/暖炭 Editorial 原生菜单栏与独立设置窗口（支持开机自启、Stable/RC 双更新渠道、SHA-256 校验）；Android 端内置 APK SHA-256 校验与原生安装器升级。
+---
 
-## 快速上手
+## 30 秒快速上手
 
-1. **安装 macOS 宿主端**：从 [GitHub Releases](https://github.com/Surfire/Vela/releases) 下载 `Vela-macos-arm64.dmg`，将 `VelaHost.app` 拖入 `/Applications`（社区无证书构建首次运行执行一次 `xattr -dr com.apple.quarantine /Applications/VelaHost.app`）。
-2. **授权必要权限**：点击菜单栏 Vela 帆船图标，按提示开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，可按需开启系统「屏幕共享」）。
-3. **安装 Android 客户端并配对**：下载安装 `Vela-android-arm64.apk`，同 Wi-Fi 下直接点击「局域网发现的电脑」或扫描 Mac 菜单栏二维码即可 10 秒连上；如需外网远程连回家，电脑与手机均登录官方 Tailscale 即可自动透明接管。
+| 场景 | Vela 立刻为你搞定 |
+| :--- | :--- |
+| **同 Wi-Fi / 扫码秒连** | mDNS（`_vela._udp`）自动发现局域网内的 Mac 与 Windows，支持扫码配对与首页多主机一键切换 |
+| **插上 USB-C 极限低延迟** | 支持 `adb reverse tcp:47891 tcp:47890` 有线直连，无需复杂网络配置即可跑满 120Hz |
+| **外出远程连回家** | 自动透明复用你已有的 **Tailscale / FlClash TUN**，并内置 **iroh P2P** 公网打洞与 Happy Eyeballs 并发竞速 |
+| **当无线副屏 & 旋转秒切** | Mac（`CGVirtualDisplay`）与 Windows（`MTT VDD` / `SudoVDA`）实体屏不黑屏，横竖屏原位无缝切换，新开窗口智能跟随 |
+| **锁屏状态刷指纹解锁** | Mac 走纯 Rust Apple RFB 3.889 4096-bit DH，Windows 走 `VelaHostService` 原生 `SendSAS` + Winlogon 硬件扫描码直输 |
+| **手机/平板中文输入与外设** | 哨兵缓冲原生输入法 + UTF-16 Unicode 直注不污染剪贴板；支持 120Hz 独立本地光标、手写笔压感倾角、语音预览胶囊 |
 
-## 仓库结构
+---
+
+## 六大核心能力
+
+### 01 · 不黑屏虚拟副屏 & 旋转秒切（macOS + Windows）
+- **macOS 15+（Apple Silicon）**：会话级懒回收 2x HiDPI `CGVirtualDisplay`（支持右侧/左侧无缝跨屏拼接或 1px 对角角点防物理鼠标误入），实体显示器全程保持亮屏可用；断开连接自动归位所有窗口。
+- **Windows 11 / 10（x64）**：纯 Rust Win32 原生宿主，支持 `WGC → 零拷贝 DXGI Duplication → GDI` 三级自适应采集；搭配开源虚拟显示器驱动（**MTT Virtual Display Driver** / **SudoVDA** / Parsec VDD）可获得与 Mac 一致的动态分辨率、120Hz、CCD DPI 缩放与横竖屏瞬时切换体验。
+- **跨平台窗口智能跟随**：远端刚操作过虚拟副屏时，主机新打开的应用窗口自动迁移到当前活跃副屏；内置多屏实时缩略图「窗口全览」，一键拉入或归还任意窗口。
+
+### 02 · 真 120Hz 零拷贝硬解 & 静止 4:4:4 锐度
+- **运动态极限丝滑**：macOS `ScreenCaptureKit + VideoToolbox`、Windows `DXGI/WGC + NVENC / Media Foundation` 硬件编码（支持 60/90/120Hz 与 8/10-bit HEVC），Android 端基于 `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView`，告别软件解码发烫。
+- **静止态视网膜文字锐度**：画面静止超过 `250ms` 自动进入 0fps 节能状态并补发 1 帧 **4:4:4 无损高清静止帧**（`BitmapOverlay`），彻底消除 4:2:0 视频压缩带来的代码和细小汉字彩边模糊。
+
+### 03 · 国产中文输入法零吞字 & 专业外设满血支持
+- **全输入法兼容**：Android 端采用带哨兵缓冲区的原生 `InputConnection` + 120Hz 本地拼音组字预览，彻底解决搜狗、微信输入法、vivo Jovi、Gboard 吞字与空缓冲退格失效问题。
+- **零剪贴板污染直注**：macOS 端采用 **Tier 1 `AXSelectedText` → Tier 2 `CGEventKeyboardSetUnicodeString` → Tier 3 `TransientType` 原子剪贴板**；Windows 端采用原生 `SendInput(KEYEVENTF_UNICODE)` 直注并自动检测 21 款终端/IDE，终端内支持安全语音预览胶囊（绝不自动补发回车）与 Bracketed Paste（`\x1b[200~...\x1b[201~`）。
+- **120Hz 本地光标 & 手写笔**：独立二进制快输入通道（`0x05`）与增量光标通道（`0x06`，FNV-1a 去重 + 32 槽 LRU 缓存）；完整映射 Android `TOOL_TYPE_STYLUS` 压感、倾角、悬停与橡皮擦。
+
+### 04 · 刷指纹一键远程解锁 Mac & Windows
+- **macOS 远程解锁**：内置纯 Rust Apple RFB 3.8 / 3.889（Security Type 30 4096-bit DH 加密），自动唤醒睡眠屏幕并静默保活防系统回锁，解锁后无缝切回 120Hz 虚拟副屏。
+- **Windows 远程解锁与 UAC 操控**：安装向导可选安装 `VelaHostService`（`LocalSystem` 系统服务），原生调用 `sas.dll` `SendSAS` 切入 `WinSta0\Winlogon` 安全桌面并以硬件扫描码输入 PIN/密码，彻底解决普通用户权限无法操作锁屏与 UAC 管理员窗口的痛点。
+- **硬件级凭据保险库**：解锁密码可选存入 Android 硬件级 `AndroidKeyStore` AES-256-GCM 保险库并强绑定 `BiometricPrompt`，每次刷指纹/面容按需解密、发送后立即清零内存。
+
+### 05 · 多路并发直连：LAN / USB / Tailscale / iroh P2P
+- 基于共享 Rust `quinn` **QUIC Stream-per-Frame** 传输核，启用 BBR 拥塞控制与 `gop_id` 纪元围栏（绝不静默丢弃参考 P 帧），强制 `max_udp_payload_size <= 1120` 字节稳定穿透 5G IPv6、Tailscale 与 FlClash 双层 TUN。
+- 支持同 Wi-Fi mDNS、USB-C `adb reverse`、Tailscale 与 `iroh` P2P 公网打洞自动 Happy Eyeballs 并发竞速，**绝不内嵌 VPN 抢占 Android 唯一的 `VpnService` 通道**。
+
+### 06 · 多主机管理 & 完整生产力闭环
+- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略）。
+- 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI）、防回环双向剪贴板同步、SHA-256 校验文件互传、三端自动检查更新（Stable / RC 双通道）以及会话内防误触返回保护（优先收起抽屉/弹窗，连续两次返回才断开连接）。
+
+---
+
+## 4 条写进代码的隐私与系统工程底线
+
+1. **零信任 mTLS 1.3 端到端直连**：配对固定双向 Ed25519 证书指纹，所有音视频、输入、剪贴板与文件流端到端加密，无任何中转明文服务器。
+2. **凭据硬件隔离、用后即焚**：锁屏解锁凭据仅存于 `AndroidKeyStore` AES-256-GCM 并强制绑定生物识别，零明文落盘，解密使用后立即清零内存。
+3. **零遥测、零账号、绝不抢占 VPN**：无任何分析埋点与账号登录；透明复用系统已有代理与异地组网。
+4. **单席位克制与 80ms 熔断**：锚定 OS HID 空闲遥测（`1.5s`）保护桌面实体操作不抢焦点；所有 AX / UIA 探测运行在独立串行后台队列并强设 `80ms` 熔断，绝不拖慢主机。
+
+---
+
+## 快速安装
+
+前往 [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) 或 [Vela 官网](https://surfire.github.io/Vela/) 下载对应平台产物（均提供 `SHA256SUMS.txt` 完整性校验）：
+
+### 1. macOS 宿主（Apple Silicon · macOS 15.0+）
+1. 下载 **`Vela-macos-arm64.dmg`**（或 `Vela-macos-arm64.zip`），将 `VelaHost.app` 拖入 `/Applications`。
+2. 社区 Ad-hoc 构建首次运行在终端执行一次放行：
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/VelaHost.app
+   ```
+3. 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
+
+### 2. Windows 宿主（Windows 11 / 10 2004+ · x64）
+- **安装版（推荐）**：下载 **`Vela-0.3.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
+- **便携版**：下载 **`Vela-windows-x64-portable.zip`** —— 解压即用，零注册表残留。
+- **启用自适应虚拟副屏（推荐）**：安装开源虚拟显示器驱动（如 [Virtual Display Driver / MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）后，Vela 会自动检测并启用与 Mac 同款的动态虚拟副屏与旋转秒切。
+
+### 3. Android 客户端（Android 11+ · `arm64-v8a`）
+1. 下载安装 **`Vela-android-arm64.apk`**（支持手机、平板与折叠屏）。
+2. 同 Wi-Fi 下直接点击「局域网发现的电脑」或扫描桌面端二维码即可配对；可同时配对多台 Mac 与 Windows 主机并在首页一键切换。
+3. 如需 USB-C 有线极速隧道，电脑连接手机后执行：
+   ```sh
+   adb reverse tcp:47891 tcp:47890
+   ```
+
+---
+
+## 从源码构建与验证
+
+```sh
+# 1. 共享 Rust 核心（协议 / QUIC / iroh / Apple RFB / FFI）
+cargo fmt --manifest-path core/Cargo.toml --all --check
+cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
+cargo test --manifest-path core/Cargo.toml --locked --workspace
+
+# 2. macOS 宿主（Apple Silicon）
+./scripts/build-rust-macos.sh
+(cd macos && swift test)
+
+# 3. Windows 宿主（Windows 10/11 x64 PowerShell）
+cargo fmt --manifest-path windows/Cargo.toml --check
+cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path windows/Cargo.toml --locked
+
+# 4. Android 客户端（JDK 17 + Android NDK）
+./scripts/build-rust-android.sh
+(cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)
+
+# 5. 版本一致性与隐私扫描门禁
+python3 -B scripts/check-version-sync.py
+./scripts/privacy-scan.sh
+```
+
+## 仓库结构与文档
 
 ```text
 Vela/
-├── core/                  # 共享 Rust Workspace（协议 + QUIC Stream-per-Frame + mTLS 1.3 + Apple RFB + C/JNI FFI）
-├── macos/                 # macOS Host（Swift 6 + Editorial 原生菜单栏/设置 UI + CGVirtualDisplay + Bonjour + Updater）
-├── android/               # Android 客户端（Kotlin + Jetpack Compose + MediaCodec + Biometric Vault + mDNS + Updater）
-├── .github/workflows/     # GitHub Actions 自动化 CI 与多平台 Release 流水线
-├── docs/ARCHITECTURE.md   # 经 Gemini 4 Carbon + MIT Axiomatic Design 双审的完整架构设计
-└── scripts/               # 跨平台 Rust 构建、DMG/ZIP/APK 打包、版本同步与隐私扫描脚本
+├── core/                  # 共享 Rust Workspace（协议 + QUIC/iroh + mTLS 1.3 + Apple RFB + C/JNI FFI）
+├── macos/                 # macOS Host（Swift 6 + CGVirtualDisplay + ScreenCaptureKit + VideoToolbox + Updater）
+├── windows/               # Windows Host（纯 Rust Win32 + DXGI/WGC/NVENC + VDD + SYSTEM Service + WebView2 + Inno Setup）
+├── android/               # Android Client（Kotlin + Compose + NDK AMediaCodec + Multi-Host + Biometric Vault）
+├── site/                  # Vela 官方网站静态源码（GitHub Pages 自动部署）
+├── .github/workflows/     # CI、三平台 Release 与 GitHub Pages 自动化流水线
+├── docs/                  # 架构设计（ARCHITECTURE.md）、发布指南（RELEASING.md）与品牌视觉资产
+└── scripts/               # 跨平台 Rust 构建、打包、版本同步与隐私扫描脚本
 ```
 
-## 开源协议
+- **更多文档**：[Vela 官网主页](https://surfire.github.io/Vela/) · [架构设计文档](docs/ARCHITECTURE.md) · [发布与打包指南](docs/RELEASING.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可](THIRD_PARTY.md) · [更新日志](CHANGELOG.md)
 
-本项目基于 [MIT License](LICENSE) 开源 · ♥ 用爱和 **Gemini** 打造 ✨
+## 开源协议与商标声明
+
+- **源代码许可**：本仓库源代码基于 [MIT License](LICENSE) 开源 · ♥ 用爱和 **Gemini** 打造 ✨
+- **名称与图标保留（Trademark Notice）**：MIT 协议仅授权源代码使用，不包含商标或品牌授权。**“Vela”** 名称及官方折纸翼帆图标/Logo 资产（包括 `docs/brand/`、`windows/assets/vela.ico`、`site/assets/brand/` 等）仅限本仓库（`Surfire/Vela`）的官方发行版使用。任何第三方分发、修改版或商业衍生版本均应使用独立的软件名称与图标，不得暗示由原作者官方出品或背书。

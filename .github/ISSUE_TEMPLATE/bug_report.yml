@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a streaming glitch, virtual display issue, input/IME bug, unlock failure, or crash in Vela
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For setup questions or workflow tips, please visit [GitHub Discussions](https://github.com/Surfire/Vela/discussions).
+
+        **Privacy reminder**: Never paste real LAN/Tailscale IPs, hostnames, pairing tokens, unlock passwords, private certificates, or screenshots containing personal data.
+  - type: input
+    id: vela_version
+    attributes:
+      label: Vela Version (Host & Android)
+      description: Found in macOS/Windows Host Settings → About and Android Home → Settings.
+      placeholder: e.g. Host v0.3.0 / Android v0.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: host_os
+    attributes:
+      label: Host Operating System
+      options:
+        - macOS 15+ (Apple Silicon)
+        - Windows 11 (x64)
+        - Windows 10 2004+ (x64)
+    validations:
+      required: true
+  - type: input
+    id: devices
+    attributes:
+      label: Host & Android Hardware
+      placeholder: e.g. MacBook Pro M3 Pro + vivo X200 Ultra (Android 15) / RTX 4070 Ti + Xiaomi Pad
+    validations:
+      required: true
+  - type: dropdown
+    id: transport_path
+    attributes:
+      label: Connection Path
+      options:
+        - LAN Wi-Fi (mDNS / direct UDP)
+        - USB-C (adb reverse)
+        - Tailscale / FlClash TUN
+        - iroh P2P (public internet)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Connect Android client to ...
+        2. Rotate screen / open app / unlock ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Logs or Diagnostics (Optional)
+      description: Paste sanitized Host/logcat excerpts (redact IPs, hostnames, usernames, and cert fingerprints).
+      render: text
+    validations:
+      required: false

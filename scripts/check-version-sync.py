@@ -84,6 +84,14 @@ def read_windows_version(cargo_toml: Path) -> str:
     raise RuntimeError(f"Could not find [package] version in {cargo_toml}")
 
 
+def read_inno_version(iss_path: Path) -> str:
+    text = iss_path.read_text(encoding="utf-8")
+    m = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', text)
+    if m:
+        return m.group(1).strip()
+    raise RuntimeError(f"Could not find MyAppVersion in {iss_path}")
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Verify Vela cross-platform version sync.")
     parser.add_argument(
@@ -97,6 +105,7 @@ def main(argv: list[str]) -> int:
     versions = {
         "core/Cargo.toml": read_rust_version(root / "core/Cargo.toml"),
         "windows/Cargo.toml": read_windows_version(root / "windows/Cargo.toml"),
+        "windows/installer/vela.iss": read_inno_version(root / "windows/installer/vela.iss"),
         "scripts/build-macos-app.sh": read_macos_version(root / "scripts/build-macos-app.sh"),
         "android/app/build.gradle.kts": read_android_version(root / "android/app/build.gradle.kts"),
     }

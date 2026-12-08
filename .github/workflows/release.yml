@@ -15,10 +15,10 @@ on:
         required: false
         type: string
       include_windows:
-        description: 'Include Windows Host release installer (enable once WGC/MF streaming is live-verified)'
+        description: 'Include Windows Host release installer and portable archive (enabled by default for GA)'
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -91,7 +91,7 @@ jobs:
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
-            printf 'Vela %s (macOS 15+ Apple Silicon & Android 11+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
+            printf 'Vela %s (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 11+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
           fi
           if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -284,8 +284,8 @@ jobs:
           retention-days: 5
 
   build-windows:
-    # Enable on tag pushes once Windows WGC/MF video streaming is wired and live-verified.
-    if: ${{ inputs.include_windows == true }}
+    # Build Windows Host installer & portable archive by default on all v* tags (and workflow_dispatch unless opted out).
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_windows != false }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -306,16 +306,18 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             windows/target
-          key: ${{ runner.os }}-cargo-windows-release-${{ hashFiles('windows/Cargo.toml', 'core/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-windows-release-${{ hashFiles('windows/Cargo.toml', 'windows/Cargo.lock', 'core/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-windows-release-
 
       - name: Verify, test, and build Windows Host release binary
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --manifest-path windows/Cargo.toml --check
-          cargo clippy --manifest-path windows/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path windows/Cargo.toml
-          cargo build --manifest-path windows/Cargo.toml --release
+          cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path windows/Cargo.toml --locked
+          cargo build --manifest-path windows/Cargo.toml --locked --release
 
       - name: Package Windows Portable ZIP, Inno Setup installer, and update manifest
         shell: pwsh
@@ -323,6 +325,8 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
           $version = $tag.TrimStart('v')
           $notes = if ($env:INPUT_NOTES) { $env:INPUT_NOTES } else { "Vela $tag (Windows 10/11 x64 Native Host)" }
@@ -334,16 +338,30 @@ jobs:
           $zipPath = Join-Path (Resolve-Path "windows-dist") "Vela-windows-x64-portable.zip"
           Compress-Archive -Path $exe -DestinationPath $zipPath -Force
 
-          # 2. Inno Setup 6 installer
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            if (Test-Path $candidate) { $iscc = Get-Command $candidate }
+          # 2. Inno Setup 6 installer (check real install dirs before Chocolatey shims)
+          function Find-Iscc {
+            $candidates = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe',
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+            )
+            $real = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($real) { return $real }
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
           }
-          if (-not $iscc) {
+          $isccPath = Find-Iscc
+          if (-not $isccPath) {
+            Write-Host 'Installing Inno Setup 6 via Chocolatey...'
+            choco install innosetup -y --no-progress
+            $isccPath = Find-Iscc
+          }
+          if (-not $isccPath) {
             throw "Inno Setup compiler (ISCC.exe) not found on windows-latest runner"
           }
-          & $iscc.Source "/DMyAppVersion=$version" "/DMySourceExe=$exe" "/DMyOutputDir=$(Resolve-Path 'windows-dist')" "windows/installer/vela.iss"
+          Write-Host "Using Inno Setup compiler: $isccPath"
+          & $isccPath "/DMyAppVersion=$version" "/DMySourceExe=$exe" "/DMyOutputDir=$(Resolve-Path 'windows-dist')" "windows/installer/vela.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
           $installerName = "Vela-$version-win64-setup.exe"
@@ -453,6 +471,7 @@ jobs:
         run: |
           {
             printf '### Vela %s (%s)\n\n' "$([ "$IS_PRERELEASE" = "true" ] && echo "Prerelease" || echo "Release")" "$TAG"
+            printf '🌐 **官网与概念短片 / Website & Teaser Film**：<https://surfire.github.io/Vela/> · 📋 **完整更新日志 / Changelog**：[CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)\n\n' "$GITHUB_REPOSITORY" "$TAG"
             if [ -n "$INPUT_NOTES" ]; then
               printf '%s\n\n' "$INPUT_NOTES"
             fi
@@ -475,9 +494,9 @@ jobs:
               printf '\n> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。\n'
             fi
             if [ "$WINDOWS_INCLUDED" = "true" ]; then
-              printf '\n#### Windows Host\n- **系统要求 / Requirements**：Windows 10 2004+ / Windows 11 (`x64`), WebView2 Runtime\n- **安装包 / Artifacts**：`Vela-%s-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json`\n' "$VERSION"
+              printf '\n#### Windows Host\n- **系统要求 / Requirements**：Windows 10 2004+ / Windows 11 (`x64`), Edge WebView2 Runtime\n- **安装包 / Artifacts**：`Vela-%s-win64-setup.exe`（推荐，可选安装 `VelaHostService` 锁屏解锁与 UAC 操控服务）、`Vela-windows-x64-portable.zip`（免安装便携版）、`vela-update-windows.json`\n- **自适应虚拟副屏 / Adaptive Virtual Display**：搭配 [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA 即可获得与 macOS 一致的动态虚拟屏与横竖屏秒切。\n' "$VERSION"
             else
-              printf '\n#### Windows Host\n- 🚧 **开发中 / In Progress**：Windows 原生 Host 正在补齐 WGC + Media Foundation 硬件推流与 v0.3 特性，将在实机验证完成后于后续版本发布安装包。\n'
+              printf '\n#### Windows Host\n- Skipped in this manual dispatch (`include_windows=false`).\n'
             fi
             printf '\n#### 完整性校验 / Verification\n```sh\nshasum -a 256 -c SHA256SUMS.txt\n```\n'
           } > /tmp/release-body.md

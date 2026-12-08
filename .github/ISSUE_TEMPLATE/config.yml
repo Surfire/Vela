@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Q&A & Ideas)
+    url: https://github.com/Surfire/Vela/discussions
+    about: Ask setup questions, share multi-screen workflows, and discuss feature ideas.
+  - name: Vela Website & Quick Setup
+    url: https://surfire.github.io/Vela/
+    about: Overview, 3-platform downloads, virtual display & unlock setup, and privacy boundaries.

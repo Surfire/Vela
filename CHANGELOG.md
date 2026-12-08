@@ -5,6 +5,30 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-08
+
+> **首个三端全原生正式版（macOS 15+ Apple Silicon · Windows 11/10 x64 · Android 11+ arm64）**——Windows 原生宿主正式 GA，与 macOS 实现虚拟副屏、120Hz、10-bit HEVC、静止 4:4:4 锐化、系统服务锁屏解锁体验对齐，并同步上线 Vela 官网与开源治理规范。
+
+### Added
+
+#### Windows 11/10 原生宿主正式发布（Pure Rust Win32 Host GA）
+- **三级自适应硬件采集与 10-bit HEVC 编码**：新增 `WGC → 零拷贝 DXGI Desktop Duplication (IDXGIOutput1) → GDI` 三级自适应采集管线，搭配 `NVENC` / Media Foundation 8-bit & 10-bit (`P010`) HEVC 硬件编码（支持安全回落 NV12）、WASAPI 系统音频回传与 `250ms` 静止无损 4:4:4 PNG 静态帧（`StillFrame`），局域网实测 **1.20 ms RTT / 120 FPS**。
+- **动态虚拟副屏与横竖屏秒切**：自动探测并驱动 **Virtual Display Driver (`MTT VDD`)** / **SudoVDA** / **Parsec VDD**，支持按客户端分辨率/方向/120Hz 动态模式切换、CCD DPI 缩放、左右/角点排布、主屏防误改保护与 RAII `Drop` 自动恢复；旋转切换时先释放 DXGI 句柄再执行动态模式切换并 80ms 快速重连，告别卡顿延迟。
+- **`VelaHostService`（`LocalSystem` 系统服务）与远程锁屏解锁**：新增 `--service` / `--install-service` / `--uninstall-service` / `--session-agent` 及共享 `%ProgramData%\Vela` 证书状态目录；原生配置 `SoftwareSASGeneration=3`、动态调用 `sas.dll` `SendSAS` 切入 `WinSta0\Winlogon` 安全桌面，并以硬件扫描码（`VkKeyScanW` + `MapVirtualKeyW`）可靠输入 PIN/密码解锁及操控 UAC 管理员窗口。
+- **Windows 桌面生产力细节与品牌图标**：新增 `ActiveAppWatcher`（识别 21 款 Windows 终端/IDE）、80ms 熔断 UIA `EditableFocusProber`、1.5s `GetLastInputInfo` 焦点仲裁、32×32 真应用图标与 `PrintWindow` 实时窗口缩略图；生成 7 尺寸官方 `windows/assets/vela.ico` 并通过 `windows/build.rs` 嵌入主程序、系统托盘、窗口标题栏与 Inno Setup 安装向导。
+
+#### 跨平台体验打磨与 Android 多主机升级
+- **Android 多主机管理与 OS 感知配对**：新增 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机，二维码新增 `"os"` 标识并在锁屏界面自动路由至 Mac Apple RFB 或 Windows `VelaHostService` 原生解锁条（支持硬件级 `AndroidKeyStore` + `BiometricPrompt` 刷指纹自动填充解锁）。
+- **Mac & Windows 锁屏解锁高可靠增强**：macOS 端新增 30s `PreventUserIdleDisplaySleep` 唤醒保活与 `vela-rfb` 非黑屏首帧等待、`Shift_L` 唤醒、修饰键释放及 `Cmd+A`+`Backspace` 残余清理；Windows 端新增锁屏幕布自动唤醒与硬件扫描码逐键直输；Android 端新增 5.5s 超时重试与一键自触发指纹验证。
+- **跨 OS 新窗口智能跟随 & 精准光标缩放**：远端最近 4s 有操作且物理 HID 空闲 `>= 1.5s` 时，Mac 与 Windows 新打开窗口自动迁移至当前活跃虚拟副屏；修复 Windows 虚拟屏登录初期光标卡在主屏与 64–96px 过大问题（首连接自动归位虚拟屏 + Android 端统一 ~20dp 逻辑缩放）。
+- **Android 防误触返回与抽屉关闭优化**：新增 `SessionBackGuard` 接入系统 `onBackPressedDispatcher`，在会话内按返回键优先收起「更多 (`...`)」抽屉、窗口全览抽屉与弹窗，无浮层时需 2 秒内连续按两次返回才断开连接。
+
+#### 官网上线、CI/Release 升级与开源治理
+- **Vela 官方网站与 15 秒概念短片**：新增双语（中/英）+ 浅深色自适应静态官网（`site/`）与 `.github/workflows/pages.yml` 自动部署至 `https://surfire.github.io/Vela/`，首页嵌入 15 秒折纸定格概念短片预览与三端直链下载。
+- **三平台自动化发版与社区规范**：开启 `.github/workflows/release.yml` 在 `v*` 标签推送时默认并发构建 **macOS + Windows + Android** 三端全套安装包与合并 `SHA256SUMS.txt`；新增 `README.en.md`、`SECURITY.md`、`CONTRIBUTING.md`、`THIRD_PARTY.md`、`docs/RELEASING.md`、Issue/PR 模板与 `CODEOWNERS`。
+
+---
+
 ## [0.3.0-rc.1] - 2026-12-08
 
 > 首个可公开下载与实机验证的预发布版本（macOS 15+ Apple Silicon Host + Android 11+ arm64 Client；Windows 原生 Host 正在推进硬件推流与实机验证，将于后续版本正式随包发布）。
