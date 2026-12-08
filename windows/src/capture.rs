@@ -567,13 +567,13 @@ mod windows_impl {
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut desc) };
-            let staging = self.ensure_staging_texture(&desc)?;
-            unsafe { self.context.CopyResource(staging, &src_tex) };
+            let staging = self.ensure_staging_texture(&desc)?.clone();
+            unsafe { self.context.CopyResource(&staging, &src_tex) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 self.context
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             }?;
             let row_pitch = mapped.RowPitch as usize;
             let total = row_pitch.saturating_mul(desc.Height as usize);
@@ -586,7 +586,7 @@ mod windows_impl {
                 row_pitch,
                 &mut self.nv12_buf,
             );
-            unsafe { self.context.Unmap(staging, 0) };
+            unsafe { self.context.Unmap(&staging, 0) };
 
             if self.nv12_buf.is_empty() {
                 return Ok(None);
