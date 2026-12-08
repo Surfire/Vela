@@ -145,4 +145,37 @@ class StillFrameGuardTest {
         org.junit.Assert.assertNotEquals(base, chroma444)
         org.junit.Assert.assertNotEquals(tenBit, chroma444)
     }
+
+    @Test
+    fun stillBitmapPoolExcludesBothDisplayedAndInFlightPendingBitmapsFromReuse() {
+        val pool = StillBitmapPoolTracker<String>(capacity = 3)
+
+        // Decode frame #1 into slot 0 and mark it displayed
+        val s1 = pool.selectSlotForDecode { true }
+        org.junit.Assert.assertEquals(0, s1.slotIndex)
+        org.junit.Assert.assertNull(s1.reusable)
+        val seq1 = pool.commitDecodedPending(s1.slotIndex, "bmp1")
+        org.junit.Assert.assertTrue(pool.tryMarkDisplayed(seq1, "bmp1"))
+
+        // Decode frame #2 into slot 1; still pending (mainHandler.post hasn't run yet!)
+        val s2 = pool.selectSlotForDecode { true }
+        org.junit.Assert.assertEquals(1, s2.slotIndex)
+        org.junit.Assert.assertNull(s2.reusable)
+        val seq2 = pool.commitDecodedPending(s2.slotIndex, "bmp2")
+
+        // Frame #3 arrives BEFORE mainHandler applies frame #2: MUST NOT overwrite bmp1 (displayed) OR bmp2 (pending)!
+        val s3 = pool.selectSlotForDecode { true }
+        org.junit.Assert.assertEquals(2, s3.slotIndex)
+        org.junit.Assert.assertNull(s3.reusable)
+        val seq3 = pool.commitDecodedPending(s3.slotIndex, "bmp3")
+
+        // Stale frame #2's late mainHandler runnable MUST be rejected now that frame #3 superseded it!
+        org.junit.Assert.assertFalse(pool.tryMarkDisplayed(seq2, "bmp2"))
+
+        // Frame #3 promotes cleanly; subsequent decode rotates away from displayed "bmp3"
+        org.junit.Assert.assertTrue(pool.tryMarkDisplayed(seq3, "bmp3"))
+        val s4 = pool.selectSlotForDecode { true }
+        org.junit.Assert.assertNotEquals("bmp3", s4.reusable)
+        org.junit.Assert.assertTrue(s4.reusable == "bmp1" || s4.reusable == "bmp2")
+    }
 }

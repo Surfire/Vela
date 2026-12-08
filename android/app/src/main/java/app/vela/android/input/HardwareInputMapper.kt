@@ -10,6 +10,11 @@ data class MappedHardwareKey(
     val isModifierOnly: Boolean = false
 )
 
+data class CapturedPointerButtonAction(
+    val button: String,
+    val down: Boolean
+)
+
 /**
  * Pure Kotlin external hardware keyboard & mouse mapper (zero Android runtime dependency
  * so JVM unit tests verify all tables directly).
@@ -271,5 +276,25 @@ object HardwareInputMapper {
         MotionEvent.BUTTON_SECONDARY -> "Right"
         MotionEvent.BUTTON_TERTIARY -> "Middle"
         else -> null
+    }
+
+    /**
+     * Resolves a discrete mouse button transition inside `OnCapturedPointerListener`.
+     * Android API 26+ delivers BOTH `ACTION_DOWN` + `ACTION_BUTTON_PRESS` on press and BOTH
+     * `ACTION_BUTTON_RELEASE` + `ACTION_UP` on release; returning non-null ONLY for
+     * `ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` prevents double-clicks and bogus Left-up
+     * emissions when releasing Right/Middle buttons.
+     */
+    fun resolveCapturedPointerButtonAction(
+        actionMasked: Int,
+        actionButton: Int
+    ): CapturedPointerButtonAction? {
+        val down = when (actionMasked) {
+            MotionEvent.ACTION_BUTTON_PRESS -> true
+            MotionEvent.ACTION_BUTTON_RELEASE -> false
+            else -> return null
+        }
+        val button = mapMouseActionButton(actionButton) ?: return null
+        return CapturedPointerButtonAction(button = button, down = down)
     }
 }

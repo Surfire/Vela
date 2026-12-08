@@ -269,10 +269,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     )
     private var pendingIncomingFileOffer by mutableStateOf<PendingIncomingFileOffer?>(null)
 
-    // Reusable double-buffered RFB bitmap pool (eliminates per-frame 8-16MB GC allocations)
+    // Reusable triple-buffered RFB bitmap pool (eliminates per-frame GC allocations while keeping
+    // both the RenderThread-displayed frame and any in-flight mainHandler.post frame immutable)
+    private data class CopiedRfbFrame(
+        val seq: Long,
+        val bitmap: Bitmap,
+        val imageBitmap: ImageBitmap
+    )
     private val rfbBitmapLock = Any()
-    private val rfbBitmapPool = arrayOfNulls<Bitmap>(2)
-    private var rfbPoolSlot = 0
+    private val rfbBitmapPool = arrayOfNulls<Bitmap>(3)
+    private var displayedRfbBitmap: Bitmap? = null
+    private var pendingRfbBitmap: Bitmap? = null
+    private var rfbFrameSeq: Long = 0L
+    private var rfbNextSlot: Int = 0
     @Volatile
     private var intentionalDisconnect = false
     private var hasConnectedOnce = false
@@ -3352,21 +3361,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 return true
             }
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val button = HardwareInputMapper.mapMouseActionButton(ev.actionButton) ?: return true
-                val down = ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                val action = HardwareInputMapper.resolveCapturedPointerButtonAction(
+                    actionMasked = ev.actionMasked,
+                    actionButton = ev.actionButton
+                ) ?: return true
                 inputDispatcher?.flushNow()
-                client.sendPointerButton(0.5f, 0.5f, button, down, true)
+                client.sendPointerButton(0.5f, 0.5f, action.button, action.down, true)
                 return true
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
-                val down = ev.actionMasked == MotionEvent.ACTION_DOWN
-                val button = HardwareInputMapper.mapMouseActionButton(ev.actionButton) ?: when {
-                    (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> "Right"
-                    (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> "Middle"
-                    else -> "Left"
-                }
-                inputDispatcher?.flushNow()
-                client.sendPointerButton(0.5f, 0.5f, button, down, true)
+                // Captured pointer mouse clicks also deliver ACTION_BUTTON_PRESS / ACTION_BUTTON_RELEASE;
+                // ignore ACTION_DOWN / ACTION_UP here to prevent double-clicks and bogus Left-up events.
                 return true
             }
             MotionEvent.ACTION_SCROLL -> {
@@ -4416,12 +4421,27 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 override fun onRfbFrame(width: Int, height: Int, rgba: ByteArray) {
                     if (gen != rfbSessionGeneration || !showRfbUnlockUi || width <= 0 || height <= 0 || rgba.size < width * height * 4) return
                     try {
-                        val bmp = acquirePooledRfbBitmap(width, height)
-                        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-                        val img = bmp.asImageBitmap()
+                        val copied = copyRfbFrameIntoPooledBitmap(gen, width, height, rgba) ?: return
                         mainHandler.post {
-                            if (gen == rfbSessionGeneration && rfbConnected && showRfbUnlockUi) {
-                                rfbFrameBitmap = img
+                            val shouldApply = synchronized(rfbBitmapLock) {
+                                if (gen == rfbSessionGeneration &&
+                                    rfbConnected &&
+                                    showRfbUnlockUi &&
+                                    copied.seq == rfbFrameSeq &&
+                                    pendingRfbBitmap === copied.bitmap
+                                ) {
+                                    displayedRfbBitmap = copied.bitmap
+                                    pendingRfbBitmap = null
+                                    true
+                                } else {
+                                    if (copied.seq == rfbFrameSeq && pendingRfbBitmap === copied.bitmap) {
+                                        pendingRfbBitmap = null
+                                    }
+                                    false
+                                }
+                            }
+                            if (shouldApply) {
+                                rfbFrameBitmap = copied.imageBitmap
                             }
                         }
                     } catch (_: Throwable) {
@@ -4493,31 +4513,66 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         showToast("已发送 Ctrl+Alt+Del", 1500L)
     }
 
-    private fun acquirePooledRfbBitmap(width: Int, height: Int): Bitmap {
+    private fun copyRfbFrameIntoPooledBitmap(
+        gen: Long,
+        width: Int,
+        height: Int,
+        rgba: ByteArray
+    ): CopiedRfbFrame? {
         synchronized(rfbBitmapLock) {
-            rfbPoolSlot = (rfbPoolSlot + 1) and 1
-            val existing = rfbBitmapPool[rfbPoolSlot]
-            if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
-                return existing
-            }
-            val fresh = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            rfbBitmapPool[rfbPoolSlot] = fresh
-            if (existing != null && !existing.isRecycled) {
-                mainHandler.post {
-                    if (!existing.isRecycled) existing.recycle()
+            if (gen != rfbSessionGeneration || !showRfbUnlockUi) return null
+            val poolCount = rfbBitmapPool.size
+            var target: Bitmap? = null
+            var targetSlot = -1
+            for (offset in 0 until poolCount) {
+                val i = (rfbNextSlot + offset) % poolCount
+                val candidate = rfbBitmapPool[i]
+                if (candidate != null &&
+                    candidate !== displayedRfbBitmap &&
+                    candidate !== pendingRfbBitmap &&
+                    !candidate.isRecycled &&
+                    candidate.width == width &&
+                    candidate.height == height
+                ) {
+                    target = candidate
+                    targetSlot = i
+                    break
                 }
             }
-            return fresh
+            if (target == null) {
+                for (offset in 0 until poolCount) {
+                    val i = (rfbNextSlot + offset) % poolCount
+                    val slot = rfbBitmapPool[i]
+                    if (slot == null || (slot !== displayedRfbBitmap && slot !== pendingRfbBitmap)) {
+                        targetSlot = i
+                        break
+                    }
+                }
+                target = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                if (targetSlot >= 0) {
+                    // Never synchronously recycle old bitmaps; NativeAllocationRegistry reclaims safely after RenderThread finishes.
+                    rfbBitmapPool[targetSlot] = target
+                }
+            }
+            if (targetSlot >= 0) {
+                rfbNextSlot = (targetSlot + 1) % poolCount
+            }
+            target.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+            rfbFrameSeq += 1L
+            pendingRfbBitmap = target
+            return CopiedRfbFrame(seq = rfbFrameSeq, bitmap = target, imageBitmap = target.asImageBitmap())
         }
     }
 
     private fun clearPooledRfbBitmaps() {
         rfbFrameBitmap = null
         synchronized(rfbBitmapLock) {
+            rfbFrameSeq += 1L
+            displayedRfbBitmap = null
+            pendingRfbBitmap = null
+            rfbNextSlot = 0
             for (i in rfbBitmapPool.indices) {
-                rfbBitmapPool[i]?.let { bmp ->
-                    if (!bmp.isRecycled) bmp.recycle()
-                }
+                // Drop pool references without synchronous recycle() so Compose RenderThread never hits a recycled bitmap.
                 rfbBitmapPool[i] = null
             }
         }

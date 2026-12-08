@@ -50,6 +50,89 @@ internal data class VideoCodecConfigKey(
 }
 
 /**
+ * Pure JVM-testable reusable StillFrame bitmap slot coordinator that protects BOTH the currently
+ * displayed bitmap (`displayed`) AND any decoded-but-unposted/in-flight bitmap (`pending`) from
+ * `inBitmap` overwrite races.
+ */
+internal class StillBitmapPoolTracker<B : Any>(capacity: Int = 3) {
+    private val slots = arrayOfNulls<Any>(capacity.coerceAtLeast(2))
+    private var displayed: B? = null
+    private var pending: B? = null
+    private var latestPendingSeq: Long = 0L
+    private var nextCursor: Int = 0
+
+    data class ReusableSlot<B : Any>(
+        val slotIndex: Int,
+        val reusable: B?
+    )
+
+    @Suppress("UNCHECKED_CAST")
+    @Synchronized
+    fun selectSlotForDecode(isReusable: (B) -> Boolean): ReusableSlot<B> {
+        val count = slots.size
+        for (offset in 0 until count) {
+            val i = (nextCursor + offset) % count
+            val candidate = slots[i] as B?
+            if (candidate != null && candidate !== displayed && candidate !== pending && isReusable(candidate)) {
+                return ReusableSlot(slotIndex = i, reusable = candidate)
+            }
+        }
+        for (offset in 0 until count) {
+            val i = (nextCursor + offset) % count
+            val candidate = slots[i] as B?
+            if (candidate == null || (candidate !== displayed && candidate !== pending)) {
+                return ReusableSlot(slotIndex = i, reusable = null)
+            }
+        }
+        return ReusableSlot(slotIndex = -1, reusable = null)
+    }
+
+    @Synchronized
+    fun commitDecodedPending(slotIndex: Int, bitmap: B): Long {
+        if (slotIndex in slots.indices) {
+            slots[slotIndex] = bitmap
+            nextCursor = (slotIndex + 1) % slots.size
+        }
+        latestPendingSeq += 1L
+        pending = bitmap
+        return latestPendingSeq
+    }
+
+    /**
+     * Atomically promotes [bitmap] to [displayed] only if [seq] is still the latest pending frame.
+     * Returns `false` if a newer still frame superseded it or the pool was cleared, preventing
+     * stale main-thread runnables from binding a recycled/reused slot to `ImageView`.
+     */
+    @Synchronized
+    fun tryMarkDisplayed(seq: Long, bitmap: B): Boolean {
+        if (seq != latestPendingSeq || pending !== bitmap) {
+            return false
+        }
+        displayed = bitmap
+        pending = null
+        return true
+    }
+
+    @Synchronized
+    fun clearPendingIf(seq: Long, bitmap: B) {
+        if (seq == latestPendingSeq && pending === bitmap) {
+            pending = null
+        }
+    }
+
+    @Synchronized
+    fun clearAll() {
+        latestPendingSeq += 1L
+        displayed = null
+        pending = null
+        nextCursor = 0
+        for (i in slots.indices) {
+            slots[i] = null
+        }
+    }
+}
+
+/**
  * Pure Kotlin state tracker guarding the 250ms crisp still overlay against stale frames:
  * rejects still frames whose dimensions mismatch active video, whose gopId is behind
  * the latest video GOP, whose frameId is older than the latest motion frame in the same GOP,
@@ -340,11 +423,8 @@ class FrameSurfacePresenter(
     private val stillOverlayVisible = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
 
-    // Double-buffered reusable StillFrame bitmap pool (eliminates 8-16MB GC churn per still frame)
-    private val stillPoolLock = Any()
-    private val stillBitmapPool = arrayOfNulls<Bitmap>(2)
-    @Volatile
-    private var displayedStillBitmap: Bitmap? = null
+    // Triple-buffered reusable StillFrame bitmap pool protecting both displayed & in-flight pending bitmaps
+    private val stillBitmapPool = StillBitmapPoolTracker<Bitmap>(capacity = 3)
 
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
@@ -585,8 +665,12 @@ class FrameSurfacePresenter(
                 val genSnapshot = stillGuard.snapshotIfAccepted(gopId, frameId, width, height) ?: return@execute
                 if (currentVideoGeneration.get() != genSnapshot) return@execute
 
-                val bmp: Bitmap = decodeStillWithPooledBitmap(payload, width, height) ?: return@execute
-                if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
+                val decoded = decodeStillWithPooledBitmap(payload, width, height) ?: return@execute
+                val (pendingSeq, bmp) = decoded
+                if (currentVideoGeneration.get() != genSnapshot || released.get()) {
+                    stillBitmapPool.clearPendingIf(pendingSeq, bmp)
+                    return@execute
+                }
 
                 val previewCallback = onPreviewSnapshot ?: onPreviewBitmapReady
                 val nowMs = System.currentTimeMillis()
@@ -601,10 +685,18 @@ class FrameSurfacePresenter(
                     }
                 }
 
-                if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
+                if (currentVideoGeneration.get() != genSnapshot || released.get()) {
+                    stillBitmapPool.clearPendingIf(pendingSeq, bmp)
+                    return@execute
+                }
                 mainHandler.post {
-                    if (currentVideoGeneration.get() != genSnapshot || released.get()) return@post
-                    displayedStillBitmap = bmp
+                    if (currentVideoGeneration.get() != genSnapshot || released.get()) {
+                        stillBitmapPool.clearPendingIf(pendingSeq, bmp)
+                        return@post
+                    }
+                    if (!stillBitmapPool.tryMarkDisplayed(pendingSeq, bmp)) {
+                        return@post
+                    }
                     stillOverlayVisible.set(true)
                     stillOverlayView.setImageBitmap(bmp)
                     stillOverlayView.visibility = View.VISIBLE
@@ -616,37 +708,20 @@ class FrameSurfacePresenter(
     }
 
     /**
-     * Decodes a still frame into an idle slot of the 2-bitmap pool via `BitmapFactory.Options.inBitmap`,
-     * never touching the bitmap currently bound to `stillOverlayView`.
+     * Decodes a still frame into an idle pool slot via `BitmapFactory.Options.inBitmap`,
+     * excluding BOTH the currently displayed bitmap AND any in-flight `pending` bitmap,
+     * and never synchronously recycling replaced bitmaps (safe for HWUI RenderThread).
      */
-    private fun decodeStillWithPooledBitmap(payload: ByteArray, width: Int, height: Int): Bitmap? {
+    private fun decodeStillWithPooledBitmap(payload: ByteArray, width: Int, height: Int): Pair<Long, Bitmap>? {
         val neededBytes = width.toLong() * height.toLong() * 4L
-        var reusable: Bitmap? = null
-        var targetSlot = -1
-        synchronized(stillPoolLock) {
-            val active = displayedStillBitmap
-            for (i in stillBitmapPool.indices) {
-                val candidate = stillBitmapPool[i]
-                if (candidate != null && candidate !== active && !candidate.isRecycled && candidate.isMutable) {
-                    if (candidate.config == Bitmap.Config.ARGB_8888 &&
-                        candidate.allocationByteCount.toLong() >= neededBytes
-                    ) {
-                        reusable = candidate
-                        targetSlot = i
-                        break
-                    }
-                }
-            }
-            if (targetSlot < 0) {
-                for (i in stillBitmapPool.indices) {
-                    if (stillBitmapPool[i] !== active) {
-                        targetSlot = i
-                        break
-                    }
-                }
-            }
+        val slot = stillBitmapPool.selectSlotForDecode { candidate ->
+            !candidate.isRecycled &&
+                candidate.isMutable &&
+                candidate.config == Bitmap.Config.ARGB_8888 &&
+                candidate.allocationByteCount.toLong() >= neededBytes
         }
 
+        val reusable = slot.reusable
         val decoded: Bitmap? = if (reusable != null) {
             val opts = BitmapFactory.Options().apply {
                 inMutable = true
@@ -671,16 +746,9 @@ class FrameSurfacePresenter(
             BitmapFactory.decodeByteArray(payload, 0, payload.size, freshOpts)
         }
 
-        if (decoded != null && targetSlot >= 0) {
-            synchronized(stillPoolLock) {
-                val prev = stillBitmapPool[targetSlot]
-                stillBitmapPool[targetSlot] = decoded
-                if (prev != null && prev !== decoded && prev !== displayedStillBitmap && !prev.isRecycled) {
-                    prev.recycle()
-                }
-            }
-        }
-        return decoded
+        val bmp = decoded ?: return null
+        val seq = stillBitmapPool.commitDecodedPending(slot.slotIndex, bmp)
+        return seq to bmp
     }
 
     private fun drainInputQueueLocked() {
@@ -903,15 +971,8 @@ class FrameSurfacePresenter(
         stillExecutor.shutdownNow()
         mainHandler.post {
             stillOverlayView.setImageDrawable(null)
-            displayedStillBitmap = null
-            synchronized(stillPoolLock) {
-                for (i in stillBitmapPool.indices) {
-                    stillBitmapPool[i]?.let { bmp ->
-                        if (!bmp.isRecycled) bmp.recycle()
-                    }
-                    stillBitmapPool[i] = null
-                }
-            }
+            // Drop pool references without synchronous recycle() so HWUI never draws a recycled bitmap.
+            stillBitmapPool.clearAll()
         }
         decodeHandler.post {
             releaseCodecLocked()

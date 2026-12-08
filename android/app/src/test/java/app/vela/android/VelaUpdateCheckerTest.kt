@@ -71,6 +71,38 @@ class VelaUpdateCheckerTest {
         assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com.evil.com/vela.apk"))
         assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com@evil.com/vela.apk"))
         assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com:8443/vela.apk"))
+
+        // Redirect validation respects the caller's allowedHosts (metadata allows api.github.com -> api.github.com; downloads allow only github.com / objects.githubusercontent.com)
+        assertEquals(
+            "https://api.github.com/repositories/12345/releases?per_page=10",
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = VelaUpdateChecker.RELEASES_API_URL,
+                locationHeader = "https://api.github.com/repositories/12345/releases?per_page=10",
+                allowedHosts = VelaUpdateChecker.ALLOWED_METADATA_HOSTS
+            )
+        )
+        assertEquals(
+            "https://objects.githubusercontent.com/release-asset/123",
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.apk",
+                locationHeader = "https://objects.githubusercontent.com/release-asset/123",
+                allowedHosts = VelaUpdateChecker.ALLOWED_DOWNLOAD_HOSTS
+            )
+        )
+        assertNull(
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.apk",
+                locationHeader = "https://evil.example.com/Vela.apk",
+                allowedHosts = VelaUpdateChecker.ALLOWED_DOWNLOAD_HOSTS
+            )
+        )
+        assertNull(
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.apk",
+                locationHeader = "https://api.github.com/not-a-download",
+                allowedHosts = VelaUpdateChecker.ALLOWED_DOWNLOAD_HOSTS
+            )
+        )
     }
 
     @Test

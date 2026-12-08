@@ -195,4 +195,42 @@ class HardwareInputMapperTest {
         assertEquals('a'.code, HardwareInputMapper.mapHardwareKeyToRfbKeysym(KeyEvent.KEYCODE_A, 'a'.code))
         assertNull(HardwareInputMapper.mapHardwareKeyToRfbKeysym(KeyEvent.KEYCODE_VOLUME_UP, 0))
     }
+
+    @Test
+    fun capturedPointerResolvesOnlyButtonPressAndReleaseIgnoringActionDownUpDuplicates() {
+        assertEquals(
+            CapturedPointerButtonAction("Left", down = true),
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.BUTTON_PRIMARY
+            )
+        )
+        assertEquals(
+            CapturedPointerButtonAction("Right", down = false),
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_BUTTON_RELEASE,
+                MotionEvent.BUTTON_SECONDARY
+            )
+        )
+        assertEquals(
+            CapturedPointerButtonAction("Middle", down = true),
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.BUTTON_TERTIARY
+            )
+        )
+        // ACTION_DOWN / ACTION_UP must return null so captured clicks never fire twice or emit bogus Left-up
+        assertNull(
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.BUTTON_PRIMARY
+            )
+        )
+        assertNull(
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_UP,
+                0
+            )
+        )
+    }
 }

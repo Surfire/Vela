@@ -155,11 +155,26 @@ object VelaUpdateChecker {
         "https://api.github.com/repos/Surfire/Vela/releases?per_page=10"
     const val ANDROID_MANIFEST_ASSET_NAME = "vela-update-android.json"
 
-    private val ALLOWED_DOWNLOAD_HOSTS: Set<String> = setOf(
+    internal val ALLOWED_DOWNLOAD_HOSTS: Set<String> = setOf(
         "github.com",
         "objects.githubusercontent.com"
     )
-    private val ALLOWED_METADATA_HOSTS: Set<String> = ALLOWED_DOWNLOAD_HOSTS + "api.github.com"
+    internal val ALLOWED_METADATA_HOSTS: Set<String> = ALLOWED_DOWNLOAD_HOSTS + "api.github.com"
+
+    internal fun resolveValidatedRedirectUrl(
+        currentUrl: String,
+        locationHeader: String,
+        allowedHosts: Set<String>
+    ): String? {
+        val trimmed = locationHeader.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val resolved = URI(currentUrl).resolve(trimmed).toString()
+            if (isAllowedHostUrl(resolved, allowedHosts)) resolved else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     private const val MAX_REDIRECT_HOPS = 5
     private const val CONNECT_TIMEOUT_MS = 10_000
@@ -501,10 +516,8 @@ object VelaUpdateChecker {
                 if (location.isNullOrEmpty() || hop == MAX_REDIRECT_HOPS) {
                     throw IOException("更新地址重定向异常")
                 }
-                val resolved = URI(currentUrl).resolve(location).toString()
-                if (!isAllowedHostUrl(resolved, ALLOWED_DOWNLOAD_HOSTS)) {
-                    throw SecurityException("已拦截跳转到非官方域名的下载链接")
-                }
+                val resolved = resolveValidatedRedirectUrl(currentUrl, location, allowedHosts)
+                    ?: throw SecurityException("已拦截跳转到非官方域名的下载链接")
                 currentUrl = resolved
                 continue
             }
