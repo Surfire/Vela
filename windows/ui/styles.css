@@ -330,7 +330,7 @@ body.vela-hydrating .vela-shell {
   min-height: 224px;
 }
 .qr-box svg { width: 100%; max-width: 214px; height: auto; display: block; }
-.qr-actions { margin-top: 12px; display: flex; justify-content: center; }
+.qr-actions { margin-top: 12px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
 
 .kv-list { display: flex; flex-direction: column; gap: 7px; }
 .kv-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }

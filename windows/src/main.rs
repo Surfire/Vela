@@ -298,6 +298,7 @@ struct LiveWindowsPlatform {
     host_clip_tx: broadcast::Sender<String>,
     workspace_profiles: Arc<session::WorkspaceProfileStore>,
     telemetry: Arc<session::SessionTelemetry>,
+    client_mic: Arc<session::ClientMicReceiver>,
 }
 
 impl LiveWindowsPlatform {
@@ -326,6 +327,7 @@ impl LiveWindowsPlatform {
             host_clip_tx,
             workspace_profiles: Arc::new(session::WorkspaceProfileStore::load_default()),
             telemetry: Arc::new(session::SessionTelemetry::default()),
+            client_mic: Arc::new(session::ClientMicReceiver::new()),
         }
     }
 
@@ -630,6 +632,10 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn telemetry(&self) -> Option<Arc<session::SessionTelemetry>> {
         Some(Arc::clone(&self.telemetry))
+    }
+
+    fn client_mic_receiver(&self) -> Option<Arc<session::ClientMicReceiver>> {
+        Some(Arc::clone(&self.client_mic))
     }
 }
 
@@ -937,7 +943,10 @@ fn main() -> Result<()> {
         let host_name = pairing::detect_host_name();
         let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
         let disp = display::probe_displays(cfg.prefer_virtual_display);
+        let smoke_token = vela_transport::tls::generate_pairing_token()
+            .unwrap_or_else(|_| "vela-smoke-token".to_string());
         let qr = PairingPayload::new(&host_name, &lan_ip, &ts_ip, cfg.port, "0".repeat(64), "")
+            .with_pairing_token(Some(smoke_token))
             .to_json();
         println!(
             "vela-win {APP_VERSION} smoke OK: host={host_name} display={}x{} qr={qr}",
@@ -1065,7 +1074,7 @@ fn main() -> Result<()> {
     };
     let fp = server.fingerprint_hex();
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
-    let pairing_token: Option<String> = None;
+    let initial_pairing_token = Some(server.pairing_token());
     let actual_port = server.local_addr()?.port();
     info!(
         "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={}, cert_dir={})",
@@ -1112,7 +1121,7 @@ fn main() -> Result<()> {
             let ts_ip = ts_ip.clone();
             let fp = fp.clone();
             let p2p_endpoint_id = p2p_endpoint_id.clone();
-            let pairing_token = pairing_token.clone();
+            let server_for_state = Arc::clone(&server);
             move |snap: &SessionStatusSnapshot| config::ServiceRuntimeState {
                 host_name: host_name.clone(),
                 lan_ip: lan_ip.clone(),
@@ -1120,7 +1129,7 @@ fn main() -> Result<()> {
                 port: actual_port,
                 fingerprint: fp.clone(),
                 p2p_endpoint_id: p2p_endpoint_id.clone(),
-                pairing_token: pairing_token.clone(),
+                pairing_token: Some(server_for_state.pairing_token()),
                 vdd_driver: vdd_driver.clone(),
                 connected: snap.connected,
                 client_name: snap.client_name.clone(),
@@ -1187,7 +1196,7 @@ fn main() -> Result<()> {
             &fp,
             &p2p_endpoint_id,
         )
-        .with_pairing_token(pairing_token.clone());
+        .with_pairing_token(initial_pairing_token.clone());
         if opts.headless {
             println!("PAIRING_JSON={}", pairing.to_json());
         }
@@ -1237,7 +1246,7 @@ fn main() -> Result<()> {
             actual_port,
             fp,
             p2p_endpoint_id,
-            pairing_token,
+            Arc::clone(&server),
             config_arc,
             prefer_virtual_flag,
             host_clip_tx,
@@ -1261,7 +1270,12 @@ fn main() -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let _ = (status_rx, opts.start_hidden, host_clip_tx, pairing_token);
+        let _ = (
+            status_rx,
+            opts.start_hidden,
+            host_clip_tx,
+            initial_pairing_token,
+        );
         info!("Running Vela Host headless on non-Windows platform; press Ctrl+C to exit.");
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -1291,6 +1305,7 @@ mod windows_shell {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, RwLock, mpsc};
     use tokio::sync::{broadcast, watch};
+    use vela_transport::VelaServer;
     #[cfg(windows)]
     use vela_win::clipboard;
     use vela_win::config::{self, HostConfig, ServiceRuntimeState};
@@ -1345,7 +1360,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
-        pairing_token: Option<String>,
+        server: Option<Arc<VelaServer>>,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
@@ -1409,7 +1424,7 @@ mod windows_shell {
                     port: self.port,
                     fp: self.fp.clone(),
                     p2p_endpoint_id: self.p2p_endpoint_id.clone(),
-                    pairing_token: self.pairing_token.clone(),
+                    pairing_token: self.server.as_ref().map(|s| s.pairing_token()),
                     vdd_driver: fallback_vdd,
                     session: self.status_rx.borrow().clone(),
                     service_mode_active: service::is_running_as_system(),
@@ -1457,6 +1472,7 @@ mod windows_shell {
                 service_mode_active: id.service_mode_active,
                 update_available_version: self.update_available_version.borrow().clone(),
                 session_controls_available: self.session_control.is_some(),
+                can_rotate_pairing_token: self.server.is_some(),
             }
         }
 
@@ -1614,6 +1630,33 @@ mod windows_shell {
                         is_error: !ok,
                     });
                 }
+                UiToHost::RotatePairingToken => {
+                    if let Some(ref srv) = self.server {
+                        match srv.rotate_pairing_token() {
+                            Ok(_) => {
+                                self.ui_window.send_to_ui(&self.build_snapshot());
+                                self.ui_window.send_to_ui(&HostToUi::Toast {
+                                    message: "配对码已重置，二维码已刷新 / Pairing token rotated"
+                                        .to_string(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                self.ui_window.send_to_ui(&HostToUi::Toast {
+                                    message: format!("重置配对码失败: {err}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    } else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message:
+                                "后台服务伴侣模式下不支持直接重置 / Unavailable in companion mode"
+                                    .to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
                 UiToHost::CheckUpdates => {
                     self.trigger_async_update_check(true);
                 }
@@ -1665,7 +1708,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
-        pairing_token: Option<String>,
+        server: Arc<VelaServer>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -1682,7 +1725,7 @@ mod windows_shell {
             port,
             fp,
             p2p_endpoint_id,
-            pairing_token,
+            Some(server),
             None,
             Some(session_control),
             Some(platform),
@@ -1732,7 +1775,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
-        pairing_token: Option<String>,
+        server: Option<Arc<VelaServer>>,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
@@ -1784,7 +1827,7 @@ mod windows_shell {
             port,
             fp,
             p2p_endpoint_id,
-            pairing_token,
+            server,
             companion_state,
             session_control,
             platform,

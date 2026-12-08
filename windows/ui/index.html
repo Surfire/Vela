@@ -89,6 +89,7 @@
             <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
             <div class="qr-actions">
               <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对 JSON" data-en="Copy Pairing JSON">复制配对 JSON</button>
+              <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="重置配对码" data-en="Rotate Token">重置配对码</button>
             </div>
           </article>
 
@@ -114,6 +115,10 @@
                 <div class="kv-row">
                   <span class="kv-key" data-zh="TLS 指纹" data-en="TLS Fingerprint">TLS 指纹</span>
                   <code id="kv-fp" class="kv-val mono-truncate">--</code>
+                </div>
+                <div id="kv-token-row" class="kv-row" hidden>
+                  <span class="kv-key" data-zh="配对码" data-en="Pairing Token">配对码</span>
+                  <code id="kv-token" class="kv-val mono-truncate">--</code>
                 </div>
               </div>
               <div id="session-actions" class="session-actions" hidden>

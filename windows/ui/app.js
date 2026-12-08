@@ -96,6 +96,20 @@
     if (kvPort) kvPort.textContent = String(s.config.port);
     const kvFp = document.getElementById("kv-fp");
     if (kvFp) kvFp.textContent = s.fingerprint ? `${s.fingerprint.slice(0, 16)}…` : "--";
+    const kvTokenRow = document.getElementById("kv-token-row");
+    const kvToken = document.getElementById("kv-token");
+    if (kvTokenRow && kvToken) {
+      if (s.pairing_token) {
+        kvTokenRow.hidden = false;
+        kvToken.textContent = s.pairing_token;
+      } else {
+        kvTokenRow.hidden = true;
+      }
+    }
+    const btnRotateToken = document.getElementById("btn-rotate-token");
+    if (btnRotateToken) {
+      btnRotateToken.hidden = !s.can_rotate_pairing_token;
+    }
 
     const pill = document.getElementById("status-pill");
     const pillText = document.getElementById("status-pill-text");
@@ -260,6 +274,12 @@
   document.getElementById("btn-copy-qr").addEventListener("click", () => {
     postToHost({ type: "copy_pairing_json" });
   });
+  const btnRotateToken = document.getElementById("btn-rotate-token");
+  if (btnRotateToken) {
+    btnRotateToken.addEventListener("click", () => {
+      postToHost({ type: "rotate_pairing_token" });
+    });
+  }
   const btnReturnWindows = document.getElementById("btn-return-windows");
   if (btnReturnWindows) {
     btnReturnWindows.addEventListener("click", () => {

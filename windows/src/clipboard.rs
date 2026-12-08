@@ -3,6 +3,12 @@
 //! so remote Vela clipboard pushes NEVER pollute Windows Clipboard History.
 
 use anyhow::Result;
+pub use vela_domain::ClipboardDedupRing;
+
+/// Computes canonical SHA-256 hex digest for clipboard echo-loop deduplication via shared `vela-domain`.
+pub fn clipboard_content_sha256_hex(bytes: &[u8]) -> String {
+    vela_domain::sha256_hex(bytes)
+}
 
 /// Clipboard format names recognized by Windows Clipboard History (`Win+V`) and password managers.
 pub const FMT_EXCLUDE_FROM_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
@@ -239,5 +245,14 @@ mod tests {
         bmp.extend_from_slice(&[40, 0, 0, 0]); // BITMAPINFOHEADER.biSize
         assert_eq!(strip_bmp_file_header(&bmp), &[40, 0, 0, 0]);
         assert_eq!(strip_bmp_file_header(&[40, 0, 0, 0]), &[40, 0, 0, 0]);
+    }
+
+    #[test]
+    fn shared_clipboard_dedup_ring_and_sha256_block_echoes() {
+        let mut ring = ClipboardDedupRing::new(4);
+        assert!(ring.check_and_record(b"vela-sync"));
+        assert!(!ring.check_and_record(b"vela-sync"));
+        assert!(ring.check_and_record(b"vela-next"));
+        assert_eq!(clipboard_content_sha256_hex(b"").len(), 64);
     }
 }

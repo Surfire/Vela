@@ -5,8 +5,9 @@ use super::HostPlatform;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 use vela_protocol::ControlMessage;
-use vela_transport::VelaSession;
+use vela_transport::{TransportError, VelaSession};
 
 /// Maximum incoming file transfer size accepted automatically (512 MiB).
 pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,30 +59,45 @@ impl PendingFileOfferRegistry {
             map.remove(&transfer_id);
         }
     }
+
+    /// Returns `true` only when `transfer_id` matches an explicitly accepted `FileOffer` and
+    /// `size_bytes` does not exceed the declared offer size or [`MAX_INCOMING_FILE_BYTES`].
+    ///
+    /// Wired directly into `VelaSession::set_file_transfer_authorizer` so unauthorized or
+    /// oversized `0x04` streams are rejected at the transport boundary before any disk I/O.
+    pub fn is_authorized(&self, transfer_id: u64, size_bytes: u64) -> bool {
+        if size_bytes > MAX_INCOMING_FILE_BYTES {
+            return false;
+        }
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&transfer_id)
+                    .map(|offer| size_bytes <= offer.size_bytes)
+            })
+            .unwrap_or(false)
+    }
 }
 
-/// Sanitizes an incoming file offer filename to a safe leaf name without path traversal.
+/// Sanitizes an incoming file offer filename via shared `vela_domain::sanitize_filename`,
+/// rejecting empty, whitespace-only, or pure traversal (`..`/`.`) inputs with `None` and
+/// neutralizing Windows reserved device names (`CON`, `NUL`, `COM1`..), control chars, and
+/// Unicode RTLO bidi overrides.
 pub fn sanitize_offer_filename(raw: &str) -> Option<String> {
-    let leaf = raw
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")?;
-    let cleaned: String = leaf
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f' => '_',
-            other => other,
-        })
-        .take(180)
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+        return None;
     }
+    let last_seg = trimmed
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.trim().is_empty())
+        .map(str::trim)?;
+    if last_seg == "." || last_seg == ".." {
+        return None;
+    }
+    let clean = vela_domain::sanitize_filename(trimmed);
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 fn split_filename_stem_ext(name: &str) -> (&str, &str) {
@@ -216,6 +232,13 @@ pub(crate) fn spawn_file_accept_task(
                         })
                         .await;
                 }
+                Err(TransportError::FileTransfer(reason)) => {
+                    warn!("rejected incoming file stream at transport boundary: {reason}");
+                    if session.is_closed() {
+                        break;
+                    }
+                    continue;
+                }
                 Err(_) => break,
             }
         }
@@ -234,10 +257,34 @@ mod tests {
         );
         assert_eq!(
             sanitize_offer_filename("C:\\Users\\demo\\photo:1.png"),
-            Some("photo_1.png".to_string())
+            Some("photo1.png".to_string())
+        );
+        assert_eq!(sanitize_offer_filename("CON"), Some("_CON".to_string()));
+        assert_eq!(
+            sanitize_offer_filename("nul.txt"),
+            Some("_nul.txt".to_string())
+        );
+        assert_eq!(
+            sanitize_offer_filename("report\u{202E}gpj.exe"),
+            Some("reportgpj.exe".to_string())
         );
         assert_eq!(sanitize_offer_filename(".."), None);
         assert_eq!(sanitize_offer_filename("   "), None);
+
+        let reg = PendingFileOfferRegistry::new();
+        assert!(!reg.is_authorized(42, 100));
+        assert!(reg.register(
+            42,
+            PendingFileOffer {
+                filename: "report.pdf".into(),
+                size_bytes: 1024,
+                expected_sha256: String::new(),
+            }
+        ));
+        assert!(reg.is_authorized(42, 1024));
+        assert!(reg.is_authorized(42, 512));
+        assert!(!reg.is_authorized(42, 1025));
+        assert!(!reg.is_authorized(43, 10));
     }
 
     #[test]
