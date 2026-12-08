@@ -1,10 +1,28 @@
 //! Persistent settings JSON for Vela Windows Host (`%APPDATA%\Vela\config.json`).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::hash_map::RandomState;
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use vela_protocol::DEFAULT_PORT;
+
+/// Protected Windows SDDL for `%ProgramData%\Vela`:
+/// `SYSTEM` + `Administrators` full control; `Users` read-only (zero user write access).
+pub const SDDL_PROGRAM_DATA_ROOT: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)";
+
+/// Protected Windows SDDL for `%ProgramData%\Vela\certs`:
+/// `SYSTEM` + `Administrators` full control ONLY (zero `Users` read or write access).
+pub const SDDL_PROGRAM_DATA_CERTS: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Protected Windows SDDL for `%ProgramFiles%\Vela` and staged `vela-win.exe`:
+/// `SYSTEM` + `Administrators` full control; `Users` read & execute only.
+pub const SDDL_PROGRAM_FILES_BIN: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+
+static ATOMIC_TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Release channel for automatic/manual update checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,47 +101,24 @@ impl HostConfig {
         Ok(cfg)
     }
 
-    /// Persists configuration atomically (write temp file + rename) to `path`.
+    /// Persists configuration atomically (unpredictable exclusive temp file + atomic replace) to `path`.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let mut clean = self.clone();
         clean.normalize();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
         let json = serde_json::to_string_pretty(&clean).context("failed to serialize config")?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, format!("{json}\n"))
-            .with_context(|| format!("failed to write temp config {}", tmp.display()))?;
-        if let Err(err) = fs::rename(&tmp, path) {
-            // On Windows, `fs::rename` over an existing file can fail in some environments;
-            // fall back cleanly to remove + rename while preserving atomicity best-effort.
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                fs::rename(&tmp, path).with_context(|| {
-                    format!(
-                        "failed to replace config {} after retry ({err})",
-                        path.display()
-                    )
-                })?;
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(err)
-                    .with_context(|| format!("failed to move temp config to {}", path.display()));
-            }
-        }
-        Ok(())
+        write_file_atomic_hardened(path, format!("{json}\n").as_bytes())
+            .with_context(|| format!("failed to save config to {}", path.display()))
     }
 
-    /// Loads from the default OS configuration path (`%APPDATA%\Vela\config.json` on Windows).
+    /// Loads from the active interactive user's configuration path (`%APPDATA%\Vela\config.json`),
+    /// resolving the real logged-in user's profile when running as `LocalSystem`.
     pub fn load_default() -> Result<Self> {
-        Self::load_from(&default_config_path())
+        Self::load_from(&active_user_config_path())
     }
 
     /// Saves to the default OS configuration path.
     pub fn save_default(&self) -> Result<()> {
-        self.save_to(&default_config_path())
+        self.save_to(&active_user_config_path())
     }
 }
 
@@ -188,9 +183,197 @@ pub fn webview_user_data_dir() -> PathBuf {
     app_data_dir().join("WebView2")
 }
 
+/// Returns `true` when `path` points inside Windows Session 0's `systemprofile` directory.
+pub fn is_systemprofile_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['\\', '/'])
+        .any(|seg| seg.eq_ignore_ascii_case("systemprofile"))
+}
+
+/// Applies an explicit protected Windows DACL (`SDDL`) to `path` (directory or file),
+/// blocking inheritance (`D:P`) so non-admin users cannot hijack or read restricted paths.
+/// Validates SDDL syntax minimally and returns `Ok(())` on non-Windows hosts.
+pub fn harden_path_dacl(path: &Path, sddl: &str) -> Result<()> {
+    ensure!(!sddl.trim().is_empty(), "SDDL string must not be empty");
+    #[cfg(windows)]
+    {
+        windows_security::harden_path_dacl_win32(path, sddl)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Creates `%ProgramData%\Vela` (if absent) and enforces its protected DACL
+/// (`SYSTEM`+`Administrators` full control, `Users` read-only).
+pub fn ensure_program_data_hardened() -> Result<PathBuf> {
+    let dir = program_data_dir();
+    reject_if_symlink(&dir)?;
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create program data dir {}", dir.display()))?;
+    reject_if_symlink(&dir)?;
+    harden_path_dacl(&dir, SDDL_PROGRAM_DATA_ROOT)?;
+    Ok(dir)
+}
+
+/// Creates `%ProgramData%\Vela\certs` (if absent) and enforces its protected DACL
+/// (`SYSTEM`+`Administrators` ONLY — zero `Users` read access).
+pub fn ensure_program_data_certs_hardened() -> Result<PathBuf> {
+    let root = ensure_program_data_hardened()?;
+    let certs = root.join("certs");
+    reject_if_symlink(&certs)?;
+    fs::create_dir_all(&certs)
+        .with_context(|| format!("failed to create certs dir {}", certs.display()))?;
+    reject_if_symlink(&certs)?;
+    harden_path_dacl(&certs, SDDL_PROGRAM_DATA_CERTS)?;
+    Ok(certs)
+}
+
+fn reject_if_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to operate on symlink/reparse point {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Generates an unpredictable per-write sibling temp path (never predictable `*.tmp` or PID-only).
+pub fn generate_hardened_temp_path(target: &Path) -> PathBuf {
+    let seq = ATOMIC_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    h1.write_u64(seq);
+    h1.write_u64(nanos);
+    let token_hi = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(token_hi ^ 0x9E37_79B9_7F4A_7C15);
+    h2.write_u64(seq.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let token_lo = h2.finish();
+
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vela");
+    let file_name = format!(".{stem}.{token_hi:016x}{token_lo:016x}.tmp");
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+/// Writes `bytes` atomically to `path` using an unpredictable, exclusively created (`create_new`)
+/// sibling temp file (refusing symlinks/reparse points) followed by an atomic replace.
+pub fn write_file_atomic_hardened(path: &Path, bytes: &[u8]) -> Result<()> {
+    reject_if_symlink(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        reject_if_symlink(parent)?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent directory {}", parent.display()))?;
+        reject_if_symlink(parent)?;
+    }
+
+    let mut created: Option<(fs::File, PathBuf)> = None;
+    for _ in 0..16 {
+        let candidate = generate_hardened_temp_path(path);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((file, candidate));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create exclusive temp file {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+
+    let (mut file, tmp_path) =
+        created.context("failed to allocate unique temp file after 16 attempts")?;
+
+    let write_res = (|| -> Result<()> {
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(windows)]
+    let replace_res = windows_security::replace_file_atomic_win32(&tmp_path, path);
+    #[cfg(not(windows))]
+    let replace_res = fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to atomically replace {}", path.display()));
+
+    if let Err(err) = replace_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Returns `%APPDATA%\Vela\config.json` on Windows.
 pub fn default_config_path() -> PathBuf {
     app_data_dir().join("config.json")
+}
+
+/// Resolves the active interactive user's `config.json` path.
+///
+/// When running as `LocalSystem` (`VelaHostService --session-agent`), queries the logged-in
+/// interactive user's real `FOLDERID_RoamingAppData` via `WTSQueryUserToken` +
+/// `SHGetKnownFolderPath` instead of falling into Session 0's `systemprofile`.
+pub fn active_user_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if crate::service::is_running_as_system() {
+            if let Some(roaming) = windows_security::resolve_interactive_roaming_appdata() {
+                return roaming.join("Vela").join("config.json");
+            }
+            let env_cfg = default_config_path();
+            if !is_systemprofile_path(&env_cfg) {
+                return env_cfg;
+            }
+            return program_data_dir().join("config.json");
+        }
+    }
+    default_config_path()
+}
+
+/// Returns the disk path used to persist pre-session virtual display recovery snapshots.
+pub fn vdd_recovery_snapshot_path(is_system: bool) -> PathBuf {
+    if is_system {
+        program_data_dir().join("vdd-recovery-snapshot.json")
+    } else {
+        app_data_dir().join("vdd-recovery-snapshot.json")
+    }
 }
 
 /// Returns `%ProgramData%\Vela` on Windows, falling back to [`app_data_dir()`] on non-Windows.
@@ -247,6 +430,8 @@ pub struct ServiceRuntimeState {
     pub port: u16,
     pub fingerprint: String,
     pub p2p_endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_token: Option<String>,
     pub vdd_driver: String,
     pub connected: bool,
     pub client_name: String,
@@ -269,6 +454,7 @@ impl ServiceRuntimeState {
             && self.port == other.port
             && self.fingerprint == other.fingerprint
             && self.p2p_endpoint_id == other.p2p_endpoint_id
+            && self.pairing_token == other.pairing_token
             && self.vdd_driver == other.vdd_driver
             && self.connected == other.connected
             && self.client_name == other.client_name
@@ -285,45 +471,21 @@ pub fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Atomically writes `state` (temp file + rename, creating parent directories) to `path`.
+/// Atomically writes `state` (unpredictable exclusive temp file + atomic replace) to `path`.
 pub fn write_service_state_to(path: &Path, state: &ServiceRuntimeState) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create service state directory {}",
-                parent.display()
-            )
-        })?;
-    }
     let json =
         serde_json::to_string_pretty(state).context("failed to serialize ServiceRuntimeState")?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, format!("{json}\n"))
-        .with_context(|| format!("failed to write temp service state {}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            if let Err(retry_err) = fs::rename(&tmp, path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(retry_err).with_context(|| {
-                    format!(
-                        "failed to replace service state {} after retry ({err})",
-                        path.display()
-                    )
-                });
-            }
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| {
-                format!("failed to move temp service state to {}", path.display())
-            });
-        }
-    }
-    Ok(())
+    write_file_atomic_hardened(path, format!("{json}\n").as_bytes())
+        .with_context(|| format!("failed to write service state to {}", path.display()))
 }
 
-/// Atomically writes `state` to [`service_state_path()`].
+/// Atomically writes `state` to [`service_state_path()`], ensuring `%ProgramData%\Vela` has
+/// protected DACLs when running as `LocalSystem`.
 pub fn write_service_state(state: &ServiceRuntimeState) -> Result<()> {
+    #[cfg(windows)]
+    if crate::service::is_running_as_system() {
+        let _ = ensure_program_data_hardened();
+    }
     write_service_state_to(&service_state_path(), state)
 }
 
@@ -352,10 +514,33 @@ pub fn remove_service_state() {
     remove_service_state_at(&service_state_path());
 }
 
-/// Returns the default incoming file-transfer directory (`%USERPROFILE%\Downloads\Vela`).
+/// Returns the default incoming file-transfer directory (`Downloads\Vela`).
+///
+/// On Windows:
+/// - In `LocalSystem` service mode, resolves the active interactive user's real `FOLDERID_Downloads`
+///   via `WTSQueryUserToken` + `SHGetKnownFolderPath` (never silently writing to `systemprofile`).
+/// - In normal user mode, queries `SHGetKnownFolderPath(FOLDERID_Downloads)` so relocated Downloads
+///   folders are respected automatically.
 pub fn default_downloads_dir() -> PathBuf {
     #[cfg(windows)]
     {
+        if crate::service::is_running_as_system() {
+            if let Some(downloads) = windows_security::resolve_interactive_downloads_dir() {
+                return downloads.join("Vela");
+            }
+            if let Some(profile) = std::env::var_os("USERPROFILE")
+                && !profile.is_empty()
+            {
+                let p = PathBuf::from(profile);
+                if !is_systemprofile_path(&p) {
+                    return p.join("Downloads").join("Vela");
+                }
+            }
+            return program_data_dir().join("Downloads");
+        }
+        if let Some(downloads) = windows_security::resolve_current_user_downloads_dir() {
+            return downloads.join("Vela");
+        }
         if let Some(profile) = std::env::var_os("USERPROFILE")
             && !profile.is_empty()
         {
@@ -371,6 +556,172 @@ pub fn default_downloads_dir() -> PathBuf {
         }
     }
     app_data_dir().join("Downloads")
+}
+
+#[cfg(windows)]
+mod windows_security {
+    use anyhow::{Context, Result, ensure};
+    use std::path::{Path, PathBuf};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Downloads, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+    use windows::core::{BOOL, GUID, HRESULT, PCWSTR};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalFreeGuard(HLOCAL);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(self.0));
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn harden_path_dacl_win32(path: &Path, sddl: &str) -> Result<()> {
+        let sddl_w = to_wide_null(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .with_context(|| {
+            format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl}) failed")
+        })?;
+        let _sd_guard = LocalFreeGuard(HLOCAL(sd.0));
+
+        let mut dacl_present = BOOL(0);
+        let mut dacl_defaulted = BOOL(0);
+        let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+        unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+        }
+        .context("GetSecurityDescriptorDacl failed")?;
+        ensure!(
+            dacl_present.as_bool() && !dacl_ptr.is_null(),
+            "parsed SDDL '{sddl}' did not yield a valid DACL"
+        );
+
+        let path_w = to_wide_null(&path.to_string_lossy());
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR::from_raw(path_w.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl_ptr as *const ACL),
+                None,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                rc.0,
+            )))
+            .with_context(|| format!("SetNamedSecurityInfoW failed for {}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub fn replace_file_atomic_win32(tmp: &Path, dst: &Path) -> Result<()> {
+        let tmp_w = to_wide_null(&tmp.to_string_lossy());
+        let dst_w = to_wide_null(&dst.to_string_lossy());
+        unsafe {
+            MoveFileExW(
+                PCWSTR::from_raw(tmp_w.as_ptr()),
+                PCWSTR::from_raw(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .with_context(|| {
+            format!(
+                "MoveFileExW atomic replace failed ({} -> {})",
+                tmp.display(),
+                dst.display()
+            )
+        })
+    }
+
+    fn active_interactive_session_id() -> Option<u32> {
+        let mut sid = 0u32;
+        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) }.is_ok()
+            && sid != 0
+            && sid != 0xFFFF_FFFF
+        {
+            return Some(sid);
+        }
+        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        (console != 0 && console != 0xFFFF_FFFF).then_some(console)
+    }
+
+    fn resolve_known_folder(folder_id: &GUID, token: Option<HANDLE>) -> Option<PathBuf> {
+        let pwstr = unsafe { SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, token) }.ok()?;
+        let path_str = unsafe { pwstr.to_string() }.ok();
+        unsafe {
+            CoTaskMemFree(Some(pwstr.0.cast()));
+        }
+        path_str
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn resolve_interactive_user_folder(folder_id: &GUID) -> Option<PathBuf> {
+        let sid = active_interactive_session_id()?;
+        let mut user_token = HANDLE::default();
+        unsafe { WTSQueryUserToken(sid, &mut user_token) }.ok()?;
+        let token_guard = HandleGuard(user_token);
+        let path = resolve_known_folder(folder_id, Some(token_guard.0))?;
+        (!super::is_systemprofile_path(&path)).then_some(path)
+    }
+
+    pub fn resolve_interactive_roaming_appdata() -> Option<PathBuf> {
+        resolve_interactive_user_folder(&FOLDERID_RoamingAppData)
+    }
+
+    pub fn resolve_interactive_downloads_dir() -> Option<PathBuf> {
+        resolve_interactive_user_folder(&FOLDERID_Downloads)
+    }
+
+    pub fn resolve_current_user_downloads_dir() -> Option<PathBuf> {
+        resolve_known_folder(&FOLDERID_Downloads, None)
+    }
 }
 
 /// Enables or disables launching Vela Host at Windows sign-in
@@ -565,6 +916,7 @@ mod tests {
             port: DEFAULT_PORT,
             fingerprint: "ab".repeat(32),
             p2p_endpoint_id: "node1234567890".to_string(),
+            pairing_token: Some("pair-tok-42".to_string()),
             vdd_driver: "SudoVDA".to_string(),
             connected: true,
             client_name: "Pixel Tablet".to_string(),
@@ -582,6 +934,10 @@ mod tests {
         }));
         assert!(!loaded.same_visible_state(&ServiceRuntimeState {
             connected: false,
+            ..fresh.clone()
+        }));
+        assert!(!loaded.same_visible_state(&ServiceRuntimeState {
+            pairing_token: Some("pair-tok-99".to_string()),
             ..fresh.clone()
         }));
 
@@ -619,5 +975,66 @@ mod tests {
         {
             assert_ne!(active_cert_dir(true), active_cert_dir(false));
         }
+    }
+
+    #[test]
+    fn dacl_sddl_policies_protect_certs_and_root_appropriately() {
+        // Root: protected DACL, SYSTEM + Admin full, Users read-only (no write).
+        assert!(SDDL_PROGRAM_DATA_ROOT.starts_with("D:P"));
+        assert!(SDDL_PROGRAM_DATA_ROOT.contains("FA;;;SY"));
+        assert!(SDDL_PROGRAM_DATA_ROOT.contains("FA;;;BA"));
+        assert!(SDDL_PROGRAM_DATA_ROOT.contains("FR;;;BU"));
+        assert!(!SDDL_PROGRAM_DATA_ROOT.contains("FW;;;BU"));
+        assert!(!SDDL_PROGRAM_DATA_ROOT.contains("FA;;;BU"));
+
+        // Certs: protected DACL, SYSTEM + Admin ONLY (zero Users access!).
+        assert!(SDDL_PROGRAM_DATA_CERTS.starts_with("D:P"));
+        assert!(SDDL_PROGRAM_DATA_CERTS.contains("FA;;;SY"));
+        assert!(SDDL_PROGRAM_DATA_CERTS.contains("FA;;;BA"));
+        assert!(!SDDL_PROGRAM_DATA_CERTS.contains(";;;BU"));
+        assert!(!SDDL_PROGRAM_DATA_CERTS.contains(";;;WD"));
+
+        // Program Files staged binary: SYSTEM + Admin full, Users read+execute only.
+        assert!(SDDL_PROGRAM_FILES_BIN.starts_with("D:P"));
+        assert!(SDDL_PROGRAM_FILES_BIN.contains("FRFX;;;BU"));
+        assert!(!SDDL_PROGRAM_FILES_BIN.contains("FW;;;BU"));
+    }
+
+    #[test]
+    fn hardened_atomic_write_generates_unique_unpredictable_temps_and_detects_systemprofile() {
+        let dir = temp_config_path("hardened-atomic")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target = dir.join("service-state.json");
+
+        let t1 = generate_hardened_temp_path(&target);
+        let t2 = generate_hardened_temp_path(&target);
+        assert_ne!(t1, t2);
+        assert_eq!(t1.parent(), Some(dir.as_path()));
+        let name1 = t1.file_name().unwrap().to_string_lossy();
+        assert!(name1.ends_with(".tmp"));
+        assert!(!name1.contains(&format!(".{}.tmp", std::process::id())));
+
+        write_file_atomic_hardened(&target, b"{\"ok\":1}\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"ok\":1}\n");
+        write_file_atomic_hardened(&target, b"{\"ok\":2}\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"ok\":2}\n");
+
+        // No stray temp files remain after atomic replace.
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(entries.len(), 1);
+
+        assert!(is_systemprofile_path(Path::new(
+            r"C:\Windows\system32\config\systemprofile\AppData\Roaming\Vela"
+        )));
+        assert!(is_systemprofile_path(Path::new(
+            "/Windows/System32/config/SystemProfile/Downloads"
+        )));
+        assert!(!is_systemprofile_path(Path::new(
+            r"C:\Users\Alice\AppData\Roaming\Vela"
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

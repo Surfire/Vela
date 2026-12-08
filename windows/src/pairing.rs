@@ -34,6 +34,10 @@ pub struct PairingPayload {
     pub fp: String,
     pub ips: Vec<String>,
     pub p2p: String,
+    /// Optional one-time mutual-auth pairing token for trust-on-first-use registration.
+    /// Omitted from serialized JSON when `None` to preserve v0.1-v0.3 QR compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_token: Option<String>,
 }
 
 impl PairingPayload {
@@ -65,7 +69,21 @@ impl PairingPayload {
             fp: fingerprint_hex.into().trim().to_ascii_lowercase(),
             ips,
             p2p: p2p_endpoint_id.into().trim().to_string(),
+            pairing_token: None,
         }
+    }
+
+    /// Attaches an optional mutual-auth pairing token (empty/whitespace tokens normalize to `None`).
+    pub fn with_pairing_token(mut self, token: Option<String>) -> Self {
+        self.pairing_token = token.and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self
     }
 
     /// Serializes to compact single-line JSON for QR encoding and clipboard sharing.
@@ -413,9 +431,32 @@ mod tests {
             serde_json::json!(["192.168.1.42", "100.88.1.2"])
         );
         assert_eq!(parsed["p2p"], "node-xyz");
+        assert!(parsed.get("pairing_token").is_none());
 
         let svg = payload.to_qr_svg().unwrap();
         assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"));
+        assert!(svg.contains("<svg") && svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn pairing_payload_serializes_optional_pairing_token_only_when_non_empty() {
+        let base = PairingPayload::new("WIN-STUDIO", "192.168.1.42", "", 47890, "b".repeat(64), "");
+        let blank = base.clone().with_pairing_token(Some("   ".to_string()));
+        assert_eq!(blank.pairing_token, None);
+        assert!(!blank.to_json().contains("pairing_token"));
+
+        let with_token = base.with_pairing_token(Some(" tok-mutual-auth-99 ".to_string()));
+        assert_eq!(
+            with_token.pairing_token.as_deref(),
+            Some("tok-mutual-auth-99")
+        );
+        let json = with_token.to_json();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["pairing_token"], "tok-mutual-auth-99");
+
+        let roundtrip: PairingPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, with_token);
+        let svg = with_token.to_qr_svg().unwrap();
         assert!(svg.contains("<svg") && svg.contains("</svg>"));
     }
 }

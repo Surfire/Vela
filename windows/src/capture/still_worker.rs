@@ -1,18 +1,18 @@
-//! Lossless 4:4:4 crisp still-frame PNG encoder (`StillFormat::Png`) and 250ms idle debouncer
-//! matching macOS Vela's Hybrid Still-Sharpness semantics.
+//! Lossless 4:4:4 crisp still-frame PNG encoder (`StillFormat::Png`), 250ms idle debouncer,
+//! and off-thread [`StillFrameWorker`] matching macOS Vela's Hybrid Still-Sharpness semantics.
 //!
 //! During active video motion (`60–120fps`), [`StillFrameDebouncer::on_motion_frame`] records only
 //! the latest `(gop_id, frame_id)` and timestamp with zero pixel touching or GPU readback. Once
-//! the display stays visually still for `>= 250ms`, [`StillFrameDebouncer::should_emit_still`]
-//! triggers exactly once for that frame, enabling a single lossless PNG still overlay that
-//! decodes natively on Android via `BitmapFactory.decodeByteArray`.
+//! the display stays visually still for `>= 250ms`, [`StillFrameDebouncer::peek_due_still`]
+//! triggers a single GPU-downscaled copy queued onto [`StillFrameWorker`], keeping the 120Hz
+//! capture thread 100% free of 40–150ms PNG compression stalls.
 
+use crate::png_util;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
 use std::borrow::Cow;
-use std::io::Write;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use vela_protocol::{StillFormat, StillFrameHeader};
 
@@ -25,9 +25,6 @@ pub const STILL_MAX_LONG_EDGE: u32 = 2560;
 /// Maximum encoded PNG payload size (6 MiB safety guard matching transport/mobile memory budgets).
 pub const STILL_MAX_PAYLOAD_BYTES: usize = 6 * 1024 * 1024;
 
-/// PNG 8-byte file signature.
-const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-
 /// Encoded still-frame overlay ready for `VelaSession::send_still_frame`.
 #[derive(Clone, Debug)]
 pub struct EncodedStillFrame {
@@ -35,150 +32,10 @@ pub struct EncodedStillFrame {
     pub payload: Bytes,
 }
 
-/// Precomputed IEEE 802.3 CRC-32 lookup table for fast PNG chunk checksumming.
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-#[inline]
-fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in chunk_type {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> Result<()> {
-    let len = u32::try_from(data.len()).context("PNG chunk exceeds 4 GiB limit")?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_png(chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-    Ok(())
-}
-
 /// Encodes a top-down BGRA8 pixel buffer into a valid, lossless RGBA PNG byte stream using
-/// PNG `Sub` scanline filtering (filter type 1, 4 bpp) and `flate2` `Compression::fast()`.
-///
-/// Desktop UI frames (text, solid toolbars, code editors) typically compress 5–20x smaller than
-/// uncompressed stored PNG blocks while staying fast enough for 250ms idle emission.
+/// the shared [`crate::png_util::encode_bgra_to_png`] helper (`Sub` filter + `flate2` fast).
 pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32, stride: usize) -> Result<Bytes> {
-    encode_bgra_to_png_inner(bgra, width, height, stride, false)
-}
-
-fn encode_bgra_to_png_inner(
-    bgra: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-    force_opaque_alpha: bool,
-) -> Result<Bytes> {
-    if width == 0 || height == 0 {
-        bail!("invalid still frame dimensions: {width}x{height}");
-    }
-    let w = usize::try_from(width).context("width overflow")?;
-    let h = usize::try_from(height).context("height overflow")?;
-    let row_bytes = w.checked_mul(4).context("row byte size overflow")?;
-    if stride < row_bytes {
-        bail!("BGRA stride {stride} is smaller than width*4 ({row_bytes})");
-    }
-    let required = (h - 1)
-        .checked_mul(stride)
-        .and_then(|v| v.checked_add(row_bytes))
-        .context("BGRA buffer size overflow")?;
-    if bgra.len() < required {
-        bail!(
-            "BGRA buffer too short: got {} bytes, need at least {required}",
-            bgra.len()
-        );
-    }
-
-    // Reserve roughly 1/8th of raw size for typical desktop UI frames to minimize reallocations.
-    let raw_total = h.saturating_mul(1 + row_bytes);
-    let mut encoder = ZlibEncoder::new(
-        Vec::with_capacity(raw_total / 8 + 1024),
-        Compression::fast(),
-    );
-
-    // Stream one filtered scanline at a time (O(width) scratch memory, never allocating a full
-    // multi-megabyte RGBA copy of a 2560x1440 desktop).
-    let mut filtered_row = vec![0u8; 1 + row_bytes];
-    filtered_row[0] = 1; // PNG Filter Type 1: Sub (bpp = 4)
-
-    for y in 0..h {
-        let src_row = &bgra[y * stride..y * stride + row_bytes];
-        let mut prev_r = 0u8;
-        let mut prev_g = 0u8;
-        let mut prev_b = 0u8;
-        let mut prev_a = 0u8;
-
-        let dst = &mut filtered_row[1..];
-        for (src_px, dst_px) in src_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let b = src_px[0];
-            let g = src_px[1];
-            let r = src_px[2];
-            let a = if force_opaque_alpha { 255 } else { src_px[3] };
-
-            dst_px[0] = r.wrapping_sub(prev_r);
-            dst_px[1] = g.wrapping_sub(prev_g);
-            dst_px[2] = b.wrapping_sub(prev_b);
-            dst_px[3] = a.wrapping_sub(prev_a);
-
-            prev_r = r;
-            prev_g = g;
-            prev_b = b;
-            prev_a = a;
-        }
-
-        encoder
-            .write_all(&filtered_row)
-            .context("zlib deflate scanline write failed")?;
-    }
-
-    let idat = encoder.finish().context("zlib deflate finish failed")?;
-
-    let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + 12 + idat.len() + 12);
-    png.extend_from_slice(&PNG_SIGNATURE);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth: 8 bits/channel
-    ihdr[9] = 6; // color type: Truecolor with alpha (RGBA)
-    ihdr[10] = 0; // compression method: deflate
-    ihdr[11] = 0; // filter method: adaptive
-    ihdr[12] = 0; // interlace: none
-    write_png_chunk(&mut png, b"IHDR", &ihdr)?;
-    write_png_chunk(&mut png, b"IDAT", &idat)?;
-    write_png_chunk(&mut png, b"IEND", &[])?;
-
-    Ok(Bytes::from(png))
+    png_util::encode_bgra_to_png(bgra, width, height, stride, false)
 }
 
 /// Computes aspect-preserving dimensions capped at `max_long_edge` (never upscaling).
@@ -267,7 +124,7 @@ pub fn build_still_frame_png(
         downscale_bgra_if_needed(bgra, src_w, src_h, stride, max_long_edge)?;
     let width = u16::try_from(out_w).context("still frame width exceeds u16::MAX")?;
     let height = u16::try_from(out_h).context("still frame height exceeds u16::MAX")?;
-    let payload = encode_bgra_to_png_inner(&buf, out_w, out_h, out_stride, true)?;
+    let payload = png_util::encode_bgra_to_png(&buf, out_w, out_h, out_stride, true)?;
     if payload.len() > STILL_MAX_PAYLOAD_BYTES {
         bail!(
             "encoded still PNG {} bytes exceeds {} byte guard ({width}x{height})",
@@ -288,12 +145,6 @@ pub fn build_still_frame_png(
 }
 
 /// Pure-Rust 250ms visual-stillness debouncer matching macOS Vela's Hybrid Still-Sharpness rules.
-///
-/// - Zero hot-path cost during motion: [`Self::on_motion_frame`] only updates integer metadata
-///   and the quiet timer without touching pixel data.
-/// - Fires [`Self::should_emit_still`] at most once per `(gop_id, frame_id)` after `>= idle_delay`
-///   of stillness, never re-emitting for the same frame and resetting cleanly on new motion or
-///   [`Self::reset`].
 #[derive(Clone, Debug)]
 pub struct StillFrameDebouncer {
     idle_delay: Duration,
@@ -334,22 +185,32 @@ impl StillFrameDebouncer {
         self.last_frame_id = frame_id;
     }
 
-    /// Returns `Some((gop_id, frame_id))` ONCE when `now` is at least `idle_delay` past the last
-    /// recorded motion frame and that exact `(gop_id, frame_id)` has not yet been emitted.
+    /// Checks whether a still frame is due at `now` WITHOUT marking it emitted yet.
+    /// Call [`Self::mark_emitted`] strictly after the job has been queued onto the encoder thread.
     #[inline]
-    pub fn should_emit_still(&mut self, now: Instant) -> Option<(u32, u32)> {
+    pub fn peek_due_still(&self, now: Instant) -> Option<(u32, u32)> {
         let last_at = self.last_motion_at?;
         let candidate = (self.last_gop_id, self.last_frame_id);
         if self.last_emitted == Some(candidate) {
             return None;
         }
         let elapsed = now.checked_duration_since(last_at)?;
-        if elapsed >= self.idle_delay {
-            self.last_emitted = Some(candidate);
-            Some(candidate)
-        } else {
-            None
-        }
+        (elapsed >= self.idle_delay).then_some(candidate)
+    }
+
+    /// Marks `(gop_id, frame_id)` as emitted so it will not be re-queued until new motion arrives.
+    #[inline]
+    pub fn mark_emitted(&mut self, gop_id: u32, frame_id: u32) {
+        self.last_emitted = Some((gop_id, frame_id));
+    }
+
+    /// Returns `Some((gop_id, frame_id))` ONCE when `now` is at least `idle_delay` past the last
+    /// recorded motion frame and that exact `(gop_id, frame_id)` has not yet been emitted.
+    #[inline]
+    pub fn should_emit_still(&mut self, now: Instant) -> Option<(u32, u32)> {
+        let candidate = self.peek_due_still(now)?;
+        self.mark_emitted(candidate.0, candidate.1);
+        Some(candidate)
     }
 
     /// Clears all motion and emission history (call when the capture stream restarts).
@@ -366,9 +227,181 @@ impl StillFrameDebouncer {
     }
 }
 
+/// Raw BGRA still-frame job handed from the capture thread to [`StillFrameWorker`] for off-thread
+/// PNG compression (zero 40-150ms stalls on the 60-120fps capture loop).
+#[derive(Debug)]
+pub struct StillEncodeJob {
+    pub gop_id: u32,
+    pub frame_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub max_long_edge: u32,
+    pub bgra: Vec<u8>,
+}
+
+struct StillWorkerState {
+    pending: Option<StillEncodeJob>,
+    busy: bool,
+    shutdown: bool,
+    buffer_pool: Vec<Vec<u8>>,
+}
+
+/// Dedicated background OS thread that encodes crisp lossless still PNGs off the capture thread
+/// and recycles BGRA scratch buffers to avoid repeated multi-megabyte heap allocations.
+pub struct StillFrameWorker {
+    shared: Arc<(Mutex<StillWorkerState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StillFrameWorker {
+    /// Spawns the background still-frame encoder feeding `still_tx`.
+    pub fn spawn(still_tx: tokio::sync::mpsc::Sender<EncodedStillFrame>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(StillWorkerState {
+                pending: None,
+                busy: false,
+                shutdown: false,
+                buffer_pool: Vec::with_capacity(2),
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("vela-win-still-enc".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    let mut job = {
+                        let Ok(mut st) = lock.lock() else {
+                            break;
+                        };
+                        loop {
+                            if let Some(j) = st.pending.take() {
+                                st.busy = true;
+                                break j;
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            st = match cv.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
+                    if !still_tx.is_closed() {
+                        match build_still_frame_png(
+                            job.gop_id,
+                            job.frame_id,
+                            &job.bgra,
+                            job.width,
+                            job.height,
+                            job.stride,
+                            job.max_long_edge,
+                        ) {
+                            Ok(still) => {
+                                tracing::debug!(
+                                    "[vela-win-still-enc] encoded 250ms still PNG: gop={} id={} {}x{} bytes={}",
+                                    still.header.gop_id,
+                                    still.header.frame_id,
+                                    still.header.width,
+                                    still.header.height,
+                                    still.payload.len()
+                                );
+                                let _ = still_tx.try_send(still);
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    "[vela-win-still-enc] still PNG skipped: {err:#}"
+                                );
+                            }
+                        }
+                    }
+
+                    job.bgra.clear();
+                    if let Ok(mut st) = lock.lock() {
+                        st.busy = false;
+                        if st.buffer_pool.len() < 2 {
+                            st.buffer_pool.push(job.bgra);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self { shared, handle }
+    }
+
+    /// Returns `true` while the background encoder is busy or has a job queued.
+    pub fn is_busy(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|st| st.busy || st.pending.is_some())
+            .unwrap_or(true)
+    }
+
+    /// Borrows a recycled BGRA scratch buffer (or returns an empty `Vec` on first use).
+    pub fn acquire_buffer(&self) -> Vec<u8> {
+        self.shared
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut st| st.buffer_pool.pop())
+            .unwrap_or_default()
+    }
+
+    /// Returns an unused BGRA scratch buffer to the pool if capture was skipped or failed.
+    pub fn recycle_buffer(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if let Ok(mut st) = self.shared.0.lock()
+            && st.buffer_pool.len() < 2
+        {
+            st.buffer_pool.push(buf);
+        }
+    }
+
+    /// Attempts to queue `job` non-blockingly. Returns `Ok(())` when queued (caller should then
+    /// mark the debouncer as emitted) or `Err(job)` if the encoder is busy or shutting down.
+    pub fn try_submit(&self, job: StillEncodeJob) -> std::result::Result<(), StillEncodeJob> {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut st) = lock.lock() else {
+            return Err(job);
+        };
+        if st.shutdown || st.busy || st.pending.is_some() {
+            return Err(job);
+        }
+        st.pending = Some(job);
+        cv.notify_one();
+        Ok(())
+    }
+
+    /// Shuts down and joins the background still encoder thread cleanly.
+    pub fn stop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            st.pending = None;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StillFrameWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::png_util::PNG_SIGNATURE;
     use flate2::read::ZlibDecoder;
     use std::io::Read;
 
@@ -394,7 +427,7 @@ mod tests {
             assert!(data_end + 4 <= png.len(), "truncated PNG chunk body");
             let data = &png[data_start..data_end];
             let stored_crc = u32::from_be_bytes(png[data_end..data_end + 4].try_into().unwrap());
-            let calc_crc = crc32_png(&chunk_type, data);
+            let calc_crc = png_util::crc32_png(&chunk_type, data);
             assert_eq!(
                 stored_crc,
                 calc_crc,
@@ -466,7 +499,6 @@ mod tests {
 
     #[test]
     fn encode_bgra_to_png_roundtrips_pixels_with_padded_stride() {
-        // 4x3 BGRA image with 8 bytes of row padding (stride = 24 instead of 16)
         let w = 4u32;
         let h = 3u32;
         let stride = 24usize;
@@ -496,7 +528,6 @@ mod tests {
 
     #[test]
     fn encode_bgra_to_png_compresses_desktop_like_image_strongly() {
-        // Simulated 640x360 desktop frame with solid editor background + horizontal bars + text-like stripes.
         let w = 640u32;
         let h = 360u32;
         let stride = (w as usize) * 4;
@@ -505,13 +536,13 @@ mod tests {
             for x in 0..w {
                 let off = (y as usize) * stride + (x as usize) * 4;
                 let (b, g, r) = if y < 32 {
-                    (40, 38, 36) // titlebar
+                    (40, 38, 36)
                 } else if x < 120 {
-                    (32, 30, 28) // sidebar
+                    (32, 30, 28)
                 } else if y % 18 == 0 && (x % 7 == 0 || x % 7 == 1) {
-                    (220, 220, 220) // crisp text strokes
+                    (220, 220, 220)
                 } else {
-                    (24, 24, 24) // editor canvas
+                    (24, 24, 24)
                 };
                 bgra[off] = b;
                 bgra[off + 1] = g;
@@ -522,7 +553,6 @@ mod tests {
 
         let raw_bytes = (w * h * 4) as usize;
         let png = encode_bgra_to_png(&bgra, w, h, stride).expect("encode desktop PNG");
-        // Sub filter + deflate fast must compress far better than 10x on a UI frame.
         assert!(
             png.len() * 10 < raw_bytes,
             "expected >=10x compression on desktop UI frame, got {} vs raw {}",
@@ -532,7 +562,6 @@ mod tests {
 
         let (dw, dh, decoded) = decode_png_rgba(&png);
         assert_eq!((dw, dh), (w, h));
-        // Spot-check titlebar pixel (0,0) and text pixel
         assert_eq!(&decoded[0..4], &[36, 38, 40, 255]);
     }
 
@@ -540,22 +569,21 @@ mod tests {
     fn encode_bgra_to_png_rejects_invalid_dimensions_and_short_buffers() {
         assert!(encode_bgra_to_png(&[0u8; 16], 0, 2, 8).is_err());
         assert!(encode_bgra_to_png(&[0u8; 16], 2, 0, 8).is_err());
-        assert!(encode_bgra_to_png(&[0u8; 16], 4, 2, 12).is_err()); // stride < w*4
-        assert!(encode_bgra_to_png(&[0u8; 12], 2, 2, 8).is_err()); // truncated
+        assert!(encode_bgra_to_png(&[0u8; 16], 4, 2, 12).is_err());
+        assert!(encode_bgra_to_png(&[0u8; 12], 2, 2, 8).is_err());
     }
 
     #[test]
     fn build_still_frame_png_caps_4k_and_forces_opaque_alpha() {
-        // 3200x1800 solid frame with alpha = 0 (like GDI GetDIBits)
         let src_w = 3200u32;
         let src_h = 1800u32;
         let stride = (src_w as usize) * 4;
         let mut bgra = vec![0u8; stride * (src_h as usize)];
         for px in bgra.as_chunks_mut::<4>().0 {
-            px[0] = 10; // B
-            px[1] = 20; // G
-            px[2] = 30; // R
-            px[3] = 0; // A (zero from GDI)
+            px[0] = 10;
+            px[1] = 20;
+            px[2] = 30;
+            px[3] = 0;
         }
 
         let still = build_still_frame_png(7, 42, &bgra, src_w, src_h, stride, STILL_MAX_LONG_EDGE)
@@ -577,21 +605,18 @@ mod tests {
         let t0 = Instant::now();
         let mut debouncer = StillFrameDebouncer::new();
 
-        // Never fires before any motion frame is observed.
         assert_eq!(debouncer.should_emit_still(t0), None);
         assert_eq!(
             debouncer.should_emit_still(t0 + Duration::from_secs(1)),
             None
         );
 
-        // Motion frame arrives at t0.
         debouncer.on_motion_frame(1, 10, t0);
         assert_eq!(
             debouncer.should_emit_still(t0 + Duration::from_millis(249)),
             None
         );
 
-        // New motion at +200ms resets the quiet timer!
         let t1 = t0 + Duration::from_millis(200);
         debouncer.on_motion_frame(1, 11, t1);
         assert_eq!(
@@ -603,17 +628,14 @@ mod tests {
             None
         );
 
-        // At +250ms after t1, emits ONCE for (1, 11).
         let t2 = t1 + Duration::from_millis(250);
         assert_eq!(debouncer.should_emit_still(t2), Some((1, 11)));
-        // Never re-emits for the same (gop_id, frame_id), even much later.
         assert_eq!(debouncer.should_emit_still(t2), None);
         assert_eq!(
             debouncer.should_emit_still(t2 + Duration::from_secs(5)),
             None
         );
 
-        // New motion frame (same GOP, new frame_id) arms debouncer again.
         let t3 = t2 + Duration::from_secs(1);
         debouncer.on_motion_frame(1, 12, t3);
         assert_eq!(
@@ -625,7 +647,6 @@ mod tests {
             None
         );
 
-        // Stream restart reset allows re-emitting even if frame IDs restart at (1, 1).
         debouncer.reset();
         assert_eq!(
             debouncer.should_emit_still(t3 + Duration::from_secs(2)),
@@ -637,5 +658,68 @@ mod tests {
             debouncer.should_emit_still(t4 + Duration::from_millis(250)),
             Some((1, 1))
         );
+    }
+
+    #[test]
+    fn still_worker_encodes_off_thread_recycles_buffer_and_only_marks_on_submit() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut worker = StillFrameWorker::spawn(tx);
+
+        let mut debouncer = StillFrameDebouncer::with_delay(Duration::from_millis(10));
+        let t0 = Instant::now();
+        debouncer.on_motion_frame(2, 9, t0);
+        assert_eq!(
+            debouncer.peek_due_still(t0 + Duration::from_millis(5)),
+            None
+        );
+        let (gop, frame) = debouncer
+            .peek_due_still(t0 + Duration::from_millis(10))
+            .expect("due");
+        assert_eq!((gop, frame), (2, 9));
+        assert_eq!(
+            debouncer.peek_due_still(t0 + Duration::from_millis(10)),
+            Some((2, 9))
+        );
+
+        let mut buf = worker.acquire_buffer();
+        buf.resize(8 * 4 * 4, 200);
+        worker
+            .try_submit(StillEncodeJob {
+                gop_id: gop,
+                frame_id: frame,
+                width: 8,
+                height: 4,
+                stride: 32,
+                max_long_edge: STILL_MAX_LONG_EDGE,
+                bgra: buf,
+            })
+            .expect("queued");
+        debouncer.mark_emitted(gop, frame);
+        assert_eq!(
+            debouncer.peek_due_still(t0 + Duration::from_millis(50)),
+            None
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let still = loop {
+            if let Ok(s) = rx.try_recv() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "still worker timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(still.header.gop_id, 2);
+        assert_eq!(still.header.frame_id, 9);
+        assert_eq!((still.header.width, still.header.height), (8, 4));
+        assert_eq!(&still.payload[..8], &PNG_SIGNATURE);
+
+        let pool_deadline = Instant::now() + Duration::from_secs(1);
+        while worker.is_busy() && Instant::now() < pool_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let recycled = worker.acquire_buffer();
+        assert!(recycled.capacity() >= 8 * 4 * 4);
+
+        worker.stop();
     }
 }

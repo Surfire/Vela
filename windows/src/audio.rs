@@ -3,8 +3,9 @@
 //! with zero external `libopus` C build dependencies on MSVC.
 
 use bytes::Bytes;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use vela_protocol::{AudioCodec, AudioFrameHeader};
 
 /// Standard Vela audio streaming parameters (48 kHz, stereo, 20ms = 960 frames).
@@ -102,8 +103,10 @@ impl AudioPacketizer {
 }
 
 /// Handle controlling a background WASAPI loopback capture worker.
+/// Joins its background OS thread cleanly on [`Self::stop`] and [`Drop`].
 pub struct WasapiLoopbackController {
     running: Arc<AtomicBool>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for WasapiLoopbackController {
@@ -116,6 +119,7 @@ impl WasapiLoopbackController {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            join_handle: Mutex::new(None),
         }
     }
 
@@ -131,15 +135,27 @@ impl WasapiLoopbackController {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Reap any previously exited worker handle before spawning a new thread.
+        if let Ok(mut slot) = self.join_handle.lock()
+            && let Some(prev) = slot.take()
+        {
+            let _ = prev.join();
+        }
         let flag = Arc::clone(&self.running);
         #[cfg(windows)]
         {
-            std::thread::spawn(move || {
-                if let Err(err) = windows_impl::run_wasapi_loopback(&flag, on_packet) {
-                    tracing::warn!("WASAPI loopback capture stopped: {err}");
-                }
-                flag.store(false, Ordering::SeqCst);
-            });
+            let handle = std::thread::Builder::new()
+                .name("vela-win-wasapi".to_string())
+                .spawn(move || {
+                    if let Err(err) = windows_impl::run_wasapi_loopback(&flag, on_packet) {
+                        tracing::warn!("WASAPI loopback capture stopped: {err}");
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                })
+                .ok();
+            if let Ok(mut slot) = self.join_handle.lock() {
+                *slot = handle;
+            }
         }
         #[cfg(not(windows))]
         {
@@ -147,9 +163,20 @@ impl WasapiLoopbackController {
         }
     }
 
-    /// Signals the background WASAPI loopback worker to stop cleanly.
+    /// Signals the background WASAPI loopback worker to stop and joins its OS thread cleanly.
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.join_handle.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WasapiLoopbackController {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -311,5 +338,15 @@ mod tests {
         assert_eq!(out[0].0.channels, TARGET_CHANNELS);
         assert_eq!(out[0].0.codec, AudioCodec::Pcm16);
         assert_eq!(out[0].1.len(), PACKET_BYTES);
+    }
+
+    #[test]
+    fn wasapi_controller_stops_and_joins_cleanly_on_drop() {
+        let ctrl = WasapiLoopbackController::new();
+        assert!(!ctrl.is_running());
+        ctrl.start(|_, _| {});
+        ctrl.stop();
+        assert!(!ctrl.is_running());
+        drop(ctrl);
     }
 }

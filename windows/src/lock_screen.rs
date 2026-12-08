@@ -193,7 +193,8 @@ pub fn switch_current_thread_to_input_desktop() -> bool {
 }
 
 /// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) by dynamically loading
-/// `sas.dll` (`LoadLibraryW`) and invoking `SendSAS(FALSE)`.
+/// `sas.dll` strictly from System32 (`LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`)
+/// and invoking `SendSAS(FALSE)`.
 ///
 /// Requires `LocalSystem` privileges and registry policy
 /// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration` (`>= 1`,
@@ -287,7 +288,9 @@ mod windows_impl {
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, FreeLibrary, GENERIC_ALL, HANDLE, HMODULE,
     };
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     use windows::Win32::System::RemoteDesktop::{
         WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
         WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
@@ -489,8 +492,8 @@ mod windows_impl {
     }
 
     pub fn trigger_sas_win32() -> Result<()> {
-        let module =
-            unsafe { LoadLibraryW(w!("sas.dll")) }.context("LoadLibraryW(\"sas.dll\") failed")?;
+        let module = unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .context("LoadLibraryExW(\"sas.dll\", LOAD_LIBRARY_SEARCH_SYSTEM32) failed")?;
         let _lib_guard = LibraryGuard(module);
 
         let proc = unsafe { GetProcAddress(module, s!("SendSAS")) }

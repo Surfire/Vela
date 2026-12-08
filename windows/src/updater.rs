@@ -1,14 +1,17 @@
 //! SemVer 2.0 + Stable/RC channel update checker (`vela-update-windows.json`)
-//! with HTTPS enforcement and SHA-256 verification.
+//! with HTTPS + GitHub host pinning, SHA-256 verification, and Win32 Authenticode (`WinVerifyTrust`).
 
 use crate::config::UpdateChannel;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+
+/// User-Agent header reported to GitHub Releases & update endpoints.
+pub const UPDATER_USER_AGENT: &str = concat!("VelaHost-Windows/", env!("CARGO_PKG_VERSION"));
 
 /// Default GitHub Releases manifest feed URL for Windows Vela stable builds.
 pub const DEFAULT_UPDATE_FEED_URL: &str =
@@ -17,6 +20,12 @@ pub const DEFAULT_UPDATE_FEED_URL: &str =
 /// GitHub Releases API URL used to discover prerelease manifests when `UpdateChannel::Prerelease` is selected.
 pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/Surfire/Vela/releases?per_page=10";
+
+/// Trusted GitHub repository path prefix (case-insensitive) for Vela release manifests & binaries.
+pub const TRUSTED_GITHUB_REPO_PATH_PREFIX: &str = "/Surfire/Vela/";
+
+/// Trusted GitHub Releases API path prefix (case-insensitive).
+pub const TRUSTED_GITHUB_API_PATH_PREFIX: &str = "/repos/Surfire/Vela/";
 
 /// Asset filename published in GitHub Releases for Windows update checks.
 pub const WINDOWS_MANIFEST_ASSET_NAME: &str = "vela-update-windows.json";
@@ -40,6 +49,25 @@ pub struct WindowsReleaseManifest {
     pub notes: String,
     #[serde(default)]
     pub min_windows: Option<String>,
+    /// Optional detached manifest signature (base64/hex) for signed-manifest verification readiness.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Optional expected Authenticode signer certificate SHA-256 thumbprint.
+    #[serde(default)]
+    pub signer_thumbprint: Option<String>,
+}
+
+/// Outcome of verifying a Windows installer PE binary with Win32 `WinVerifyTrust`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthenticodeStatus {
+    /// Binary has a valid Authenticode signature chaining to a trusted root.
+    Valid,
+    /// Binary carries no Authenticode signature (e.g. unsigned local/OSS build).
+    Unsigned,
+    /// Binary has an invalid, revoked, untrusted, or tampered Authenticode signature.
+    Invalid { status_code: i32 },
+    /// Verification is unavailable on non-Windows hosts.
+    Unsupported,
 }
 
 /// Outcome of comparing the running version against the fetched release feed.
@@ -194,7 +222,36 @@ pub struct ValidatedDownloadUrl {
     pub path_and_query: String,
 }
 
-/// Enforces HTTPS (or loopback HTTP in test mode), rejects embedded credentials and whitespace.
+/// Returns `true` when `host` is a loopback test address (`127.0.0.1`, `localhost`, `[::1]`).
+fn is_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]"
+}
+
+/// Returns `true` when `(host, path_and_query)` belongs to the pinned GitHub Releases origins
+/// for Vela (`github.com/Surfire/Vela/...`, `api.github.com/repos/Surfire/Vela/...`,
+/// `objects.githubusercontent.com/...`, `release-assets.githubusercontent.com/...`).
+pub fn is_pinned_release_origin(host: &str, path_and_query: &str) -> bool {
+    let host_lower = host.to_ascii_lowercase();
+    let path_lower = path_and_query.to_ascii_lowercase();
+    if path_lower.contains("/../") || path_lower.ends_with("/..") {
+        return false;
+    }
+    match host_lower.as_str() {
+        "github.com" => {
+            path_lower.starts_with(&TRUSTED_GITHUB_REPO_PATH_PREFIX.to_ascii_lowercase())
+        }
+        "api.github.com" => {
+            path_lower.starts_with(&TRUSTED_GITHUB_API_PATH_PREFIX.to_ascii_lowercase())
+        }
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
+            path_lower.starts_with('/')
+        }
+        _ => false,
+    }
+}
+
+/// Enforces HTTPS + trusted GitHub Releases host pinning (or loopback HTTP/HTTPS in test mode),
+/// rejecting embedded credentials, path traversal, and untrusted download hosts.
 pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
     ensure!(
@@ -224,10 +281,16 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Val
         (authority.to_string(), default_port)
     };
     ensure!(!host.is_empty(), "download URL missing host");
+    let loopback = is_loopback_host(&host);
     if !is_https {
         ensure!(
-            host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]",
+            loopback,
             "plain HTTP is only permitted for loopback in tests"
+        );
+    } else if !(allow_loopback_http && loopback) {
+        ensure!(
+            is_pinned_release_origin(&host, &path_and_query),
+            "download URL host/path '{host}' is outside pinned GitHub Releases origins"
         );
     }
 
@@ -303,6 +366,130 @@ pub fn verify_file_sha256(
         "installer SHA-256 mismatch: expected {expected}, got {actual_hex}"
     );
     Ok(())
+}
+
+/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust`.
+///
+/// Always frees `hWVTStateData` via `WTD_STATEACTION_CLOSE` regardless of verification result.
+pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, TRUST_E_NOSIGNATURE};
+        use windows::Win32::Security::WinTrust::{
+            WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+            WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+            WTD_UI_NONE, WinVerifyTrust,
+        };
+        use windows_core::PCWSTR;
+
+        const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
+        const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
+
+        ensure!(
+            path.is_file(),
+            "Authenticode target file does not exist: {}",
+            path.display()
+        );
+        let path_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: PCWSTR::from_raw(path_w.as_ptr()),
+            hFile: HANDLE::default(),
+            pgKnownSubject: std::ptr::null_mut(),
+        };
+        let mut trust_data = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            ..Default::default()
+        };
+        let mut action_guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let invalid_hwnd = HWND((-1isize) as *mut core::ffi::c_void);
+
+        let status =
+            unsafe { WinVerifyTrust(invalid_hwnd, &mut action_guid, (&raw mut trust_data).cast()) };
+        let last_err = unsafe { GetLastError().0 as i32 };
+
+        // Always release WinTrust state data before returning.
+        trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ =
+            unsafe { WinVerifyTrust(invalid_hwnd, &mut action_guid, (&raw mut trust_data).cast()) };
+
+        if status == 0 {
+            Ok(AuthenticodeStatus::Valid)
+        } else if status == TRUST_E_NOSIGNATURE.0
+            && (last_err == 0
+                || last_err == TRUST_E_NOSIGNATURE.0
+                || last_err == TRUST_E_SUBJECT_FORM_UNKNOWN
+                || last_err == TRUST_E_PROVIDER_UNKNOWN)
+        {
+            Ok(AuthenticodeStatus::Unsigned)
+        } else {
+            let code = if status == TRUST_E_NOSIGNATURE.0 && last_err != 0 {
+                last_err
+            } else {
+                status
+            };
+            Ok(AuthenticodeStatus::Invalid { status_code: code })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ensure!(
+            path.is_file(),
+            "Authenticode target file does not exist: {}",
+            path.display()
+        );
+        Ok(AuthenticodeStatus::Unsupported)
+    }
+}
+
+/// Verifies a downloaded installer binary against `manifest` (SHA-256 + expected size) and
+/// Win32 Authenticode (`WinVerifyTrust`).
+///
+/// Always rejects corrupted/untrusted Authenticode signatures; when `require_authenticode` is
+/// `true` or `manifest.signer_thumbprint` is populated, unsigned binaries are also rejected.
+pub fn verify_downloaded_installer(
+    path: &Path,
+    manifest: &WindowsReleaseManifest,
+    require_authenticode: bool,
+) -> Result<AuthenticodeStatus> {
+    let expected_size = (manifest.size > 0).then_some(manifest.size);
+    verify_file_sha256(path, &manifest.sha256, expected_size)?;
+
+    let must_be_signed = require_authenticode || manifest.signer_thumbprint.is_some();
+    let auth = verify_authenticode_signature(path)?;
+    match auth {
+        AuthenticodeStatus::Valid => Ok(AuthenticodeStatus::Valid),
+        AuthenticodeStatus::Invalid { status_code } => {
+            bail!(
+                "installer Authenticode verification failed with status 0x{:08x}",
+                status_code as u32
+            );
+        }
+        AuthenticodeStatus::Unsigned => {
+            if must_be_signed {
+                bail!("installer is unsigned but Authenticode signing is required");
+            }
+            Ok(AuthenticodeStatus::Unsigned)
+        }
+        AuthenticodeStatus::Unsupported => {
+            if must_be_signed {
+                bail!("Authenticode verification is unavailable on this platform");
+            }
+            Ok(AuthenticodeStatus::Unsupported)
+        }
+    }
 }
 
 /// Parses and validates `vela-update-windows.json`.
@@ -468,7 +655,7 @@ fn http_get_bytes(url: &str, max_bytes: usize, allow_loopback_http: bool) -> Res
     let parsed = validate_download_url(url, allow_loopback_http)?;
     let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
 
-    let agent_w = to_wide("VelaHost-Windows/0.1");
+    let agent_w = to_wide(UPDATER_USER_AGENT);
     let session_raw = unsafe {
         WinHttpOpen(
             PCWSTR::from_raw(agent_w.as_ptr()),
@@ -664,9 +851,104 @@ mod tests {
     }
 
     #[test]
-    fn rejects_insecure_http_and_userinfo_urls() {
+    fn rejects_insecure_http_userinfo_and_untrusted_download_hosts() {
         assert!(validate_download_url("http://github.com/Surfire/Vela/x.exe", false).is_err());
-        assert!(validate_download_url("https://user:pass@github.com/x.exe", false).is_err());
+        assert!(
+            validate_download_url("https://user:pass@github.com/Surfire/Vela/x.exe", false)
+                .is_err()
+        );
+        assert!(validate_download_url("https://evil.example.com/Vela-setup.exe", false).is_err());
+        assert!(
+            validate_download_url(
+                "https://github.com/OtherOrg/OtherRepo/releases/download/v1.0.0/x.exe",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_download_url("https://github.com/Surfire/Vela/../Other/x.exe", false).is_err()
+        );
+        assert!(
+            validate_download_url(
+                "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-Setup.exe",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset-123/asset",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://release-assets.githubusercontent.com/github-production-release-asset-123/asset",
+                false
+            )
+            .is_ok()
+        );
         assert!(validate_download_url("http://127.0.0.1:8080/x.exe", true).is_ok());
+    }
+
+    #[test]
+    fn user_agent_tracks_cargo_package_version_and_signed_manifest_fields_parse() {
+        assert!(UPDATER_USER_AGENT.starts_with("VelaHost-Windows/"));
+        assert_eq!(
+            UPDATER_USER_AGENT,
+            format!("VelaHost-Windows/{}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let dir = std::env::temp_dir().join(format!("vela-upd-signed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("Vela-0.5.0-win64-setup.exe");
+        let body = b"fake-signed-installer";
+        std::fs::write(&file_path, body).unwrap();
+        let sha = sha256_hex_bytes(body);
+
+        let manifest_json = format!(
+            r#"{{"version":"0.5.0","url":"https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0-win64-setup.exe","sha256":"{}","size":{},"signature":"sig-b64","signer_thumbprint":"AABBCC"}}"#,
+            sha,
+            body.len()
+        );
+        let manifest = parse_release_manifest(manifest_json.as_bytes(), false).unwrap();
+        assert_eq!(manifest.signature.as_deref(), Some("sig-b64"));
+        assert_eq!(manifest.signer_thumbprint.as_deref(), Some("AABBCC"));
+        // Unsigned payload fails when signer_thumbprint is set (or require_authenticode=true).
+        assert!(verify_downloaded_installer(&file_path, &manifest, false).is_err());
+
+        let mut unsigned_manifest = manifest;
+        unsigned_manifest.signer_thumbprint = None;
+        #[cfg(windows)]
+        {
+            // On Windows, WinVerifyTrust rejects non-PE garbage files (TRUST_E_SUBJECT_FORM_UNKNOWN).
+            assert!(verify_downloaded_installer(&file_path, &unsigned_manifest, false).is_err());
+
+            // Verify against a real PE binary (the current unsigned test runner executable).
+            let real_exe = std::env::current_exe().unwrap();
+            let (exe_size, exe_sha) = sha256_hex_file(&real_exe).unwrap();
+            let exe_manifest = WindowsReleaseManifest {
+                size: exe_size,
+                sha256: exe_sha,
+                ..unsigned_manifest
+            };
+            let status = verify_downloaded_installer(&real_exe, &exe_manifest, false).unwrap();
+            assert!(matches!(
+                status,
+                AuthenticodeStatus::Unsigned | AuthenticodeStatus::Valid
+            ));
+            if status == AuthenticodeStatus::Unsigned {
+                assert!(verify_downloaded_installer(&real_exe, &exe_manifest, true).is_err());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let status =
+                verify_downloaded_installer(&file_path, &unsigned_manifest, false).unwrap();
+            assert_eq!(status, AuthenticodeStatus::Unsupported);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,11 +3,40 @@
 
   let currentState = null;
   let toastTimer = null;
+  let hydrated = false;
+
+  function markHydrated() {
+    if (hydrated) return;
+    hydrated = true;
+    document.body.classList.remove("vela-hydrating");
+  }
+
+  // Fallback timer so standalone HTML preview outside WebView2 never stays hidden.
+  setTimeout(markHydrated, 350);
 
   function postToHost(payload) {
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.postMessage(payload);
     }
+  }
+
+  function switchTab(target) {
+    document.querySelectorAll(".nav-item").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-tab") === target);
+    });
+    document.querySelectorAll(".panel").forEach((p) => {
+      p.hidden = p.id !== `panel-${target}`;
+    });
+  }
+
+  function humanizeDriverLabel(raw, zh) {
+    if (!raw || raw === "None (Mirror Mode)") {
+      return zh ? "未安装（镜像屏幕）" : "Not Installed (Mirror)";
+    }
+    if (raw === "Indirect Display (IddCx)") {
+      return zh ? "虚拟显示器驱动" : "Virtual Display Driver";
+    }
+    return raw;
   }
 
   function isZh() {
@@ -43,6 +72,7 @@
   function renderState(s) {
     currentState = s;
     applyLocale();
+    markHydrated();
     const zh = isZh();
 
     const verMeta = document.getElementById("version-meta");
@@ -70,7 +100,9 @@
     const pill = document.getElementById("status-pill");
     const pillText = document.getElementById("status-pill-text");
     const rttBadge = document.getElementById("live-rtt-badge");
-    if (s.session && s.session.connected) {
+    const sessionActions = document.getElementById("session-actions");
+    const isConnected = !!(s.session && s.session.connected);
+    if (isConnected) {
       pill.className = "status-pill green";
       pillText.textContent = zh
         ? `已连接 · ${s.session.client_name || "Android"}`
@@ -81,15 +113,41 @@
       pillText.textContent = zh ? "等待连接" : "Ready to Pair";
       if (rttBadge) rttBadge.textContent = "-- ms";
     }
+    if (sessionActions) {
+      sessionActions.hidden = !(isConnected && s.session_controls_available);
+    }
+
+    const updatePill = document.getElementById("update-pill");
+    const updatePillText = document.getElementById("update-pill-text");
+    const navUpdateBadge = document.getElementById("nav-update-badge");
+    const availVer = s.update_available_version || "";
+    if (updatePill && updatePillText) {
+      if (availVer) {
+        updatePill.hidden = false;
+        updatePillText.textContent = zh
+          ? `发现新版本 v${availVer}`
+          : `Update v${availVer} Available`;
+      } else {
+        updatePill.hidden = true;
+      }
+    }
+    if (navUpdateBadge) {
+      navUpdateBadge.hidden = !availVer;
+      if (availVer) {
+        navUpdateBadge.textContent = `v${availVer}`;
+      }
+    }
 
     const svcPill = document.getElementById("service-mode-pill");
     if (svcPill) {
       if (s.service_mode_active) {
         svcPill.className = "service-meta active";
-        svcPill.textContent = zh ? "SYSTEM 服务模式 · 支持锁屏/UAC" : "SYSTEM Service · Lock & UAC Ready";
+        svcPill.textContent = zh
+          ? "后台服务模式 · 支持锁屏与 UAC 解锁"
+          : "Background Service · Lock & UAC Ready";
       } else {
         svcPill.className = "service-meta";
-        svcPill.textContent = zh ? "用户模式" : "User Mode";
+        svcPill.textContent = zh ? "桌面模式" : "Desktop Mode";
       }
     }
 
@@ -98,8 +156,9 @@
     const dispRes = document.getElementById("display-res");
     const dispDriver = document.getElementById("display-driver");
     const vddHint = document.getElementById("vdd-hint");
-    const driverLabel = s.vdd_driver || "None (Mirror Mode)";
-    const hasDriver = driverLabel !== "None (Mirror Mode)";
+    const rawDriverLabel = s.vdd_driver || "None (Mirror Mode)";
+    const hasDriver = rawDriverLabel !== "None (Mirror Mode)";
+    const driverLabel = humanizeDriverLabel(rawDriverLabel, zh);
     if (dispDriver) {
       dispDriver.textContent = driverLabel;
       dispDriver.className = hasDriver ? "badge green" : "badge subtle";
@@ -116,8 +175,8 @@
         }
         if (vddHint) {
           vddHint.textContent = zh
-            ? `已检测到 ${driverLabel} 虚拟显示器驱动，Android 端将使用独立手机/平板画布并自动同步分辨率与横竖屏。`
-            : `${driverLabel} virtual display detected; Android streams an isolated canvas with dynamic resolution and orientation.`;
+            ? `已启用 ${driverLabel} 独立画布，Android 连接后会自动匹配分辨率并跟随横竖屏切换。`
+            : `${driverLabel} isolated canvas is active; Android automatically matches resolution and orientation.`;
         }
       } else {
         if (vddBadge) {
@@ -127,11 +186,11 @@
         if (vddHint) {
           vddHint.textContent = hasDriver
             ? (zh
-              ? `已检测到 ${driverLabel} 驱动，但当前未附加虚拟屏幕；将无缝镜像主物理显示器。`
-              : `${driverLabel} driver detected, but no virtual display is currently attached; mirroring active physical monitor.`)
+              ? `已检测到 ${driverLabel}，当前未启用独立虚拟屏，将直接镜像主物理显示器。`
+              : `${driverLabel} is installed but inactive; streaming your active physical monitor.`)
             : (zh
-              ? "未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。"
-              : "No virtual display driver detected; streaming your active physical monitor seamlessly. Install an open-source IddCx virtual display driver for a dedicated phone canvas.");
+              ? "当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。"
+              : "Streaming your active physical monitor. Install a virtual display driver for a dedicated phone/tablet canvas with automatic resolution and rotation.");
         }
       }
     }
@@ -186,17 +245,33 @@
   // Tab navigation
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const target = btn.getAttribute("data-tab");
-      document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b === btn));
-      document.querySelectorAll(".panel").forEach((p) => {
-        p.hidden = p.id !== `panel-${target}`;
-      });
+      switchTab(btn.getAttribute("data-tab"));
     });
   });
+
+  const updatePillBtn = document.getElementById("update-pill");
+  if (updatePillBtn) {
+    updatePillBtn.addEventListener("click", () => {
+      switchTab("about");
+      postToHost({ type: "check_updates" });
+    });
+  }
 
   document.getElementById("btn-copy-qr").addEventListener("click", () => {
     postToHost({ type: "copy_pairing_json" });
   });
+  const btnReturnWindows = document.getElementById("btn-return-windows");
+  if (btnReturnWindows) {
+    btnReturnWindows.addEventListener("click", () => {
+      postToHost({ type: "return_all_windows" });
+    });
+  }
+  const btnDisconnect = document.getElementById("btn-disconnect-session");
+  if (btnDisconnect) {
+    btnDisconnect.addEventListener("click", () => {
+      postToHost({ type: "disconnect_session" });
+    });
+  }
   document.getElementById("btn-refresh-display").addEventListener("click", () => {
     postToHost({ type: "refresh_displays" });
   });

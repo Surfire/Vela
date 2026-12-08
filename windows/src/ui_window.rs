@@ -42,6 +42,8 @@ pub enum HostToUi {
         lan_ip: String,
         tailscale_ip: String,
         fingerprint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pairing_token: Option<String>,
         pairing_json: String,
         qr_svg: String,
         config: HostConfig,
@@ -50,6 +52,8 @@ pub enum HostToUi {
         virtual_display_guide_url: String,
         vdd_driver: String,
         service_mode_active: bool,
+        update_available_version: Option<String>,
+        session_controls_available: bool,
     },
     UpdateResult {
         outcome: UpdateCheckOutcome,
@@ -69,7 +73,42 @@ pub enum UiToHost {
     CopyPairingJson,
     RefreshDisplays,
     CheckUpdates,
+    ReturnAllWindows,
+    DisconnectSession,
     OpenExternalUrl { url: String },
+}
+
+/// Queries the current Windows user's Dark Mode preference from
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
+///
+/// Returns `true` when Windows Apps Dark Mode is active (`AppsUseLightTheme == 0`), and `false`
+/// on light mode or non-Windows platforms.
+pub fn system_prefers_dark_mode() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+        use windows::core::w;
+
+        let mut value: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast()),
+                Some(&mut size),
+            )
+        };
+        err == ERROR_SUCCESS && value == 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Strict CSP header applied to `index.html`.
@@ -184,6 +223,17 @@ impl VelaUiWindow {
         }
     }
 
+    pub fn set_dark_mode(&self, dark_mode: bool) {
+        #[cfg(windows)]
+        {
+            self.inner.set_dark_mode(dark_mode);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dark_mode;
+        }
+    }
+
     #[cfg(windows)]
     pub fn show(
         &self,
@@ -222,9 +272,10 @@ mod windows_impl {
     use std::sync::OnceLock;
     use std::sync::mpsc::Sender;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-        ICoreWebView2Environment, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
+        COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, CreateCoreWebView2EnvironmentWithOptions,
+        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
+        ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
     };
     use webview2_com::{
         CreateCoreWebView2ControllerCompletedHandler,
@@ -233,15 +284,15 @@ mod windows_impl {
         WebResourceRequestedEventHandler, take_pwstr,
     };
     use windows::Win32::Foundation::{
-        ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
-        COLOR_WINDOW, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint,
+        CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, HBRUSH, HDC, HGDIOBJ,
+        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
     use windows::Win32::System::Com::STREAM_SEEK_SET;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -252,8 +303,9 @@ mod windows_impl {
         GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW,
         MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
         SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCREATE,
-        WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+        WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
+        WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Error, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -263,6 +315,25 @@ mod windows_impl {
     const MIN_H: i32 = 520;
     const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
     const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0);
+    const BG_DARK_RGB: (u8, u8, u8) = (0x1C, 0x1C, 0x1F);
+    const BG_LIGHT_RGB: (u8, u8, u8) = (0xFA, 0xF8, 0xF5);
+    /// Windows 10 1903-1909 dark titlebar DWM attribute fallback before Win10 20H1 attribute 20.
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(19);
+
+    fn bg_colorref(dark_mode: bool) -> COLORREF {
+        let (r, g, b) = if dark_mode { BG_DARK_RGB } else { BG_LIGHT_RGB };
+        COLORREF((u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r))
+    }
+
+    fn webview_bg_color(dark_mode: bool) -> COREWEBVIEW2_COLOR {
+        let (r, g, b) = if dark_mode { BG_DARK_RGB } else { BG_LIGHT_RGB };
+        COREWEBVIEW2_COLOR {
+            A: 255,
+            R: r,
+            G: g,
+            B: b,
+        }
+    }
 
     struct WebViewInstance {
         controller: ICoreWebView2Controller,
@@ -280,6 +351,7 @@ mod windows_impl {
             user_data_dir: &Path,
             inbound_tx: Sender<UiToHost>,
             notify_msg: u32,
+            dark_mode: bool,
         ) -> Result<Self> {
             std::fs::create_dir_all(user_data_dir)?;
             let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
@@ -456,6 +528,9 @@ mod windows_impl {
 
             let mut rect = RECT::default();
             unsafe {
+                if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+                    let _ = ctrl2.SetDefaultBackgroundColor(webview_bg_color(dark_mode));
+                }
                 let _ = GetClientRect(parent_hwnd, &mut rect);
                 controller.SetBounds(RECT {
                     left: 0,
@@ -502,6 +577,14 @@ mod windows_impl {
             }
         }
 
+        fn set_dark_mode(&self, dark_mode: bool) {
+            if let Ok(ctrl2) = self.controller.cast::<ICoreWebView2Controller2>() {
+                unsafe {
+                    let _ = ctrl2.SetDefaultBackgroundColor(webview_bg_color(dark_mode));
+                }
+            }
+        }
+
         fn focus(&self) {
             unsafe {
                 let _ = self
@@ -532,6 +615,7 @@ mod windows_impl {
         hwnd: Cell<isize>,
         owner_hwnd: Cell<isize>,
         notify_msg: Cell<u32>,
+        dark_mode: Cell<bool>,
         webview: RefCell<Option<WebViewInstance>>,
     }
 
@@ -541,6 +625,23 @@ mod windows_impl {
                 && let Some(wv) = guard.as_ref()
             {
                 let _ = wv.post_message(msg);
+            }
+        }
+
+        pub fn set_dark_mode(&self, dark_mode: bool) {
+            self.dark_mode.set(dark_mode);
+            let raw = self.hwnd.get();
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                apply_theme(hwnd, dark_mode);
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+            }
+            if let Ok(guard) = self.webview.try_borrow()
+                && let Some(wv) = guard.as_ref()
+            {
+                wv.set_dark_mode(dark_mode);
             }
         }
 
@@ -588,12 +689,21 @@ mod windows_impl {
                 (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
                 std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             );
-            let _ = DwmSetWindowAttribute(
+            if DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&dark_val as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
-            );
+            )
+            .is_err()
+            {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&dark_val as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
         }
     }
 
@@ -610,7 +720,8 @@ mod windows_impl {
                 hIcon: icon_big,
                 hIconSm: icon_small,
                 hCursor: cursor,
-                hbrBackground: HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut core::ffi::c_void),
+                // Paint dark/light background directly in WM_ERASEBKGND to avoid white flash.
+                hbrBackground: HBRUSH::default(),
                 lpszClassName: w!("VelaWinHostUI"),
                 ..Default::default()
             };
@@ -638,9 +749,12 @@ mod windows_impl {
     ) -> Result<()> {
         inner.owner_hwnd.set(owner_hwnd.map_or(0, |h| h.0 as isize));
         inner.notify_msg.set(notify_msg);
+        inner.dark_mode.set(dark_mode);
 
         let hwnd = if inner.hwnd.get() != 0 {
-            HWND(inner.hwnd.get() as *mut core::ffi::c_void)
+            let existing = HWND(inner.hwnd.get() as *mut core::ffi::c_void);
+            apply_theme(existing, dark_mode);
+            existing
         } else {
             let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
             ensure_class(hinstance)?;
@@ -692,7 +806,8 @@ mod windows_impl {
         };
 
         if inner.webview.borrow().is_none() {
-            let wv = WebViewInstance::create(hwnd, user_data_dir, inbound_tx, notify_msg)?;
+            let wv =
+                WebViewInstance::create(hwnd, user_data_dir, inbound_tx, notify_msg, dark_mode)?;
             *inner.webview.borrow_mut() = Some(wv);
         }
 
@@ -710,6 +825,7 @@ mod windows_impl {
             let _ = SetForegroundWindow(hwnd);
         }
         if let Some(wv) = inner.webview.borrow().as_ref() {
+            wv.set_dark_mode(dark_mode);
             wv.resize(client.right.max(1), client.bottom.max(1));
             wv.set_visible(true);
             wv.focus();
@@ -751,6 +867,24 @@ mod windows_impl {
         let inner = unsafe { Rc::from_raw(ptr) };
 
         match msg {
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rect);
+                    let brush = CreateSolidBrush(bg_colorref(inner.dark_mode.get()));
+                    if !brush.is_invalid() {
+                        let _ = FillRect(hdc, &rect, brush);
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                    }
+                }
+                LRESULT(1)
+            }
+            WM_SETTINGCHANGE => {
+                let dark = super::system_prefers_dark_mode();
+                inner.set_dark_mode(dark);
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_CLOSE => {
                 if let Ok(g) = inner.webview.try_borrow()
                     && let Some(wv) = g.as_ref()
@@ -869,6 +1003,7 @@ mod tests {
             lan_ip: "192.168.1.2".into(),
             tailscale_ip: String::new(),
             fingerprint: "abc".into(),
+            pairing_token: Some("tok-win-123".into()),
             pairing_json: "{}".into(),
             qr_svg: String::new(),
             config: HostConfig::default(),
@@ -877,10 +1012,36 @@ mod tests {
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::SudoVda).into(),
             service_mode_active: true,
+            update_available_version: Some("0.5.0".into()),
+            session_controls_available: true,
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
+        assert!(json.contains("\"pairing_token\":\"tok-win-123\""));
         assert!(json.contains("\"service_mode_active\":true"));
+        assert!(json.contains("\"update_available_version\":\"0.5.0\""));
+        assert!(json.contains("\"session_controls_available\":true"));
+
+        let snap_without_token = HostToUi::StateSnapshot {
+            version: "0.3.0".into(),
+            host_name: "WIN".into(),
+            lan_ip: "192.168.1.2".into(),
+            tailscale_ip: String::new(),
+            fingerprint: "abc".into(),
+            pairing_token: None,
+            pairing_json: "{}".into(),
+            qr_svg: String::new(),
+            config: HostConfig::default(),
+            display: DisplayModeStatus::default(),
+            session: SessionStatusSnapshot::default(),
+            virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
+            vdd_driver: format_vdd_driver_label(VddDriverKind::None).into(),
+            service_mode_active: false,
+            update_available_version: None,
+            session_controls_available: false,
+        };
+        let json_no_tok = serde_json::to_string(&snap_without_token).unwrap();
+        assert!(!json_no_tok.contains("pairing_token"));
     }
 
     #[test]
@@ -889,5 +1050,13 @@ mod tests {
         assert_eq!(msg, UiToHost::RequestState);
         let nested = decode_ui_message(r#""{\"type\":\"check_updates\"}""#).unwrap();
         assert_eq!(nested, UiToHost::CheckUpdates);
+        assert_eq!(
+            decode_ui_message(r#"{"type":"return_all_windows"}"#).unwrap(),
+            UiToHost::ReturnAllWindows
+        );
+        assert_eq!(
+            decode_ui_message(r#"{"type":"disconnect_session"}"#).unwrap(),
+            UiToHost::DisconnectSession
+        );
     }
 }

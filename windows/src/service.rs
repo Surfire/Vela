@@ -9,7 +9,7 @@
 //! - Automatic respawn when the active Windows session changes or the agent exits.
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vela_protocol::DEFAULT_PORT;
 
 /// Windows Service Control Manager internal service name.
@@ -44,6 +44,91 @@ pub const SESSION_AGENT_FLAG: &str = "--session-agent";
 /// Sentinel returned by `WTSGetActiveConsoleSessionId` when no console session is attached.
 pub const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
 
+/// Graceful shutdown timeout (ms) before the service supervisor falls back to `TerminateProcess`.
+pub const SESSION_AGENT_GRACEFUL_SHUTDOWN_MS: u32 = 3_000;
+
+/// Returns the protected directory (`%ProgramFiles%\Vela`) where the elevated service binary is staged.
+pub fn staged_service_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(pf) = std::env::var_os("ProgramFiles")
+            && !pf.is_empty()
+        {
+            return PathBuf::from(pf).join("Vela");
+        }
+        PathBuf::from(r"C:\Program Files").join("Vela")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(r"C:\Program Files").join("Vela")
+    }
+}
+
+/// Returns the protected `LocalSystem` service executable path (`%ProgramFiles%\Vela\vela-win.exe`).
+pub fn staged_service_exe_path() -> PathBuf {
+    staged_service_dir().join("vela-win.exe")
+}
+
+/// Validates that `path` is an absolute system-owned service binary path (under `Program Files`)
+/// and NEVER points inside user-writable locations (`AppData`, `Users`, `Temp`, relative paths).
+pub fn is_safe_service_binary_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || !lower.ends_with(".exe") {
+        return false;
+    }
+    // Require Windows drive-letter absolute path (`X:\...`).
+    let bytes = lower.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    if lower.contains("..\\")
+        || lower.contains("\\users\\")
+        || lower.contains("\\appdata\\")
+        || lower.contains("\\temp\\")
+        || lower.contains("\\tmp\\")
+    {
+        return false;
+    }
+    lower.contains("\\program files\\") || lower.contains("\\program files (x86)\\")
+}
+
+/// Resolves a Windows system executable strictly under `%SystemRoot%\System32\<exe_name>`
+/// so privileged processes never rely on unqualified PATH lookup.
+pub fn system32_executable_path(exe_name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("WINDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe_name)
+}
+
+/// Returns the named Win32 graceful shutdown event (`Global\VelaSessionAgentStop_<sid>`)
+/// used by `VelaHostService` to ask `--session-agent` to restore displays/windows cleanly.
+pub fn session_agent_stop_event_name(session_id: u32) -> String {
+    format!(r"Global\VelaSessionAgentStop_{session_id}")
+}
+
+/// Returns the current process's Windows Terminal Services session ID (`None` on non-Windows).
+pub fn current_windows_session_id() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows_impl::current_session_id_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Opens or creates the named manual-reset graceful shutdown event (`Global\VelaSessionAgentStop_<sid>`)
+/// for the current `--session-agent` process.
+#[cfg(windows)]
+pub fn open_current_session_stop_event() -> Option<(u32, windows::Win32::Foundation::HANDLE)> {
+    windows_impl::open_current_session_stop_event_win32()
+}
+
 /// Builds the SCM binary command line (`"<exe_path>" --service`) for `CreateServiceW` / `ChangeServiceConfigW`.
 pub fn build_service_command_line(exe_path: &Path) -> String {
     let raw = exe_path.to_string_lossy();
@@ -68,7 +153,8 @@ pub fn build_session_agent_command_line(exe_path: &Path) -> String {
     }
 }
 
-/// Builds `netsh advfirewall` arguments that allow inbound UDP traffic on `port` (default `47890`).
+/// Builds `netsh advfirewall` arguments that allow inbound UDP traffic on `port` (default `47890`)
+/// strictly on trusted `private,domain` networks (never exposing `public`/`any` silently).
 pub fn build_firewall_netsh_args(port: u16) -> Vec<String> {
     let effective_port = if port == 0 { DEFAULT_PORT } else { port };
     vec![
@@ -81,7 +167,7 @@ pub fn build_firewall_netsh_args(port: u16) -> Vec<String> {
         "action=allow".to_string(),
         "protocol=UDP".to_string(),
         format!("localport={effective_port}"),
-        "profile=any".to_string(),
+        "profile=private,domain".to_string(),
     ]
 }
 
@@ -225,38 +311,46 @@ pub fn run_windows_service() -> Result<()> {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        SOFTWARE_SAS_GENERATION_ALL, SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE,
-        ServiceSessionDecision, VELA_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
-        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WtsSessionCandidate, build_firewall_netsh_args,
-        build_service_command_line, build_session_agent_command_line,
-        decide_service_session_action, select_target_interactive_session,
+        SESSION_AGENT_GRACEFUL_SHUTDOWN_MS, SOFTWARE_SAS_GENERATION_ALL,
+        SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, ServiceSessionDecision,
+        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION, VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME,
+        WtsSessionCandidate, build_firewall_netsh_args, build_service_command_line,
+        build_session_agent_command_line, decide_service_session_action,
+        is_safe_service_binary_path, select_target_interactive_session,
+        session_agent_stop_event_name, staged_service_dir, staged_service_exe_path,
+        system32_executable_path,
     };
-    use anyhow::{Context, Result};
+    use crate::config;
+    use anyhow::{Context, Result, ensure};
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::time::{Duration, Instant};
-    use tracing::{error, info, warn};
+    use tracing::{debug, error, info, warn};
     use vela_protocol::DEFAULT_PORT;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
         ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
-        ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_TIMEOUT,
+        ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::{
         CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation, PSID,
         SECURITY_MAX_SID_SIZE, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
         TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
     };
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
     };
     use windows::Win32::System::RemoteDesktop::{
-        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW,
-        WTSFreeMemory, WTSGetActiveConsoleSessionId,
+        ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive,
+        WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
@@ -271,9 +365,10 @@ mod windows_impl {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
-        NORMAL_PRIORITY_CLASS, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
-        TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW,
+        GetCurrentProcess, GetCurrentProcessId, NORMAL_PRIORITY_CLASS, OpenProcessToken,
+        PROCESS_INFORMATION, ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess,
+        WaitForSingleObject,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -317,8 +412,44 @@ mod windows_impl {
         }
     }
 
+    struct EnvBlockGuard(*mut c_void);
+
+    impl Drop for EnvBlockGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn current_session_id_win32() -> Option<u32> {
+        let mut sid = 0u32;
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) }
+            .ok()
+            .map(|()| sid)
+    }
+
+    fn create_session_stop_event_win32(session_id: u32) -> Result<HandleGuard> {
+        let name = session_agent_stop_event_name(session_id);
+        let name_w = to_wide_null(&name);
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::from_raw(name_w.as_ptr())) }
+            .with_context(|| format!("CreateEventW({name}) failed"))?;
+        Ok(HandleGuard(handle))
+    }
+
+    pub fn open_current_session_stop_event_win32() -> Option<(u32, HANDLE)> {
+        let sid = current_session_id_win32()?;
+        let name = session_agent_stop_event_name(sid);
+        let name_w = to_wide_null(&name);
+        let handle =
+            unsafe { CreateEventW(None, true, false, PCWSTR::from_raw(name_w.as_ptr())) }.ok()?;
+        Some((sid, handle))
     }
 
     pub fn is_running_as_system_win32() -> bool {
@@ -424,8 +555,9 @@ mod windows_impl {
     }
 
     fn configure_windows_firewall(allow: bool) {
+        let netsh_exe = system32_executable_path("netsh.exe");
         // Always delete any previous rule with the same name first to avoid duplicate entries.
-        let delete_res = Command::new("netsh")
+        let delete_res = Command::new(&netsh_exe)
             .args([
                 "advfirewall",
                 "firewall",
@@ -436,19 +568,24 @@ mod windows_impl {
             .creation_flags(CREATE_NO_WINDOW.0)
             .output();
         if let Err(err) = delete_res {
-            warn!("netsh firewall delete rule failed to execute: {err}");
+            warn!(
+                "{} firewall delete rule failed to execute: {err}",
+                netsh_exe.display()
+            );
             return;
         }
 
         if allow {
             let add_args = build_firewall_netsh_args(DEFAULT_PORT);
-            match Command::new("netsh")
+            match Command::new(&netsh_exe)
                 .args(&add_args)
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .output()
             {
                 Ok(out) if out.status.success() => {
-                    info!("Configured Windows Firewall rule '{VELA_FIREWALL_RULE_NAME}'");
+                    info!(
+                        "Configured Windows Firewall rule '{VELA_FIREWALL_RULE_NAME}' (profile=private,domain)"
+                    );
                 }
                 Ok(out) => {
                     warn!(
@@ -458,10 +595,122 @@ mod windows_impl {
                     );
                 }
                 Err(err) => {
-                    warn!("netsh firewall add rule failed to execute: {err}");
+                    warn!(
+                        "{} firewall add rule failed to execute: {err}",
+                        netsh_exe.display()
+                    );
                 }
             }
         }
+    }
+
+    fn paths_same_location(a: &Path, b: &Path) -> bool {
+        let norm = |p: &Path| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_start_matches(r"\\?\")
+                .to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+
+    fn stop_service_if_running(scm: SC_HANDLE) {
+        let name_wide = to_wide_null(VELA_SERVICE_NAME);
+        let Ok(raw_svc) = (unsafe {
+            OpenServiceW(
+                scm,
+                PCWSTR::from_raw(name_wide.as_ptr()),
+                SERVICE_ALL_ACCESS,
+            )
+        }) else {
+            return;
+        };
+        let svc = ScHandleGuard(raw_svc);
+        let mut status = SERVICE_STATUS::default();
+        if unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) }.is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_ok()
+                    && status.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn stage_service_binary(source_exe: &Path) -> Result<PathBuf> {
+        let target_dir = staged_service_dir();
+        let target_exe = staged_service_exe_path();
+        ensure!(
+            is_safe_service_binary_path(&target_exe),
+            "refusing unsafe LocalSystem service path: {}",
+            target_exe.display()
+        );
+
+        std::fs::create_dir_all(&target_dir).with_context(|| {
+            format!(
+                "failed to create protected service dir {}",
+                target_dir.display()
+            )
+        })?;
+        config::harden_path_dacl(&target_dir, config::SDDL_PROGRAM_FILES_BIN)
+            .context("failed to lock down %ProgramFiles%\\Vela DACL")?;
+
+        if !paths_same_location(source_exe, &target_exe) {
+            let tmp_exe = config::generate_hardened_temp_path(&target_exe);
+            std::fs::copy(source_exe, &tmp_exe).with_context(|| {
+                format!(
+                    "failed to stage service binary {} -> {}",
+                    source_exe.display(),
+                    tmp_exe.display()
+                )
+            })?;
+            if let Err(err) = config::harden_path_dacl(&tmp_exe, config::SDDL_PROGRAM_FILES_BIN) {
+                let _ = std::fs::remove_file(&tmp_exe);
+                return Err(err).context("failed to apply DACL to staged service binary");
+            }
+            let tmp_w = to_wide_null(&tmp_exe.to_string_lossy());
+            let dst_w = to_wide_null(&target_exe.to_string_lossy());
+            if let Err(err) = unsafe {
+                MoveFileExW(
+                    PCWSTR::from_raw(tmp_w.as_ptr()),
+                    PCWSTR::from_raw(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } {
+                let _ = std::fs::remove_file(&tmp_exe);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to move staged service binary into {}",
+                        target_exe.display()
+                    )
+                });
+            }
+        }
+
+        config::harden_path_dacl(&target_exe, config::SDDL_PROGRAM_FILES_BIN)
+            .context("failed to enforce protected DACL on staged service binary")?;
+        Ok(target_exe)
+    }
+
+    fn cleanup_staged_service_binary() {
+        let target_exe = staged_service_exe_path();
+        if target_exe.exists() && std::fs::remove_file(&target_exe).is_err() {
+            let target_w = to_wide_null(&target_exe.to_string_lossy());
+            unsafe {
+                let _ = MoveFileExW(
+                    PCWSTR::from_raw(target_w.as_ptr()),
+                    PCWSTR::null(),
+                    MOVEFILE_DELAY_UNTIL_REBOOT,
+                );
+            }
+        }
+        let target_dir = staged_service_dir();
+        let _ = std::fs::remove_dir(&target_dir);
     }
 
     pub fn install_service_win32(exe_path: &Path) -> Result<()> {
@@ -470,9 +719,23 @@ mod windows_impl {
                 .context("OpenSCManagerW failed (Administrator privileges required)")?;
         let scm = ScHandleGuard(scm_raw);
 
+        // Stop any running instance first so the staged `%ProgramFiles%\Vela\vela-win.exe` binary
+        // can be upgraded atomically without sharing violations.
+        if !paths_same_location(exe_path, &staged_service_exe_path()) {
+            stop_service_if_running(scm.0);
+        }
+
+        // Harden `%ProgramData%\Vela` and `%ProgramData%\Vela\certs` before starting LocalSystem.
+        config::ensure_program_data_certs_hardened()
+            .context("failed to harden %ProgramData%\\Vela DACLs")?;
+
+        // Never point LocalSystem at user-writable `{localappdata}\Programs\Vela`; always stage
+        // into `%ProgramFiles%\Vela\vela-win.exe` with SYSTEM/Admin write + Users read-execute.
+        let staged_exe = stage_service_binary(exe_path)?;
+
         let name_wide = to_wide_null(VELA_SERVICE_NAME);
         let display_wide = to_wide_null(VELA_SERVICE_DISPLAY);
-        let bin_cmd = build_service_command_line(exe_path);
+        let bin_cmd = build_service_command_line(&staged_exe);
         let bin_wide = to_wide_null(&bin_cmd);
 
         let svc = match unsafe {
@@ -567,6 +830,7 @@ mod windows_impl {
             Ok(handle) => ScHandleGuard(handle),
             Err(err) if err.code() == HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0) => {
                 configure_windows_firewall(false);
+                cleanup_staged_service_binary();
                 return Ok(());
             }
             Err(err) => return Err(err).context("OpenServiceW failed for VelaHostService"),
@@ -593,6 +857,7 @@ mod windows_impl {
 
         unsafe { DeleteService(svc.0) }.context("DeleteService failed for VelaHostService")?;
         configure_windows_firewall(false);
+        cleanup_staged_service_binary();
         info!("Uninstalled {VELA_SERVICE_NAME}");
         Ok(())
     }
@@ -685,7 +950,15 @@ mod windows_impl {
         select_target_interactive_session(console_sid, &candidates)
     }
 
-    fn spawn_system_session_agent(exe_path: &Path, target_session_id: u32) -> Result<HandleGuard> {
+    fn spawn_system_session_agent(
+        exe_path: &Path,
+        target_session_id: u32,
+    ) -> Result<(HandleGuard, HandleGuard)> {
+        let stop_event = create_session_stop_event_win32(target_session_id)?;
+        unsafe {
+            let _ = ResetEvent(stop_event.0);
+        }
+
         let mut proc_token = HANDLE::default();
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }
             .context("OpenProcessToken failed for LocalSystem service")?;
@@ -717,6 +990,27 @@ mod windows_impl {
             format!("SetTokenInformation(TokenSessionId={target_session_id}) failed")
         })?;
 
+        // Build the active interactive user's environment block so `--session-agent` sees the real
+        // user's `%APPDATA%` and `%USERPROFILE%` instead of Session 0's `systemprofile`.
+        // At pre-login lock screen `WTSQueryUserToken` returns ERROR_NO_TOKEN, which is expected;
+        // `config.rs` also resolves user known folders dynamically after login.
+        let mut env_guard: Option<EnvBlockGuard> = None;
+        let mut user_token = HANDLE::default();
+        if unsafe { WTSQueryUserToken(target_session_id, &mut user_token) }.is_ok() {
+            let user_token_guard = HandleGuard(user_token);
+            let mut env_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { CreateEnvironmentBlock(&mut env_ptr, Some(user_token_guard.0), false) }
+                .is_ok()
+                && !env_ptr.is_null()
+            {
+                env_guard = Some(EnvBlockGuard(env_ptr));
+            }
+        } else {
+            debug!(
+                "No interactive user token in session {target_session_id} yet (pre-login lock screen)"
+            );
+        }
+
         let mut desktop_wide = to_wide_null(r"winsta0\default");
         let cmd_line = build_session_agent_command_line(exe_path);
         let mut cmd_wide = to_wide_null(&cmd_line);
@@ -727,6 +1021,11 @@ mod windows_impl {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        let env_opt = env_guard.as_ref().map(|g| g.0 as *const c_void);
+        let mut creation_flags = CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS;
+        if env_opt.is_some() {
+            creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
 
         unsafe {
             CreateProcessAsUserW(
@@ -736,8 +1035,8 @@ mod windows_impl {
                 None,
                 None,
                 false,
-                CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT,
-                None,
+                creation_flags,
+                env_opt,
                 PCWSTR::null(),
                 &si,
                 &mut pi,
@@ -753,18 +1052,30 @@ mod windows_impl {
             }
         }
         info!(
-            "Spawned privileged session agent pid={} in Windows session {}",
-            pi.dwProcessId, target_session_id
+            "Spawned privileged session agent pid={} in Windows session {} (user_env={})",
+            pi.dwProcessId,
+            target_session_id,
+            env_guard.is_some()
         );
-        Ok(HandleGuard(pi.hProcess))
+        Ok((HandleGuard(pi.hProcess), stop_event))
     }
 
-    fn terminate_child(child: &mut Option<(u32, HandleGuard)>) {
-        if let Some((sid, handle)) = child.take() {
-            info!("Stopping session agent for Windows session {sid}");
+    fn terminate_child(child: &mut Option<(u32, HandleGuard, HandleGuard)>) {
+        if let Some((sid, handle, stop_event)) = child.take() {
+            info!("Requesting graceful shutdown of session agent for Windows session {sid}");
             unsafe {
-                let _ = TerminateProcess(handle.0, 0);
-                let _ = WaitForSingleObject(handle.0, 2000);
+                let _ = SetEvent(stop_event.0);
+                let wait = WaitForSingleObject(handle.0, SESSION_AGENT_GRACEFUL_SHUTDOWN_MS);
+                if wait == WAIT_OBJECT_0 {
+                    info!("Session agent for Windows session {sid} exited cleanly");
+                } else {
+                    warn!(
+                        "Session agent for Windows session {sid} did not exit within {}ms; falling back to TerminateProcess",
+                        SESSION_AGENT_GRACEFUL_SHUTDOWN_MS
+                    );
+                    let _ = TerminateProcess(handle.0, 0);
+                    let _ = WaitForSingleObject(handle.0, 2000);
+                }
             }
         }
     }
@@ -816,14 +1127,14 @@ mod windows_impl {
         report_service_status(status_handle, SERVICE_RUNNING, NO_ERROR.0, 0);
         info!("{VELA_SERVICE_NAME} running (exe={})", exe_path.display());
 
-        let mut running_child: Option<(u32, HandleGuard)> = None;
+        let mut running_child: Option<(u32, HandleGuard, HandleGuard)> = None;
         let mut last_spawn_at: Option<Instant> = None;
 
         loop {
             let stop_requested = SERVICE_STOP_REQUESTED.load(Ordering::SeqCst);
             let active_session = query_active_interactive_session();
             let (running_sid, agent_alive) = match running_child.as_ref() {
-                Some((sid, guard)) => {
+                Some((sid, guard, _)) => {
                     let alive = unsafe { WaitForSingleObject(guard.0, 0) } == WAIT_TIMEOUT;
                     (Some(*sid), alive)
                 }
@@ -847,7 +1158,7 @@ mod windows_impl {
                     sleep_interruptible(Duration::from_millis(500));
                 }
                 ServiceSessionDecision::KeepRunning { .. } => {
-                    if let Some((_, guard)) = running_child.as_ref() {
+                    if let Some((_, guard, _)) = running_child.as_ref() {
                         let _ = unsafe { WaitForSingleObject(guard.0, 500) };
                     } else {
                         sleep_interruptible(Duration::from_millis(500));
@@ -871,8 +1182,8 @@ mod windows_impl {
                     }
                     last_spawn_at = Some(Instant::now());
                     match spawn_system_session_agent(&exe_path, session_id) {
-                        Ok(guard) => {
-                            running_child = Some((session_id, guard));
+                        Ok((guard, stop_evt)) => {
+                            running_child = Some((session_id, guard, stop_evt));
                         }
                         Err(err) => {
                             error!("Failed to launch session agent in session {session_id}: {err}");
@@ -942,10 +1253,49 @@ mod tests {
         assert!(args.contains(&"localport=47890".to_string()));
         assert!(args.contains(&"dir=in".to_string()));
         assert!(args.contains(&"action=allow".to_string()));
+        assert!(args.contains(&"profile=private,domain".to_string()));
+        assert!(!args.contains(&"profile=any".to_string()));
 
         // Port 0 safely defaults back to DEFAULT_PORT.
         let fallback = build_firewall_netsh_args(0);
         assert!(fallback.contains(&format!("localport={DEFAULT_PORT}")));
+    }
+
+    #[test]
+    fn validates_safe_service_binary_paths_and_stop_event_names() {
+        assert!(is_safe_service_binary_path(Path::new(
+            r"C:\Program Files\Vela\vela-win.exe"
+        )));
+        assert!(is_safe_service_binary_path(Path::new(
+            r"D:\Program Files (x86)\Vela\vela-win.exe"
+        )));
+        // Must NEVER allow user-writable LocalAppData / Users / Temp / relative paths!
+        assert!(!is_safe_service_binary_path(Path::new(
+            r"C:\Users\Alice\AppData\Local\Programs\Vela\vela-win.exe"
+        )));
+        assert!(!is_safe_service_binary_path(Path::new(
+            r"C:\Temp\vela-win.exe"
+        )));
+        assert!(!is_safe_service_binary_path(Path::new("vela-win.exe")));
+        assert!(!is_safe_service_binary_path(Path::new(
+            r"C:\Program Files\Vela\..\Users\evil.exe"
+        )));
+
+        assert_eq!(
+            session_agent_stop_event_name(2),
+            r"Global\VelaSessionAgentStop_2"
+        );
+        let netsh = system32_executable_path("netsh.exe");
+        assert!(
+            netsh
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("system32\\netsh.exe")
+                || netsh
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with("system32/netsh.exe")
+        );
     }
 
     #[test]
