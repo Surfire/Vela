@@ -8,29 +8,33 @@
 pub mod abr;
 pub mod p2p;
 pub mod tls;
+pub mod usb_bridge;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use quinn::{Endpoint, IdleTimeout, TransportConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
-    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, FileStreamHeader,
-    MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD, StillFrameHeader, UniStreamKind,
-    VideoFrameHeader, decode_control, encode_control,
+    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorUpdateHeader,
+    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD,
+    StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_control, encode_control,
 };
 
 pub use abr::{AbrAction, AbrController};
 pub use p2p::VELA_P2P_ALPN;
 pub use tls::{HostIdentity, format_fingerprint_hex, parse_fingerprint_hex, sha256_fingerprint};
+pub use usb_bridge::{
+    DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgeServer,
+};
 
 /// Max time a reference video frame stream may remain queued before triggering a new GOP IDR.
 pub const REF_FRAME_STALL_MS: u64 = 200;
@@ -43,6 +47,8 @@ pub const MAX_VIDEO_REORDER_FRAMES: usize = 4;
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Max bytes accepted for a single audio packet payload (64 KiB safety bound).
 pub const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
+/// Max bytes accepted for a single client-rendered cursor PNG payload (256 KiB safety bound).
+pub const MAX_CURSOR_IMAGE_BYTES: usize = 256 * 1024;
 /// Streaming chunk size for secondary bidi QUIC file transfers (64 KiB; never buffers whole files).
 pub const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// 1-byte acknowledgment written by file receiver when stream size & write succeed.
@@ -352,6 +358,7 @@ pub struct VelaServer {
     endpoint: Endpoint,
     identity: HostIdentity,
     p2p_endpoint: Option<iroh::Endpoint>,
+    usb_bridge: Option<UsbBridgeServer>,
 }
 
 enum IncomingKind {
@@ -407,10 +414,21 @@ impl VelaServer {
         server_config.transport_config(build_transport_config());
 
         let endpoint = Endpoint::server(server_config, bind_addr)?;
+        let usb_bridge = endpoint.local_addr().ok().and_then(|udp_addr| {
+            // Production servers (non-zero port) bind DEFAULT_USB_BRIDGE_PORT (47891) best-effort;
+            // ephemeral test servers (port 0) bind an ephemeral loopback port to avoid collisions.
+            let tcp_port = if bind_addr.port() == 0 {
+                0
+            } else {
+                DEFAULT_USB_BRIDGE_PORT
+            };
+            UsbBridgeServer::bind(tcp_port, udp_addr).ok()
+        });
         Ok(Self {
             endpoint,
             identity,
             p2p_endpoint: None,
+            usb_bridge,
         })
     }
 
@@ -449,6 +467,11 @@ impl VelaServer {
         self.p2p_endpoint.as_ref().map(|ep| ep.id().to_string())
     }
 
+    /// Returns the loopback TCP port bound by the USB-C wired bridge, if active.
+    pub fn usb_bridge_port(&self) -> Option<u16> {
+        self.usb_bridge.as_ref().map(UsbBridgeServer::port)
+    }
+
     /// Returns the next raw incoming QUIC connection immediately without blocking on handshake.
     /// Races both direct `quinn` and `iroh` P2P endpoints when P2P is enabled.
     /// Returns `None` only when the server endpoint itself has been closed.
@@ -481,6 +504,9 @@ impl VelaServer {
     }
 
     pub fn close(&self) {
+        if let Some(bridge) = &self.usb_bridge {
+            bridge.close();
+        }
         self.endpoint.close(0u32.into(), b"server shutdown");
         if let Some(p2p_ep) = &self.p2p_endpoint
             && !p2p_ep.is_closed()
@@ -563,13 +589,14 @@ pub async fn connect_race(
     Err(TransportError::AllEndpointsFailed(errors.join("; ")))
 }
 
-/// 3-tier Happy Eyeballs concurrent QUIC race across LAN, Tailscale/secondary IPs, and pure-Rust
-/// `iroh` P2P NAT traversal:
-/// - `t = 0ms`: `candidates[0]` (LAN mDNS)
+/// 4-tier Happy Eyeballs concurrent QUIC race across USB-C wired bridge, LAN, Tailscale/secondary
+/// IPs, and pure-Rust `iroh` P2P NAT traversal:
+/// - `t = 0ms`: `127.0.0.1:47891` USB-C wired bridge (`adb reverse`); instant `ECONNREFUSED` when
+///   unplugged wakes Tier 1 immediately. Returns `connected_label = "usb:wired"` when it wins.
+/// - `t = +60ms` (or immediate on USB fail): `candidates[0]` (LAN mDNS)
 /// - `t = +120ms`: `candidates[1..]` (Tailscale / secondary IPs)
 /// - `t = +350ms`: `iroh` P2P dial (only when `p2p_enabled && p2p_endpoint_id` is non-empty;
-///   starts immediately at `t = 0ms` when `candidates` is empty, or wakes early if all direct
-///   candidates fail before 350ms).
+///   wakes early when all higher-priority direct candidates fail).
 ///
 /// Returns `(VelaSession, connected_label, observed_fingerprint_hex)`.
 pub async fn connect_race_with_p2p(
@@ -580,13 +607,36 @@ pub async fn connect_race_with_p2p(
     custom_relay_url: Option<&str>,
     connect_timeout: Duration,
 ) -> Result<(VelaSession, String, String), TransportError> {
+    connect_race_with_p2p_and_usb(
+        candidates,
+        pinned_fp,
+        p2p_endpoint_id,
+        p2p_enabled,
+        custom_relay_url,
+        Some(DEFAULT_USB_BRIDGE_PORT),
+        connect_timeout,
+    )
+    .await
+}
+
+/// Same as `connect_race_with_p2p`, with configurable USB-C bridge port (useful for testing).
+pub async fn connect_race_with_p2p_and_usb(
+    candidates: &[SocketAddr],
+    pinned_fp: Option<&str>,
+    p2p_endpoint_id: Option<&str>,
+    p2p_enabled: bool,
+    custom_relay_url: Option<&str>,
+    usb_bridge_port: Option<u16>,
+    connect_timeout: Duration,
+) -> Result<(VelaSession, String, String), TransportError> {
     let p2p_id_owned = p2p_endpoint_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let use_p2p = p2p_enabled && p2p_id_owned.is_some();
+    let use_usb = usb_bridge_port.is_some();
 
-    if candidates.is_empty() && !use_p2p {
+    if candidates.is_empty() && !use_p2p && !use_usb {
         return Err(TransportError::AllEndpointsFailed(
             "no candidate addresses or P2P endpoint ID".into(),
         ));
@@ -614,20 +664,55 @@ pub async fn connect_race_with_p2p(
         let _ = p2p::parse_custom_relay_url(relay_owned.as_deref())?;
     }
 
-    let total_attempts = candidates.len() + usize::from(use_p2p);
+    let total_attempts = usize::from(use_usb) + candidates.len() + usize::from(use_p2p);
     let mut handles = Vec::with_capacity(total_attempts);
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<Result<(VelaSession, String, String), String>>(total_attempts);
 
+    let usb_failed = Arc::new(Notify::new());
+    let usb_done = Arc::new(AtomicBool::new(!use_usb));
     let remaining_direct = Arc::new(AtomicUsize::new(candidates.len()));
     let direct_all_failed = Arc::new(Notify::new());
 
+    if let Some(port) = usb_bridge_port {
+        let tx = tx.clone();
+        let usb_failed = usb_failed.clone();
+        let usb_done = usb_done.clone();
+        handles.push(tokio::spawn(async move {
+            let res = connect_single_usb(port, pinned, connect_timeout).await;
+            match res {
+                Ok(winner) => {
+                    let _ = tx.send(Ok(winner)).await;
+                }
+                Err(e) => {
+                    usb_done.store(true, Ordering::Release);
+                    usb_failed.notify_waiters();
+                    let _ = tx.send(Err(format!("usb:{port}: {e}"))).await;
+                }
+            }
+        }));
+    }
+
     for (idx, &addr) in candidates.iter().enumerate() {
         let tx = tx.clone();
+        let usb_failed = usb_failed.clone();
+        let usb_done = usb_done.clone();
         let remaining_direct = remaining_direct.clone();
         let direct_all_failed = direct_all_failed.clone();
         handles.push(tokio::spawn(async move {
-            if idx > 0 {
+            if idx == 0 {
+                // Tier 1: LAN mDNS waits at most +60ms while USB-C probe is active,
+                // waking immediately if USB returns ECONNREFUSED.
+                if use_usb {
+                    let notified = usb_failed.notified();
+                    if !usb_done.load(Ordering::Acquire) {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+                            _ = notified => {}
+                        }
+                    }
+                }
+            } else {
                 // Tier 2: Tailscale / secondary IPs start at +120ms (staggered slightly before P2P).
                 let delay_ms = (120 + 30 * (idx as u64 - 1)).min(240);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -652,6 +737,8 @@ pub async fn connect_race_with_p2p(
     {
         let tx = tx.clone();
         let has_direct = !candidates.is_empty();
+        let usb_failed = usb_failed.clone();
+        let usb_done = usb_done.clone();
         let direct_all_failed = direct_all_failed.clone();
         let remaining_direct = remaining_direct.clone();
         let pinned_passthrough = pinned_raw.unwrap_or_default();
@@ -662,6 +749,15 @@ pub async fn connect_race_with_p2p(
                 if remaining_direct.load(Ordering::Acquire) > 0 {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                        _ = notified => {}
+                    }
+                }
+            } else if use_usb {
+                // Empty LAN candidates: give USB-C wired bridge at most 60ms (wakes <1ms on ECONNREFUSED).
+                let notified = usb_failed.notified();
+                if !usb_done.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(60)) => {}
                         _ = notified => {}
                     }
                 }
@@ -693,6 +789,17 @@ pub async fn connect_race_with_p2p(
         }
     }
     Err(TransportError::AllEndpointsFailed(errors.join("; ")))
+}
+
+async fn connect_single_usb(
+    bridge_port: u16,
+    pinned: Option<[u8; 32]>,
+    timeout: Duration,
+) -> Result<(VelaSession, String, String), TransportError> {
+    let (local_udp_addr, guard) = UsbBridgeClient::connect(bridge_port).await?;
+    let (mut session, _addr, fp_hex) = connect_single(local_udp_addr, pinned, timeout).await?;
+    session.attach_usb_bridge(guard);
+    Ok((session, "usb:wired".to_string(), fp_hex))
 }
 
 async fn connect_single(
@@ -862,25 +969,186 @@ impl VideoReorderBuffer {
     }
 }
 
+struct MediaReceivers {
+    audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
+    video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
+    still_rx: mpsc::Receiver<(StillFrameHeader, Bytes)>,
+    audio_open: bool,
+    video_open: bool,
+    still_open: bool,
+}
+
 /// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
-/// unified transparently across direct `quinn` QUIC and `iroh` P2P connections).
+/// unified transparently across USB-C wired bridge, direct `quinn` QUIC, and `iroh` P2P).
 pub struct VelaSession {
     conn: QuicConn,
     ctrl_send: Mutex<QuicSendStream>,
     ctrl_recv: Mutex<QuicRecvStream>,
+    fast_input_send: Mutex<Option<QuicSendStream>>,
+    cursor_send: Mutex<Option<QuicSendStream>>,
     send_video_state: Mutex<SendVideoState>,
     recv_video_order: Mutex<VideoReorderBuffer>,
+    latest_video_gop: Arc<AtomicU32>,
+    media_rx: Mutex<MediaReceivers>,
+    fast_input_rx: Mutex<mpsc::Receiver<FastInputPacket>>,
+    cursor_rx: Mutex<mpsc::Receiver<(CursorUpdateHeader, Bytes)>>,
+    demux_task: tokio::task::AbortHandle,
+    _usb_bridge: Option<UsbBridgeClient>,
+}
+
+impl Drop for VelaSession {
+    fn drop(&mut self) {
+        self.demux_task.abort();
+    }
 }
 
 impl VelaSession {
     fn new(conn: QuicConn, ctrl_send: QuicSendStream, ctrl_recv: QuicRecvStream) -> Self {
+        let (audio_tx, audio_rx) = mpsc::channel(64);
+        let (video_tx, video_rx) = mpsc::channel(32);
+        let (still_tx, still_rx) = mpsc::channel(8);
+        let (fast_input_tx, fast_input_rx) = mpsc::channel(256);
+        let (cursor_tx, cursor_rx) = mpsc::channel(32);
+        let latest_video_gop = Arc::new(AtomicU32::new(0));
+
+        // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
+        // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03),
+        // CursorUpdate (0x06), or FastInput (0x05).
+        let demux_conn = conn.clone();
+        let demux_latest_gop = latest_video_gop.clone();
+        let demux_handle = tokio::spawn(async move {
+            loop {
+                let mut uni = match demux_conn.accept_uni().await {
+                    Ok(u) => u,
+                    Err(_) => break,
+                };
+                let audio_tx = audio_tx.clone();
+                let video_tx = video_tx.clone();
+                let still_tx = still_tx.clone();
+                let fast_input_tx = fast_input_tx.clone();
+                let cursor_tx = cursor_tx.clone();
+                let latest_gop = demux_latest_gop.clone();
+                tokio::spawn(async move {
+                    let mut kind_byte = [0u8; 1];
+                    if uni.read_exact(&mut kind_byte).await.is_err() {
+                        return;
+                    }
+                    let Ok(kind) = UniStreamKind::try_from(kind_byte[0]) else {
+                        uni.stop(0);
+                        return;
+                    };
+                    match kind {
+                        UniStreamKind::VideoFrame => {
+                            let mut hdr_buf = [0u8; VideoFrameHeader::WIRE_LEN];
+                            if uni.read_exact(&mut hdr_buf).await.is_err() {
+                                return;
+                            }
+                            let Ok(header) = VideoFrameHeader::decode_body(&hdr_buf) else {
+                                return;
+                            };
+                            let min_gop = latest_gop.load(Ordering::Acquire);
+                            if !header.is_keyframe() && header.gop_id < min_gop {
+                                uni.stop(0);
+                                return;
+                            }
+                            let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
+                                return;
+                            };
+                            let _ = video_tx.send((header, Bytes::from(body))).await;
+                        }
+                        UniStreamKind::StillFrame => {
+                            let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
+                            if uni.read_exact(&mut hdr_buf).await.is_err() {
+                                return;
+                            }
+                            let Ok(header) = StillFrameHeader::decode_body(&hdr_buf) else {
+                                return;
+                            };
+                            let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
+                                return;
+                            };
+                            let _ = still_tx.send((header, Bytes::from(body))).await;
+                        }
+                        UniStreamKind::AudioFrame => {
+                            let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
+                            if uni.read_exact(&mut hdr_buf).await.is_err() {
+                                return;
+                            }
+                            let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
+                                return;
+                            };
+                            let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
+                                uni.stop(0);
+                                return;
+                            };
+                            let _ = audio_tx.send((header, Bytes::from(body))).await;
+                        }
+                        UniStreamKind::FastInput => {
+                            let mut buf = [0u8; FastInputPacket::WIRE_LEN];
+                            while uni.read_exact(&mut buf).await.is_ok() {
+                                if let Ok(pkt) = FastInputPacket::decode(&buf)
+                                    && fast_input_tx.send(pkt).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        UniStreamKind::CursorUpdate => {
+                            let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
+                            while uni.read_exact(&mut hdr_buf).await.is_ok() {
+                                let Ok(hdr) = CursorUpdateHeader::decode_body(&hdr_buf) else {
+                                    break;
+                                };
+                                let img_len = hdr.img_len as usize;
+                                if img_len > MAX_CURSOR_IMAGE_BYTES {
+                                    uni.stop(0);
+                                    break;
+                                }
+                                let png = if img_len > 0 {
+                                    let mut img = vec![0u8; img_len];
+                                    if uni.read_exact(&mut img).await.is_err() {
+                                        break;
+                                    }
+                                    Bytes::from(img)
+                                } else {
+                                    Bytes::new()
+                                };
+                                if cursor_tx.send((hdr, png)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
         Self {
             conn,
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ctrl_recv),
+            fast_input_send: Mutex::new(None),
+            cursor_send: Mutex::new(None),
             send_video_state: Mutex::new(SendVideoState::default()),
             recv_video_order: Mutex::new(VideoReorderBuffer::default()),
+            latest_video_gop,
+            media_rx: Mutex::new(MediaReceivers {
+                audio_rx,
+                video_rx,
+                still_rx,
+                audio_open: true,
+                video_open: true,
+                still_open: true,
+            }),
+            fast_input_rx: Mutex::new(fast_input_rx),
+            cursor_rx: Mutex::new(cursor_rx),
+            demux_task: demux_handle.abort_handle(),
+            _usb_bridge: None,
         }
+    }
+
+    fn attach_usb_bridge(&mut self, bridge: UsbBridgeClient) {
+        self._usb_bridge = Some(bridge);
     }
 
     pub fn rtt(&self) -> Duration {
@@ -1251,90 +1519,128 @@ impl VelaSession {
         ))
     }
 
-    /// Receives the next valid media frame (VideoFrame, StillFrame, or AudioFrame), silently
-    /// dropping obsolete video frames from superseded GOPs and healing minor Wi-Fi reordering
-    /// within a GOP so IPPP hardware decoders always see strictly ordered frames.
+    /// Sends a fixed 24-byte `FastInputPacket` over the persistent `0x05` uni-stream (zero JSON).
+    pub async fn send_fast_input(&self, pkt: FastInputPacket) -> Result<(), TransportError> {
+        let mut wire = [0u8; FastInputPacket::WIRE_LEN];
+        pkt.encode(&mut wire);
+        let mut guard = self.fast_input_send.lock().await;
+        if guard.is_none() {
+            let mut uni = self.conn.open_uni().await?;
+            uni.write_all(&[UniStreamKind::FastInput as u8]).await?;
+            *guard = Some(uni);
+        }
+        if let Some(stream) = guard.as_mut()
+            && let Err(e) = stream.write_all(&wire).await
+        {
+            *guard = None;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Receives the next 24-byte `FastInputPacket` from the concurrent uni-stream demuxer.
+    pub async fn recv_fast_input(&self) -> Result<FastInputPacket, TransportError> {
+        self.fast_input_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(TransportError::Closed)
+    }
+
+    /// Sends a `CursorUpdateHeader` + optional PNG bitmap over the persistent `0x06` uni-stream.
+    pub async fn send_cursor_update(
+        &self,
+        mut hdr: CursorUpdateHeader,
+        png: Bytes,
+    ) -> Result<(), TransportError> {
+        if png.len() > MAX_CURSOR_IMAGE_BYTES {
+            return Err(TransportError::Protocol(
+                vela_protocol::ProtocolError::MessageTooLarge(png.len()),
+            ));
+        }
+        hdr.img_len = png.len() as u32;
+        let mut buf = BytesMut::with_capacity(CursorUpdateHeader::WIRE_LEN + png.len());
+        hdr.encode(&mut buf);
+        if !png.is_empty() {
+            buf.extend_from_slice(&png);
+        }
+        let mut guard = self.cursor_send.lock().await;
+        if guard.is_none() {
+            let mut uni = self.conn.open_uni().await?;
+            uni.write_all(&[UniStreamKind::CursorUpdate as u8]).await?;
+            *guard = Some(uni);
+        }
+        if let Some(stream) = guard.as_mut()
+            && let Err(e) = stream.write_all(&buf).await
+        {
+            *guard = None;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Receives the next cursor update `(CursorUpdateHeader, Bytes)` from the concurrent demuxer.
+    pub async fn recv_cursor_update(&self) -> Result<(CursorUpdateHeader, Bytes), TransportError> {
+        self.cursor_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(TransportError::Closed)
+    }
+
+    /// Receives the next valid media frame (AudioFrame with strict priority, VideoFrame through
+    /// `VideoReorderBuffer`, or StillFrame) from the concurrent uni-stream demuxer.
     pub async fn recv_media(&self) -> Result<ReceivedMedia, TransportError> {
         // Fast path: drain any already-buffered consecutive video frame immediately.
         if let Some((header, payload)) = self.recv_video_order.lock().await.pop_ready() {
             return Ok(ReceivedMedia::Video { header, payload });
         }
 
+        let mut rx_guard = self.media_rx.lock().await;
+        let rx = &mut *rx_guard;
         loop {
-            let mut uni = self.conn.accept_uni().await?;
-            let mut kind_byte = [0u8; 1];
-            if uni.read_exact(&mut kind_byte).await.is_err() {
-                continue;
+            if !rx.audio_open && !rx.video_open && !rx.still_open {
+                return Err(TransportError::Closed);
             }
-            let Ok(kind) = UniStreamKind::try_from(kind_byte[0]) else {
-                continue;
-            };
-            match kind {
-                UniStreamKind::VideoFrame => {
-                    let mut hdr_buf = [0u8; VideoFrameHeader::WIRE_LEN];
-                    if uni.read_exact(&mut hdr_buf).await.is_err() {
-                        continue;
-                    }
-                    let Ok(header) = VideoFrameHeader::decode_body(&hdr_buf) else {
-                        continue;
-                    };
-
-                    // GOP epoch & monotonic frame fence: drop frames already superseded before reading body.
-                    {
-                        let order = self.recv_video_order.lock().await;
-                        if !order.should_accept_header(&header) {
-                            uni.stop(0);
-                            continue;
+            tokio::select! {
+                biased;
+                res = rx.audio_rx.recv(), if rx.audio_open => {
+                    match res {
+                        Some((header, payload)) => {
+                            return Ok(ReceivedMedia::Audio { header, payload });
                         }
-                    }
-
-                    let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
-                        continue;
-                    };
-                    let ready = self
-                        .recv_video_order
-                        .lock()
-                        .await
-                        .push(header, Bytes::from(body));
-                    if let Some((ready_hdr, ready_payload)) = ready {
-                        return Ok(ReceivedMedia::Video {
-                            header: ready_hdr,
-                            payload: ready_payload,
-                        });
+                        None => rx.audio_open = false,
                     }
                 }
-                UniStreamKind::StillFrame => {
-                    let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
-                    if uni.read_exact(&mut hdr_buf).await.is_err() {
-                        continue;
+                res = rx.video_rx.recv(), if rx.video_open => {
+                    match res {
+                        Some((header, payload)) => {
+                            let mut order = self.recv_video_order.lock().await;
+                            if !order.should_accept_header(&header) {
+                                continue;
+                            }
+                            let ready = order.push(header, payload);
+                            self.latest_video_gop
+                                .store(order.latest_gop, Ordering::Release);
+                            if let Some((ready_hdr, ready_payload)) = ready {
+                                return Ok(ReceivedMedia::Video {
+                                    header: ready_hdr,
+                                    payload: ready_payload,
+                                });
+                            }
+                        }
+                        None => rx.video_open = false,
                     }
-                    let Ok(header) = StillFrameHeader::decode_body(&hdr_buf) else {
-                        continue;
-                    };
-                    let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
-                        continue;
-                    };
-                    return Ok(ReceivedMedia::Still {
-                        header,
-                        payload: Bytes::from(body),
-                    });
                 }
-                UniStreamKind::AudioFrame => {
-                    let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
-                    if uni.read_exact(&mut hdr_buf).await.is_err() {
-                        continue;
+                res = rx.still_rx.recv(), if rx.still_open => {
+                    match res {
+                        Some((header, payload)) => {
+                            return Ok(ReceivedMedia::Still { header, payload });
+                        }
+                        None => rx.still_open = false,
                     }
-                    let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
-                        continue;
-                    };
-                    let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
-                        uni.stop(0);
-                        continue;
-                    };
-                    return Ok(ReceivedMedia::Audio {
-                        header,
-                        payload: Bytes::from(body),
-                    });
                 }
             }
         }
@@ -2000,5 +2306,249 @@ mod tests {
                 assert_eq!(drained.0.frame_id, 13);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_loopback_quic_handshake_control_and_video() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let bridge_port = server
+            .usb_bridge_port()
+            .expect("ephemeral server must bind USB bridge");
+        let fp = server.fingerprint_hex();
+
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept usb session");
+            let ping = session.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 9090 }));
+            session
+                .send_control(&ControlMessage::Pong {
+                    ts_us: 9090,
+                    rtt_us: 300,
+                    fps: 120,
+                    bitrate_kbps: 45_000,
+                })
+                .await
+                .expect("send pong");
+            session
+                .send_video_frame(
+                    VideoFrameHeader {
+                        gop_id: 1,
+                        frame_id: 1,
+                        pts_us: 8_333,
+                        width: 2800,
+                        height: 1752,
+                        codec: VideoCodec::Hevc,
+                        flags: VIDEO_FLAG_KEYFRAME | vela_protocol::VIDEO_FLAG_TEN_BIT,
+                    },
+                    Bytes::from(vec![0xAB; 16 * 1024]),
+                )
+                .await
+                .expect("send video over usb bridge");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            server.close();
+        });
+
+        let (client, label, observed_fp) = connect_race_with_p2p_and_usb(
+            &[],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(bridge_port),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("connect over USB bridge");
+        assert_eq!(label, "usb:wired");
+        assert_eq!(observed_fp, fp);
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 9090 })
+            .await
+            .unwrap();
+        let pong = client.recv_control().await.unwrap();
+        assert!(matches!(
+            pong,
+            ControlMessage::Pong {
+                ts_us: 9090,
+                fps: 120,
+                ..
+            }
+        ));
+
+        match client.recv_media().await.unwrap() {
+            ReceivedMedia::Video { header, payload } => {
+                assert!(header.is_keyframe());
+                assert!(header.is_ten_bit());
+                assert_eq!(payload.len(), 16 * 1024);
+            }
+            other => panic!("expected video over usb bridge, got {other:?}"),
+        }
+
+        client.close();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_uni_demux_fast_input_cursor_and_audio_video() {
+        use vela_protocol::{AudioCodec, FastInputOp};
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept session");
+            let _ = session.recv_control().await.expect("recv ping");
+
+            // Receive two binary FastInput packets from client on persistent 0x05 stream
+            let p1 = session.recv_fast_input().await.expect("fast input 1");
+            assert_eq!(p1.op_kind().unwrap(), FastInputOp::PointerMove);
+            assert!((p1.f0 - 0.25).abs() < 1e-6);
+            assert!((p1.f1 - 0.75).abs() < 1e-6);
+
+            let p2 = session.recv_fast_input().await.expect("fast input 2");
+            assert_eq!(p2.op_kind().unwrap(), FastInputOp::Stylus);
+            assert_eq!(p2.flags, 0x05);
+            assert!((p2.f2 - 0.9).abs() < 1e-6);
+
+            // Send cursor update with PNG + position-only cursor update on persistent 0x06 stream
+            session
+                .send_cursor_update(
+                    CursorUpdateHeader {
+                        visible: true,
+                        hot_x: 3,
+                        hot_y: 5,
+                        width: 24,
+                        height: 24,
+                        x_norm: 0.4,
+                        y_norm: 0.6,
+                        shape_hash: 0x1122_3344_5566_7788,
+                        img_len: 8,
+                    },
+                    Bytes::from_static(b"\x89PNGDATA"),
+                )
+                .await
+                .expect("send cursor with image");
+
+            session
+                .send_cursor_update(
+                    CursorUpdateHeader {
+                        visible: true,
+                        hot_x: 3,
+                        hot_y: 5,
+                        width: 24,
+                        height: 24,
+                        x_norm: 0.45,
+                        y_norm: 0.65,
+                        shape_hash: 0x1122_3344_5566_7788,
+                        img_len: 0,
+                    },
+                    Bytes::new(),
+                )
+                .await
+                .expect("send cursor move");
+
+            // Send a large 128KB video IDR concurrently with a 20ms Opus audio frame
+            session
+                .send_video_frame(
+                    VideoFrameHeader {
+                        gop_id: 1,
+                        frame_id: 1,
+                        pts_us: 10_000,
+                        width: 2560,
+                        height: 1600,
+                        codec: VideoCodec::Hevc,
+                        flags: VIDEO_FLAG_KEYFRAME,
+                    },
+                    Bytes::from(vec![0x5A; 128 * 1024]),
+                )
+                .await
+                .expect("send large video");
+
+            session
+                .send_audio_frame(
+                    AudioFrameHeader {
+                        seq: 12,
+                        pts_us: 20_000,
+                        sample_rate: 48_000,
+                        channels: 2,
+                        codec: AudioCodec::Opus,
+                    },
+                    Bytes::from_static(b"OPUS_CONCURRENT"),
+                )
+                .await
+                .expect("send audio");
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("client connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+
+        client
+            .send_fast_input(FastInputPacket {
+                op: FastInputOp::PointerMove as u8,
+                flags: 0,
+                aux: 0,
+                f0: 0.25,
+                f1: 0.75,
+                f2: 0.0,
+                f3: 0.0,
+                f4: 0.0,
+            })
+            .await
+            .unwrap();
+        client
+            .send_fast_input(FastInputPacket {
+                op: FastInputOp::Stylus as u8,
+                flags: 0x05,
+                aux: 1,
+                f0: 0.3,
+                f1: 0.4,
+                f2: 0.9,
+                f3: 10.0,
+                f4: -5.0,
+            })
+            .await
+            .unwrap();
+
+        let (c1, png1) = client.recv_cursor_update().await.expect("cursor 1");
+        assert!(c1.visible);
+        assert_eq!(c1.shape_hash, 0x1122_3344_5566_7788);
+        assert_eq!(&png1[..], b"\x89PNGDATA");
+
+        let (c2, png2) = client.recv_cursor_update().await.expect("cursor 2");
+        assert!(c2.visible);
+        assert_eq!(c2.img_len, 0);
+        assert!(png2.is_empty());
+        assert!((c2.x_norm - 0.45).abs() < 1e-6);
+
+        let mut got_video = false;
+        let mut got_audio = false;
+        for _ in 0..2 {
+            match client.recv_media().await.expect("recv media") {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.seq, 12);
+                    assert_eq!(&payload[..], b"OPUS_CONCURRENT");
+                    got_audio = true;
+                }
+                ReceivedMedia::Video { payload, .. } => {
+                    assert_eq!(payload.len(), 128 * 1024);
+                    got_video = true;
+                }
+                other => panic!("unexpected media: {other:?}"),
+            }
+        }
+        assert!(got_video && got_audio);
+
+        client.close();
+        server_task.await.unwrap();
     }
 }

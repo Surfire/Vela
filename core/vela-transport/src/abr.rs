@@ -8,9 +8,17 @@ pub struct AbrAction {
     pub target_fps: u8,
 }
 
+pub const ABR_MIN_KBPS: u32 = 2_000;
+pub const ABR_DEFAULT_MAX_KBPS: u32 = 25_000;
+pub const ABR_HARD_MAX_KBPS: u32 = 50_000;
+pub const ABR_MIN_FPS: u8 = 30;
+pub const ABR_DEFAULT_MAX_FPS: u8 = 60;
+pub const ABR_HARD_MAX_FPS: u8 = 120;
+
 pub struct AbrController {
     min_kbps: u32,
     max_kbps: u32,
+    max_fps: u8,
     current_kbps: u32,
     current_fps: u8,
     baseline_rtt_ms: f64,
@@ -20,15 +28,42 @@ pub struct AbrController {
 
 impl AbrController {
     pub fn new(initial_kbps: u32) -> Self {
-        let clamped = initial_kbps.clamp(2_000, 25_000);
+        Self::with_caps(initial_kbps, ABR_DEFAULT_MAX_KBPS, ABR_DEFAULT_MAX_FPS)
+    }
+
+    pub fn with_caps(initial_kbps: u32, max_kbps: u32, max_fps: u8) -> Self {
+        let clamped_max_kbps = max_kbps.clamp(ABR_MIN_KBPS, ABR_HARD_MAX_KBPS);
+        let clamped_max_fps = max_fps.clamp(ABR_MIN_FPS, ABR_HARD_MAX_FPS);
+        let clamped = initial_kbps.clamp(ABR_MIN_KBPS, clamped_max_kbps);
         Self {
-            min_kbps: 2_000,
-            max_kbps: 25_000,
+            min_kbps: ABR_MIN_KBPS,
+            max_kbps: clamped_max_kbps,
+            max_fps: clamped_max_fps,
             current_kbps: clamped,
-            current_fps: 60,
+            current_fps: clamped_max_fps.min(ABR_DEFAULT_MAX_FPS),
             baseline_rtt_ms: 0.0,
             ewma_rtt_ms: 0.0,
             stable_ticks: 0,
+        }
+    }
+
+    pub fn max_kbps(&self) -> u32 {
+        self.max_kbps
+    }
+
+    pub fn max_fps(&self) -> u8 {
+        self.max_fps
+    }
+
+    /// Updates the bitrate and frame-rate ceiling dynamically (up to 50_000 kbps / 120 fps).
+    pub fn set_caps(&mut self, max_kbps: u32, max_fps: u8) {
+        self.max_kbps = max_kbps.clamp(self.min_kbps, ABR_HARD_MAX_KBPS);
+        self.max_fps = max_fps.clamp(ABR_MIN_FPS, ABR_HARD_MAX_FPS);
+        self.current_kbps = self.current_kbps.min(self.max_kbps);
+        if self.current_fps > self.max_fps
+            || (self.current_kbps >= 12_000 && (self.ewma_rtt_ms == 0.0 || self.ewma_rtt_ms < 10.0))
+        {
+            self.current_fps = self.max_fps;
         }
     }
 
@@ -49,14 +84,27 @@ impl AbrController {
             // Multiplicative decrease on real queuing delay or stall (handles Tailscale DERP gracefully)
             self.current_kbps = ((self.current_kbps as f64) * 0.70) as u32;
             self.current_kbps = self.current_kbps.max(self.min_kbps);
-            self.current_fps = if self.current_kbps <= 4_000 { 30 } else { 60 };
+            self.current_fps = if self.current_kbps <= 4_000 {
+                ABR_MIN_FPS
+            } else if self.current_kbps <= 12_000 {
+                ABR_DEFAULT_MAX_FPS.min(self.max_fps)
+            } else {
+                self.max_fps
+            };
             self.stable_ticks = 0;
         } else if inflation < 12.0 {
             self.stable_ticks += 1;
             if self.stable_ticks >= 4 {
-                self.current_kbps = (self.current_kbps + 1_000).min(self.max_kbps);
-                if self.current_kbps >= 6_000 {
-                    self.current_fps = 60;
+                let step = if self.max_kbps > ABR_DEFAULT_MAX_KBPS && self.ewma_rtt_ms < 5.0 {
+                    2_000
+                } else {
+                    1_000
+                };
+                self.current_kbps = (self.current_kbps + step).min(self.max_kbps);
+                if self.current_kbps >= 12_000 && self.ewma_rtt_ms < 10.0 {
+                    self.current_fps = self.max_fps;
+                } else if self.current_kbps >= 6_000 {
+                    self.current_fps = ABR_DEFAULT_MAX_FPS.min(self.max_fps);
                 }
                 self.stable_ticks = 0;
             }
@@ -117,5 +165,30 @@ mod tests {
         }
         assert_eq!(latest.target_bitrate_kbps, 2_000);
         assert_eq!(latest.target_fps, 30);
+    }
+
+    #[test]
+    fn abr_with_caps_and_set_caps_scales_to_120fps_50mbps_on_wired_lan() {
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let mut latest = abr.on_sample(Duration::from_millis(1), false);
+        assert_eq!(latest.target_bitrate_kbps, 20_000);
+
+        // Low-RTT LAN/USB-C climbs smoothly to 50_000 kbps & 120 fps
+        for _ in 0..80 {
+            latest = abr.on_sample(Duration::from_millis(1), false);
+        }
+        assert_eq!(latest.target_bitrate_kbps, 50_000);
+        assert_eq!(latest.target_fps, 120);
+
+        // Dynamic cap down to 90fps / 35Mbps clamps immediately
+        abr.set_caps(35_000, 90);
+        let clamped = abr.on_sample(Duration::from_millis(1), false);
+        assert_eq!(clamped.target_bitrate_kbps, 35_000);
+        assert_eq!(clamped.target_fps, 90);
+
+        // Dynamic cap raised back to 120fps / 50Mbps works and clamps absurd inputs cleanly
+        abr.set_caps(999_999, 240);
+        assert_eq!(abr.max_kbps(), 50_000);
+        assert_eq!(abr.max_fps(), 120);
     }
 }

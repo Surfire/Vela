@@ -18,6 +18,8 @@ pub enum UniStreamKind {
     VideoFrame = 0x01,
     StillFrame = 0x02,
     AudioFrame = 0x03,
+    FastInput = 0x05,
+    CursorUpdate = 0x06,
 }
 
 impl TryFrom<u8> for UniStreamKind {
@@ -28,6 +30,8 @@ impl TryFrom<u8> for UniStreamKind {
             0x01 => Ok(Self::VideoFrame),
             0x02 => Ok(Self::StillFrame),
             0x03 => Ok(Self::AudioFrame),
+            0x05 => Ok(Self::FastInput),
+            0x06 => Ok(Self::CursorUpdate),
             _ => Err(ProtocolError::UnknownStreamKind(v)),
         }
     }
@@ -43,6 +47,8 @@ pub enum ProtocolError {
     UnknownCodec(u8),
     #[error("unknown still format id: {0}")]
     UnknownStillFormat(u8),
+    #[error("unknown fast input op: {0}")]
+    UnknownFastInputOp(u8),
     #[error("control message too large: {0} bytes")]
     MessageTooLarge(usize),
     #[error("postcard error: {0}")]
@@ -110,6 +116,8 @@ impl TryFrom<u8> for StillFormat {
 
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
 pub const VIDEO_FLAG_DISPOSABLE: u8 = 0x02;
+pub const VIDEO_FLAG_TEN_BIT: u8 = 0x04;
+pub const VIDEO_FLAG_CHROMA_444: u8 = 0x08;
 
 /// Fixed 22-byte header (after 1-byte UniStreamKind) for Stream-per-Frame video packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +140,14 @@ impl VideoFrameHeader {
 
     pub fn is_disposable(&self) -> bool {
         (self.flags & VIDEO_FLAG_DISPOSABLE) != 0
+    }
+
+    pub fn is_ten_bit(&self) -> bool {
+        (self.flags & VIDEO_FLAG_TEN_BIT) != 0
+    }
+
+    pub fn is_chroma_444(&self) -> bool {
+        (self.flags & VIDEO_FLAG_CHROMA_444) != 0
     }
 
     pub fn encode(&self, dst: &mut BytesMut) {
@@ -294,6 +310,142 @@ impl FileStreamHeader {
         Ok(Self {
             transfer_id,
             size_bytes,
+        })
+    }
+}
+
+/// Operation discriminator for zero-JSON binary `FastInputPacket` (`UniStreamKind::FastInput = 0x05`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastInputOp {
+    PointerMove = 1,
+    PointerDelta = 2,
+    Scroll = 3,
+    Stylus = 4,
+}
+
+impl TryFrom<u8> for FastInputOp {
+    type Error = ProtocolError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            1 => Ok(Self::PointerMove),
+            2 => Ok(Self::PointerDelta),
+            3 => Ok(Self::Scroll),
+            4 => Ok(Self::Stylus),
+            _ => Err(ProtocolError::UnknownFastInputOp(v)),
+        }
+    }
+}
+
+/// Fixed 24-byte big-endian binary packet streamed over a persistent `UniStreamKind::FastInput`
+/// (`0x05`) uni-stream for ultra-low-latency high-rate pointer, trackpad, scroll, and stylus input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastInputPacket {
+    pub op: u8,
+    pub flags: u8,
+    pub aux: u16,
+    pub f0: f32,
+    pub f1: f32,
+    pub f2: f32,
+    pub f3: f32,
+    pub f4: f32,
+}
+
+impl FastInputPacket {
+    pub const WIRE_LEN: usize = 24;
+
+    pub fn op_kind(&self) -> Result<FastInputOp, ProtocolError> {
+        FastInputOp::try_from(self.op)
+    }
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) {
+        dst[0] = self.op;
+        dst[1] = self.flags;
+        dst[2..4].copy_from_slice(&self.aux.to_be_bytes());
+        dst[4..8].copy_from_slice(&self.f0.to_be_bytes());
+        dst[8..12].copy_from_slice(&self.f1.to_be_bytes());
+        dst[12..16].copy_from_slice(&self.f2.to_be_bytes());
+        dst[16..20].copy_from_slice(&self.f3.to_be_bytes());
+        dst[20..24].copy_from_slice(&self.f4.to_be_bytes());
+    }
+
+    pub fn decode(src: &[u8; Self::WIRE_LEN]) -> Result<Self, ProtocolError> {
+        let op = src[0];
+        let _ = FastInputOp::try_from(op)?;
+        Ok(Self {
+            op,
+            flags: src[1],
+            aux: u16::from_be_bytes([src[2], src[3]]),
+            f0: f32::from_be_bytes([src[4], src[5], src[6], src[7]]),
+            f1: f32::from_be_bytes([src[8], src[9], src[10], src[11]]),
+            f2: f32::from_be_bytes([src[12], src[13], src[14], src[15]]),
+            f3: f32::from_be_bytes([src[16], src[17], src[18], src[19]]),
+            f4: f32::from_be_bytes([src[20], src[21], src[22], src[23]]),
+        })
+    }
+}
+
+/// Fixed 30-byte big-endian header framed on a persistent `UniStreamKind::CursorUpdate` (`0x06`)
+/// uni-stream: `[visible:u8, has_image:u8, hot_x:u16, hot_y:u16, width:u16, height:u16, x_norm:f32,
+/// y_norm:f32, shape_hash:u64, img_len:u32]`, followed by `img_len` bytes of PNG when `img_len > 0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorUpdateHeader {
+    pub visible: bool,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub shape_hash: u64,
+    pub img_len: u32,
+}
+
+impl CursorUpdateHeader {
+    pub const WIRE_LEN: usize = 30;
+
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(Self::WIRE_LEN);
+        dst.put_u8(u8::from(self.visible));
+        dst.put_u8(u8::from(self.img_len > 0));
+        dst.put_u16(self.hot_x);
+        dst.put_u16(self.hot_y);
+        dst.put_u16(self.width);
+        dst.put_u16(self.height);
+        dst.put_f32(self.x_norm);
+        dst.put_f32(self.y_norm);
+        dst.put_u64(self.shape_hash);
+        dst.put_u32(self.img_len);
+    }
+
+    pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        let visible = src.get_u8() != 0;
+        let has_image = src.get_u8() != 0;
+        let hot_x = src.get_u16();
+        let hot_y = src.get_u16();
+        let width = src.get_u16();
+        let height = src.get_u16();
+        let x_norm = src.get_f32();
+        let y_norm = src.get_f32();
+        let shape_hash = src.get_u64();
+        let raw_img_len = src.get_u32();
+        Ok(Self {
+            visible,
+            hot_x,
+            hot_y,
+            width,
+            height,
+            x_norm,
+            y_norm,
+            shape_hash,
+            img_len: if has_image { raw_img_len } else { 0 },
         })
     }
 }
@@ -554,6 +706,29 @@ pub enum ControlMessage {
         total_bytes: u64,
         done: bool,
         error: String,
+    },
+    // --- v0.3 trailing variants (MUST stay appended at tail for v0.1/v0.2 postcard compatibility) ---
+    /// Client -> Host: advertised display refresh, form factor, codec, cursor, and stylus capabilities.
+    ClientCapabilities {
+        max_refresh_hz: u16,
+        form_factor: String,
+        display_placement: String,
+        supports_hevc_10bit: bool,
+        supports_hevc_444: bool,
+        supports_client_cursor: bool,
+        supports_stylus: bool,
+    },
+    /// Client -> Host: request virtual display placement relative to Mac main display.
+    DisplayPlacementControl {
+        placement: String,
+    },
+    /// Client -> Host: request target display/capture refresh rate in Hz (e.g. 60, 90, 120).
+    RefreshRateControl {
+        target_hz: u16,
+    },
+    /// Client -> Host: request video color/chroma quality mode (e.g. "sdr_420", "10bit_420", "444").
+    VideoQualityControl {
+        color_mode: String,
     },
 }
 
@@ -845,5 +1020,157 @@ mod tests {
         })
         .unwrap();
         assert_eq!(prog_wire[4], 32);
+    }
+
+    #[test]
+    fn video_flags_ten_bit_and_chroma_444_roundtrip() {
+        let hdr = VideoFrameHeader {
+            gop_id: 12,
+            frame_id: 1,
+            pts_us: 99_000,
+            width: 2800,
+            height: 1752,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_TEN_BIT | VIDEO_FLAG_CHROMA_444,
+        };
+        let mut buf = BytesMut::new();
+        hdr.encode(&mut buf);
+        let decoded = VideoFrameHeader::decode_body(&buf[1..]).unwrap();
+        assert_eq!(decoded, hdr);
+        assert!(decoded.is_keyframe());
+        assert!(!decoded.is_disposable());
+        assert!(decoded.is_ten_bit());
+        assert!(decoded.is_chroma_444());
+        assert_eq!(VIDEO_FLAG_TEN_BIT, 0x04);
+        assert_eq!(VIDEO_FLAG_CHROMA_444, 0x08);
+    }
+
+    #[test]
+    fn fast_input_packet_roundtrip_and_errors() {
+        assert_eq!(
+            UniStreamKind::try_from(0x05).unwrap(),
+            UniStreamKind::FastInput
+        );
+        for op in [
+            FastInputOp::PointerMove,
+            FastInputOp::PointerDelta,
+            FastInputOp::Scroll,
+            FastInputOp::Stylus,
+        ] {
+            let pkt = FastInputPacket {
+                op: op as u8,
+                flags: 0x03,
+                aux: 0x1234,
+                f0: 0.425,
+                f1: -12.75,
+                f2: 0.85,
+                f3: 15.0,
+                f4: -30.5,
+            };
+            let mut wire = [0u8; FastInputPacket::WIRE_LEN];
+            pkt.encode(&mut wire);
+            assert_eq!(wire.len(), 24);
+            let decoded = FastInputPacket::decode(&wire).unwrap();
+            assert_eq!(decoded, pkt);
+            assert_eq!(decoded.op_kind().unwrap(), op);
+        }
+
+        let bad = [99u8; FastInputPacket::WIRE_LEN];
+        assert!(matches!(
+            FastInputPacket::decode(&bad),
+            Err(ProtocolError::UnknownFastInputOp(99))
+        ));
+    }
+
+    #[test]
+    fn cursor_update_header_roundtrip_and_errors() {
+        assert_eq!(
+            UniStreamKind::try_from(0x06).unwrap(),
+            UniStreamKind::CursorUpdate
+        );
+        let with_img = CursorUpdateHeader {
+            visible: true,
+            hot_x: 4,
+            hot_y: 6,
+            width: 32,
+            height: 32,
+            x_norm: 0.25,
+            y_norm: 0.75,
+            shape_hash: 0xDEAD_BEEF_CAFE_BABE,
+            img_len: 1024,
+        };
+        let mut buf = BytesMut::new();
+        with_img.encode(&mut buf);
+        assert_eq!(buf.len(), CursorUpdateHeader::WIRE_LEN);
+        assert_eq!(buf[0], 1); // visible
+        assert_eq!(buf[1], 1); // has_image
+        let decoded = CursorUpdateHeader::decode_body(&buf).unwrap();
+        assert_eq!(decoded, with_img);
+
+        let pos_only = CursorUpdateHeader {
+            visible: false,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            shape_hash: 0xDEAD_BEEF_CAFE_BABE,
+            img_len: 0,
+        };
+        let mut buf2 = BytesMut::new();
+        pos_only.encode(&mut buf2);
+        assert_eq!(buf2.len(), 30);
+        assert_eq!(buf2[0], 0); // visible
+        assert_eq!(buf2[1], 0); // has_image
+        let decoded2 = CursorUpdateHeader::decode_body(&buf2).unwrap();
+        assert_eq!(decoded2, pos_only);
+
+        assert!(matches!(
+            CursorUpdateHeader::decode_body(&[0u8; 29]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 30,
+                actual: 29
+            })
+        ));
+    }
+
+    #[test]
+    fn v03_trailing_control_variants_roundtrip_and_indices() {
+        let msgs = vec![
+            (
+                33u8,
+                ControlMessage::ClientCapabilities {
+                    max_refresh_hz: 120,
+                    form_factor: "tablet".into(),
+                    display_placement: "right".into(),
+                    supports_hevc_10bit: true,
+                    supports_hevc_444: false,
+                    supports_client_cursor: true,
+                    supports_stylus: true,
+                },
+            ),
+            (
+                34u8,
+                ControlMessage::DisplayPlacementControl {
+                    placement: "left".into(),
+                },
+            ),
+            (35u8, ControlMessage::RefreshRateControl { target_hz: 120 }),
+            (
+                36u8,
+                ControlMessage::VideoQualityControl {
+                    color_mode: "10bit_420".into(),
+                },
+            ),
+        ];
+        for (expected_discriminant, m) in msgs {
+            let wire = encode_control(&m).unwrap();
+            assert_eq!(wire[4], expected_discriminant);
+            let len = u32::from_be_bytes(wire[0..4].try_into().unwrap()) as usize;
+            assert_eq!(len, wire.len() - 4);
+            let parsed = decode_control(&wire[4..]).unwrap();
+            assert_eq!(parsed, m);
+        }
     }
 }

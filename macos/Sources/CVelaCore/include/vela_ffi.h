@@ -18,6 +18,7 @@ typedef struct VelaServerHandle VelaServerHandle;
 #define VELA_EVENT_ABR_UPDATE          4
 #define VELA_EVENT_REQUEST_KEYFRAME    5
 #define VELA_EVENT_FILE_RECEIVED       6
+#define VELA_EVENT_FAST_INPUT          7
 
 typedef void (*VelaHostEventCallback)(
     void *userdata,
@@ -71,7 +72,7 @@ uint16_t vela_server_port(const VelaServerHandle *handle);
 bool vela_server_send_control_json(const VelaServerHandle *handle, const uint8_t *json_utf8, size_t len);
 
 /// Sends an encoded video frame (Annex-B H.264/HEVC) on a dedicated QUIC uni-stream.
-/// codec: 1 = H264, 2 = HEVC; flags: 0x01 = KEYFRAME, 0x02 = DISPOSABLE.
+/// codec: 1 = H264, 2 = HEVC; flags: 0x01 = KEYFRAME, 0x02 = DISPOSABLE, 0x04 = TEN_BIT, 0x08 = CHROMA_444.
 /// Returns true if a reference frame stalled (>120ms) and caller should force an IDR keyframe.
 bool vela_server_send_video(
     const VelaServerHandle *handle,
@@ -108,6 +109,29 @@ bool vela_server_send_audio_frame(
     uint8_t codec,
     const uint8_t *payload,
     size_t len
+);
+
+/// Sends a client-rendered cursor update (position/visibility + optional PNG bitmap) over the
+/// persistent `0x06` uni-stream. `png_bytes` may be NULL when `png_len == 0`.
+bool vela_server_send_cursor_update(
+    const VelaServerHandle *handle,
+    bool visible,
+    uint16_t hot_x,
+    uint16_t hot_y,
+    uint16_t width,
+    uint16_t height,
+    float x_norm,
+    float y_norm,
+    uint64_t shape_hash,
+    const uint8_t *png_bytes,
+    size_t png_len
+);
+
+/// Updates the active session's ABR frame-rate and bitrate ceilings (up to 120 fps / 50_000 kbps).
+bool vela_server_set_target_fps_cap(
+    const VelaServerHandle *handle,
+    uint8_t max_fps,
+    uint32_t max_bitrate_kbps
 );
 
 /// Stops the QUIC server and frees all resources.

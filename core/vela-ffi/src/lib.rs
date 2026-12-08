@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "android")]
 mod android_jni;
+#[cfg(target_os = "android")]
+mod android_ndk_codec;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::SocketAddr;
@@ -14,10 +16,13 @@ use bytes::Bytes;
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
-    AudioCodec, AudioFrameHeader, ControlMessage, StillFormat, StillFrameHeader, VideoCodec,
-    VideoFrameHeader,
+    AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, StillFormat,
+    StillFrameHeader, VideoCodec, VideoFrameHeader,
 };
-use vela_transport::{AbrAction, AbrController, MAX_AUDIO_FRAME_BYTES, VelaServer, VelaSession};
+use vela_transport::{
+    AbrAction, AbrController, MAX_AUDIO_FRAME_BYTES, MAX_CURSOR_IMAGE_BYTES, VelaServer,
+    VelaSession,
+};
 
 pub const VELA_EVENT_CLIENT_CONNECTED: u32 = 1;
 pub const VELA_EVENT_CLIENT_DISCONNECTED: u32 = 2;
@@ -25,6 +30,7 @@ pub const VELA_EVENT_CONTROL_JSON: u32 = 3;
 pub const VELA_EVENT_ABR_UPDATE: u32 = 4;
 pub const VELA_EVENT_REQUEST_KEYFRAME: u32 = 5;
 pub const VELA_EVENT_FILE_RECEIVED: u32 = 6;
+pub const VELA_EVENT_FAST_INPUT: u32 = 7;
 
 pub type VelaHostEventCallback =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
@@ -50,6 +56,7 @@ impl CallbackCtx {
 struct ActiveSessionSlot {
     session: Arc<VelaSession>,
     video_tx: mpsc::UnboundedSender<(VideoFrameHeader, Bytes)>,
+    abr: Arc<Mutex<AbrController>>,
 }
 
 pub struct VelaServerHandle {
@@ -186,6 +193,9 @@ pub unsafe extern "C" fn vela_server_start_ex(
                 let remote = session.remote_label();
                 let (video_tx, mut video_rx) =
                     mpsc::unbounded_channel::<(VideoFrameHeader, Bytes)>();
+                // Fresh per-session ABR controller (never carries stale WAN/phone RTT across clients).
+                let session_abr = Arc::new(Mutex::new(AbrController::new(20_000)));
+                let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
                 {
                     let mut guard = sess_slot.lock().unwrap();
                     if let Some(prev) = guard.take() {
@@ -194,13 +204,10 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     *guard = Some(ActiveSessionSlot {
                         session: session.clone(),
                         video_tx,
+                        abr: session_abr.clone(),
                     });
                 }
                 cb.emit(VELA_EVENT_CLIENT_CONNECTED, remote.as_bytes());
-
-                // Fresh per-session ABR controller (never carries stale WAN/phone RTT across clients).
-                let session_abr = Arc::new(Mutex::new(AbrController::new(20_000)));
-                let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
 
                 // Strictly ordered per-session video sender pump so consecutive IPPP frames never
                 // invert across multi-threaded Tokio worker spawns.
@@ -242,12 +249,25 @@ pub unsafe extern "C" fn vela_server_start_ex(
                 let abr_sess = session.clone();
                 let abr_ctrl = session_abr.clone();
                 let abr_last = last_abr_emitted.clone();
+                let remote_is_usb = remote.starts_with("usb:");
                 let abr_handle = tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(250));
+                    let mut ultra_low_rtt_boosted = false;
                     loop {
                         tick.tick().await;
                         let rtt = abr_sess.rtt();
-                        let action = abr_ctrl.lock().unwrap().on_sample(rtt, false);
+                        let action = {
+                            let mut ctrl = abr_ctrl.lock().unwrap();
+                            if !ultra_low_rtt_boosted
+                                && (remote_is_usb || rtt < Duration::from_micros(2_500))
+                            {
+                                ultra_low_rtt_boosted = true;
+                                let boosted_kbps = ctrl.max_kbps().max(45_000);
+                                let current_max_fps = ctrl.max_fps();
+                                ctrl.set_caps(boosted_kbps, current_max_fps);
+                            }
+                            ctrl.on_sample(rtt, false)
+                        };
                         let changed = {
                             let mut prev = abr_last.lock().unwrap();
                             if *prev != Some(action) {
@@ -266,6 +286,16 @@ pub unsafe extern "C" fn vela_server_start_ex(
                             );
                             cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
                         }
+                    }
+                });
+
+                // High-rate zero-JSON binary FastInput receive loop (`0x05` persistent uni-stream)
+                let fast_sess = session.clone();
+                let fast_input_handle = tokio::spawn(async move {
+                    let mut wire = [0u8; FastInputPacket::WIRE_LEN];
+                    while let Ok(pkt) = fast_sess.recv_fast_input().await {
+                        pkt.encode(&mut wire);
+                        cb.emit(VELA_EVENT_FAST_INPUT, &wire);
                     }
                 });
 
@@ -322,6 +352,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
 
                 video_handle.abort();
                 abr_handle.abort();
+                fast_input_handle.abort();
                 file_handle.abort();
                 let was_active = {
                     let mut guard = sess_slot.lock().unwrap();
@@ -372,7 +403,7 @@ pub unsafe extern "C" fn vela_server_fingerprint(
     let bytes = h.fingerprint.as_bytes();
     let n = bytes.len().min(out_len - 1);
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), n);
         *out_buf.add(n) = 0;
     }
     n
@@ -400,7 +431,7 @@ pub unsafe extern "C" fn vela_server_p2p_endpoint_id(
     let bytes = id.as_bytes();
     let n = bytes.len().min(out_len - 1);
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), n);
         *out_buf.add(n) = 0;
     }
     n
@@ -688,6 +719,90 @@ pub unsafe extern "C" fn vela_server_send_audio_frame(
     h.rt.spawn(async move {
         let _ = sess.send_audio_frame(header, data).await;
     });
+    true
+}
+
+/// Sends a client-rendered cursor update (position/visibility + optional PNG bitmap) over the
+/// persistent `0x06` uni-stream. `png_bytes` may be null when `png_len == 0`.
+///
+/// # Safety
+/// `handle` must be a live server handle; when `png_len > 0`, `png_bytes` must be readable for `png_len` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vela_server_send_cursor_update(
+    handle: *const VelaServerHandle,
+    visible: bool,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+    x_norm: f32,
+    y_norm: f32,
+    shape_hash: u64,
+    png_bytes: *const u8,
+    png_len: usize,
+) -> bool {
+    if handle.is_null() || png_len > MAX_CURSOR_IMAGE_BYTES || (png_len > 0 && png_bytes.is_null())
+    {
+        return false;
+    }
+    let h = unsafe { &*handle };
+    let Some(sess) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.session.clone())
+    else {
+        return false;
+    };
+    let png = if png_len > 0 {
+        Bytes::copy_from_slice(unsafe { slice::from_raw_parts(png_bytes, png_len) })
+    } else {
+        Bytes::new()
+    };
+    let hdr = CursorUpdateHeader {
+        visible,
+        hot_x,
+        hot_y,
+        width,
+        height,
+        x_norm,
+        y_norm,
+        shape_hash,
+        img_len: png.len() as u32,
+    };
+    h.rt.spawn(async move {
+        let _ = sess.send_cursor_update(hdr, png).await;
+    });
+    true
+}
+
+/// Dynamically updates the active session's ABR frame-rate and bitrate ceilings
+/// (up to 120 fps / 50_000 kbps).
+///
+/// # Safety
+/// `handle` must be a live server handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_set_target_fps_cap(
+    handle: *const VelaServerHandle,
+    max_fps: u8,
+    max_bitrate_kbps: u32,
+) -> bool {
+    if handle.is_null() || max_fps == 0 || max_bitrate_kbps == 0 {
+        return false;
+    }
+    let h = unsafe { &*handle };
+    let Some(abr) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.abr.clone())
+    else {
+        return false;
+    };
+    abr.lock().unwrap().set_caps(max_bitrate_kbps, max_fps);
     true
 }
 
@@ -1077,5 +1192,212 @@ mod tests {
 
         unsafe { vela_server_stop(handle) };
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn v03_control_json_schema_matches_swift_and_kotlin() {
+        let samples = vec![
+            (
+                r#"{"ClientCapabilities":{"max_refresh_hz":120,"form_factor":"tablet","display_placement":"right","supports_hevc_10bit":true,"supports_hevc_444":false,"supports_client_cursor":true,"supports_stylus":true}}"#,
+                ControlMessage::ClientCapabilities {
+                    max_refresh_hz: 120,
+                    form_factor: "tablet".into(),
+                    display_placement: "right".into(),
+                    supports_hevc_10bit: true,
+                    supports_hevc_444: false,
+                    supports_client_cursor: true,
+                    supports_stylus: true,
+                },
+            ),
+            (
+                r#"{"DisplayPlacementControl":{"placement":"left"}}"#,
+                ControlMessage::DisplayPlacementControl {
+                    placement: "left".into(),
+                },
+            ),
+            (
+                r#"{"RefreshRateControl":{"target_hz":120}}"#,
+                ControlMessage::RefreshRateControl { target_hz: 120 },
+            ),
+            (
+                r#"{"VideoQualityControl":{"color_mode":"10bit_420"}}"#,
+                ControlMessage::VideoQualityControl {
+                    color_mode: "10bit_420".into(),
+                },
+            ),
+        ];
+        for (json, expected) in samples {
+            let parsed: ControlMessage = serde_json::from_str(json).unwrap();
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            let reparsed: ControlMessage = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(reparsed, expected);
+        }
+    }
+
+    #[test]
+    fn ffi_v03_fast_input_cursor_update_and_fps_cap_roundtrip() {
+        use vela_protocol::FastInputOp;
+
+        struct V03State {
+            connected: AtomicBool,
+            fast_input: Mutex<Option<[u8; FastInputPacket::WIRE_LEN]>>,
+        }
+
+        extern "C" fn v03_cb(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const V03State) };
+            match event_kind {
+                VELA_EVENT_CLIENT_CONNECTED => {
+                    st.connected.store(true, Ordering::SeqCst);
+                }
+                VELA_EVENT_FAST_INPUT if !data.is_null() && len == FastInputPacket::WIRE_LEN => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    let mut arr = [0u8; FastInputPacket::WIRE_LEN];
+                    arr.copy_from_slice(bytes);
+                    *st.fast_input.lock().unwrap() = Some(arr);
+                }
+                _ => {}
+            }
+        }
+
+        let state = Box::new(V03State {
+            connected: AtomicBool::new(false),
+            fast_input: Mutex::new(None),
+        });
+        let state_ptr = &*state as *const V03State as *mut c_void;
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle =
+            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), v03_cb, state_ptr) };
+        assert!(!handle.is_null());
+
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Validation checks before client connects
+        assert!(!unsafe { vela_server_set_target_fps_cap(handle, 120, 50_000) });
+        assert!(!unsafe {
+            vela_server_send_cursor_update(
+                handle,
+                true,
+                0,
+                0,
+                16,
+                16,
+                0.5,
+                0.5,
+                1,
+                std::ptr::null(),
+                4, // non-zero len with null ptr must fail
+            )
+        });
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect");
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 3 })
+                .await
+                .unwrap();
+            for _ in 0..50 {
+                if state.connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.connected.load(Ordering::SeqCst));
+
+            // 1. Update ABR cap up to 120 fps / 50_000 kbps
+            assert!(unsafe { vela_server_set_target_fps_cap(handle, 120, 50_000) });
+
+            // 2. Client -> Host binary FastInput triggers VELA_EVENT_FAST_INPUT (24B, zero JSON)
+            let sent_pkt = FastInputPacket {
+                op: FastInputOp::PointerDelta as u8,
+                flags: 1,
+                aux: 7,
+                f0: 3.5,
+                f1: -2.25,
+                f2: 0.0,
+                f3: 0.0,
+                f4: 0.0,
+            };
+            client.send_fast_input(sent_pkt).await.unwrap();
+            for _ in 0..50 {
+                if state.fast_input.lock().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let raw = state
+                .fast_input
+                .lock()
+                .unwrap()
+                .expect("expected VELA_EVENT_FAST_INPUT");
+            assert_eq!(FastInputPacket::decode(&raw).unwrap(), sent_pkt);
+
+            // 3. Host -> Client cursor update with PNG + position-only (NULL png_bytes)
+            let png = b"\x89PNGCURSOR";
+            assert!(unsafe {
+                vela_server_send_cursor_update(
+                    handle,
+                    true,
+                    2,
+                    4,
+                    32,
+                    32,
+                    0.2,
+                    0.8,
+                    0xABCD,
+                    png.as_ptr(),
+                    png.len(),
+                )
+            });
+            let (hdr, recv_png) = client.recv_cursor_update().await.expect("cursor png");
+            assert!(hdr.visible);
+            assert_eq!(
+                (hdr.hot_x, hdr.hot_y, hdr.width, hdr.height),
+                (2, 4, 32, 32)
+            );
+            assert_eq!(hdr.shape_hash, 0xABCD);
+            assert_eq!(&recv_png[..], png);
+
+            assert!(unsafe {
+                vela_server_send_cursor_update(
+                    handle,
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.5,
+                    0.5,
+                    0xABCD,
+                    std::ptr::null(),
+                    0,
+                )
+            });
+            let (hdr2, recv_png2) = client.recv_cursor_update().await.expect("cursor hide");
+            assert!(!hdr2.visible);
+            assert_eq!(hdr2.img_len, 0);
+            assert!(recv_png2.is_empty());
+
+            client.close();
+        });
+
+        unsafe { vela_server_stop(handle) };
     }
 }
