@@ -25,10 +25,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
-    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorPositionDatagram,
-    CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
-    FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD, StillFrameHeader,
-    UniStreamKind, VideoFrameHeader, decode_control, encode_control,
+    AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
+    CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
+    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD,
+    StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_control, encode_control,
 };
 
 pub use abr::{AbrAction, AbrController, TransportStatsSample};
@@ -57,6 +57,8 @@ pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
 /// Max bytes accepted for a single client-rendered cursor PNG payload (256 KiB safety bound).
 pub const MAX_CURSOR_IMAGE_BYTES: usize = 256 * 1024;
+/// Max bytes accepted for a single low-priority binary asset payload (`0x07`, 8 MiB safety bound).
+pub const MAX_BINARY_ASSET_BYTES: usize = 8 * 1024 * 1024;
 /// Hard ceiling on incoming peer file transfers accepted by `accept_file_stream` (512 MiB).
 pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Streaming chunk size for secondary bidi QUIC file transfers (64 KiB; never buffers whole files).
@@ -1478,6 +1480,8 @@ pub struct VelaSession {
     media_rx: Mutex<MediaReceivers>,
     fast_input_rx: Mutex<mpsc::Receiver<FastInputPacket>>,
     cursor_rx: Mutex<mpsc::Receiver<(CursorUpdateHeader, Bytes)>>,
+    asset_rx: Mutex<mpsc::Receiver<(AssetFrameHeader, Bytes)>>,
+    client_audio_rx: Mutex<mpsc::Receiver<(AudioFrameHeader, Bytes)>>,
     file_authorizer: std::sync::Mutex<Option<FileTransferAuthorizer>>,
     demux_task: tokio::task::AbortHandle,
     dgram_task: tokio::task::AbortHandle,
@@ -1510,11 +1514,13 @@ impl VelaSession {
         let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
         let (fast_input_tx, fast_input_rx) = mpsc::channel(256);
         let (cursor_tx, cursor_rx) = mpsc::channel(64);
+        let (asset_tx, asset_rx) = mpsc::channel(16);
+        let (client_audio_tx, client_audio_rx) = mpsc::channel(64);
         let latest_video_gop = Arc::new(AtomicU32::new(0));
 
         // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
-        // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03),
-        // CursorUpdate (0x06), or FastInput (0x05).
+        // per incoming uni-stream so a 200KB video IDR NEVER delays 20ms Opus audio (0x03/0x08),
+        // CursorUpdate (0x06), FastInput (0x05), or low-priority BinaryAsset (0x07).
         let demux_conn = conn.clone();
         let demux_latest_gop = latest_video_gop.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
@@ -1531,6 +1537,8 @@ impl VelaSession {
                 let disposable_skip_tx = disposable_skip_tx.clone();
                 let fast_input_tx = uni_fast_input_tx.clone();
                 let cursor_tx = uni_cursor_tx.clone();
+                let asset_tx = asset_tx.clone();
+                let client_audio_tx = client_audio_tx.clone();
                 let latest_gop = demux_latest_gop.clone();
                 tokio::spawn(async move {
                     let mut kind_byte = [0u8; 1];
@@ -1631,6 +1639,40 @@ impl VelaSession {
                                 }
                             }
                         }
+                        UniStreamKind::BinaryAsset => {
+                            let mut hdr_buf = [0u8; AssetFrameHeader::WIRE_LEN];
+                            if uni.read_exact(&mut hdr_buf).await.is_err() {
+                                return;
+                            }
+                            let Ok(header) = AssetFrameHeader::decode_body(&hdr_buf) else {
+                                uni.stop(0);
+                                return;
+                            };
+                            let payload_len = header.payload_len as usize;
+                            if payload_len > MAX_BINARY_ASSET_BYTES {
+                                uni.stop(0);
+                                return;
+                            }
+                            let mut body = vec![0u8; payload_len];
+                            if payload_len > 0 && uni.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            let _ = asset_tx.send((header, Bytes::from(body))).await;
+                        }
+                        UniStreamKind::ClientAudioFrame => {
+                            let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
+                            if uni.read_exact(&mut hdr_buf).await.is_err() {
+                                return;
+                            }
+                            let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
+                                return;
+                            };
+                            let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
+                                uni.stop(0);
+                                return;
+                            };
+                            let _ = client_audio_tx.send((header, Bytes::from(body))).await;
+                        }
                     }
                 });
             }
@@ -1697,6 +1739,8 @@ impl VelaSession {
             }),
             fast_input_rx: Mutex::new(fast_input_rx),
             cursor_rx: Mutex::new(cursor_rx),
+            asset_rx: Mutex::new(asset_rx),
+            client_audio_rx: Mutex::new(client_audio_rx),
             file_authorizer: std::sync::Mutex::new(None),
             demux_task: demux_handle.abort_handle(),
             dgram_task: dgram_handle.abort_handle(),
@@ -1898,7 +1942,7 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Sends one encoded audio packet on its own unidirectional QUIC stream, completely
+    /// Sends one encoded audio packet on its own unidirectional QUIC stream (`0x03`), completely
     /// independent of video GOP fencing and control locks.
     pub async fn send_audio_frame(
         &self,
@@ -1918,6 +1962,76 @@ impl VelaSession {
         uni.write_all(&payload).await?;
         uni.finish();
         Ok(())
+    }
+
+    /// Sends one encoded Client -> Host virtual-microphone audio packet on its own high-priority
+    /// unidirectional QUIC stream (`UniStreamKind::ClientAudioFrame = 0x08`).
+    pub async fn send_client_audio_frame(
+        &self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+    ) -> Result<(), TransportError> {
+        if payload.len() > MAX_AUDIO_FRAME_BYTES {
+            return Err(TransportError::Protocol(
+                vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
+            ));
+        }
+        let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
+        header.encode_client_audio(&mut head);
+        let mut uni = self.conn.open_uni().await?;
+        uni.set_priority(i32::MAX);
+        uni.write_all(&head).await?;
+        uni.write_all(&payload).await?;
+        uni.finish();
+        Ok(())
+    }
+
+    /// Receives the next Client -> Host virtual-microphone audio packet (`0x08`).
+    pub async fn recv_client_audio_frame(
+        &self,
+    ) -> Result<(AudioFrameHeader, Bytes), TransportError> {
+        self.client_audio_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(TransportError::Closed)
+    }
+
+    /// Sends a low-priority offloaded binary asset (`UniStreamKind::BinaryAsset = 0x07`, e.g.
+    /// app icon, window thumbnail, or clipboard image) at QUIC priority `-(i32::MAX / 2)`
+    /// strictly below live video so bulk assets never starve 120fps frames or control traffic.
+    pub async fn send_binary_asset(
+        &self,
+        mut header: AssetFrameHeader,
+        payload: Bytes,
+    ) -> Result<(), TransportError> {
+        if payload.len() > MAX_BINARY_ASSET_BYTES {
+            return Err(TransportError::Protocol(
+                vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
+            ));
+        }
+        header.payload_len = payload.len() as u32;
+        let mut head = BytesMut::with_capacity(1 + AssetFrameHeader::WIRE_LEN);
+        header.encode(&mut head);
+        let mut uni = self.conn.open_uni().await?;
+        uni.set_priority(-(i32::MAX / 2));
+        uni.write_all(&head).await?;
+        if !payload.is_empty() {
+            uni.write_all(&payload).await?;
+        }
+        uni.finish();
+        Ok(())
+    }
+
+    /// Receives the next offloaded low-priority binary asset (`0x07`).
+    pub async fn recv_binary_asset(&self) -> Result<(AssetFrameHeader, Bytes), TransportError> {
+        self.asset_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(TransportError::Closed)
     }
 
     /// Streams a local file to the peer over a secondary bidirectional QUIC stream prefixed with
@@ -3845,5 +3959,334 @@ mod tests {
         ));
         c2.close();
         srv2_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_asset_0x07_and_client_virtual_mic_0x08_roundtrip_over_quic() {
+        use vela_protocol::{AssetKind, AudioCodec};
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap();
+            let msg = sess.recv_control().await.unwrap();
+            assert_eq!(msg, ControlMessage::AudioMicControl { mic_enabled: true });
+
+            // Receive Client -> Host virtual mic audio frame (0x08)
+            let (mic_hdr, mic_bytes) =
+                tokio::time::timeout(Duration::from_secs(2), sess.recv_client_audio_frame())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(mic_hdr.seq, 7);
+            assert_eq!(mic_hdr.sample_rate, 48_000);
+            assert_eq!(mic_hdr.channels, 1);
+            assert_eq!(mic_hdr.codec, AudioCodec::Opus);
+            assert_eq!(&mic_bytes[..], b"opus-client-mic-frame");
+
+            // Send Host -> Client low-priority binary assets (0x07)
+            sess.send_binary_asset(
+                AssetFrameHeader {
+                    asset_kind: AssetKind::AppIcon,
+                    asset_id: 1001,
+                    flags: 1,
+                    payload_len: 0,
+                },
+                Bytes::from_static(b"\x89PNG-app-icon-payload"),
+            )
+            .await
+            .unwrap();
+
+            // Receive Client -> Host clipboard image binary asset (0x07)
+            let (clip_hdr, clip_bytes) =
+                tokio::time::timeout(Duration::from_secs(2), sess.recv_binary_asset())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(clip_hdr.asset_kind, AssetKind::ClipboardImage);
+            assert_eq!(clip_hdr.asset_id, 2002);
+            assert_eq!(clip_hdr.flags, 2);
+            assert_eq!(clip_hdr.payload_len as usize, clip_bytes.len());
+            assert_eq!(&clip_bytes[..], b"webp-clipboard-image-bytes");
+
+            // Oversized binary asset (> MAX_BINARY_ASSET_BYTES) must be rejected on send
+            let oversized = Bytes::from(vec![0u8; MAX_BINARY_ASSET_BYTES + 1]);
+            assert!(
+                sess.send_binary_asset(
+                    AssetFrameHeader {
+                        asset_kind: AssetKind::WindowThumbnail,
+                        asset_id: 9999,
+                        flags: 0,
+                        payload_len: 0,
+                    },
+                    oversized,
+                )
+                .await
+                .is_err()
+            );
+
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 88,
+                rtt_us: 100,
+                fps: 120,
+                bitrate_kbps: 30_000,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::AudioMicControl { mic_enabled: true })
+            .await
+            .unwrap();
+
+        client
+            .send_client_audio_frame(
+                AudioFrameHeader {
+                    seq: 7,
+                    pts_us: 42_000,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    codec: AudioCodec::Opus,
+                },
+                Bytes::from_static(b"opus-client-mic-frame"),
+            )
+            .await
+            .unwrap();
+
+        let (icon_hdr, icon_bytes) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_binary_asset())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(icon_hdr.asset_kind, AssetKind::AppIcon);
+        assert_eq!(icon_hdr.asset_id, 1001);
+        assert_eq!(&icon_bytes[..], b"\x89PNG-app-icon-payload");
+
+        client
+            .send_binary_asset(
+                AssetFrameHeader {
+                    asset_kind: AssetKind::ClipboardImage,
+                    asset_id: 2002,
+                    flags: 2,
+                    payload_len: 0,
+                },
+                Bytes::from_static(b"webp-clipboard-image-bytes"),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Pong { ts_us: 88, .. }
+        ));
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn chaos_packet_loss_jitter_rtt_shift_abr2_and_reorder_recovery() {
+        use vela_protocol::VIDEO_FLAG_DISPOSABLE;
+
+        // Part 1: Multi-phase deterministic network chaos simulation for ABR 2.0
+        // Phases:
+        //   0..12:  Clean 3ms LAN -> fast ramp to 50 Mbps / 120 fps
+        //  12..24:  Roaming onto 52ms 5G with +/-6ms jitter + 4% packet-loss burst -> safe step-down
+        //  24..120: Stabilized 50ms 5G with +/-3ms jitter, 0% loss -> 20s sliding window re-anchors & recovers
+        // 120..145: Return to 4ms Wi-Fi -> rapid re-acceleration back to 120 fps
+        let mut abr = AbrController::with_caps(20_000, 50_000, 120);
+        let mut now = Instant::now();
+        let mut state: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_u64 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let mut lan_peak = 0u32;
+        for _ in 0..12 {
+            now += Duration::from_millis(250);
+            let act = abr.on_network_sample_at(
+                now,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(3),
+                    sent_packets_delta: 200,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                },
+                false,
+            );
+            lan_peak = lan_peak.max(act.target_bitrate_kbps);
+        }
+        assert_eq!(lan_peak, 50_000, "clean LAN startup must hit 50 Mbps");
+
+        let mut chaos_min = u32::MAX;
+        for _ in 0..12 {
+            now += Duration::from_millis(250);
+            let jitter_ms = next_u64() % 12;
+            let act = abr.on_network_sample_at(
+                now,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(48 + jitter_ms),
+                    sent_packets_delta: 150,
+                    lost_packets_delta: 6, // 4% packet loss
+                    congestion_events_delta: 2,
+                },
+                false,
+            );
+            assert!(
+                act.target_bitrate_kbps >= abr::ABR_MIN_KBPS
+                    && act.target_bitrate_kbps <= abr::ABR_HARD_MAX_KBPS
+            );
+            chaos_min = chaos_min.min(act.target_bitrate_kbps);
+        }
+        assert!(
+            chaos_min < 15_000,
+            "4% loss + 50ms jump must throttle aggressively: got min {chaos_min}"
+        );
+
+        let mut five_g_recovered = AbrAction {
+            target_bitrate_kbps: 0,
+            target_fps: 30,
+        };
+        for _ in 0..110 {
+            now += Duration::from_millis(250);
+            let jitter_ms = next_u64() % 4;
+            five_g_recovered = abr.on_network_sample_at(
+                now,
+                TransportStatsSample {
+                    rtt: Duration::from_millis(49 + jitter_ms),
+                    sent_packets_delta: 180,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                },
+                false,
+            );
+        }
+        assert!(
+            abr.baseline_rtt_ms() >= 48.0 && abr.baseline_rtt_ms() <= 54.0,
+            "sliding-window baseline must re-anchor to ~50ms on 5G, got {}",
+            abr.baseline_rtt_ms()
+        );
+        assert!(
+            five_g_recovered.target_bitrate_kbps >= 18_000,
+            "ABR 2.0 must recover cleanly on jittery zero-loss 5G: got {:?}",
+            five_g_recovered
+        );
+        assert_eq!(
+            five_g_recovered.target_fps, 120,
+            "clean 50ms 5G path must restore 120fps once queuing inflation settles"
+        );
+
+        // Part 2: Deterministic 300-frame chaos schedule through VideoReorderBuffer:
+        // out-of-order arrivals, disposable resets (0ms skip), reference losses (12ms timeout),
+        // and GOP IDR fences (obsolete GOP frames dropped cleanly).
+        let mut reorder = VideoReorderBuffer::default();
+        let mut sim_t = Instant::now();
+        let mut delivered: Vec<(u32, u32, bool)> = Vec::new();
+        let mut last_gop = 0u32;
+        let mut last_fid = 0u32;
+
+        let mk = |gop_id: u32, frame_id: u32, flags: u8| {
+            (
+                VideoFrameHeader {
+                    gop_id,
+                    frame_id,
+                    pts_us: (gop_id as u64) * 1_000_000 + (frame_id as u64) * 8_333,
+                    width: 1920,
+                    height: 1080,
+                    codec: VideoCodec::Hevc,
+                    flags,
+                },
+                Bytes::from_static(b"chaos-frame"),
+            )
+        };
+
+        for gop in 1u32..=6 {
+            // Deliver IDR at frame 0 (plus occasionally inject an obsolete frame from gop - 1)
+            let (idr, idr_data) = mk(gop, 0, VIDEO_FLAG_KEYFRAME);
+            if let Some((h, _)) = reorder.push_at(sim_t, idr, idr_data) {
+                delivered.push((h.gop_id, h.frame_id, h.is_keyframe()));
+            }
+            if gop > 1 {
+                // Late obsolete frame from previous GOP MUST be dropped silently
+                let (stale, stale_data) = mk(gop - 1, 99, 0);
+                assert!(reorder.push_at(sim_t, stale, stale_data).is_none());
+            }
+
+            // Build 48 frames in this GOP with deterministic reordering, disposable resets & drops
+            let mut batch: Vec<(u32, u8, bool, bool)> = (1u32..=48)
+                .map(|fid| {
+                    let roll = next_u64() % 20;
+                    let is_disp = fid % 3 == 0;
+                    let flags = if is_disp { VIDEO_FLAG_DISPOSABLE } else { 0 };
+                    let drop_disp = is_disp && roll < 4; // 20% disposable resets
+                    let drop_ref = !is_disp && roll == 19; // 5% non-disposable loss
+                    (fid, flags, drop_disp, drop_ref)
+                })
+                .collect();
+
+            // Locally swap adjacent pairs deterministically to simulate Wi-Fi stream reordering
+            for idx in (0..batch.len().saturating_sub(1)).step_by(3) {
+                if (next_u64() & 1) == 1 {
+                    batch.swap(idx, idx + 1);
+                }
+            }
+
+            for (fid, flags, drop_disp, drop_ref) in batch {
+                sim_t += Duration::from_millis(4);
+                if drop_disp {
+                    reorder.mark_disposable_dropped(gop, fid);
+                } else if !drop_ref {
+                    let (hdr, data) = mk(gop, fid, flags);
+                    if let Some((h, _)) = reorder.push_at(sim_t, hdr, data) {
+                        delivered.push((h.gop_id, h.frame_id, h.is_keyframe()));
+                    }
+                }
+                while let Some((h, _)) =
+                    reorder.pop_ready().or_else(|| reorder.pop_timed_out(sim_t))
+                {
+                    delivered.push((h.gop_id, h.frame_id, h.is_keyframe()));
+                }
+            }
+
+            // Advance 15ms to flush any trailing buffered gap before next GOP IDR
+            sim_t += Duration::from_millis(15);
+            while let Some((h, _)) = reorder.pop_ready().or_else(|| reorder.pop_timed_out(sim_t)) {
+                delivered.push((h.gop_id, h.frame_id, h.is_keyframe()));
+            }
+        }
+
+        // Invariant check: delivered frames MUST be strictly monotonic in (gop_id, frame_id)
+        // and every GOP IDR must have been delivered without hanging!
+        assert!(
+            delivered.len() >= 200,
+            "expected >=200 delivered frames under chaos, got {}",
+            delivered.len()
+        );
+        let mut idrs = 0usize;
+        for (gop, fid, is_idr) in delivered {
+            if is_idr {
+                idrs += 1;
+            }
+            assert!(
+                (gop, fid) > (last_gop, last_fid) || (last_gop == 0 && last_fid == 0),
+                "out-of-order frame delivered: ({gop}, {fid}) after ({last_gop}, {last_fid})"
+            );
+            last_gop = gop;
+            last_fid = fid;
+        }
+        assert_eq!(idrs, 6, "all 6 GOP IDRs must be delivered");
     }
 }

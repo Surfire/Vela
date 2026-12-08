@@ -1030,12 +1030,32 @@ fn blit_rgba(
 ) {
     let copy_w = rw.min(fb_w.saturating_sub(rx));
     let copy_h = rh.min(fb_h.saturating_sub(ry));
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let Some(fb_required) = fb_w.checked_mul(fb_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if fb.len() < fb_required {
+        return;
+    }
     for row in 0..copy_h {
-        let src_off = row * rw * 4;
-        let dst_off = ((ry + row) * fb_w + rx) * 4;
+        let Some(src_off) = row.checked_mul(rw).and_then(|n| n.checked_mul(4)) else {
+            break;
+        };
+        let Some(dst_off) = (ry + row)
+            .checked_mul(fb_w)
+            .and_then(|n| n.checked_add(rx))
+            .and_then(|n| n.checked_mul(4))
+        else {
+            break;
+        };
         for col in 0..copy_w {
             let s = src_off + col * 4;
             let d = dst_off + col * 4;
+            if s + 3 >= raw.len() || d + 3 >= fb.len() {
+                return;
+            }
             fb[d] = raw[s];
             fb[d + 1] = raw[s + 1];
             fb[d + 2] = raw[s + 2];
@@ -1062,7 +1082,19 @@ fn copy_rect(
     let copy_h = rh
         .min(fb_h.saturating_sub(src_y))
         .min(fb_h.saturating_sub(dst_y));
-    let mut tmp = vec![0u8; copy_w * copy_h * 4];
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let Some(fb_required) = fb_w.checked_mul(fb_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if fb.len() < fb_required {
+        return;
+    }
+    let Some(tmp_len) = copy_w.checked_mul(copy_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    let mut tmp = vec![0u8; tmp_len];
     for row in 0..copy_h {
         let s = ((src_y + row) * fb_w + src_x) * 4;
         let t = row * copy_w * 4;
@@ -1931,5 +1963,84 @@ mod tests {
         assert_eq!(secret.as_slice(), b"top-secret-password");
         secret.zeroize();
         assert!(secret.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn adversarial_malformed_inputs_never_panic_in_vela_rfb() {
+        // Deterministic PRNG exercising all RFB parsers/crypto/framebuffer helpers across 1,500
+        // corrupted, zero-size, extreme-dimension, and degenerate DH inputs — zero panics allowed!
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let mut raw_buf = Vec::with_capacity(256);
+        let mut fb = vec![0u8; 32 * 32 * 4];
+        for i in 0..1_500usize {
+            let len = (next_u64() as usize) % 128;
+            raw_buf.clear();
+            for _ in 0..len {
+                raw_buf.push((next_u64() & 0xFF) as u8);
+            }
+
+            // 1. Degenerate & adversarial Apple DH parameters (short/zero/max-edge/random)
+            let g = (next_u64() & 0xFFFF) as u16;
+            let p_len = (next_u64() as usize) % 16;
+            let s_len = (next_u64() as usize) % 16;
+            let p_bytes: Vec<u8> = (0..p_len).map(|_| (next_u64() & 0xFF) as u8).collect();
+            let s_bytes: Vec<u8> = (0..s_len).map(|_| (next_u64() & 0xFF) as u8).collect();
+            let _ = build_apple_dh_response(g, &p_bytes, &s_bytes, "user", "pass");
+            let _ = pad_biguint_be(
+                &BigUint::from_bytes_be(&p_bytes),
+                (next_u64() as usize) % 32,
+            );
+
+            // 2. Keysym mapper over edge unicode scalar values
+            if let Some(ch) = char::from_u32((next_u64() & 0x10_FFFF) as u32) {
+                let _ = char_to_rfb_keysym(ch);
+            }
+
+            // 3. Rect bounds, Zlib inflate with corrupted compressed bytes, blit & copy_rect
+            let rx = (next_u64() & 0xFFFF) as usize;
+            let ry = (next_u64() & 0xFFFF) as usize;
+            let rw = (next_u64() & 0xFFFF) as usize;
+            let rh = (next_u64() & 0xFFFF) as usize;
+            let _ = rect_in_bounds(rx, ry, rw, rh, 32, 32);
+
+            let mut decomp = Decompress::new(true);
+            let expected = (next_u64() as usize) % 1024;
+            let _ = inflate_rect(&mut decomp, &raw_buf, expected);
+
+            // Bounded random blit/copy into 32x32 framebuffer
+            let bw = (next_u64() % 40) as usize;
+            let bh = (next_u64() % 40) as usize;
+            let bx = (next_u64() % 40) as usize;
+            let by = (next_u64() % 40) as usize;
+            blit_rgba(&mut fb, 32, 32, bx, by, bw, bh, &raw_buf);
+            copy_rect(
+                &mut fb,
+                32,
+                32,
+                (next_u64() % 40) as usize,
+                (next_u64() % 40) as usize,
+                bx,
+                by,
+                bw,
+                bh,
+            );
+
+            // 4. Downscale & meaningful frame checks across malformed lengths/dimensions
+            if i % 10 == 0 {
+                let dw = ((next_u64() % 16) + 1) as usize;
+                let dh = ((next_u64() % 16) + 1) as usize;
+                let valid_fb = vec![(i & 0xFF) as u8; dw * dh * 4];
+                let _ = downscale_rgba(&valid_fb, dw, dh, ((next_u64() % 16) + 1) as usize);
+                let _ = is_meaningful_non_black_frame(&valid_fb);
+            }
+            let _ = is_meaningful_non_black_frame(&raw_buf);
+        }
     }
 }

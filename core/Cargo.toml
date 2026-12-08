@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "vela-domain",
     "vela-protocol",
     "vela-transport",
     "vela-rfb",

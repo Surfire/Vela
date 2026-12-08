@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use jni::JNIEnv;
 use jni::objects::{
     GlobalRef, JByteArray, JClass, JMethodID, JObject, JObjectArray, JString, JValue,
@@ -24,8 +25,13 @@ use jni::objects::{
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jlongArray, jstring, jvalue};
 use tokio::sync::{Notify, mpsc};
-use vela_protocol::{ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket};
-use vela_transport::{MAX_INCOMING_FILE_BYTES, ReceivedMedia, VelaSession, connect_race_with_p2p};
+use vela_protocol::{
+    AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket,
+};
+use vela_transport::{
+    MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia, VelaSession,
+    connect_race_with_p2p,
+};
 
 use crate::SafeRuntime;
 use crate::android_ndk_codec::{
@@ -178,6 +184,7 @@ struct AndroidClientHandle {
     session: Arc<VelaSession>,
     control_tx: mpsc::Sender<ControlMessage>,
     fast_input_tx: mpsc::Sender<FastInputPacket>,
+    client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     ndk_decoder: Arc<Mutex<Option<NdkVideoDecoder>>>,
     ndk_config: Arc<Mutex<NdkVideoConfig>>,
     ndk_telemetry: Arc<NdkTelemetry>,
@@ -361,6 +368,7 @@ fn connect_impl(
 
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
     let (fast_input_tx, mut fast_input_rx) = mpsc::channel::<FastInputPacket>(256);
+    let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
     let ndk_decoder: Arc<Mutex<Option<NdkVideoDecoder>>> = Arc::new(Mutex::new(None));
     let ndk_config: Arc<Mutex<NdkVideoConfig>> = Arc::new(Mutex::new(NdkVideoConfig::default()));
     let ndk_telemetry = Arc::new(NdkTelemetry::default());
@@ -383,6 +391,21 @@ fn connect_impl(
     rt.spawn(async move {
         while let Some(pkt) = fast_input_rx.recv().await {
             if fast_sess.send_fast_input(pkt).await.is_err() && fast_sess.is_closed() {
+                break;
+            }
+        }
+    });
+
+    // Strictly ordered Client -> Host virtual-microphone Opus audio pump (`0x08`)
+    let mic_sess = session.clone();
+    rt.spawn(async move {
+        while let Some((hdr, payload)) = client_audio_rx.recv().await {
+            if mic_sess
+                .send_client_audio_frame(hdr, payload)
+                .await
+                .is_err()
+                && mic_sess.is_closed()
+            {
                 break;
             }
         }
@@ -528,6 +551,7 @@ fn connect_impl(
         session,
         control_tx,
         fast_input_tx,
+        client_audio_tx,
         ndk_decoder,
         ndk_config,
         ndk_telemetry,
@@ -1074,6 +1098,100 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             JNI_TRUE
         } else {
             JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSendClientAudio(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    seq: jint,
+    pts_us: jlong,
+    sample_rate: jint,
+    channels: jint,
+    payload: JByteArray,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if payload.is_null() || sample_rate <= 0 || !(1..=8).contains(&channels) {
+            return JNI_FALSE;
+        }
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let Ok(bytes) = env.convert_byte_array(&payload) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_AUDIO_FRAME_BYTES {
+            return JNI_FALSE;
+        }
+        let hdr = AudioFrameHeader {
+            seq: seq as u32,
+            pts_us: pts_us.max(0) as u64,
+            sample_rate: sample_rate as u32,
+            channels: channels as u8,
+            codec: AudioCodec::Opus,
+        };
+        if h.client_audio_tx
+            .try_send((hdr, Bytes::from(bytes)))
+            .is_ok()
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeVerifyManifestEd25519(
+    mut env: JNIEnv,
+    _cls: JClass,
+    public_key: JByteArray,
+    message: JByteArray,
+    signature: JByteArray,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if public_key.is_null() || message.is_null() || signature.is_null() {
+            return JNI_FALSE;
+        }
+        let Ok(pk) = env.convert_byte_array(&public_key) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let Ok(msg) = env.convert_byte_array(&message) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let Ok(sig) = env.convert_byte_array(&signature) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        if crate::verify_ed25519_flexible(&pk, &msg, &sig) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSanitizeFilename(
+    mut env: JNIEnv,
+    _cls: JClass,
+    raw_name: JString,
+) -> jstring {
+    jni_guard(std::ptr::null_mut(), || {
+        let raw = read_jstring_opt(&mut env, &raw_name);
+        let clean = vela_domain::sanitize_filename(&raw);
+        match env.new_string(clean) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }
         }
     })
 }
