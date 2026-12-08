@@ -12,8 +12,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
-use vela_protocol::{ControlMessage, StillFormat, StillFrameHeader, VideoCodec, VideoFrameHeader};
-use vela_transport::{AbrController, VelaServer, VelaSession};
+use vela_protocol::{
+    AudioCodec, AudioFrameHeader, ControlMessage, StillFormat, StillFrameHeader, VideoCodec,
+    VideoFrameHeader,
+};
+use vela_transport::{AbrController, MAX_AUDIO_FRAME_BYTES, VelaServer, VelaSession};
 
 pub const VELA_EVENT_CLIENT_CONNECTED: u32 = 1;
 pub const VELA_EVENT_CLIENT_DISCONNECTED: u32 = 2;
@@ -99,7 +102,7 @@ pub unsafe extern "C" fn vela_server_start(
     let port = server.local_addr().map(|a| a.port()).unwrap_or(addr.port());
     let server = Arc::new(server);
     let active_session: Arc<Mutex<Option<Arc<VelaSession>>>> = Arc::new(Mutex::new(None));
-    let abr = Arc::new(Mutex::new(AbrController::new(12_000)));
+    let abr = Arc::new(Mutex::new(AbrController::new(20_000)));
     let cb = CallbackCtx {
         cb: callback,
         userdata: userdata as usize,
@@ -354,6 +357,45 @@ pub unsafe extern "C" fn vela_server_send_still(
     true
 }
 
+/// Enqueues a single encoded audio frame (Opus or PCM16) on a dedicated unidirectional QUIC stream.
+///
+/// # Safety
+/// `handle` must be a live server handle; `payload` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_send_audio_frame(
+    handle: *const VelaServerHandle,
+    seq: u32,
+    pts_us: u64,
+    sample_rate: u32,
+    channels: u8,
+    codec: u8,
+    payload: *const u8,
+    len: usize,
+) -> bool {
+    if handle.is_null() || payload.is_null() || len == 0 || len > MAX_AUDIO_FRAME_BYTES {
+        return false;
+    }
+    let Ok(codec) = AudioCodec::try_from(codec) else {
+        return false;
+    };
+    let h = unsafe { &*handle };
+    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+        return false;
+    };
+    let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, len) });
+    let header = AudioFrameHeader {
+        seq,
+        pts_us,
+        sample_rate,
+        channels,
+        codec,
+    };
+    h.rt.spawn(async move {
+        let _ = sess.send_audio_frame(header, data).await;
+    });
+    true
+}
+
 /// Stops and frees a server handle returned by `vela_server_start`.
 ///
 /// # Safety
@@ -369,4 +411,206 @@ pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
     }
     h.server.close();
     drop(h);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vela_transport::{ReceivedMedia, connect_race};
+
+    extern "C" fn test_cb(userdata: *mut c_void, event_kind: u32, _data: *const u8, _len: usize) {
+        if event_kind == VELA_EVENT_CLIENT_CONNECTED && !userdata.is_null() {
+            let flag = unsafe { &*(userdata as *const AtomicBool) };
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn v02_control_json_schema_matches_swift_and_kotlin() {
+        let samples = vec![
+            (
+                r#"{"HostCapabilities":{"host_os":"macos","audio_supported":true,"p2p_endpoint_id":"ep1","file_transfer_supported":false}}"#,
+                ControlMessage::HostCapabilities {
+                    host_os: "macos".into(),
+                    audio_supported: true,
+                    p2p_endpoint_id: "ep1".into(),
+                    file_transfer_supported: false,
+                },
+            ),
+            (
+                r#"{"SwitchSpace":{"direction":-1}}"#,
+                ControlMessage::SwitchSpace { direction: -1 },
+            ),
+            (
+                r#"{"PinchZoom":{"scale_delta":0.15,"x_norm":0.5,"y_norm":0.5}}"#,
+                ControlMessage::PinchZoom {
+                    scale_delta: 0.15,
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                },
+            ),
+            (
+                r#"{"AudioControl":{"enabled":true}}"#,
+                ControlMessage::AudioControl { enabled: true },
+            ),
+            (
+                r#"{"ClipboardImage":{"mime":"image/png","data_base64":"AAAA","content_hash":"deadbeef"}}"#,
+                ControlMessage::ClipboardImage {
+                    mime: "image/png".into(),
+                    data_base64: "AAAA".into(),
+                    content_hash: "deadbeef".into(),
+                },
+            ),
+            (
+                r#"{"FileOffer":{"transfer_id":7,"filename":"a.txt","size_bytes":12,"sha256_hex":"abc"}}"#,
+                ControlMessage::FileOffer {
+                    transfer_id: 7,
+                    filename: "a.txt".into(),
+                    size_bytes: 12,
+                    sha256_hex: "abc".into(),
+                },
+            ),
+            (
+                r#"{"FileResponse":{"transfer_id":7,"accepted":true,"reason":""}}"#,
+                ControlMessage::FileResponse {
+                    transfer_id: 7,
+                    accepted: true,
+                    reason: String::new(),
+                },
+            ),
+            (
+                r#"{"FileProgress":{"transfer_id":7,"bytes_done":6,"total_bytes":12,"done":false,"error":""}}"#,
+                ControlMessage::FileProgress {
+                    transfer_id: 7,
+                    bytes_done: 6,
+                    total_bytes: 12,
+                    done: false,
+                    error: String::new(),
+                },
+            ),
+        ];
+        for (json, expected) in samples {
+            let parsed: ControlMessage = serde_json::from_str(json).unwrap();
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            let reparsed: ControlMessage = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(reparsed, expected);
+        }
+    }
+
+    #[test]
+    fn ffi_send_audio_frame_validates_inputs_and_delivers_over_loopback() {
+        let connected = Box::new(AtomicBool::new(false));
+        let connected_ptr = &*connected as *const AtomicBool as *mut c_void;
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle =
+            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), test_cb, connected_ptr) };
+        assert!(!handle.is_null());
+
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let fp_len = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        assert_eq!(fp_len, 64);
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Reject invalid inputs before client connects
+        let sample = b"OPUS_FRAME";
+        assert!(!unsafe {
+            vela_server_send_audio_frame(
+                std::ptr::null(),
+                1,
+                100,
+                48_000,
+                2,
+                AudioCodec::Opus as u8,
+                sample.as_ptr(),
+                sample.len(),
+            )
+        });
+        assert!(!unsafe {
+            vela_server_send_audio_frame(
+                handle,
+                1,
+                100,
+                48_000,
+                2,
+                99, // invalid codec
+                sample.as_ptr(),
+                sample.len(),
+            )
+        });
+        assert!(!unsafe {
+            vela_server_send_audio_frame(
+                handle,
+                1,
+                100,
+                48_000,
+                2,
+                AudioCodec::Opus as u8,
+                sample.as_ptr(),
+                0,
+            )
+        });
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect client");
+
+            // QUIC bidi stream-0 opens on the wire upon first write, completing server accept_bi().
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .expect("open control stream");
+
+            // Wait briefly for server accept callback to register active_session
+            for _ in 0..50 {
+                if connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(connected.load(Ordering::SeqCst));
+
+            let ok = unsafe {
+                vela_server_send_audio_frame(
+                    handle,
+                    5,
+                    55_555,
+                    48_000,
+                    2,
+                    AudioCodec::Opus as u8,
+                    sample.as_ptr(),
+                    sample.len(),
+                )
+            };
+            assert!(ok);
+
+            match client.recv_media().await.expect("recv audio") {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.seq, 5);
+                    assert_eq!(header.pts_us, 55_555);
+                    assert_eq!(header.sample_rate, 48_000);
+                    assert_eq!(header.channels, 2);
+                    assert_eq!(header.codec, AudioCodec::Opus);
+                    assert_eq!(&payload[..], sample);
+                }
+                other => panic!("expected audio, got {other:?}"),
+            }
+            client.close();
+        });
+
+        unsafe { vela_server_stop(handle) };
+    }
 }

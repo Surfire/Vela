@@ -156,6 +156,7 @@ private fun VelaHomeScreen(
     var zoomPreset by remember { mutableStateOf(VelaAppPrefs.loadDisplayZoomPreset(context)) }
     var defaultDirectTouch by remember { mutableStateOf(VelaAppPrefs.loadDefaultDirectTouch(context)) }
     var autoShowKeyboard by remember { mutableStateOf(VelaAppPrefs.loadAutoShowKeyboard(context)) }
+    var remoteAudioEnabled by remember { mutableStateOf(VelaAppPrefs.isRemoteAudioEnabled(context)) }
 
     // R1.2: Lifecycle-scoped LAN mDNS discovery (active ONLY while Home screen is resumed)
     val mdnsBrowser = remember(context) { VelaMdnsBrowser(context) }
@@ -857,6 +858,54 @@ private fun VelaHomeScreen(
                             onCheckedChange = { enabled ->
                                 autoShowKeyboard = enabled
                                 VelaAppPrefs.saveAutoShowKeyboard(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VelaColors.AccentBlue,
+                                uncheckedThumbColor = VelaColors.TextSecondary,
+                                uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                uncheckedBorderColor = VelaColors.HairlineStrong
+                            )
+                        )
+                    }
+                }
+
+                // 4. 远程音频（默认开启）— Material 3 Switch
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "远程音频（默认开启）",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            Text(
+                                text = "会话中手机音量键可直接调节远程播放音量",
+                                fontSize = 12.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = remoteAudioEnabled,
+                            onCheckedChange = { enabled ->
+                                remoteAudioEnabled = enabled
+                                VelaAppPrefs.setRemoteAudioEnabled(context, enabled)
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,

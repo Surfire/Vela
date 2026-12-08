@@ -114,4 +114,19 @@ class StillFrameGuardTest {
         assertFalse(guard.shouldAcceptStillFrame(gopId = 1, frameId = 1, width = 0, height = 100))
         assertFalse(guard.shouldAcceptStillFrame(gopId = 1, frameId = 1, width = 100, height = 0))
     }
+
+    @Test
+    fun previewSnapshotSizeCapsWidthAt480AndPreservesAspect() {
+        val (w1, h1) = computePreviewSnapshotSize(1920, 1080)
+        org.junit.Assert.assertEquals(480, w1)
+        org.junit.Assert.assertEquals(270, h1)
+
+        val (w2, h2) = computePreviewSnapshotSize(360, 720)
+        org.junit.Assert.assertEquals(360, w2)
+        org.junit.Assert.assertEquals(720, h2)
+
+        val (w3, h3) = computePreviewSnapshotSize(0, 1080)
+        org.junit.Assert.assertEquals(0, w3)
+        org.junit.Assert.assertEquals(0, h3)
+    }
 }

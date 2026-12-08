@@ -69,6 +69,27 @@ impl TryFrom<u8> for VideoCodec {
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioCodec {
+    Opus = 1,
+    Pcm16 = 2,
+}
+
+impl TryFrom<u8> for AudioCodec {
+    type Error = ProtocolError;
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            1 => Ok(Self::Opus),
+            2 => Ok(Self::Pcm16),
+            _ => Err(ProtocolError::UnknownCodec(v)),
+        }
+    }
+}
+
+/// First byte on secondary bidirectional QUIC streams carrying streaming file transfers.
+pub const BIDI_STREAM_FILE_TRANSFER: u8 = 0x04;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StillFormat {
     WebP = 1,
     Png = 2,
@@ -193,6 +214,86 @@ impl StillFrameHeader {
             width,
             height,
             format,
+        })
+    }
+}
+
+/// Fixed 18-byte header (after 1-byte `UniStreamKind::AudioFrame = 0x03`) for live audio packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFrameHeader {
+    pub seq: u32,
+    pub pts_us: u64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub codec: AudioCodec,
+}
+
+impl AudioFrameHeader {
+    pub const WIRE_LEN: usize = 18;
+
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::AudioFrame as u8);
+        dst.put_u32(self.seq);
+        dst.put_u64(self.pts_us);
+        dst.put_u32(self.sample_rate);
+        dst.put_u8(self.channels);
+        dst.put_u8(self.codec as u8);
+    }
+
+    /// Decodes from a buffer positioned immediately AFTER the 1-byte `UniStreamKind`.
+    pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        let seq = src.get_u32();
+        let pts_us = src.get_u64();
+        let sample_rate = src.get_u32();
+        let channels = src.get_u8();
+        let codec = AudioCodec::try_from(src.get_u8())?;
+        Ok(Self {
+            seq,
+            pts_us,
+            sample_rate,
+            channels,
+            codec,
+        })
+    }
+}
+
+/// Fixed 16-byte header (after 1-byte `BIDI_STREAM_FILE_TRANSFER = 0x04`) for file streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStreamHeader {
+    pub transfer_id: u64,
+    pub size_bytes: u64,
+}
+
+impl FileStreamHeader {
+    pub const WIRE_LEN: usize = 16;
+
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(BIDI_STREAM_FILE_TRANSFER);
+        dst.put_u64(self.transfer_id);
+        dst.put_u64(self.size_bytes);
+    }
+
+    /// Decodes from a buffer positioned immediately AFTER the 1-byte `BIDI_STREAM_FILE_TRANSFER`.
+    pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        let transfer_id = src.get_u64();
+        let size_bytes = src.get_u64();
+        Ok(Self {
+            transfer_id,
+            size_bytes,
         })
     }
 }
@@ -405,6 +506,55 @@ pub enum ControlMessage {
         screen_sharing_available: bool,
         suggested_username: String,
     },
+    // --- v0.2 trailing variants (MUST stay appended at tail for v0.1 postcard wire compatibility) ---
+    /// Host -> Client: advertised OS and v0.2 capability flags.
+    HostCapabilities {
+        host_os: String,
+        audio_supported: bool,
+        p2p_endpoint_id: String,
+        file_transfer_supported: bool,
+    },
+    /// Client -> Host: switch macOS Space / virtual desktop (`-1` left/prev, `+1` right/next).
+    SwitchSpace {
+        direction: i8,
+    },
+    /// Client -> Host: quantized pinch-to-zoom delta anchored at normalized display coordinates.
+    PinchZoom {
+        scale_delta: f32,
+        x_norm: f32,
+        y_norm: f32,
+    },
+    /// Client -> Host: toggle live remote audio streaming.
+    AudioControl {
+        enabled: bool,
+    },
+    /// Bidirectional: clipboard image transfer (base64 payload + content hash for dedup).
+    ClipboardImage {
+        mime: String,
+        data_base64: String,
+        content_hash: String,
+    },
+    /// Peer -> Peer: offer to stream a file over a secondary bidi QUIC stream (`0x04`).
+    FileOffer {
+        transfer_id: u64,
+        filename: String,
+        size_bytes: u64,
+        sha256_hex: String,
+    },
+    /// Peer -> Peer: accept or reject an offered file transfer.
+    FileResponse {
+        transfer_id: u64,
+        accepted: bool,
+        reason: String,
+    },
+    /// Peer -> Peer: incremental progress / completion status for an active file transfer.
+    FileProgress {
+        transfer_id: u64,
+        bytes_done: u64,
+        total_bytes: u64,
+        done: bool,
+        error: String,
+    },
 }
 
 pub const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
@@ -534,5 +684,166 @@ mod tests {
             let parsed = decode_control(&wire[4..]).unwrap();
             assert_eq!(parsed, m);
         }
+    }
+
+    #[test]
+    fn audio_header_roundtrip_and_errors() {
+        for codec in [AudioCodec::Opus, AudioCodec::Pcm16] {
+            let hdr = AudioFrameHeader {
+                seq: 1024,
+                pts_us: 98_765_432_100,
+                sample_rate: 48_000,
+                channels: 2,
+                codec,
+            };
+            let mut buf = BytesMut::new();
+            hdr.encode(&mut buf);
+            assert_eq!(buf.len(), 1 + AudioFrameHeader::WIRE_LEN);
+            assert_eq!(
+                UniStreamKind::try_from(buf[0]).unwrap(),
+                UniStreamKind::AudioFrame
+            );
+            let decoded = AudioFrameHeader::decode_body(&buf[1..]).unwrap();
+            assert_eq!(decoded, hdr);
+        }
+
+        // Truncated header must fail
+        assert!(matches!(
+            AudioFrameHeader::decode_body(&[0u8; 17]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 18,
+                actual: 17
+            })
+        ));
+
+        // Unknown codec id must fail
+        let mut bad = [0u8; AudioFrameHeader::WIRE_LEN];
+        bad[17] = 99;
+        assert!(matches!(
+            AudioFrameHeader::decode_body(&bad),
+            Err(ProtocolError::UnknownCodec(99))
+        ));
+    }
+
+    #[test]
+    fn file_stream_header_roundtrip_and_errors() {
+        let hdr = FileStreamHeader {
+            transfer_id: 0x0102_0304_0506_0708,
+            size_bytes: 512 * 1024 * 1024,
+        };
+        let mut buf = BytesMut::new();
+        hdr.encode(&mut buf);
+        assert_eq!(buf.len(), 1 + FileStreamHeader::WIRE_LEN);
+        assert_eq!(buf[0], BIDI_STREAM_FILE_TRANSFER);
+        let decoded = FileStreamHeader::decode_body(&buf[1..]).unwrap();
+        assert_eq!(decoded, hdr);
+
+        assert!(matches!(
+            FileStreamHeader::decode_body(&[0u8; 15]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 16,
+                actual: 15
+            })
+        ));
+    }
+
+    #[test]
+    fn v02_trailing_control_variants_roundtrip() {
+        let msgs = vec![
+            ControlMessage::HostCapabilities {
+                host_os: "macos".into(),
+                audio_supported: true,
+                p2p_endpoint_id: "node-abc123".into(),
+                file_transfer_supported: true,
+            },
+            ControlMessage::SwitchSpace { direction: -1 },
+            ControlMessage::SwitchSpace { direction: 1 },
+            ControlMessage::PinchZoom {
+                scale_delta: 0.15,
+                x_norm: 0.5,
+                y_norm: 0.4,
+            },
+            ControlMessage::AudioControl { enabled: true },
+            ControlMessage::ClipboardImage {
+                mime: "image/png".into(),
+                data_base64: "iVBORw0KGgo=".into(),
+                content_hash: "a".repeat(64),
+            },
+            ControlMessage::FileOffer {
+                transfer_id: 42,
+                filename: "report.pdf".into(),
+                size_bytes: 1_048_576,
+                sha256_hex: "b".repeat(64),
+            },
+            ControlMessage::FileResponse {
+                transfer_id: 42,
+                accepted: true,
+                reason: String::new(),
+            },
+            ControlMessage::FileProgress {
+                transfer_id: 42,
+                bytes_done: 524_288,
+                total_bytes: 1_048_576,
+                done: false,
+                error: String::new(),
+            },
+        ];
+        for m in msgs {
+            let wire = encode_control(&m).unwrap();
+            let len = u32::from_be_bytes(wire[0..4].try_into().unwrap()) as usize;
+            assert_eq!(len, wire.len() - 4);
+            let parsed = decode_control(&wire[4..]).unwrap();
+            assert_eq!(parsed, m);
+        }
+    }
+
+    #[test]
+    fn v01_postcard_wire_backward_compatibility() {
+        // Postcard encodes enum discriminants as varint indices starting from 0.
+        // Verify frozen v0.1 variant indices remain byte-for-byte identical.
+        assert_eq!(
+            decode_control(&[7]).unwrap(),
+            ControlMessage::RequestKeyframe
+        );
+        assert_eq!(
+            decode_control(&[8]).unwrap(),
+            ControlMessage::WindowListRequest
+        );
+        assert_eq!(decode_control(&[17]).unwrap(), ControlMessage::Disconnect);
+        assert_eq!(
+            decode_control(&[18]).unwrap(),
+            ControlMessage::ReturnAllWindows
+        );
+
+        // v0.1 ScreenLockState is discriminant 24: [24, locked=1, screen_sharing=1, len=4, "demo"]
+        let v01_screen_lock: &[u8] = &[24, 1, 1, 4, b'd', b'e', b'm', b'o'];
+        assert_eq!(
+            decode_control(v01_screen_lock).unwrap(),
+            ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: "demo".into(),
+            }
+        );
+
+        // New v0.2 variants start strictly after v0.1's last variant (24 -> 25..=32)
+        let cap_wire = encode_control(&ControlMessage::HostCapabilities {
+            host_os: "macos".into(),
+            audio_supported: false,
+            p2p_endpoint_id: String::new(),
+            file_transfer_supported: false,
+        })
+        .unwrap();
+        assert_eq!(cap_wire[4], 25);
+
+        let prog_wire = encode_control(&ControlMessage::FileProgress {
+            transfer_id: 1,
+            bytes_done: 1,
+            total_bytes: 1,
+            done: true,
+            error: String::new(),
+        })
+        .unwrap();
+        assert_eq!(prog_wire[4], 32);
     }
 }

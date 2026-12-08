@@ -13,13 +13,22 @@ public struct EncodedVideoCallback: Sendable {
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
 }
 
-/// Captures a target display via ScreenCaptureKit, encodes motion frames with VideoToolbox
-/// (HEVC/H.264 4:2:0 low-latency), and emits a crisp WebP/JPEG Q93 still overlay after
-/// 380ms idle (Hybrid Still-Sharpness).
+/// Captures a target display via ScreenCaptureKit and encodes motion frames with VideoToolbox
+/// (HEVC/H.264 4:2:0 low-latency) using a unified sRGB / ITU-R BT.709 Full-Range color pipeline.
 public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    public nonisolated(unsafe) static let preferredColorSpaceName: CFString = CGColorSpace.sRGB
+    public static let initialBitrateKbps: UInt32 = 20_000
+    public static let minBitrateKbps: UInt32 = 2_000
+    public static let maxBitrateKbps: UInt32 = 25_000
+    public static let autoStillOverlayEnabled = false
+
+    /// Clamps requested ABR bitrate into the supported macOS encoder range (`2_000...25_000` kbps).
+    public static func clampBitrateKbps(_ kbps: UInt32) -> UInt32 {
+        max(minBitrateKbps, min(maxBitrateKbps, kbps))
+    }
+
     private let callbacks: EncodedVideoCallback
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
-    private let stillQueue = DispatchQueue(label: "app.vela.still", qos: .utility)
     private let stateLock = NSLock()
 
     private var stream: SCStream?
@@ -27,7 +36,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var codec: VelaVideoCodec = .hevc
     private var width: UInt16 = 1260
     private var height: UInt16 = 2800
-    private var bitrateKbps: UInt32 = 12_000
+    private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
     private var targetFps: Int = 60
 
     private var gopId: UInt32 = 1
@@ -35,10 +44,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var forceNextKeyframe = true
     private var loggedFirstKeyframe = false
 
-    // Hybrid Still-Sharpness state: hold latest CVPixelBuffer, fire crisp still image after 380ms idle.
-    private var latestPixelBuffer: CVPixelBuffer?
-    private var stillWorkItem: DispatchWorkItem?
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    /// Returns the currently configured encoder target bitrate in kbps.
+    public var currentBitrateKbps: UInt32 {
+        stateLock.withLock { bitrateKbps }
+    }
 
     /// Checked once per process whether this macOS ImageIO runtime supports native WebP encoding.
     public static let supportsWebPEncoding: Bool = {
@@ -79,8 +88,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.showsCursor = true
         config.queueDepth = 3
-        // Preserve wide color gamut (Display P3) when available
-        config.colorSpaceName = CGColorSpace.displayP3
+        // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
+        config.colorSpaceName = Self.preferredColorSpaceName
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
@@ -95,9 +104,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let oldStream: SCStream? = stateLock.withLock {
             let s = stream
             stream = nil
-            stillWorkItem?.cancel()
-            stillWorkItem = nil
-            latestPixelBuffer = nil
             return s
         }
 
@@ -114,15 +120,34 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public func updateBitrate(kbps: UInt32, fps: UInt8) {
+        let clampedKbps = Self.clampBitrateKbps(kbps)
         stateLock.lock()
-        self.bitrateKbps = kbps
+        self.bitrateKbps = clampedKbps
         self.targetFps = Int(max(15, min(60, fps)))
         let session = self.compressionSession
         stateLock.unlock()
 
         if let session {
-            let bps = Int(kbps) * 1000
+            let bps = Int(clampedKbps) * 1000
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+        }
+    }
+
+    /// Applies unified ITU-R BT.709 VUI color signaling to a VideoToolbox compression session
+    /// so Android MediaCodec decodes identical colors to the sRGB ScreenCaptureKit source.
+    @discardableResult
+    public static func applyUnifiedColorProperties(to session: VTCompressionSession) -> [OSStatus] {
+        let properties: [(CFString, CFTypeRef)] = [
+            (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
+            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
+            (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+        ]
+        return properties.map { key, value in
+            let status = VTSessionSetProperty(session, key: key, value: value)
+            if status != noErr {
+                print("[vela-capture] Warning: VTSessionSetProperty(\(key)) failed with status=\(status)")
+            }
+            return status
         }
     }
 
@@ -159,6 +184,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 180 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 3.0 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (Int(bitrateKbps) * 1000) as CFNumber)
+        Self.applyUnifiedColorProperties(to: session)
 
         if codec == .hevc {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
@@ -205,7 +231,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
         let forceKey = forceNextKeyframe
         forceNextKeyframe = false
-        latestPixelBuffer = pixelBuffer
         stateLock.unlock()
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -222,17 +247,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             sourceFrameRefcon: nil,
             infoFlagsOut: nil
         )
-    }
-
-    private func scheduleStillSharpnessFrame(gopId: UInt32, frameId: UInt32) {
-        stateLock.lock()
-        stillWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.emitCrispStillFrame(gopId: gopId, frameId: frameId)
-        }
-        stillWorkItem = item
-        stateLock.unlock()
-        stillQueue.asyncAfter(deadline: .now() + 0.38, execute: item)
     }
 
     /// Encodes a CGImage to JPEG via ImageIO at the requested lossy quality (`0.0...1.0`).
@@ -346,26 +360,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
-    /// Emits a crisp WebP/JPEG still frame after 380ms idle so text stays razor-sharp without 4:4:4 SW decode.
-    private func emitCrispStillFrame(gopId: UInt32, frameId: UInt32) {
-        stateLock.lock()
-        guard self.gopId == gopId, self.frameId == frameId, let pb = latestPixelBuffer else {
-            stateLock.unlock()
-            return
-        }
-        let w = width
-        let h = height
-        stateLock.unlock()
-
-        let ciImage = CIImage(cvPixelBuffer: pb)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
-              let encoded = Self.encodeStillImage(cgImage)
-        else { return }
-
-        callbacks.onStill(gopId, frameId, w, h, encoded.format, encoded.data)
-        print("[vela-capture] Still frame sent gop=\(gopId) frame=\(frameId) \(w)x\(h) fmt=\(encoded.formatName) bytes=\(encoded.data.count)")
-    }
-
     fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
@@ -455,7 +449,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if shouldLogFirstKeyframe {
             print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) bytes=\(annexB.count)")
         }
-        scheduleStillSharpnessFrame(gopId: curGop, frameId: curFrame)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {

@@ -1,6 +1,8 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import ImageIO
+import VideoToolbox
 import XCTest
 @testable import VelaHostCore
 
@@ -902,5 +904,176 @@ final class VelaHostCoreTests: XCTestCase {
         try payload.write(to: tmp)
         defer { try? FileManager.default.removeItem(at: tmp) }
         XCTAssertEqual(try VelaUpdater.sha256Hex(of: tmp), expected)
+    }
+
+    // MARK: - Wave 1: Color Space Unification, Zero Still Flash, 20-25 Mbps LAN & v0.2 Protocol
+
+    func testCapturePipelineColorSpaceBitrateAndStillOverlayInvariants() throws {
+        XCTAssertEqual(CapturePipeline.preferredColorSpaceName as String, CGColorSpace.sRGB as String)
+        XCTAssertEqual(CapturePipeline.initialBitrateKbps, 20_000)
+        XCTAssertEqual(CapturePipeline.minBitrateKbps, 2_000)
+        XCTAssertEqual(CapturePipeline.maxBitrateKbps, 25_000)
+        XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled)
+
+        // Verify bitrate clamping floor (2_000) and ceiling (25_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 2_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(2_000), 2_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(20_000), 20_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(24_000), 24_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(25_000), 25_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(40_000), 25_000)
+
+        let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 20_000)
+        pipeline.updateBitrate(kbps: 24_000, fps: 60)
+        XCTAssertEqual(pipeline.currentBitrateKbps, 24_000)
+        pipeline.updateBitrate(kbps: 50_000, fps: 60)
+        XCTAssertEqual(pipeline.currentBitrateKbps, 25_000)
+        pipeline.updateBitrate(kbps: 100, fps: 30)
+        XCTAssertEqual(pipeline.currentBitrateKbps, 2_000)
+
+        // Verify VTCompressionSession accepts unified ITU-R BT.709 VUI color properties with noErr
+        var sessionOut: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 640,
+            height: 360,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOut
+        )
+        XCTAssertEqual(createStatus, noErr)
+        let session = try XCTUnwrap(sessionOut)
+        defer { VTCompressionSessionInvalidate(session) }
+
+        let statuses = CapturePipeline.applyUnifiedColorProperties(to: session)
+        XCTAssertEqual(statuses.count, 3)
+        for status in statuses {
+            XCTAssertEqual(status, noErr, "Expected VTCompressionSession VUI property to succeed with noErr, got \(status)")
+        }
+
+        // Also verify hardware HEVC + LowLatencyRateControl session accepts all 3 VUI keys when available
+        var hevcSessionOut: VTCompressionSession?
+        let hevcSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
+        ]
+        let hevcStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 640,
+            height: 360,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: hevcSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &hevcSessionOut
+        )
+        if hevcStatus == noErr, let hevcSession = hevcSessionOut {
+            defer { VTCompressionSessionInvalidate(hevcSession) }
+            let hevcVuiStatuses = CapturePipeline.applyUnifiedColorProperties(to: hevcSession)
+            XCTAssertEqual(hevcVuiStatuses, [noErr, noErr, noErr])
+        }
+    }
+
+    func testProtocolCodecV02Roundtrips() throws {
+        // HostCapabilities (default macOS values)
+        let defaultCapsData = try XCTUnwrap(ProtocolCodec.hostCapabilities())
+        let defaultRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: defaultCapsData) as? [String: Any])
+        let defaultCaps = try XCTUnwrap(defaultRoot["HostCapabilities"] as? [String: Any])
+        XCTAssertEqual(defaultCaps["host_os"] as? String, "macos")
+        XCTAssertEqual(defaultCaps["audio_supported"] as? Bool, false)
+        XCTAssertEqual(defaultCaps["p2p_endpoint_id"] as? String, "")
+        XCTAssertEqual(defaultCaps["file_transfer_supported"] as? Bool, false)
+
+        // HostCapabilities (custom values)
+        let customCapsData = try XCTUnwrap(ProtocolCodec.hostCapabilities(
+            hostOs: "macos",
+            audioSupported: true,
+            p2pEndpointId: "ep-1234",
+            fileTransferSupported: true
+        ))
+        let customRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: customCapsData) as? [String: Any])
+        let customCaps = try XCTUnwrap(customRoot["HostCapabilities"] as? [String: Any])
+        XCTAssertEqual(customCaps["host_os"] as? String, "macos")
+        XCTAssertEqual(customCaps["audio_supported"] as? Bool, true)
+        XCTAssertEqual(customCaps["p2p_endpoint_id"] as? String, "ep-1234")
+        XCTAssertEqual(customCaps["file_transfer_supported"] as? Bool, true)
+
+        // SwitchSpace (-1 and +1)
+        let leftSpace = ProtocolCodec.decodeControl(Data(#"{"SwitchSpace":{"direction":-1}}"#.utf8))
+        guard case let .switchSpace(leftDir) = leftSpace else {
+            return XCTFail("Expected .switchSpace(-1), got \(String(describing: leftSpace))")
+        }
+        XCTAssertEqual(leftDir, -1)
+
+        let rightSpace = ProtocolCodec.decodeControl(Data(#"{"SwitchSpace":{"direction":1}}"#.utf8))
+        guard case let .switchSpace(rightDir) = rightSpace else {
+            return XCTFail("Expected .switchSpace(1), got \(String(describing: rightSpace))")
+        }
+        XCTAssertEqual(rightDir, 1)
+
+        // PinchZoom
+        let pinchJson = #"{"PinchZoom":{"scale_delta":0.15,"x_norm":0.42,"y_norm":0.68}}"#
+        let pinch = ProtocolCodec.decodeControl(Data(pinchJson.utf8))
+        guard case let .pinchZoom(scaleDelta, xNorm, yNorm) = pinch else {
+            return XCTFail("Expected .pinchZoom, got \(String(describing: pinch))")
+        }
+        XCTAssertEqual(scaleDelta, 0.15, accuracy: 1e-6)
+        XCTAssertEqual(xNorm, 0.42, accuracy: 1e-6)
+        XCTAssertEqual(yNorm, 0.68, accuracy: 1e-6)
+
+        // AudioControl
+        let audioOn = ProtocolCodec.decodeControl(Data(#"{"AudioControl":{"enabled":true}}"#.utf8))
+        guard case let .audioControl(enabled) = audioOn else {
+            return XCTFail("Expected .audioControl(true), got \(String(describing: audioOn))")
+        }
+        XCTAssertTrue(enabled)
+
+        let audioOff = ProtocolCodec.decodeControl(Data(#"{"AudioControl":{"enabled":false}}"#.utf8))
+        guard case let .audioControl(disabled) = audioOff else {
+            return XCTFail("Expected .audioControl(false), got \(String(describing: audioOff))")
+        }
+        XCTAssertFalse(disabled)
+
+        // ClipboardImage
+        let clipJson = #"{"ClipboardImage":{"mime":"image/png","data_base64":"iVBORw0KGgo=","content_hash":"deadbeef0123"}}"#
+        let clip = ProtocolCodec.decodeControl(Data(clipJson.utf8))
+        guard case let .clipboardImage(mime, dataBase64, contentHash) = clip else {
+            return XCTFail("Expected .clipboardImage, got \(String(describing: clip))")
+        }
+        XCTAssertEqual(mime, "image/png")
+        XCTAssertEqual(dataBase64, "iVBORw0KGgo=")
+        XCTAssertEqual(contentHash, "deadbeef0123")
+    }
+
+    func testSpaceSwitchAndPinchZoomKeycodeMappingAndDebounce() {
+        // Space switching keycodes: -1 -> 123 (Left Arrow), +1 -> 124 (Right Arrow), 0 -> nil
+        XCTAssertEqual(InputAndAXEngine.spaceSwitchKeycode(for: -1), 123)
+        XCTAssertEqual(InputAndAXEngine.spaceSwitchKeycode(for: 1), 124)
+        XCTAssertNil(InputAndAXEngine.spaceSwitchKeycode(for: 0))
+
+        // Pinch zoom keycodes: >0 -> 24 ('='), <0 -> 27 ('-'), 0/non-finite -> nil
+        XCTAssertEqual(InputAndAXEngine.pinchZoomKeycode(for: 0.15), 24)
+        XCTAssertEqual(InputAndAXEngine.pinchZoomKeycode(for: -0.20), 27)
+        XCTAssertNil(InputAndAXEngine.pinchZoomKeycode(for: 0.0))
+        XCTAssertNil(InputAndAXEngine.pinchZoomKeycode(for: .nan))
+        XCTAssertNil(InputAndAXEngine.pinchZoomKeycode(for: .infinity))
+
+        // Pinch zoom debounce (>= 120ms)
+        XCTAssertEqual(InputAndAXEngine.pinchZoomDebounceIntervalSec, 0.12, accuracy: 1e-9)
+        XCTAssertFalse(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 0, nowUptime: 10.0))
+        XCTAssertTrue(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.05))
+        XCTAssertTrue(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.119))
+        XCTAssertFalse(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.121))
+        XCTAssertFalse(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.50))
     }
 }

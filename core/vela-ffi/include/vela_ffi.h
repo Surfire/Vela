@@ -70,6 +70,18 @@ bool vela_server_send_still(
     size_t payload_len
 );
 
+/// Sends an encoded audio frame (codec: 1=Opus, 2=PCM16) on a dedicated QUIC uni-stream.
+bool vela_server_send_audio_frame(
+    const VelaServerHandle *handle,
+    uint32_t seq,
+    uint64_t pts_us,
+    uint32_t sample_rate,
+    uint8_t channels,
+    uint8_t codec,
+    const uint8_t *payload,
+    size_t len
+);
+
 /// Stops the QUIC server and frees all resources.
 void vela_server_stop(VelaServerHandle *handle);
 

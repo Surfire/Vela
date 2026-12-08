@@ -94,6 +94,10 @@ public enum IncomingControl: Sendable {
     case focusWindow(windowId: UInt32)
     case axInspectRequest(xNorm: Double, yNorm: Double)
     case clipboardPush(text: String)
+    case switchSpace(direction: Int8)
+    case pinchZoom(scaleDelta: Double, xNorm: Double, yNorm: Double)
+    case audioControl(enabled: Bool)
+    case clipboardImage(mime: String, dataBase64: String, contentHash: String)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -215,6 +219,32 @@ public enum ProtocolCodec {
         case "ClipboardPush":
             guard let o = val as? [String: Any] else { return nil }
             return .clipboardPush(text: o["text"] as? String ?? "")
+
+        case "SwitchSpace":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawDir = (o["direction"] as? NSNumber)?.intValue ?? 0
+            let clampedDir = Int8(max(Int(Int8.min), min(Int(Int8.max), rawDir)))
+            return .switchSpace(direction: clampedDir)
+
+        case "PinchZoom":
+            guard let o = val as? [String: Any] else { return nil }
+            return .pinchZoom(
+                scaleDelta: (o["scale_delta"] as? NSNumber)?.doubleValue ?? 0.0,
+                xNorm: (o["x_norm"] as? NSNumber)?.doubleValue ?? 0.5,
+                yNorm: (o["y_norm"] as? NSNumber)?.doubleValue ?? 0.5
+            )
+
+        case "AudioControl":
+            guard let o = val as? [String: Any] else { return nil }
+            return .audioControl(enabled: (o["enabled"] as? Bool) ?? false)
+
+        case "ClipboardImage":
+            guard let o = val as? [String: Any] else { return nil }
+            return .clipboardImage(
+                mime: o["mime"] as? String ?? "image/png",
+                dataBase64: o["data_base64"] as? String ?? "",
+                contentHash: o["content_hash"] as? String ?? ""
+            )
 
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
@@ -343,6 +373,22 @@ public enum ProtocolCodec {
                 "title": title,
                 "text": text,
                 "actions": actions,
+            ]
+        ])
+    }
+
+    public static func hostCapabilities(
+        hostOs: String = "macos",
+        audioSupported: Bool = false,
+        p2pEndpointId: String = "",
+        fileTransferSupported: Bool = false
+    ) -> Data? {
+        encodeJSON([
+            "HostCapabilities": [
+                "host_os": hostOs,
+                "audio_supported": audioSupported,
+                "p2p_endpoint_id": p2pEndpointId,
+                "file_transfer_supported": fileTransferSupported,
             ]
         ])
     }

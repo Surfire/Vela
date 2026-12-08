@@ -101,7 +101,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
         emit_disconnected(&ctrl_vm, &ctrl_cb, "closed");
     });
 
-    // Spawn media receive loop (Video Stream-per-Frame + Still WebP overlays)
+    // Spawn media receive loop (Video Stream-per-Frame + Still WebP overlays + Audio frames)
     let media_sess = session.clone();
     let media_vm = env.get_java_vm().unwrap();
     let media_cb = cb_ref;
@@ -113,6 +113,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
                 }
                 Ok(ReceivedMedia::Still { header, payload }) => {
                     emit_still(&media_vm, &media_cb, header, &payload);
+                }
+                Ok(ReceivedMedia::Audio { header, payload }) => {
+                    emit_audio(&media_vm, &media_cb, header, &payload);
                 }
                 Err(_) => break,
             }
@@ -260,6 +263,34 @@ fn emit_still(
                     JValue::Object(&arr),
                 ],
             );
+        }
+    }
+}
+
+fn emit_audio(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    h: vela_protocol::AudioFrameHeader,
+    payload: &[u8],
+) {
+    if let Ok(mut env) = vm.attach_current_thread()
+        && let Ok(arr) = env.byte_array_from_slice(payload)
+    {
+        let res = env.call_method(
+            cb.as_obj(),
+            "onAudioFrame",
+            "(IJIII[B)V",
+            &[
+                JValue::Int(h.seq as i32),
+                JValue::Long(h.pts_us as i64),
+                JValue::Int(h.sample_rate as i32),
+                JValue::Int(h.channels as i32),
+                JValue::Int(h.codec as i32),
+                JValue::Object(&arr),
+            ],
+        );
+        if res.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
         }
     }
 }

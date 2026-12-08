@@ -1,6 +1,7 @@
 package app.vela.android.prefs
 
 import android.content.Context
+import android.content.SharedPreferences
 
 /**
  * Persistent user preferences stored in `"vela_settings"` SharedPreferences.
@@ -10,8 +11,10 @@ object VelaAppPrefs {
     private const val KEY_DISPLAY_ZOOM_PRESET = "display_zoom_preset"
     private const val KEY_DEFAULT_DIRECT_TOUCH = "default_direct_touch"
     private const val KEY_AUTO_SHOW_KEYBOARD = "auto_show_keyboard"
+    private const val KEY_REMOTE_AUDIO_ENABLED = "remote_audio_enabled"
     private const val KEY_UPDATE_CHANNEL = "update_channel"
     private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val UPDATE_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
 
     fun loadDisplayZoomPreset(context: Context): DisplayZoomPreset {
@@ -49,6 +52,19 @@ object VelaAppPrefs {
             .putBoolean(KEY_AUTO_SHOW_KEYBOARD, enabled)
             .apply()
     }
+
+    internal fun isRemoteAudioEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_REMOTE_AUDIO_ENABLED, DEFAULT_REMOTE_AUDIO_ENABLED)
+
+    internal fun setRemoteAudioEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REMOTE_AUDIO_ENABLED, enabled).apply()
+    }
+
+    fun isRemoteAudioEnabled(context: Context): Boolean =
+        isRemoteAudioEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setRemoteAudioEnabled(context: Context, enabled: Boolean) =
+        setRemoteAudioEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
 
     fun loadUpdateChannelKey(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

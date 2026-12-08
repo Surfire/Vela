@@ -21,6 +21,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     private var virtualCursorPos: CGPoint = .zero
     private var pressedMouseButton: VelaMouseButton?
+    private var lastPinchZoomUptime: TimeInterval = 0
+    public static let pinchZoomDebounceIntervalSec: TimeInterval = 0.12
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
@@ -271,6 +273,98 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if (modifiers & 0x08) != 0 { flags.insert(.maskCommand) }
         ev.flags = flags
         ev.post(tap: .cgSessionEventTap)
+    }
+
+    // MARK: - Spaces Switching & Pinch Zoom
+
+    /// Maps a Spaces swipe direction (`-1` = left Space `⌃←`, `+1` = right Space `⌃→`) to the
+    /// native macOS virtual keycode (`123` / `124`), or `nil` for neutral (`0`).
+    public static func spaceSwitchKeycode(for direction: Int8) -> CGKeyCode? {
+        if direction > 0 { return 124 } // Right Arrow (⌃→)
+        if direction < 0 { return 123 } // Left Arrow (⌃←)
+        return nil
+    }
+
+    /// Maps a pinch-zoom delta (`>0` = zoom in `⌘=`, `<0` = zoom out `⌘-`) to the native macOS
+    /// virtual keycode (`24` / `27`), or `nil` for zero/non-finite deltas.
+    public static func pinchZoomKeycode(for scaleDelta: Double) -> CGKeyCode? {
+        guard scaleDelta.isFinite else { return nil }
+        if scaleDelta > 0 { return 24 } // '=' / '+' (⌘=)
+        if scaleDelta < 0 { return 27 } // '-' (⌘-)
+        return nil
+    }
+
+    /// Pure debounce check ensuring continuous pinch gestures emit at most one zoom keystroke per `minInterval`.
+    public static func shouldThrottlePinchZoom(
+        lastUptime: TimeInterval,
+        nowUptime: TimeInterval,
+        minInterval: TimeInterval = pinchZoomDebounceIntervalSec
+    ) -> Bool {
+        lastUptime > 0 && (nowUptime - lastUptime) < minInterval
+    }
+
+    /// Switches macOS Spaces via native `⌃→` (direction > 0) or `⌃←` (direction < 0) posted to `.cghidEventTap`.
+    /// When `displayBounds` is provided and physical HID is idle, positions the cursor on the target display
+    /// without focus ping-pong, and explicitly clears modifier flags after posting.
+    public func switchSpace(direction: Int8, displayBounds: CGRect? = nil) {
+        guard let keycode = Self.spaceSwitchKeycode(for: direction) else { return }
+
+        if let bounds = displayBounds, bounds.width > 0, bounds.height > 0, !isMacPhysicalHidActive() {
+            let pt = currentVirtualCursorPoint(in: bounds)
+            if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.post(tap: .cgSessionEventTap)
+            }
+        }
+
+        if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: false) {
+            down.flags = .maskControl
+            up.flags = .maskControl
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+
+        // Explicitly clear synthetic Control modifier flags so Control never sticks after the hotkey.
+        if let clearFlags = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 59, keyDown: false) {
+            clearFlags.type = .flagsChanged
+            clearFlags.flags = []
+            clearFlags.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Positions the pointer at `(xNorm, yNorm)` on the virtual display and synthesizes `⌘=` (zoom in)
+    /// or `⌘-` (zoom out), internally debounced to >=120ms between keystrokes.
+    public func pinchZoom(scaleDelta: Double, xNorm: Double, yNorm: Double, displayBounds: CGRect = .zero) {
+        guard let keycode = Self.pinchZoomKeycode(for: scaleDelta) else { return }
+        guard !isMacPhysicalHidActive() else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let throttled: Bool = stateLock.withLock {
+            if Self.shouldThrottlePinchZoom(lastUptime: lastPinchZoomUptime, nowUptime: now) {
+                return true
+            }
+            lastPinchZoomUptime = now
+            return false
+        }
+        guard !throttled else { return }
+
+        if displayBounds.width > 0 && displayBounds.height > 0 {
+            let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+            stateLock.withLock {
+                virtualCursorPos = pt
+            }
+            if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.post(tap: .cgSessionEventTap)
+            }
+        }
+
+        if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: false) {
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cgSessionEventTap)
+            up.post(tap: .cgSessionEventTap)
+        }
     }
 
     // MARK: - 3-Tier Unicode Text Injection (Fixes ALL Chinese Android IME Issues!)

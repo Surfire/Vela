@@ -95,4 +95,27 @@ mod tests {
         }
         assert!(latest.target_bitrate_kbps > degraded.target_bitrate_kbps);
     }
+
+    #[test]
+    fn abr_starts_at_20mbps_climbs_on_lan_and_drops_to_2mbps_floor_on_wan() {
+        let mut abr = AbrController::new(20_000);
+        let a0 = abr.on_sample(Duration::from_millis(2), false);
+        assert_eq!(a0.target_bitrate_kbps, 20_000);
+        assert_eq!(a0.target_fps, 60);
+
+        // Stable LAN climbs up to 25_000 kbps cap
+        let mut latest = a0;
+        for _ in 0..24 {
+            latest = abr.on_sample(Duration::from_millis(2), false);
+        }
+        assert_eq!(latest.target_bitrate_kbps, 25_000);
+        assert_eq!(latest.target_fps, 60);
+
+        // Sustained WAN congestion drops smoothly to 2_000 kbps / 30 fps floor
+        for _ in 0..12 {
+            latest = abr.on_sample(Duration::from_millis(120), true);
+        }
+        assert_eq!(latest.target_bitrate_kbps, 2_000);
+        assert_eq!(latest.target_fps, 30);
+    }
 }

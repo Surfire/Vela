@@ -25,6 +25,14 @@ interface VelaNativeCallback {
         format: Int,
         payload: ByteArray
     )
+    fun onAudioFrame(
+        seq: Int,
+        ptsUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        codec: Int,
+        payload: ByteArray
+    ) {}
 }
 
 /**
@@ -65,6 +73,14 @@ class VelaNativeClient {
                 format: Int,
                 payload: ByteArray
             ) = callback.onStillFrame(gopId, frameId, width, height, format, payload)
+            override fun onAudioFrame(
+                seq: Int,
+                ptsUs: Long,
+                sampleRate: Int,
+                channels: Int,
+                codec: Int,
+                payload: ByteArray
+            ) = callback.onAudioFrame(seq, ptsUs, sampleRate, channels, codec, payload)
         }
         val h = nativeConnect(endpoints.toTypedArray(), pinnedFingerprint, wrapped)
         handle = h
@@ -244,6 +260,33 @@ class VelaNativeClient {
         )
 
     fun requestKeyframe() = sendControlJson("\"RequestKeyframe\"")
+
+    fun sendSwitchSpace(direction: Int) =
+        sendControlJson(
+            JSONObject().put(
+                "SwitchSpace",
+                JSONObject().put("direction", direction)
+            ).toString()
+        )
+
+    fun sendPinchZoom(scaleDelta: Float, xNorm: Float, yNorm: Float) =
+        sendControlJson(
+            JSONObject().put(
+                "PinchZoom",
+                JSONObject()
+                    .put("scale_delta", scaleDelta.toDouble())
+                    .put("x_norm", xNorm.toDouble())
+                    .put("y_norm", yNorm.toDouble())
+            ).toString()
+        )
+
+    fun sendAudioControl(enabled: Boolean) =
+        sendControlJson(
+            JSONObject().put(
+                "AudioControl",
+                JSONObject().put("enabled", enabled)
+            ).toString()
+        )
 
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 

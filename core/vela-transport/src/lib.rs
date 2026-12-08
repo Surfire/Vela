@@ -8,18 +8,22 @@
 pub mod abr;
 pub mod tls;
 
+use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use quinn::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream, TransportConfig};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use vela_protocol::{
-    ControlMessage, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD, StillFrameHeader,
-    UniStreamKind, VideoFrameHeader, decode_control, encode_control,
+    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, FileStreamHeader,
+    MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD, StillFrameHeader, UniStreamKind,
+    VideoFrameHeader, decode_control, encode_control,
 };
 
 pub use abr::{AbrAction, AbrController};
@@ -31,6 +35,14 @@ pub const REF_FRAME_STALL_MS: u64 = 120;
 pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
 /// Max bytes accepted for a single video/still stream payload (16 MiB safety bound).
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Max bytes accepted for a single audio packet payload (64 KiB safety bound).
+pub const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
+/// Streaming chunk size for secondary bidi QUIC file transfers (64 KiB; never buffers whole files).
+pub const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// 1-byte acknowledgment written by file receiver when stream size & write succeed.
+pub const FILE_STREAM_ACK_OK: u8 = 0x01;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -48,6 +60,8 @@ pub enum TransportError {
     Read(#[from] quinn::ReadExactError),
     #[error("protocol error: {0}")]
     Protocol(#[from] vela_protocol::ProtocolError),
+    #[error("file transfer error: {0}")]
+    FileTransfer(String),
     #[error("all candidate endpoints failed: {0}")]
     AllEndpointsFailed(String),
     #[error("connection closed")]
@@ -230,6 +244,10 @@ pub enum ReceivedMedia {
         header: StillFrameHeader,
         payload: Bytes,
     },
+    Audio {
+        header: AudioFrameHeader,
+        payload: Bytes,
+    },
 }
 
 struct InFlightStream {
@@ -379,8 +397,244 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Receives the next valid media frame (VideoFrame or StillFrame), silently dropping
-    /// obsolete frames from superseded GOPs.
+    /// Sends one encoded audio packet on its own unidirectional QUIC stream, completely
+    /// independent of video GOP fencing and control locks.
+    pub async fn send_audio_frame(
+        &self,
+        header: AudioFrameHeader,
+        payload: Bytes,
+    ) -> Result<(), TransportError> {
+        if payload.len() > MAX_AUDIO_FRAME_BYTES {
+            return Err(TransportError::Protocol(
+                vela_protocol::ProtocolError::MessageTooLarge(payload.len()),
+            ));
+        }
+        let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
+        header.encode(&mut head);
+        let mut uni = self.conn.open_uni().await?;
+        uni.write_all(&head).await?;
+        uni.write_all(&payload).await?;
+        let _ = uni.finish();
+        Ok(())
+    }
+
+    /// Streams a local file to the peer over a secondary bidirectional QUIC stream prefixed with
+    /// `BIDI_STREAM_FILE_TRANSFER (0x04)`. Streams in 64 KiB chunks, computes SHA-256 on the fly
+    /// without buffering the file in RAM, and waits for a 1-byte `0x01` acknowledgment.
+    pub async fn send_file_stream(
+        &self,
+        transfer_id: u64,
+        path: &Path,
+    ) -> Result<(u64, String), TransportError> {
+        let path_owned = path.to_path_buf();
+        let (mut file, size_bytes) = tokio::task::spawn_blocking(move || {
+            let f = std::fs::File::open(&path_owned)?;
+            let len = f.metadata()?.len();
+            Ok::<_, std::io::Error>((f, len))
+        })
+        .await
+        .map_err(|e| TransportError::FileTransfer(format!("file open task failed: {e}")))??;
+
+        let header = FileStreamHeader {
+            transfer_id,
+            size_bytes,
+        };
+        let mut head = BytesMut::with_capacity(1 + FileStreamHeader::WIRE_LEN);
+        header.encode(&mut head);
+
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        send.write_all(&head).await?;
+
+        let mut hasher = Sha256::new();
+        let mut remaining = size_bytes;
+        let mut buf = vec![0u8; FILE_STREAM_CHUNK_BYTES];
+
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(FILE_STREAM_CHUNK_BYTES);
+            let (f, b, n) = tokio::task::spawn_blocking(move || {
+                let n = file.read(&mut buf[..to_read])?;
+                Ok::<_, std::io::Error>((file, buf, n))
+            })
+            .await
+            .map_err(|e| TransportError::FileTransfer(format!("file read task failed: {e}")))??;
+            file = f;
+            buf = b;
+            if n == 0 {
+                let _ = send.reset(1u32.into());
+                return Err(TransportError::FileTransfer(format!(
+                    "unexpected EOF while streaming file ({remaining} bytes remaining)"
+                )));
+            }
+            hasher.update(&buf[..n]);
+            send.write_all(&buf[..n]).await?;
+            remaining -= n as u64;
+        }
+        let _ = send.finish();
+
+        let mut ack = [0u8; 1];
+        recv.read_exact(&mut ack).await?;
+        if ack[0] != FILE_STREAM_ACK_OK {
+            return Err(TransportError::FileTransfer(format!(
+                "peer rejected file stream with ack 0x{:02x}",
+                ack[0]
+            )));
+        }
+
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok((size_bytes, format_fingerprint_hex(&digest)))
+    }
+
+    /// Accepts one incoming secondary bidirectional QUIC file transfer stream, validates the
+    /// `0x04` magic byte, streams chunks directly into a temp file inside `dest_dir` (never
+    /// buffering the whole file in RAM), verifies exact byte count, writes the `0x01` ack,
+    /// and returns `(transfer_id, temp_file_path, size_bytes, sha256_hex)`.
+    pub async fn accept_file_stream(
+        &self,
+        dest_dir: &Path,
+    ) -> Result<(u64, PathBuf, u64, String), TransportError> {
+        let (mut send, mut recv) = self.conn.accept_bi().await?;
+
+        let mut magic = [0u8; 1];
+        recv.read_exact(&mut magic).await?;
+        if magic[0] != BIDI_STREAM_FILE_TRANSFER {
+            let _ = send.write_all(&[0x00]).await;
+            let _ = send.finish();
+            return Err(TransportError::Protocol(
+                vela_protocol::ProtocolError::UnknownStreamKind(magic[0]),
+            ));
+        }
+
+        let mut hdr_buf = [0u8; FileStreamHeader::WIRE_LEN];
+        recv.read_exact(&mut hdr_buf).await?;
+        let header = FileStreamHeader::decode_body(&hdr_buf)?;
+
+        let dest_owned = dest_dir.to_path_buf();
+        let transfer_id = header.transfer_id;
+        let (mut file, temp_path) = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dest_owned)?;
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate =
+                    dest_owned.join(format!("vela_xfer_{transfer_id}_{pid}_{seq}.part"));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(f) => return Ok::<_, std::io::Error>((f, candidate)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique temp file",
+            ))
+        })
+        .await
+        .map_err(|e| {
+            TransportError::FileTransfer(format!("temp file create task failed: {e}"))
+        })??;
+
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut buf = vec![0u8; FILE_STREAM_CHUNK_BYTES];
+
+        while received < header.size_bytes {
+            let want = ((header.size_bytes - received) as usize).min(FILE_STREAM_CHUNK_BYTES);
+            let n = match recv.read(&mut buf[..want]).await {
+                Ok(Some(n)) if n > 0 => n,
+                Ok(_) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_path);
+                    let _ = send.write_all(&[0x00]).await;
+                    let _ = send.finish();
+                    return Err(TransportError::FileTransfer(format!(
+                        "truncated file stream: expected {} bytes, got {received}",
+                        header.size_bytes
+                    )));
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(TransportError::FileTransfer(format!(
+                        "file stream read error: {e}"
+                    )));
+                }
+            };
+            hasher.update(&buf[..n]);
+            let write_res = tokio::task::spawn_blocking(move || {
+                file.write_all(&buf[..n])?;
+                Ok::<_, std::io::Error>((file, buf))
+            })
+            .await;
+            match write_res {
+                Ok(Ok((f, b))) => {
+                    file = f;
+                    buf = b;
+                    received += n as u64;
+                }
+                Ok(Err(io_err)) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    let _ = send.write_all(&[0x00]).await;
+                    let _ = send.finish();
+                    return Err(TransportError::Io(io_err));
+                }
+                Err(join_err) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                    let _ = send.write_all(&[0x00]).await;
+                    let _ = send.finish();
+                    return Err(TransportError::FileTransfer(format!(
+                        "file write task failed: {join_err}"
+                    )));
+                }
+            }
+        }
+
+        // Verify the peer sent EOF cleanly with no unexpected trailing bytes.
+        let mut extra = [0u8; 1];
+        match recv.read(&mut extra).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                let _ = send.write_all(&[0x00]).await;
+                let _ = send.finish();
+                return Err(TransportError::FileTransfer(
+                    "file stream exceeded declared size_bytes".into(),
+                ));
+            }
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(TransportError::FileTransfer(format!(
+                    "file stream EOF check error: {e}"
+                )));
+            }
+        }
+
+        tokio::task::spawn_blocking(move || file.flush())
+            .await
+            .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
+
+        send.write_all(&[FILE_STREAM_ACK_OK]).await?;
+        let _ = send.finish();
+        // Wait for the QUIC peer to acknowledge the 1-byte ack + FIN so an immediate
+        // session close on the receiver side never races ahead of the ack packet.
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok((
+            header.transfer_id,
+            temp_path,
+            received,
+            format_fingerprint_hex(&digest),
+        ))
+    }
+
+    /// Receives the next valid media frame (VideoFrame, StillFrame, or AudioFrame), silently
+    /// dropping obsolete video frames from superseded GOPs.
     pub async fn recv_media(&self) -> Result<ReceivedMedia, TransportError> {
         loop {
             let mut uni = self.conn.accept_uni().await?;
@@ -437,7 +691,21 @@ impl VelaSession {
                     });
                 }
                 UniStreamKind::AudioFrame => {
-                    let _ = uni.stop(0u32.into());
+                    let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
+                    if uni.read_exact(&mut hdr_buf).await.is_err() {
+                        continue;
+                    }
+                    let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
+                        continue;
+                    };
+                    let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
+                        let _ = uni.stop(0u32.into());
+                        continue;
+                    };
+                    return Ok(ReceivedMedia::Audio {
+                        header,
+                        payload: Bytes::from(body),
+                    });
                 }
             }
         }
@@ -566,6 +834,9 @@ mod tests {
                     assert_eq!(header.format, StillFormat::WebP);
                     assert_eq!(&payload[..], b"RIFF....WEBPVP8L");
                     got_still = true;
+                }
+                ReceivedMedia::Audio { .. } => {
+                    panic!("unexpected audio frame in video/still test");
                 }
             }
         }
@@ -697,5 +968,111 @@ mod tests {
         c2.close();
         srv_task.await.unwrap();
         server.close();
+    }
+
+    #[tokio::test]
+    async fn quic_loopback_audio_frame_and_file_stream_sha256_roundtrip() {
+        use vela_protocol::AudioCodec;
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "vela_transport_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let src_dir = temp_root.join("src");
+        let dst_dir = temp_root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // Multi-chunk deterministic payload (~196 KiB -> spans >3 streaming 64 KiB chunks)
+        let file_bytes: Vec<u8> = (0..(196 * 1024 + 37))
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let src_file = src_dir.join("payload.bin");
+        std::fs::write(&src_file, &file_bytes).unwrap();
+
+        let expected_sha256 = {
+            let mut h = Sha256::new();
+            h.update(&file_bytes);
+            let digest: [u8; 32] = h.finalize().into();
+            format_fingerprint_hex(&digest)
+        };
+
+        let src_for_srv = src_file.clone();
+        let expected_for_srv = expected_sha256.clone();
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept session");
+            let ping = session.recv_control().await.expect("recv ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 777 }));
+
+            // 1. Send an Opus audio frame on its own uni-stream
+            let audio_hdr = AudioFrameHeader {
+                seq: 77,
+                pts_us: 123_456_789,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AudioCodec::Opus,
+            };
+            session
+                .send_audio_frame(audio_hdr, Bytes::from_static(b"FAKE_OPUS_20MS_FRAME"))
+                .await
+                .expect("send audio frame");
+
+            // Reject oversized audio payload (>64 KiB) locally
+            let huge = Bytes::from(vec![0xAA; MAX_AUDIO_FRAME_BYTES + 1]);
+            assert!(session.send_audio_frame(audio_hdr, huge).await.is_err());
+
+            // 2. Stream a multi-chunk file over secondary bidi stream (0x04)
+            let (sent_bytes, sent_sha) = session
+                .send_file_stream(9001, &src_for_srv)
+                .await
+                .expect("send file stream");
+            assert_eq!(sent_bytes, (196 * 1024 + 37) as u64);
+            assert_eq!(sent_sha, expected_for_srv);
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("client connect");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 777 })
+            .await
+            .expect("open control stream");
+
+        // Receive audio frame
+        match client.recv_media().await.expect("recv audio") {
+            ReceivedMedia::Audio { header, payload } => {
+                assert_eq!(header.seq, 77);
+                assert_eq!(header.pts_us, 123_456_789);
+                assert_eq!(header.sample_rate, 48_000);
+                assert_eq!(header.channels, 2);
+                assert_eq!(header.codec, AudioCodec::Opus);
+                assert_eq!(&payload[..], b"FAKE_OPUS_20MS_FRAME");
+            }
+            other => panic!("expected ReceivedMedia::Audio, got {other:?}"),
+        }
+
+        // Accept streamed file and verify disk bytes + SHA-256
+        let (xfer_id, received_path, recv_bytes, recv_sha) = client
+            .accept_file_stream(&dst_dir)
+            .await
+            .expect("accept file stream");
+        assert_eq!(xfer_id, 9001);
+        assert_eq!(recv_bytes, file_bytes.len() as u64);
+        assert_eq!(recv_sha, expected_sha256);
+        assert!(received_path.starts_with(&dst_dir));
+        let disk_bytes = std::fs::read(&received_path).unwrap();
+        assert_eq!(disk_bytes, file_bytes);
+
+        client.close();
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

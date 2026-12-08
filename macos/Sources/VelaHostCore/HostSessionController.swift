@@ -210,6 +210,7 @@ public final class HostSessionController: @unchecked Sendable {
                 ) {
                     sendControl(ack)
                 }
+                emitHostCapabilities()
                 emitCurrentScreenLockStateImmediate(locked: true)
                 return
             }
@@ -235,6 +236,7 @@ public final class HostSessionController: @unchecked Sendable {
             ) {
                 sendControl(ack)
             }
+            emitHostCapabilities()
             emitCurrentScreenLockStateImmediate(locked: false)
 
             // Emit current frontmost app right after HelloAck
@@ -388,8 +390,21 @@ public final class HostSessionController: @unchecked Sendable {
         case let .clipboardPush(text):
             inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: false)
 
+        case let .switchSpace(dir):
+            inputEngine.switchSpace(direction: dir, displayBounds: displayManager.currentBounds)
+
+        case let .pinchZoom(delta, x, y):
+            inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds)
+
+        case let .audioControl(enabled):
+            print("[vela-host] AudioControl received (enabled=\(enabled)); Wave 1 no-op")
+
+        case let .clipboardImage(mime, dataBase64, contentHash):
+            print("[vela-host] ClipboardImage received (mime=\(mime), b64Len=\(dataBase64.count), hash=\(contentHash.prefix(12))); Wave 1 no-op")
+
         case let .ping(tsUs):
-            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 0, fps: 60, bitrateKbps: 12_000) {
+            let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
+            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 0, fps: 60, bitrateKbps: currentKbps) {
                 sendControl(pong)
             }
 
@@ -530,6 +545,7 @@ public final class HostSessionController: @unchecked Sendable {
                 guard let self else { return }
                 print("[vela-host] Screen unlocked; resuming virtual display capture")
                 guard self.isClientConnected else { return }
+                self.emitHostCapabilities()
                 self.emitCurrentScreenLockStateImmediate(locked: false)
                 let gen = self.sessionGeneration
                 self.workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -614,6 +630,17 @@ public final class HostSessionController: @unchecked Sendable {
         if let obs = screenUnlockedObserver {
             dnc.removeObserver(obs)
             screenUnlockedObserver = nil
+        }
+    }
+
+    private func emitHostCapabilities() {
+        if let caps = ProtocolCodec.hostCapabilities(
+            hostOs: "macos",
+            audioSupported: false,
+            p2pEndpointId: "",
+            fileTransferSupported: false
+        ) {
+            sendControl(caps)
         }
     }
 

@@ -10,6 +10,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Outline
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -20,6 +21,10 @@ import android.speech.SpeechRecognizer
 import android.util.Base64
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -42,6 +47,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -57,7 +63,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +77,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import app.vela.android.input.AppAwareShortcutPresets
+import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.TouchpadGestureEngine
 import app.vela.android.input.VelaImeProxyView
 import app.vela.android.input.VelaShortcut
@@ -102,6 +111,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import kotlin.math.abs
 
 data class MacWindowItem(
     val windowId: Int,
@@ -191,6 +201,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var activeAppBundleId by mutableStateOf("")
     private var activeAppName by mutableStateOf("")
     private var activeAppIsTerminal by mutableStateOf(false)
+    private var hostOs by mutableStateOf("macos")
+    private var hostAudioSupported by mutableStateOf(false)
+    private var hostP2pEndpointId by mutableStateOf("")
+    private var hostFileTransferSupported by mutableStateOf(false)
+    private val videoRootLocation = IntArray(2)
     private var customShortcuts by mutableStateOf<List<VelaShortcut>>(VelaShortcutCodec.defaultShortcuts())
 
     // Voice preview capsule (physical-level terminal safety: never auto-Enter!)
@@ -231,6 +246,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         applyVelaImmersiveFullscreen()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -540,6 +556,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         // Observe live Android IME height directly from Compose WindowInsets (immune to AndroidView inset interception)
         // and smoothly pan the video canvas upward whenever the focused text input would be covered.
         val density = LocalDensity.current
+        val composeView = LocalView.current
         val imeBottomPx = WindowInsets.ime.getBottom(density)
         val imeVisible = imeBottomPx > 0
         LaunchedEffect(imeBottomPx) {
@@ -886,7 +903,36 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         Surface(
                             color = VelaColors.GlassPill,
                             shape = RoundedCornerShape(26.dp),
-                            border = BorderStroke(1.dp, VelaColors.Hairline)
+                            border = BorderStroke(1.dp, VelaColors.Hairline),
+                            modifier = Modifier.pointerInput(Unit) {
+                                val thresholdPx = 56.dp.toPx()
+                                var totalDragX = 0f
+                                var triggered = false
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        totalDragX = 0f
+                                        triggered = false
+                                    },
+                                    onDragEnd = {
+                                        totalDragX = 0f
+                                        triggered = false
+                                    },
+                                    onDragCancel = {
+                                        totalDragX = 0f
+                                        triggered = false
+                                    },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        totalDragX += dragAmount
+                                        if (!triggered && abs(totalDragX) >= thresholdPx) {
+                                            triggered = true
+                                            change.consume()
+                                            val direction = if (totalDragX < 0f) +1 else -1
+                                            client.sendSwitchSpace(direction)
+                                            composeView.performHapticFeedback(HapticFeedbackConstants.GESTURE_END)
+                                        }
+                                    }
+                                )
+                            }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
@@ -1477,7 +1523,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             },
             onRequestKeyframe = { client.requestKeyframe() },
             onVideoSizeChanged = { w, h -> updateRemoteVideoSize(w, h) },
-            onPreviewBitmapReady = { bmp -> savePreviewThumbnailAsync(bmp) }
+            onPreviewBitmapReady = { bmp -> savePreviewThumbnailAsync(bmp) },
+            surfaceView = surfaceView
         )
         this.presenter = p
 
@@ -1490,13 +1537,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
         val engine = TouchpadGestureEngine(
             isDirectMode = { directTouchMode },
-            getViewportRect = {
-                val base = currentViewportRect.let {
-                    if (it.width > 0 && it.height > 0) it else VideoViewportRect(0, 0, root.width, root.height)
-                }
-                val shift = currentViewportShiftY.toInt()
-                if (shift > 0) base.copy(top = base.top - shift) else base
-            },
+            getViewportRect = { activeVideoViewport(root) },
             onMoveDelta = { dx, dy -> client.sendPointerDelta(dx, dy) },
             onMoveAbsolute = { x, y ->
                 lastFocusYNorm = y
@@ -1509,15 +1550,118 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 client.sendPointerButton(x, y, btn, down, cur)
             },
             onScroll = { x, y, dx, dy, ph -> client.sendScroll(x, y, dx, dy, ph) },
-            onHapticFeedback = { root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+            onHapticFeedback = { root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) },
+            density = ctx.resources.displayMetrics.density,
+            onSwitchSpace = { direction ->
+                client.sendSwitchSpace(direction)
+                root.performHapticFeedback(HapticFeedbackConstants.GESTURE_END)
+            },
+            onPinchZoom = { scaleDelta, xNorm, yNorm ->
+                client.sendPinchZoom(scaleDelta, xNorm, yNorm)
+            }
         )
         this.gestureEngine = engine
-        root.setOnTouchListener { _, ev -> engine.onTouchEvent(ev) }
+        root.setOnTouchListener { _, ev ->
+            if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
+                val viewport = activeVideoViewport(root)
+                if (viewport.isValid && ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                    val (nx, ny) = viewport.mapTouchToNormalized(ev.x, ev.y)
+                    lastFocusYNorm = ny
+                    client.sendPointerMove(nx, ny)
+                }
+                true
+            } else {
+                engine.onTouchEvent(ev)
+            }
+        }
 
         root.addView(surfaceView)
         root.addView(stillOverlay)
         root.addView(imeProxy)
         return root
+    }
+
+    private fun activeVideoViewport(root: FrameLayout): VideoViewportRect {
+        val base = currentViewportRect.let {
+            if (it.width > 0 && it.height > 0) it else VideoViewportRect(0, 0, root.width, root.height)
+        }
+        val shift = currentViewportShiftY.toInt()
+        return if (shift > 0) base.copy(top = base.top - shift) else base
+    }
+
+    private fun isRemoteHardwareInputActive(): Boolean =
+        isConnected &&
+            !showRfbUnlockUi &&
+            voiceCapsuleText == null &&
+            !showWindowsSheet &&
+            !showMoreSheet &&
+            !showShortcutEditorSheet
+
+    private fun isHardwareKeyboardEvent(event: KeyEvent): Boolean {
+        if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId <= 0) return false
+        val device = event.device ?: return false
+        if (device.isVirtual) return false
+        return (device.sources and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD &&
+            device.keyboardType != InputDevice.KEYBOARD_TYPE_NONE
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isRemoteHardwareInputActive() && isHardwareKeyboardEvent(event)) {
+            val action = event.action
+            if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
+                val mapped = HardwareInputMapper.mapHardwareKey(event.keyCode, event.metaState, hostOs)
+                if (mapped != null) {
+                    if (mapped.isModifierOnly && action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
+                        return true
+                    }
+                    client.sendKey(mapped.macKeycode, mapped.modifiers, action == KeyEvent.ACTION_DOWN)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val isPointer = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            (event.source and InputDevice.SOURCE_CLASS_POINTER) == InputDevice.SOURCE_CLASS_POINTER
+        val root = videoRootContainer
+        if (isPointer && isRemoteHardwareInputActive() && root != null) {
+            val viewport = activeVideoViewport(root)
+            if (viewport.isValid) {
+                root.getLocationInWindow(videoRootLocation)
+                val localX = event.x - videoRootLocation[0]
+                val localY = event.y - videoRootLocation[1]
+                val (nx, ny) = viewport.mapTouchToNormalized(localX, localY)
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                        lastFocusYNorm = ny
+                        client.sendPointerMove(nx, ny)
+                        return true
+                    }
+                    MotionEvent.ACTION_SCROLL -> {
+                        val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                        val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                        if (vScroll != 0f || hScroll != 0f) {
+                            client.sendScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                        val button = HardwareInputMapper.mapMouseActionButton(event.actionButton)
+                        if (button != null) {
+                            val down = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                            if (down) {
+                                lastFocusYNorm = ny
+                            }
+                            client.sendPointerButton(nx, ny, button, down, false)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event)
     }
 
     private fun toggleVoiceInput() {
@@ -1663,6 +1807,20 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
                         updateRemoteVideoSize(w, h)
+                    }
+                    root.has("HostCapabilities") -> {
+                        val o = root.getJSONObject("HostCapabilities")
+                        val resolvedOs = o.optString("host_os").ifBlank { "macos" }
+                        val audioSupported = o.optBoolean("audio_supported", false)
+                        val p2pEndpointId = o.optString("p2p_endpoint_id", "")
+                        val fileTransferSupported = o.optBoolean("file_transfer_supported", false)
+                        hostOs = resolvedOs
+                        hostAudioSupported = audioSupported
+                        hostP2pEndpointId = p2pEndpointId
+                        hostFileTransferSupported = fileTransferSupported
+                        if (audioSupported) {
+                            client.sendAudioControl(VelaAppPrefs.isRemoteAudioEnabled(this@SessionActivity))
+                        }
                     }
                     root.has("DisplayChanged") -> {
                         val o = root.getJSONObject("DisplayChanged")

@@ -4,10 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.view.PixelCopy
 import android.view.Surface
+import android.view.SurfaceView
 import android.view.View
 import android.widget.ImageView
 import java.util.concurrent.Executors
@@ -152,10 +155,26 @@ internal class BoundedVideoFrameQueue(private val maxFrames: Int = 4) {
 }
 
 /**
+ * Computes aspect-preserving preview thumbnail dimensions scaled to at most [maxWidth] px wide.
+ */
+internal fun computePreviewSnapshotSize(
+    videoWidth: Int,
+    videoHeight: Int,
+    maxWidth: Int = 480
+): Pair<Int, Int> {
+    if (videoWidth <= 0 || videoHeight <= 0 || maxWidth <= 0) return 0 to 0
+    if (videoWidth <= maxWidth) return videoWidth to videoHeight
+    val scaledHeight = ((videoHeight.toLong() * maxWidth.toLong()) / videoWidth.toLong())
+        .toInt()
+        .coerceAtLeast(1)
+    return maxWidth to scaledHeight
+}
+
+/**
  * Unified 2-layer zero-copy presenter (MIT Axiomatic Convergence):
  * 1) VideoStream: Asynchronous MediaCodec.Callback directly bound to SurfaceView
  *    (zero GPU copy, immediate releaseOutputBuffer on decode completion so single-frame
- *    clicks are never trapped in the decoder, low-latency vendor flags, Display P3).
+ *    clicks are never trapped in the decoder, low-latency vendor flags, unified BT.709 Full Range).
  * 2) BitmapOverlay: Crisp 4:4:4 lossless still frame overlay decoded off the video thread
  *    on a dedicated low-priority single-thread executor so still decode & preview thumbnail
  *    disk I/O never stall 60fps video.
@@ -165,11 +184,20 @@ class FrameSurfacePresenter(
     private val onStatsUpdate: (fps: Int, width: Int, height: Int, stillActive: Boolean) -> Unit,
     private val onRequestKeyframe: () -> Unit,
     private val onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
-    private val onPreviewBitmapReady: ((Bitmap) -> Unit)? = null
+    private val onPreviewBitmapReady: ((Bitmap) -> Unit)? = null,
+    private val surfaceView: SurfaceView? = null,
+    private val onPreviewSnapshot: ((Bitmap) -> Unit)? = onPreviewBitmapReady
 ) {
+    companion object {
+        private const val PREVIEW_SNAPSHOT_INTERVAL_MS = 15_000L
+        private const val PREVIEW_SNAPSHOT_MAX_WIDTH = 480
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeThread = HandlerThread("vela-decode").apply { start() }
     private val decodeHandler = Handler(decodeThread.looper)
+    private val previewCopyThread = HandlerThread("vela-preview-copy", android.os.Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
+    private val previewCopyHandler = Handler(previewCopyThread.looper)
     private val stillExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "vela-still").apply {
             priority = Thread.MIN_PRIORITY
@@ -198,7 +226,8 @@ class FrameSurfacePresenter(
 
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
-    private var lastPreviewSavedMs = 0L
+    private val lastPreviewSavedMs = AtomicLong(0L)
+    private val previewCopyInFlight = AtomicBoolean(false)
     @Volatile
     private var currentFps = 0
 
@@ -317,11 +346,15 @@ class FrameSurfacePresenter(
                 val bmp: Bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return@execute
                 if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
 
+                val previewCallback = onPreviewSnapshot ?: onPreviewBitmapReady
                 val nowMs = System.currentTimeMillis()
-                if (onPreviewBitmapReady != null && nowMs - lastPreviewSavedMs >= 15_000L) {
-                    lastPreviewSavedMs = nowMs
+                val prevSavedMs = lastPreviewSavedMs.get()
+                if (previewCallback != null &&
+                    nowMs - prevSavedMs >= PREVIEW_SNAPSHOT_INTERVAL_MS &&
+                    lastPreviewSavedMs.compareAndSet(prevSavedMs, nowMs)
+                ) {
                     try {
-                        onPreviewBitmapReady.invoke(bmp)
+                        previewCallback.invoke(bmp)
                     } catch (_: Throwable) {
                     }
                 }
@@ -373,6 +406,66 @@ class FrameSurfacePresenter(
             lastFpsTimestampMs = now
             val fpsSnapshot = currentFps
             mainHandler.post { onStatsUpdate(fpsSnapshot, width, height, stillActive) }
+            maybeRequestSurfacePreviewSnapshot(width, height, now)
+        }
+    }
+
+    /**
+     * Throttled (~15s) PixelCopy snapshot of the live SurfaceView so Home card thumbnails
+     * stay fresh even when the host disables periodic still-frame overlays.
+     */
+    private fun maybeRequestSurfacePreviewSnapshot(videoWidth: Int, videoHeight: Int, nowMs: Long) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (released.get()) return
+        val callback = onPreviewSnapshot ?: onPreviewBitmapReady ?: return
+        val sv = surfaceView ?: return
+        val prevSavedMs = lastPreviewSavedMs.get()
+        if (nowMs - prevSavedMs < PREVIEW_SNAPSHOT_INTERVAL_MS) return
+        if (!previewCopyInFlight.compareAndSet(false, true)) return
+
+        val (outW, outH) = computePreviewSnapshotSize(videoWidth, videoHeight, PREVIEW_SNAPSHOT_MAX_WIDTH)
+        if (outW <= 0 || outH <= 0) {
+            previewCopyInFlight.set(false)
+            return
+        }
+
+        val s = surface
+        if (s == null || !s.isValid) {
+            previewCopyInFlight.set(false)
+            return
+        }
+
+        var bitmap: Bitmap? = null
+        try {
+            bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val targetBitmap = bitmap
+            PixelCopy.request(
+                sv,
+                targetBitmap,
+                { copyResult ->
+                    try {
+                        if (copyResult == PixelCopy.SUCCESS && !released.get()) {
+                            lastPreviewSavedMs.set(System.currentTimeMillis())
+                            callback.invoke(targetBitmap)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        previewCopyInFlight.set(false)
+                        if (!targetBitmap.isRecycled) {
+                            targetBitmap.recycle()
+                        }
+                    }
+                },
+                previewCopyHandler
+            )
+        } catch (_: Throwable) {
+            previewCopyInFlight.set(false)
+            try {
+                if (bitmap != null && !bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -390,6 +483,12 @@ class FrameSurfacePresenter(
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
+                // Unified BT.709 Full Range SDR color metadata matching macOS VideoToolbox encoder
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                }
             }
             mc.setCallback(
                 object : MediaCodec.Callback() {
@@ -468,5 +567,6 @@ class FrameSurfacePresenter(
             surface = null
         }
         decodeThread.quitSafely()
+        previewCopyThread.quitSafely()
     }
 }
