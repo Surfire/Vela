@@ -49,6 +49,7 @@ public final class HostSessionController: @unchecked Sendable {
     public let workspaceProfileStore: WorkspaceProfileStore
     public let windowOrchestrator = WindowOrchestrator()
     public let telemetry: SessionTelemetry
+    public let clientMicReceiver = ClientMicReceiver()
     private let cursorTracker = CursorOverlayTracker()
     private let usbAdbWatcher = UsbAdbBridgeWatcher()
     private var capturePipeline: CapturePipeline?
@@ -96,6 +97,12 @@ public final class HostSessionController: @unchecked Sendable {
     private var _onFileTransferNotice: (@Sendable (_ message: String) -> Void)?
     private var _autoReturnPulledWindows: Bool = true
     private var _clipboardSyncEnabled: Bool = true
+    private var _pairingToken: String = ""
+
+    /// Active pairing token required for first-time mutual Ed25519 peer enrollment.
+    public var pairingToken: String {
+        statusLock.withLock { _pairingToken }
+    }
 
     /// Live P2P endpoint ID advertised via `VelaP2PBridge` (empty when unavailable/disabled).
     public var p2pEndpointId: String {
@@ -246,6 +253,8 @@ public final class HostSessionController: @unchecked Sendable {
         serverHandleLock.withLock {
             self.serverHandle = handle
         }
+        let initialToken = Self.readPairingToken(handle: handle)
+        statusLock.withLock { _pairingToken = initialToken }
         updateCachedDisplayBounds()
         _ = p2pBridge.setFileDownloadDir(handle: handle, directory: VelaP2PBridge.defaultDownloadDirectoryURL.path)
         _ = p2pBridge.p2pEndpointId(handle: handle)
@@ -259,6 +268,26 @@ public final class HostSessionController: @unchecked Sendable {
         let fp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         let port = vela_server_port(handle)
         return (port, fp)
+    }
+
+    private static func readPairingToken(handle: OpaquePointer) -> String {
+        var buf = [CChar](repeating: 0, count: 128)
+        let n = vela_server_pairing_token(handle, &buf, buf.count)
+        guard n > 0 else { return "" }
+        return String(decoding: buf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// Rotates the server's active pairing token to a fresh CSPRNG secret without revoking
+    /// already-enrolled peers in `authorized_clients.json`.
+    @discardableResult
+    public func rotatePairingToken() -> String? {
+        guard let handle = currentServerHandle() else { return nil }
+        var buf = [CChar](repeating: 0, count: 128)
+        let n = vela_server_rotate_pairing_token(handle, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let rotated = String(decoding: buf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        statusLock.withLock { _pairingToken = rotated }
+        return rotated
     }
 
     /// Computes SHA-256 on a background queue, emits `FileOffer`, and invokes `VelaP2PBridge.sendFile`.
@@ -385,6 +414,14 @@ public final class HostSessionController: @unchecked Sendable {
             capturePipeline?.requestKeyframe()
             return
 
+        case UInt32(VELA_EVENT_CLIENT_AUDIO):
+            _ = clientMicReceiver.ingestPacketData(data)
+            return
+
+        case UInt32(VELA_EVENT_BINARY_ASSET):
+            // Reserved for offloaded peer binary assets (0x07); handled off the control hot path.
+            return
+
         case UInt32(VELA_EVENT_ABR_UPDATE):
             fastControlQueue.async { [weak self] in
                 guard let self else { return }
@@ -442,6 +479,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.windowOrchestrator.resetSessionState(clearIconCache: true)
+                self.clientMicReceiver.reset()
                 self.cursorTracker.stop()
                 self.capturePipeline?.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps
                 self.capturePipeline?.setAudioEnabled(true)
@@ -459,6 +497,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
                 self.windowOrchestrator.resetSessionState(clearIconCache: false)
+                self.clientMicReceiver.reset()
                 self.releaseUnlockDisplayAwakeAssertion()
                 self.incomingFiles.removeAll()
                 self.outgoingFiles.removeAll()
@@ -891,16 +930,30 @@ public final class HostSessionController: @unchecked Sendable {
             capturePipeline?.setAudioEnabled(enabled)
             print("[vela-host] AudioControl updated (enabled=\(enabled))")
 
+        case let .audioMicControl(micEnabled):
+            clientMicReceiver.setMicEnabled(micEnabled)
+            print("[vela-host] AudioMicControl updated (micEnabled=\(micEnabled))")
+
+        case .requestKeyframe:
+            capturePipeline?.requestKeyframe()
+
         case let .clipboardImage(mime, dataBase64, contentHash):
             clipboardSync?.handleIncomingImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
 
         case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
             let safeName = ProtocolCodec.sanitizeFilename(filename)
             let downloadDir = p2pBridge.downloadDirectory
-            let dirReady = p2pBridge.setFileDownloadDir(handle: currentServerHandle(), directory: downloadDir)
-            guard dirReady, sizeBytes > 0 else {
+            let handle = currentServerHandle()
+            let dirReady = p2pBridge.setFileDownloadDir(handle: handle, directory: downloadDir)
+            guard dirReady, sizeBytes > 0, let handle else {
                 let reason = dirReady ? "empty_file" : "download_dir_unavailable"
                 if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: reason) {
+                    sendControl(reject)
+                }
+                return
+            }
+            guard vela_server_authorize_file_transfer(handle, transferId, sizeBytes) else {
+                if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: "file_transfer_not_authorized") {
                     sendControl(reject)
                 }
                 return

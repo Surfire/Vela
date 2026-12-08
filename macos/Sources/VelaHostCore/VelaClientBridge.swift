@@ -1,0 +1,307 @@
+import CVelaCore
+import Foundation
+
+/// Decoded binary video frame from `VELA_CLIENT_EVENT_VIDEO_FRAME`
+/// (`22-byte big-endian VideoFrameHeader + Annex-B H.264/HEVC bitstream`).
+public struct VelaDecodedVideoFrame: Sendable, Equatable {
+    public static let headerLength: Int = 22
+
+    public let gopId: UInt32
+    public let frameId: UInt32
+    public let ptsUs: UInt64
+    public let width: UInt16
+    public let height: UInt16
+    public let codec: VelaVideoCodec
+    public let flags: UInt8
+    public let annexB: Data
+
+    public var isKeyframe: Bool { (flags & 0x01) != 0 }
+    public var isDisposable: Bool { (flags & 0x02) != 0 }
+    public var isTenBit: Bool { (flags & 0x04) != 0 }
+    public var isChroma444: Bool { (flags & 0x08) != 0 }
+
+    public static func decode(_ data: Data) -> VelaDecodedVideoFrame? {
+        guard data.count >= headerLength else { return nil }
+        return data.withUnsafeBytes { raw -> VelaDecodedVideoFrame? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let gopId = (UInt32(base[0]) << 24) | (UInt32(base[1]) << 16) | (UInt32(base[2]) << 8) | UInt32(base[3])
+            let frameId = (UInt32(base[4]) << 24) | (UInt32(base[5]) << 16) | (UInt32(base[6]) << 8) | UInt32(base[7])
+            var ptsUs: UInt64 = 0
+            for i in 8..<16 {
+                ptsUs = (ptsUs << 8) | UInt64(base[i])
+            }
+            let width = (UInt16(base[16]) << 8) | UInt16(base[17])
+            let height = (UInt16(base[18]) << 8) | UInt16(base[19])
+            let codecRaw = base[20]
+            let codec: VelaVideoCodec
+            switch codecRaw {
+            case 1: codec = .h264
+            case 2: codec = .hevc
+            default: return nil
+            }
+            let flags = base[21]
+            let annexB = data.count > headerLength
+                ? Data(bytes: base.advanced(by: headerLength), count: data.count - headerLength)
+                : Data()
+            return VelaDecodedVideoFrame(
+                gopId: gopId,
+                frameId: frameId,
+                ptsUs: ptsUs,
+                width: width,
+                height: height,
+                codec: codec,
+                flags: flags,
+                annexB: annexB
+            )
+        }
+    }
+}
+
+/// Decoded crisp still overlay frame from `VELA_CLIENT_EVENT_STILL_FRAME`
+/// (`13-byte big-endian StillFrameHeader + WebP/PNG/JPEG bytes`).
+public struct VelaDecodedStillFrame: Sendable, Equatable {
+    public static let headerLength: Int = 13
+
+    public let gopId: UInt32
+    public let frameId: UInt32
+    public let width: UInt16
+    public let height: UInt16
+    public let format: UInt8
+    public let payload: Data
+
+    public static func decode(_ data: Data) -> VelaDecodedStillFrame? {
+        guard data.count >= headerLength else { return nil }
+        return data.withUnsafeBytes { raw -> VelaDecodedStillFrame? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let gopId = (UInt32(base[0]) << 24) | (UInt32(base[1]) << 16) | (UInt32(base[2]) << 8) | UInt32(base[3])
+            let frameId = (UInt32(base[4]) << 24) | (UInt32(base[5]) << 16) | (UInt32(base[6]) << 8) | UInt32(base[7])
+            let width = (UInt16(base[8]) << 8) | UInt16(base[9])
+            let height = (UInt16(base[10]) << 8) | UInt16(base[11])
+            let format = base[12]
+            let payload = data.count > headerLength
+                ? Data(bytes: base.advanced(by: headerLength), count: data.count - headerLength)
+                : Data()
+            return VelaDecodedStillFrame(
+                gopId: gopId,
+                frameId: frameId,
+                width: width,
+                height: height,
+                format: format,
+                payload: payload
+            )
+        }
+    }
+}
+
+/// High-level typed events emitted by `VelaClientBridge`.
+public enum VelaClientEvent: Sendable {
+    case connected(remote: String, fingerprint: String)
+    case disconnected(reason: String)
+    case controlJSON(Data)
+    case videoFrame(VelaDecodedVideoFrame)
+    case stillFrame(VelaDecodedStillFrame)
+    case audioFrame(VelaDecodedAudioFrame)
+    case cursorUpdate(Data)
+    case binaryAsset(Data)
+}
+
+/// Clean, zero-AppKit Swift 6 client wrapper over `core/vela-ffi`'s HandleTable-backed Desktop/iPadOS
+/// Client Mode C-ABI (`vela_client_connect` / `vela_client_disconnect` / `vela_client_send_*`).
+/// Safe across concurrent calls and `deinit`, and directly reusable on macOS, iPadOS, and iOS.
+public final class VelaClientBridge: @unchecked Sendable {
+    private let handleLock = NSLock()
+    private var handle: OpaquePointer?
+    private let onEvent: @Sendable (VelaClientEvent) -> Void
+
+    public init(onEvent: @escaping @Sendable (VelaClientEvent) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    deinit {
+        disconnect()
+    }
+
+    public var isConnected: Bool {
+        handleLock.withLock { handle != nil }
+    }
+
+    /// Configures the persistent directory for client Ed25519 mTLS & P2P identities.
+    /// Passing `nil` or empty string switches to an ephemeral identity.
+    @discardableResult
+    public static func setIdentityDirectory(_ directoryPath: String?) -> Bool {
+        guard let dir = directoryPath, !dir.isEmpty else {
+            return vela_client_set_identity_dir(nil)
+        }
+        return dir.withCString { vela_client_set_identity_dir($0) }
+    }
+
+    /// Returns the active client Ed25519 TLS certificate SHA-256 hex fingerprint (64 hex chars).
+    public static func clientFingerprint() -> String {
+        var buf = [CChar](repeating: 0, count: 128)
+        let n = vela_client_fingerprint(&buf, buf.count)
+        guard n > 0 else { return "" }
+        return String(decoding: buf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// Connects to a Vela Host via candidate `"ip:port"` list and/or `iroh` P2P EndpointId.
+    /// Returns `true` when the QUIC connection + TLS handshake succeeded and callbacks are armed.
+    @discardableResult
+    public func connect(
+        candidatesCSV: String?,
+        pinnedFingerprintHex: String? = nil,
+        p2pEndpointId: String? = nil
+    ) -> Bool {
+        disconnect()
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let rawHandle: OpaquePointer? = withOptionalCString(candidatesCSV) { candPtr in
+            withOptionalCString(pinnedFingerprintHex) { fpPtr in
+                withOptionalCString(p2pEndpointId) { p2pPtr in
+                    vela_client_connect(candPtr, fpPtr, p2pPtr, velaClientEventTrampoline, selfPtr)
+                }
+            }
+        }
+        guard let rawHandle else { return false }
+        handleLock.withLock {
+            handle = rawHandle
+        }
+        return true
+    }
+
+    /// Disconnects and drains all in-flight C callbacks cleanly; safe to call multiple times.
+    public func disconnect() {
+        let toClose: OpaquePointer? = handleLock.withLock {
+            let h = handle
+            handle = nil
+            return h
+        }
+        if let toClose {
+            vela_client_disconnect(toClose)
+        }
+    }
+
+    /// Enqueues a JSON-encoded `ControlMessage` onto the client's ordered FIFO control pump.
+    @discardableResult
+    public func sendControlJSON(_ jsonData: Data) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return jsonData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return vela_client_send_control_json(h, base, raw.count)
+        }
+    }
+
+    /// Enqueues a high-rate binary `FastInputPacket` (`PointerMove`, `PointerDelta`, `Scroll`, `Stylus`).
+    @discardableResult
+    public func sendFastInput(
+        op: VelaFastInputOp,
+        flags: UInt8 = 0,
+        a: Float = 0,
+        b: Float = 0,
+        c: Float = 0,
+        d: Float = 0
+    ) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return vela_client_send_fast_input(h, op.rawValue, flags, a, b, c, d)
+    }
+
+    /// Enqueues a Client -> Host virtual-microphone Opus audio frame (`0x08`).
+    @discardableResult
+    public func sendClientAudio(
+        seq: UInt32,
+        ptsUs: UInt64,
+        sampleRate: UInt32 = 48_000,
+        channels: UInt8 = 1,
+        payload: Data
+    ) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return payload.withUnsafeBytes { raw in
+            let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return vela_client_send_client_audio(h, seq, ptsUs, sampleRate, channels, base, raw.count)
+        }
+    }
+
+    /// Enqueues a Client -> Host low-priority binary asset (`0x07`).
+    @discardableResult
+    public func sendBinaryAsset(
+        assetKind: UInt8,
+        assetId: UInt64,
+        flags: UInt16 = 0,
+        payload: Data
+    ) -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return payload.withUnsafeBytes { raw in
+            let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return vela_client_send_binary_asset(h, assetKind, assetId, flags, base, raw.count)
+        }
+    }
+
+    /// Rebinds the underlying UDP socket / notifies `iroh` on Wi-Fi <-> Ethernet / 5G roaming.
+    @discardableResult
+    public func rebindNetwork() -> Bool {
+        guard let h = handleLock.withLock({ handle }) else { return false }
+        return vela_client_rebind_network(h)
+    }
+
+    fileprivate func dispatchEvent(kind: UInt32, data: Data) {
+        switch kind {
+        case UInt32(VELA_CLIENT_EVENT_CONNECTED):
+            var remote = ""
+            var fp = ""
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                remote = (obj["remote"] as? String) ?? ""
+                fp = (obj["fingerprint"] as? String) ?? ""
+            }
+            onEvent(.connected(remote: remote, fingerprint: fp))
+
+        case UInt32(VELA_CLIENT_EVENT_DISCONNECTED):
+            let reason = String(data: data, encoding: .utf8) ?? ""
+            onEvent(.disconnected(reason: reason))
+
+        case UInt32(VELA_CLIENT_EVENT_CONTROL_JSON):
+            onEvent(.controlJSON(data))
+
+        case UInt32(VELA_CLIENT_EVENT_VIDEO_FRAME):
+            if let frame = VelaDecodedVideoFrame.decode(data) {
+                onEvent(.videoFrame(frame))
+            }
+
+        case UInt32(VELA_CLIENT_EVENT_STILL_FRAME):
+            if let still = VelaDecodedStillFrame.decode(data) {
+                onEvent(.stillFrame(still))
+            }
+
+        case UInt32(VELA_CLIENT_EVENT_AUDIO_FRAME):
+            if let audio = VelaDecodedAudioFrame.decode(data) {
+                onEvent(.audioFrame(audio))
+            }
+
+        case UInt32(VELA_CLIENT_EVENT_CURSOR_UPDATE):
+            onEvent(.cursorUpdate(data))
+
+        case UInt32(VELA_CLIENT_EVENT_BINARY_ASSET):
+            onEvent(.binaryAsset(data))
+
+        default:
+            break
+        }
+    }
+}
+
+private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+    guard let value, !value.isEmpty else {
+        return body(nil)
+    }
+    return value.withCString { body($0) }
+}
+
+private func velaClientEventTrampoline(
+    userdata: UnsafeMutableRawPointer?,
+    eventKind: UInt32,
+    data: UnsafePointer<UInt8>?,
+    len: Int
+) {
+    guard let userdata else { return }
+    let client = Unmanaged<VelaClientBridge>.fromOpaque(userdata).takeUnretainedValue()
+    let payload = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
+    client.dispatchEvent(kind: eventKind, data: payload)
+}

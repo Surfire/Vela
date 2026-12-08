@@ -2,6 +2,8 @@ import AppKit
 import AudioToolbox
 import CoreGraphics
 import CoreMedia
+import CryptoKit
+import CVelaCore
 import Foundation
 import ImageIO
 import VideoToolbox
@@ -2867,5 +2869,462 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(resetSnap.totalEncodedBytes, 0)
         XCTAssertEqual(resetSnap.encodeLatencyUs, .empty)
         XCTAssertEqual(resetSnap.pingProcessingUs, .empty)
+    }
+
+    // MARK: - Wave 3 Integration: Pairing Token, Ed25519 Manifest, ClientMic 0x08, Golden Vectors & Loopback
+
+    func testPairingInfoWithPairingTokenAndRoundtripParse() throws {
+        let fp = String(repeating: "ab", count: 32)
+        let withToken = VelaPairingInfo(
+            hostName: "Studio-Mac",
+            lanIp: "192.168.1.86",
+            tailscaleIp: "100.97.36.39",
+            port: 47890,
+            fingerprint: fp,
+            p2pEndpointId: "node-abc123",
+            pairingToken: "vela-secret-token-99"
+        )
+        let json = withToken.toQRJSONString()
+        XCTAssertTrue(json.contains(#""pairing_token":"vela-secret-token-99""#))
+
+        let parsed = try XCTUnwrap(VelaPairingInfo.parseQRJSON(json))
+        XCTAssertEqual(parsed, withToken)
+
+        let withoutToken = VelaPairingInfo(
+            hostName: "Studio-Mac",
+            lanIp: "192.168.1.86",
+            tailscaleIp: "",
+            port: 47890,
+            fingerprint: fp
+        )
+        XCTAssertFalse(withoutToken.toQRJSONString().contains("pairing_token"))
+    }
+
+    func testVelaUpdaterEd25519ManifestSignatureVerificationViaRustDomain() throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubKeyHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let wrongKey = Curve25519.Signing.PrivateKey()
+        let wrongPubHex = wrongKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+
+        let sha = String(repeating: "c3", count: 32)
+        let urlStr = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0.zip"
+        let manifest = VelaReleaseManifest(
+            version: "0.5.0",
+            build: "50",
+            url: URL(string: urlStr)!,
+            sha256: sha,
+            notes: "v0.5.0 release"
+        )
+
+        // 1. Direct hex & base64 Ed25519 verification via Rust `vela_domain_verify_manifest_ed25519`
+        let canonical = VelaUpdater.canonicalManifestSigningPayload(for: manifest)
+        let sigBytes = try signingKey.signature(for: canonical)
+        let sigHex = sigBytes.map { String(format: "%02x", $0) }.joined()
+        let sigB64 = sigBytes.base64EncodedString()
+
+        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: sigHex))
+        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: sigB64))
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: wrongPubHex, message: canonical, signature: sigHex))
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: Data("tampered".utf8), signature: sigHex))
+        var badSig = Data(sigBytes)
+        badSig[0] ^= 0xFF
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: badSig.base64EncodedString()))
+
+        // 2. Embedded manifest `"signature"` verified inside `parseAndCompareManifest`
+        let signedJSON = """
+        {
+          "version": "0.5.0",
+          "build": "50",
+          "url": "\(urlStr)",
+          "sha256": "\(sha)",
+          "notes": "v0.5.0 release",
+          "signature": "\(sigHex)"
+        }
+        """
+        let accepted = try VelaUpdater.parseAndCompareManifest(
+            Data(signedJSON.utf8),
+            channel: .stable,
+            currentVersion: "0.3.0",
+            currentBuild: "3",
+            pinnedPublicKey: pubKeyHex
+        )
+        XCTAssertEqual(accepted?.version, "0.5.0")
+
+        // Wrong pinned key or missing signature MUST throw
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                Data(signedJSON.utf8),
+                channel: .stable,
+                currentVersion: "0.3.0",
+                currentBuild: "3",
+                pinnedPublicKey: wrongPubHex
+            )
+        )
+        let unsignedJSON = """
+        {
+          "version": "0.5.0",
+          "build": "50",
+          "url": "\(urlStr)",
+          "sha256": "\(sha)",
+          "notes": "unsigned"
+        }
+        """
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                Data(unsignedJSON.utf8),
+                channel: .stable,
+                currentVersion: "0.3.0",
+                currentBuild: "3",
+                pinnedPublicKey: pubKeyHex
+            )
+        )
+
+        // 3. Detached signature over raw manifest bytes verified inside `parseAndCompareManifest`
+        let rawManifestData = Data(unsignedJSON.utf8)
+        let detachedSig = try signingKey.signature(for: rawManifestData).base64EncodedString()
+        let acceptedDetached = try VelaUpdater.parseAndCompareManifest(
+            rawManifestData,
+            channel: .stable,
+            currentVersion: "0.3.0",
+            currentBuild: "3",
+            pinnedPublicKey: pubKeyHex,
+            detachedSignature: detachedSig
+        )
+        XCTAssertEqual(acceptedDetached?.version, "0.5.0")
+    }
+
+    func testClientMicReceiverGatingTelemetryAndAudioHeaderDecode() throws {
+        func encodeAudioPacket(seq: UInt32, ptsUs: UInt64, sampleRate: UInt32, channels: UInt8, codec: UInt8, payload: Data) -> Data {
+            var buf = Data(capacity: 18 + payload.count)
+            var beSeq = seq.bigEndian
+            var bePts = ptsUs.bigEndian
+            var beRate = sampleRate.bigEndian
+            withUnsafeBytes(of: &beSeq) { buf.append(contentsOf: $0) }
+            withUnsafeBytes(of: &bePts) { buf.append(contentsOf: $0) }
+            withUnsafeBytes(of: &beRate) { buf.append(contentsOf: $0) }
+            buf.append(channels)
+            buf.append(codec)
+            buf.append(payload)
+            return buf
+        }
+
+        final class FrameBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var frames: [VelaDecodedAudioFrame] = []
+            func append(_ f: VelaDecodedAudioFrame) { lock.withLock { frames.append(f) } }
+            var all: [VelaDecodedAudioFrame] { lock.withLock { frames } }
+        }
+        let box = FrameBox()
+        let receiver = ClientMicReceiver { frame in
+            box.append(frame)
+        }
+
+        let pkt1 = encodeAudioPacket(seq: 1, ptsUs: 20_000, sampleRate: 48_000, channels: 1, codec: 1, payload: Data([1, 2, 3, 4]))
+        // Disabled by default -> dropped cleanly
+        XCTAssertFalse(receiver.ingestPacketData(pkt1))
+        XCTAssertEqual(receiver.snapshot().droppedWhileDisabled, 1)
+        XCTAssertEqual(receiver.snapshot().receivedFrames, 0)
+        XCTAssertTrue(box.all.isEmpty)
+
+        // Malformed truncated packet counted safely
+        XCTAssertFalse(receiver.ingestPacketData(Data([0x01, 0x02])))
+        XCTAssertEqual(receiver.snapshot().malformedPackets, 1)
+
+        // Enable mic -> accepted & forwarded to sink
+        receiver.setMicEnabled(true)
+        let pkt2 = encodeAudioPacket(seq: 2, ptsUs: 40_000, sampleRate: 48_000, channels: 1, codec: 1, payload: Data([0xAA, 0xBB, 0xCC]))
+        XCTAssertTrue(receiver.ingestPacketData(pkt2))
+        let snap = receiver.snapshot()
+        XCTAssertTrue(snap.micEnabled)
+        XCTAssertEqual(snap.receivedFrames, 1)
+        XCTAssertEqual(snap.receivedBytes, 3)
+        XCTAssertEqual(snap.lastSeq, 2)
+        XCTAssertEqual(snap.lastPtsUs, 40_000)
+        XCTAssertEqual(snap.lastSampleRate, 48_000)
+        XCTAssertEqual(snap.lastChannels, 1)
+        XCTAssertEqual(snap.lastCodec, 1)
+        XCTAssertEqual(box.all.count, 1)
+        XCTAssertEqual(box.all.first?.payload, Data([0xAA, 0xBB, 0xCC]))
+
+        receiver.reset()
+        XCTAssertFalse(receiver.isMicEnabled)
+        XCTAssertEqual(receiver.snapshot().receivedFrames, 0)
+    }
+
+    func testCrossLanguageGoldenControlVectorsZeroSchemaDrift() throws {
+        // Locate `core/vela-protocol/tests/golden_control_vectors.json` relative to this test file.
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL
+            .deletingLastPathComponent() // VelaHostCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .deletingLastPathComponent() // repo root
+        let vectorsURL = repoRoot
+            .appendingPathComponent("core/vela-protocol/tests/golden_control_vectors.json", isDirectory: false)
+        let rawData = try Data(contentsOf: vectorsURL)
+        let rootObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+        let vectors = try XCTUnwrap(rootObj["vectors"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(vectors.count, 30)
+
+        let clientToHostNames: Set<String> = [
+            "hello_legacy_without_optional_auth_fields",
+            "hello_with_pairing_token_and_client_id",
+            "set_orientation",
+            "input_text_commit_unicode_bracketed_paste",
+            "input_pointer_button",
+            "request_keyframe",
+            "window_list_request",
+            "clipboard_push",
+            "ping",
+            "disconnect",
+            "switch_space",
+            "pinch_zoom",
+            "audio_control",
+            "clipboard_image",
+            "file_offer",
+            "file_response",
+            "file_progress",
+            "client_capabilities_legacy_v03",
+            "client_capabilities_v05_hdr_and_mic",
+            "display_placement_control",
+            "refresh_rate_control",
+            "video_quality_control",
+            "audio_mic_control_default_false",
+            "audio_mic_control_enabled",
+        ]
+
+        var verifiedClientVectors = 0
+        for entry in vectors {
+            let name = try XCTUnwrap(entry["name"] as? String)
+            let canonical = try XCTUnwrap(entry["canonical_json"] as? String)
+            let legacy = entry["legacy_json"] as? String
+
+            if clientToHostNames.contains(name) {
+                verifiedClientVectors += 1
+                let decodedCanonical = ProtocolCodec.decodeControl(Data(canonical.utf8))
+                XCTAssertNotNil(decodedCanonical, "Failed to decode canonical golden vector: \(name)")
+                if let legacy {
+                    let decodedLegacy = ProtocolCodec.decodeControl(Data(legacy.utf8))
+                    XCTAssertNotNil(decodedLegacy, "Failed to decode legacy golden vector: \(name)")
+                }
+
+                // Spot-check key v0.5 semantic invariants
+                if name == "audio_mic_control_default_false" {
+                    if case let .audioMicControl(enabled) = decodedCanonical {
+                        XCTAssertFalse(enabled)
+                    } else {
+                        XCTFail("Expected .audioMicControl(false) for \(name)")
+                    }
+                    if let legacy, case let .audioMicControl(enabledLegacy) = ProtocolCodec.decodeControl(Data(legacy.utf8)) {
+                        XCTAssertFalse(enabledLegacy)
+                    } else {
+                        XCTFail("Expected legacy .audioMicControl(false) for \(name)")
+                    }
+                } else if name == "audio_mic_control_enabled" {
+                    if case let .audioMicControl(enabled) = decodedCanonical {
+                        XCTAssertTrue(enabled)
+                    } else {
+                        XCTFail("Expected .audioMicControl(true) for \(name)")
+                    }
+                } else if name == "request_keyframe" {
+                    if case .requestKeyframe = decodedCanonical {
+                    } else {
+                        XCTFail("Expected .requestKeyframe for \(name)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(verifiedClientVectors, clientToHostNames.count)
+
+        // Verify host->client encoders produce exact canonical structure matching golden vectors
+        let hdrDisplayChanged = try XCTUnwrap(ProtocolCodec.displayChanged(
+            width: 2800,
+            height: 1752,
+            scale: 2,
+            orientation: .landscape,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
+        ))
+        let dcObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: hdrDisplayChanged) as? [String: Any])
+        let dcBody = try XCTUnwrap(dcObj["DisplayChanged"] as? [String: Any])
+        XCTAssertEqual(dcBody["width"] as? Int, 2800)
+        XCTAssertEqual(dcBody["color_primaries"] as? String, "display_p3")
+        XCTAssertEqual(dcBody["color_transfer"] as? String, "pq")
+    }
+
+    func testVelaClientBridgeLoopbackPairingTokenEnrollmentAndClientMic0x08() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-loopback-\(UUID().uuidString)", isDirectory: true)
+        let serverCertDir = tempRoot.appendingPathComponent("server-certs", isDirectory: true)
+        let clientIdDir = tempRoot.appendingPathComponent("client-id", isDirectory: true)
+        try FileManager.default.createDirectory(at: serverCertDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: clientIdDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        XCTAssertTrue(VelaClientBridge.setIdentityDirectory(clientIdDir.path))
+        let clientFp = VelaClientBridge.clientFingerprint()
+        XCTAssertEqual(clientFp.count, 64)
+
+        final class ServerProbe: @unchecked Sendable {
+            let connectedExp = XCTestExpectation(description: "server accepted enrolled peer")
+            let helloExp = XCTestExpectation(description: "server received Hello")
+            let micExp = XCTestExpectation(description: "server received 0x08 client mic packet")
+            let micReceiver = ClientMicReceiver()
+            var handle: OpaquePointer?
+            private let lock = NSLock()
+            private var firedConnect = false
+            private var firedHello = false
+            private var firedMic = false
+
+            func onEvent(kind: UInt32, data: Data) {
+                switch kind {
+                case UInt32(VELA_EVENT_CLIENT_CONNECTED):
+                    let shouldFulfill = lock.withLock {
+                        guard !firedConnect else { return false }
+                        firedConnect = true
+                        return true
+                    }
+                    if shouldFulfill { connectedExp.fulfill() }
+
+                case UInt32(VELA_EVENT_CONTROL_JSON):
+                    guard let msg = ProtocolCodec.decodeControl(data) else { return }
+                    switch msg {
+                    case .hello:
+                        if let h = handle, let ack = ProtocolCodec.helloAck(
+                            hostName: "Loopback-Mac",
+                            width: 1280,
+                            height: 720,
+                            scale: 2,
+                            orientation: .landscape,
+                            codec: .hevc
+                        ) {
+                            ack.withUnsafeBytes { raw in
+                                if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                    _ = vela_server_send_control_json(h, base, raw.count)
+                                }
+                            }
+                        }
+                        let shouldFulfill = lock.withLock {
+                            guard !firedHello else { return false }
+                            firedHello = true
+                            return true
+                        }
+                        if shouldFulfill { helloExp.fulfill() }
+
+                    case let .audioMicControl(micEnabled):
+                        micReceiver.setMicEnabled(micEnabled)
+
+                    default:
+                        break
+                    }
+
+                case UInt32(VELA_EVENT_CLIENT_AUDIO):
+                    if micReceiver.ingestPacketData(data) {
+                        let shouldFulfill = lock.withLock {
+                            guard !firedMic else { return false }
+                            firedMic = true
+                            return true
+                        }
+                        if shouldFulfill { micExp.fulfill() }
+                    }
+
+                default:
+                    break
+                }
+            }
+        }
+
+        let probe = ServerProbe()
+        let probePtr = Unmanaged.passUnretained(probe).toOpaque()
+        let serverHandle = "127.0.0.1:0".withCString { bindPtr in
+            serverCertDir.path.withCString { certPtr in
+                vela_server_start_ex(bindPtr, certPtr, false, nil, { userdata, kind, dataPtr, len in
+                    guard let userdata else { return }
+                    let p = Unmanaged<ServerProbe>.fromOpaque(userdata).takeUnretainedValue()
+                    let bytes = (dataPtr != nil && len > 0) ? Data(bytes: dataPtr!, count: len) : Data()
+                    p.onEvent(kind: kind, data: bytes)
+                }, probePtr)
+            }
+        }
+        guard let serverHandle else {
+            return XCTFail("Failed to start loopback VelaServerHandle")
+        }
+        probe.handle = serverHandle
+        defer { vela_server_stop(serverHandle) }
+
+        let port = vela_server_port(serverHandle)
+        XCTAssertGreaterThan(port, 0)
+
+        var fpBuf = [CChar](repeating: 0, count: 128)
+        let fpLen = vela_server_fingerprint(serverHandle, &fpBuf, fpBuf.count)
+        let serverFp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertEqual(serverFp.count, 64)
+
+        var tokBuf = [CChar](repeating: 0, count: 128)
+        let tokLen = vela_server_pairing_token(serverHandle, &tokBuf, tokBuf.count)
+        let initialToken = String(decoding: tokBuf.prefix(tokLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertFalse(initialToken.isEmpty)
+
+        var rotBuf = [CChar](repeating: 0, count: 128)
+        let rotLen = vela_server_rotate_pairing_token(serverHandle, &rotBuf, rotBuf.count)
+        let rotatedToken = String(decoding: rotBuf.prefix(rotLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertFalse(rotatedToken.isEmpty)
+        XCTAssertNotEqual(rotatedToken, initialToken)
+
+        let clientConnectedExp = XCTestExpectation(description: "client connected")
+        let clientAckExp = XCTestExpectation(description: "client received HelloAck")
+        let client = VelaClientBridge { event in
+            switch event {
+            case .connected:
+                clientConnectedExp.fulfill()
+            case let .controlJSON(jsonData):
+                if let str = String(data: jsonData, encoding: .utf8), str.contains("HelloAck") {
+                    clientAckExp.fulfill()
+                }
+            default:
+                break
+            }
+        }
+        defer { client.disconnect() }
+
+        XCTAssertTrue(client.connect(candidatesCSV: "127.0.0.1:\(port)", pinnedFingerprintHex: serverFp))
+        wait(for: [clientConnectedExp], timeout: 5.0)
+
+        let hello = try XCTUnwrap(ProtocolCodec.hello(
+            clientName: "Swift-Loopback-Client",
+            width: 1280,
+            height: 720,
+            scale: 2,
+            orientation: .landscape,
+            preferCodec: .hevc,
+            pairingToken: rotatedToken,
+            clientId: "swift-loopback-id"
+        ))
+        XCTAssertTrue(client.sendControlJSON(hello))
+        wait(for: [probe.connectedExp, probe.helloExp, clientAckExp], timeout: 5.0)
+
+        // Enable virtual mic and send real 0x08 ClientAudioFrame packet over QUIC loopback
+        let micOn = try XCTUnwrap(ProtocolCodec.audioMicControl(micEnabled: true))
+        XCTAssertTrue(client.sendControlJSON(micOn))
+        // Brief pause so control stream toggles micEnabled before 0x08 uni-stream arrives
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertTrue(client.sendClientAudio(
+            seq: 7,
+            ptsUs: 123_456,
+            sampleRate: 48_000,
+            channels: 1,
+            payload: Data([0xDE, 0xAD, 0xBE, 0xEF])
+        ))
+        wait(for: [probe.micExp], timeout: 5.0)
+
+        let micSnap = probe.micReceiver.snapshot()
+        XCTAssertTrue(micSnap.micEnabled)
+        XCTAssertEqual(micSnap.receivedFrames, 1)
+        XCTAssertEqual(micSnap.lastSeq, 7)
+        XCTAssertEqual(micSnap.lastPtsUs, 123_456)
+        XCTAssertEqual(micSnap.receivedBytes, 4)
+
+        // Reset client identity dir back to ephemeral so subsequent tests stay isolated
+        _ = VelaClientBridge.setIdentityDirectory(nil)
     }
 }

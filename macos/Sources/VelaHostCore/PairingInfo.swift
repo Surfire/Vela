@@ -12,8 +12,8 @@ public enum VelaIPv4Kind: Sendable, Equatable {
     case other
 }
 
-/// Compact QR pairing payload shared byte-for-byte with the Android client:
-/// `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<optional-endpoint-id>"}`
+/// Compact QR pairing payload shared byte-for-byte with the Android & Desktop clients:
+/// `{"v":1,"name":"<hostName>","os":"macos","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<optional-endpoint-id>","pairing_token":"<optional-token>"}`
 public struct VelaPairingInfo: Sendable, Equatable {
     public let hostName: String
     public let lanIp: String
@@ -21,6 +21,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
     public let port: UInt16
     public let fingerprint: String
     public let p2pEndpointId: String?
+    public let pairingToken: String?
 
     public init(
         hostName: String,
@@ -28,7 +29,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
         tailscaleIp: String,
         port: UInt16,
         fingerprint: String,
-        p2pEndpointId: String? = nil
+        p2pEndpointId: String? = nil,
+        pairingToken: String? = nil
     ) {
         self.hostName = hostName
         self.lanIp = lanIp
@@ -37,21 +39,24 @@ public struct VelaPairingInfo: Sendable, Equatable {
         self.fingerprint = fingerprint
         let trimmedP2P = p2pEndpointId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.p2pEndpointId = trimmedP2P.isEmpty ? nil : trimmedP2P
+        let trimmedToken = pairingToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.pairingToken = trimmedToken.isEmpty ? nil : trimmedToken
     }
 
-    private struct QRPayload: Encodable {
+    private struct QRPayload: Codable {
         let v: Int
         let name: String
-        let os: String
+        let os: String?
         let lan: String
         let ts: String
         let port: UInt16
         let fp: String
         let p2p: String?
+        let pairing_token: String?
     }
 
-    /// Serializes pairing metadata into the exact compact JSON contract expected by Android.
-    /// Includes `"p2p"` only when `p2pEndpointId` is non-empty.
+    /// Serializes pairing metadata into the exact compact JSON contract expected by Android & Desktop clients.
+    /// Includes `"p2p"` and `"pairing_token"` only when non-empty.
     public func toQRJSONString() -> String {
         let payload = QRPayload(
             v: 1,
@@ -61,7 +66,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
             ts: tailscaleIp,
             port: port,
             fp: fingerprint,
-            p2p: p2pEndpointId
+            p2p: p2pEndpointId,
+            pairing_token: pairingToken
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -71,6 +77,30 @@ public struct VelaPairingInfo: Sendable, Equatable {
             return #"{"v":1,"name":"","lan":"","ts":"","port":\#(port),"fp":""}"#
         }
         return str
+    }
+
+    /// Parses a compact Vela QR pairing JSON payload for Desktop-to-Desktop connection.
+    public static func parseQRJSON(_ raw: String) -> VelaPairingInfo? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(QRPayload.self, from: data),
+              decoded.v == 1,
+              decoded.port > 0 else {
+            return nil
+        }
+        let lan = decoded.lan.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ts = decoded.ts.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p2p = decoded.p2p?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !lan.isEmpty || !ts.isEmpty || !p2p.isEmpty else { return nil }
+        return VelaPairingInfo(
+            hostName: decoded.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            lanIp: lan,
+            tailscaleIp: ts,
+            port: decoded.port,
+            fingerprint: decoded.fp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            p2pEndpointId: p2p.isEmpty ? nil : p2p,
+            pairingToken: decoded.pairing_token
+        )
     }
 
     /// Classifies an IPv4 address and interface name as LAN (RFC 1918 on physical `en*`),
