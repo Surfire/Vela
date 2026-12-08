@@ -17,6 +17,21 @@ use crate::TransportError;
 /// ALPN protocol identifier for Vela over `iroh` P2P QUIC connections.
 pub const VELA_P2P_ALPN: &[u8] = b"vela/2";
 
+/// Installs the Android `JavaVM` + `ApplicationContext` into `iroh`'s DNS resolver (`ndk-context`)
+/// so system DNS lookups on Android (Wi-Fi / 5G cellular / IPv6) never panic or fall back blindly.
+///
+/// # Safety
+/// Both `java_vm` and `application_context` must be valid JNI pointers that outlive the process.
+#[cfg(target_os = "android")]
+pub unsafe fn install_android_jni_context(
+    java_vm: *mut std::ffi::c_void,
+    application_context: *mut std::ffi::c_void,
+) {
+    unsafe {
+        iroh::dns::install_android_jni_context(java_vm, application_context);
+    }
+}
+
 const P2P_SECRET_KEY_FILENAME: &str = "p2p_secret.key";
 
 #[cfg(test)]

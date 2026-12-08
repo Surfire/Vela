@@ -1,5 +1,6 @@
 package app.vela.android.transport
 
+import android.content.Context
 import org.json.JSONObject
 
 interface VelaNativeCallback {
@@ -398,6 +399,16 @@ class VelaNativeClient {
         init {
             System.loadLibrary("vela_ffi")
         }
+
+        fun initAndroidContext(context: Context) {
+            try {
+                nativeInitContext(context.applicationContext)
+            } catch (_: UnsatisfiedLinkError) {
+            }
+        }
+
+        @JvmStatic
+        private external fun nativeInitContext(appContext: Context)
 
         @JvmStatic
         private external fun nativeConnect(

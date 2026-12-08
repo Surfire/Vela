@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::JNIEnv;
@@ -18,6 +18,7 @@ struct AndroidClientHandle {
     session: Arc<VelaSession>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
+    cb_ref: GlobalRef,
 }
 
 fn read_jstring_opt(env: &mut JNIEnv, jstr: &JString) -> String {
@@ -169,7 +170,7 @@ fn connect_impl(
         session.close();
         return 0;
     };
-    let file_cb = cb_ref;
+    let file_cb = cb_ref.clone();
     let dl_slot = download_dir.clone();
     let dl_notify = download_dir_notify.clone();
     rt.spawn(async move {
@@ -205,7 +206,37 @@ fn connect_impl(
         session,
         download_dir,
         download_dir_notify,
+        cb_ref,
     })) as jlong
+}
+
+static ANDROID_CTX_INITIALIZED: OnceLock<GlobalRef> = OnceLock::new();
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeInitContext(
+    env: JNIEnv,
+    _cls: JClass,
+    app_context: JObject,
+) {
+    if app_context.is_null() || ANDROID_CTX_INITIALIZED.get().is_some() {
+        return;
+    }
+    let Ok(vm) = env.get_java_vm() else {
+        return;
+    };
+    let Ok(global_ctx) = env.new_global_ref(app_context) else {
+        return;
+    };
+    if ANDROID_CTX_INITIALIZED.set(global_ctx).is_ok()
+        && let Some(stored) = ANDROID_CTX_INITIALIZED.get()
+    {
+        unsafe {
+            vela_transport::p2p::install_android_jni_context(
+                vm.get_java_vm_pointer().cast(),
+                stored.as_raw().cast(),
+            );
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -295,41 +326,40 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
     let xfer_id = transfer_id as u64;
 
     let h = unsafe { &*(handle as *const AndroidClientHandle) };
+    let Ok(vm) = env.get_java_vm() else {
+        return JNI_FALSE;
+    };
+    let local_cb = h.cb_ref.clone();
     let sess = h.session.clone();
     h.rt.spawn(async move {
-        let _ = sess
-            .send_control(&ControlMessage::FileProgress {
+        let start_msg = ControlMessage::FileProgress {
+            transfer_id: xfer_id,
+            bytes_done: 0,
+            total_bytes,
+            done: false,
+            error: String::new(),
+        };
+        let _ = sess.send_control(&start_msg).await;
+
+        let final_msg = match sess.send_file_stream(xfer_id, &path).await {
+            Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
+                transfer_id: xfer_id,
+                bytes_done: sent_bytes,
+                total_bytes: sent_bytes,
+                done: true,
+                error: String::new(),
+            },
+            Err(e) => ControlMessage::FileProgress {
                 transfer_id: xfer_id,
                 bytes_done: 0,
                 total_bytes,
-                done: false,
-                error: String::new(),
-            })
-            .await;
-
-        match sess.send_file_stream(xfer_id, &path).await {
-            Ok((sent_bytes, _sha)) => {
-                let _ = sess
-                    .send_control(&ControlMessage::FileProgress {
-                        transfer_id: xfer_id,
-                        bytes_done: sent_bytes,
-                        total_bytes: sent_bytes,
-                        done: true,
-                        error: String::new(),
-                    })
-                    .await;
-            }
-            Err(e) => {
-                let _ = sess
-                    .send_control(&ControlMessage::FileProgress {
-                        transfer_id: xfer_id,
-                        bytes_done: 0,
-                        total_bytes,
-                        done: true,
-                        error: e.to_string(),
-                    })
-                    .await;
-            }
+                done: true,
+                error: e.to_string(),
+            },
+        };
+        let _ = sess.send_control(&final_msg).await;
+        if let Ok(json) = serde_json::to_string(&final_msg) {
+            emit_control(&vm, &local_cb, &json);
         }
     });
     JNI_TRUE

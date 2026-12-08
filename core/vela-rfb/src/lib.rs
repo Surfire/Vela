@@ -385,6 +385,8 @@ where
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RfbCommand>();
     let closed = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
+    let first_frame_seen = Arc::new(AtomicBool::new(false));
+    let first_frame_notify = Arc::new(tokio::sync::Notify::new());
     let handle = RfbClientHandle {
         cmd_tx: cmd_tx.clone(),
         closed: closed.clone(),
@@ -403,6 +405,8 @@ where
     // Writer task
     let writer_closed = closed.clone();
     let writer_dims = fb_dims.clone();
+    let writer_first_frame_seen = first_frame_seen.clone();
+    let writer_first_frame_notify = first_frame_notify.clone();
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -435,28 +439,47 @@ where
                     }
                 }
                 RfbCommand::TypeUnlockPassword { mut password } => {
-                    // Wake dimmed lock screen gently with Shift_L, wait 350ms, type password + Return
+                    // Wait until screensharingd delivers its first lock-screen frame (capped at 1.2s)
+                    // so we never type into a dark/uninitialized session before loginwindow wakes.
+                    if !writer_first_frame_seen.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(1200),
+                            writer_first_frame_notify.notified(),
+                        )
+                        .await;
+                    }
+                    // Wake dimmed display / screensaver with Shift_L and wait for loginwindow focus.
                     let _ = write_key_event(&mut writer, 0xFFE1, true).await;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
                     let _ = write_key_event(&mut writer, 0xFFE1, false).await;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    // Clear any stale partial text in the macOS lock-screen password box with Escape.
+                    let _ = write_key_event(&mut writer, 0xFF1B, true).await;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    let _ = write_key_event(&mut writer, 0xFF1B, false).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     for ch in password.chars() {
                         if writer_closed.load(Ordering::Relaxed) {
                             break;
                         }
                         if let Some(ks) = char_to_rfb_keysym(ch) {
-                            if write_key_event(&mut writer, ks, true).await.is_err()
-                                || write_key_event(&mut writer, ks, false).await.is_err()
-                            {
+                            if write_key_event(&mut writer, ks, true).await.is_err() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(18)).await;
+                            tokio::time::sleep(Duration::from_millis(8)).await;
+                            if write_key_event(&mut writer, ks, false).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(22)).await;
                         }
                     }
                     // Zero password bytes in memory
                     unsafe {
                         password.as_bytes_mut().fill(0);
                     }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, true).await;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, false).await;
                 }
                 RfbCommand::RequestUpdate { incremental } => {
@@ -525,6 +548,8 @@ where
     let reader_closed = closed.clone();
     let reader_paused = paused.clone();
     let reader_cmd_tx = cmd_tx;
+    let reader_first_frame_seen = first_frame_seen;
+    let reader_first_frame_notify = first_frame_notify;
     tokio::spawn(async move {
         let mut fb_w = init_w as usize;
         let mut fb_h = init_h as usize;
@@ -702,6 +727,9 @@ where
 
                     if had_pixels && fb_w > 0 && fb_h > 0 && !reader_paused.load(Ordering::Relaxed)
                     {
+                        if !reader_first_frame_seen.swap(true, Ordering::Release) {
+                            reader_first_frame_notify.notify_waiters();
+                        }
                         let (ow, oh, rgba) = downscale_rgba(&fb, fb_w, fb_h, MAX_OUTPUT_DIMENSION);
                         cb(RfbEvent::Frame {
                             width: ow as u16,
@@ -1125,11 +1153,11 @@ mod tests {
             other => panic!("expected Frame, got {other:?}"),
         }
 
-        // Expect Shift_L wake + 'a', 'b', '1' + Return keydowns
+        // Expect Shift_L wake + Escape clear + 'a', 'b', '1' + Return keydowns
         let mut keydowns = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..12 {
             if let Ok(Some((ks, down))) =
-                tokio::time::timeout(Duration::from_secs(2), keys_rx.recv()).await
+                tokio::time::timeout(Duration::from_secs(3), keys_rx.recv()).await
                 && down
             {
                 keydowns.push(ks);
@@ -1137,7 +1165,7 @@ mod tests {
         }
         assert_eq!(
             keydowns,
-            vec![0xFFE1, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D]
+            vec![0xFFE1, 0xFF1B, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D]
         );
         handle.close();
     }

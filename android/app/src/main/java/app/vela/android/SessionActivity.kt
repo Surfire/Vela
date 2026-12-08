@@ -42,6 +42,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -250,6 +251,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var hasSavedBiometricCredential by mutableStateOf(false)
     private var biometricAttemptedThisLock = false
     private var biometricPromptInFlight = false
+    private var pendingAutoBiometricUnlock = false
+    private var rfbSessionGeneration: Long = 0L
+    private var pendingUnlockRetryChars: CharArray? = null
+    private var unlockRetryRunnable: Runnable? = null
+    private var autoBiometricRunnable: Runnable? = null
 
     private var lastSentContainerW: Int = 0
     private var lastSentContainerH: Int = 0
@@ -279,6 +285,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VelaNativeClient.initAndroidContext(applicationContext)
         volumeControlStream = AudioManager.STREAM_MUSIC
         applyVelaImmersiveFullscreen()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -333,6 +340,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             VelaTheme {
                 SessionRootUi()
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pendingAutoBiometricUnlock) {
+            pendingAutoBiometricUnlock = false
+            scheduleAutoBiometricUnlock()
         }
     }
 
@@ -2051,10 +2066,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             fileTransferBanner = null
                             showToast("文件传输失败：$error", 2800L)
                         } else if (done) {
-                            val nameLabel = pending?.filename ?: "文件"
-                            pendingOutgoingFiles.remove(transferId)?.tempFile?.delete()
+                            val removed = pendingOutgoingFiles.remove(transferId)
+                            removed?.tempFile?.delete()
                             fileTransferBanner = null
-                            showToast("已发送：$nameLabel", 2200L)
+                            if (removed != null) {
+                                showToast("已发送：${removed.filename}", 2200L)
+                            }
                         } else if (totalBytes > 0L) {
                             val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
                             val label = pending?.filename ?: "文件"
@@ -2203,7 +2220,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             if (rfbConnected) {
                                 // Resume RFB live lock-screen view if the idle keepalive socket is already open
                                 rfbClient.setPaused(false)
-                            } else if (
+                            }
+                            if (
                                 hasSavedBiometricCredential &&
                                 biometricAvailable &&
                                 !biometricAttemptedThisLock &&
@@ -2211,12 +2229,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 !biometricPromptInFlight
                             ) {
                                 biometricAttemptedThisLock = true
-                                triggerBiometricDecryptUnlock()
+                                scheduleAutoBiometricUnlock()
                             }
                         } else {
                             val wasLocked = isMacLocked || showRfbUnlockUi
                             isMacLocked = false
                             biometricAttemptedThisLock = false
+                            pendingAutoBiometricUnlock = false
+                            clearPendingUnlockRetry()
                             if (wasLocked) {
                                 // CRITICAL: Keep the RFB TCP :5900 session silently alive in 0-CPU paused hold!
                                 // Closing screensharingd immediately after unlocking a locked Mac causes macOS
@@ -2254,6 +2274,64 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 rfbSuggestedUsername = savedUser
             }
         }
+    }
+
+    private fun clearPendingUnlockRetry() {
+        unlockRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        unlockRetryRunnable = null
+        VelaCredentialVault.wipeChars(pendingUnlockRetryChars)
+        pendingUnlockRetryChars = null
+    }
+
+    private fun scheduleUnlockRetryWatchdog(gen: Long, passwordCopy: CharArray) {
+        clearPendingUnlockRetry()
+        pendingUnlockRetryChars = passwordCopy
+        val r = Runnable {
+            unlockRetryRunnable = null
+            val retryChars = pendingUnlockRetryChars
+            pendingUnlockRetryChars = null
+            if (retryChars == null) return@Runnable
+            if (gen == rfbSessionGeneration && isMacLocked && rfbConnected && showRfbUnlockUi && !isFinishing && !isDestroyed) {
+                val pass = String(retryChars)
+                VelaCredentialVault.wipeChars(retryChars)
+                showToast("正在重试输入锁屏密码…", 1800L)
+                lifecycleScope.launch(Dispatchers.IO) {
+                    rfbClient.setPaused(false)
+                    rfbClient.typePasswordUnlock(pass)
+                }
+            } else {
+                VelaCredentialVault.wipeChars(retryChars)
+            }
+        }
+        unlockRetryRunnable = r
+        mainHandler.postDelayed(r, 3400L)
+    }
+
+    private fun scheduleAutoBiometricUnlock() {
+        autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            pendingAutoBiometricUnlock = true
+            return
+        }
+        val r = Runnable {
+            autoBiometricRunnable = null
+            if (
+                isMacLocked &&
+                showRfbUnlockUi &&
+                hasSavedBiometricCredential &&
+                biometricAvailable &&
+                !rfbConnecting &&
+                !biometricPromptInFlight &&
+                !isFinishing &&
+                !isDestroyed
+            ) {
+                triggerBiometricDecryptUnlock()
+            }
+        }
+        autoBiometricRunnable = r
+        // Give the Activity window 180ms to complete launch/focus transition on Chinese ROMs
+        // so BiometricPrompt never auto-cancels before window focus settles.
+        mainHandler.postDelayed(r, 180L)
     }
 
     private fun triggerBiometricDecryptUnlock() {
@@ -2302,7 +2380,21 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         rfbError = "请先填写 Mac 用户名"
                         return
                     }
-                    startRfbUnlockWithChars(user, decryptedChars, autoType = true)
+                    if (rfbConnected && showRfbUnlockUi) {
+                        // Reuse the already-open RFB socket immediately (no TCP :5900 reconnect delay!)
+                        val gen = rfbSessionGeneration
+                        val retryCopy = decryptedChars.copyOf()
+                        val ephemeralPass = String(decryptedChars)
+                        VelaCredentialVault.wipeChars(decryptedChars)
+                        showToast("正在填入密码解锁…", 1600L)
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            rfbClient.setPaused(false)
+                            rfbClient.typePasswordUnlock(ephemeralPass)
+                        }
+                        scheduleUnlockRetryWatchdog(gen, retryCopy)
+                    } else {
+                        startRfbUnlockWithChars(user, decryptedChars, autoType = true)
+                    }
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -2435,24 +2527,33 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         rfbConnecting = true
         rfbError = ""
         rfbFrameBitmap = null
+        clearPendingUnlockRetry()
+        val gen = ++rfbSessionGeneration
+        val retryCopy = if (autoType) passwordChars.copyOf() else null
         lifecycleScope.launch(Dispatchers.IO) {
             val cb = object : VelaRfbCallback {
                 override fun onRfbConnected(width: Int, height: Int, serverName: String) {
                     mainHandler.post {
+                        if (gen != rfbSessionGeneration) return@post
                         rfbConnecting = false
                         rfbConnected = true
                         rfbError = ""
+                        if (retryCopy != null && isMacLocked && showRfbUnlockUi) {
+                            scheduleUnlockRetryWatchdog(gen, retryCopy)
+                        } else {
+                            VelaCredentialVault.wipeChars(retryCopy)
+                        }
                     }
                 }
 
                 override fun onRfbFrame(width: Int, height: Int, rgba: ByteArray) {
-                    if (!showRfbUnlockUi || width <= 0 || height <= 0 || rgba.size < width * height * 4) return
+                    if (gen != rfbSessionGeneration || !showRfbUnlockUi || width <= 0 || height <= 0 || rgba.size < width * height * 4) return
                     try {
                         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                         bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
                         val img = bmp.asImageBitmap()
                         mainHandler.post {
-                            if (rfbConnected && showRfbUnlockUi) {
+                            if (gen == rfbSessionGeneration && rfbConnected && showRfbUnlockUi) {
                                 rfbFrameBitmap = img
                             }
                         }
@@ -2462,6 +2563,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
                 override fun onRfbError(message: String) {
                     mainHandler.post {
+                        if (gen != rfbSessionGeneration) return@post
+                        clearPendingUnlockRetry()
+                        VelaCredentialVault.wipeChars(retryCopy)
                         rfbConnecting = false
                         rfbConnected = false
                         rfbFrameBitmap = null
@@ -2471,6 +2575,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
                 override fun onRfbDisconnected(reason: String) {
                     mainHandler.post {
+                        if (gen != rfbSessionGeneration) return@post
+                        clearPendingUnlockRetry()
+                        VelaCredentialVault.wipeChars(retryCopy)
                         rfbConnecting = false
                         rfbConnected = false
                         rfbFrameBitmap = null
@@ -2485,6 +2592,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             }
             if (!ok) {
                 mainHandler.post {
+                    if (gen != rfbSessionGeneration) return@post
+                    clearPendingUnlockRetry()
+                    VelaCredentialVault.wipeChars(retryCopy)
                     rfbConnecting = false
                     rfbConnected = false
                     if (rfbError.isBlank()) {
@@ -2496,6 +2606,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun stopRfbUnlock(hideUi: Boolean) {
+        rfbSessionGeneration++
+        clearPendingUnlockRetry()
+        autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoBiometricRunnable = null
+        pendingAutoBiometricUnlock = false
         rfbConnecting = false
         rfbConnected = false
         rfbFrameBitmap = null
@@ -2679,6 +2794,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onDestroy() {
         markIntentionalDisconnect()
+        clearPendingUnlockRetry()
+        autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoBiometricRunnable = null
         clipboardBridge?.release()
         clipboardBridge = null
         audioPlayer?.release()

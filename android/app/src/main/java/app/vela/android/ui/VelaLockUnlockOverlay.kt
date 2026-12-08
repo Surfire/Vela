@@ -187,6 +187,22 @@ fun VelaLockUnlockOverlay(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                             )
                         }
+                    } else if (biometricAvailable && hasSavedBiometricCredential) {
+                        Surface(
+                            color = VelaColors.AccentBlue,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(onClick = onBiometricUnlockClick)
+                        ) {
+                            Text(
+                                text = "指纹重试解锁",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
                     }
                     Surface(
                         color = VelaColors.ElevatedSurface,
