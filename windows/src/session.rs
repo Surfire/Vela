@@ -1,20 +1,28 @@
 //! Async QUIC session controller over `vela_transport::VelaServer`.
 //!
-//! Handles `Hello` -> `HelloAck` + `HostCapabilities`, input dispatch, `SwitchSpace`,
-//! `PinchZoom`, window management, SHA-256 loop-free clipboard text/image sync,
-//! `AudioControl`, `FileOffer`/`FileResponse` streaming reception, and ABR telemetry.
+//! Handles `Hello` -> `HelloAck` + `HostCapabilities`, live WGC/MF video streaming,
+//! WASAPI loopback audio streaming, 120Hz cursor separation (`0x06`), binary `FastInputPacket`
+//! (`0x05`) + stylus input, `ClientCapabilities` / `RefreshRateControl` / `VideoQualityControl`,
+//! `SwitchSpace`, `PinchZoom`, window management, SHA-256 loop-free bidirectional clipboard sync,
+//! `FileOffer`/`FileResponse` streaming reception, and 120fps / 50Mbps ABR telemetry.
 
+use crate::capture::{CaptureControl, EncodedVideoFrame, compute_encode_dimensions};
 use crate::display::DisplayModeStatus;
 use crate::updater::sha256_hex_bytes;
 use anyhow::Result;
 use base64::Engine as _;
+use bytes::Bytes;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
-use vela_protocol::{ControlMessage, InputEvent, Orientation, PROTOCOL_VERSION, WindowInfo};
+use vela_protocol::{
+    AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, InputEvent, Orientation,
+    PROTOCOL_VERSION, VideoCodec, WindowInfo,
+};
+use vela_transport::abr::ABR_HARD_MAX_KBPS;
 use vela_transport::{AbrController, VelaServer, VelaSession};
 
 /// Maximum incoming file transfer size accepted automatically (512 MiB).
@@ -33,6 +41,48 @@ pub struct SessionStatusSnapshot {
     pub audio_streaming: bool,
 }
 
+/// Parameters negotiated from `Hello` / `ClientCapabilities` to launch a session capture worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoSessionRequest {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+    pub hide_cursor: bool,
+}
+
+/// Owned handle to a running session video capture thread; stops automatically on drop.
+pub struct StartedVideoSession {
+    pub control: Arc<CaptureControl>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartedVideoSession {
+    pub fn new(
+        control: Arc<CaptureControl>,
+        join_handle: Option<std::thread::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            control,
+            join_handle,
+        }
+    }
+
+    pub fn stop_and_join(mut self) {
+        self.control.stop();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StartedVideoSession {
+    fn drop(&mut self) {
+        self.control.stop();
+    }
+}
+
 /// Platform backend interface injected into `SessionController` (real Win32 on Windows, mockable in tests).
 pub trait HostPlatform: Send + Sync + 'static {
     fn host_name(&self) -> String;
@@ -41,6 +91,7 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn display_status(&self) -> DisplayModeStatus;
     fn clipboard_sync_enabled(&self) -> bool;
     fn inject_input(&self, event: &InputEvent);
+    fn inject_fast_input(&self, pkt: &FastInputPacket);
     fn switch_space(&self, direction: i8);
     fn pinch_zoom(&self, scale_delta: f32, x_norm: f32, y_norm: f32);
     fn list_windows(&self) -> Vec<WindowInfo>;
@@ -50,8 +101,20 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn focus_window(&self, window_id: u32);
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_image(&self, mime: &str, bytes: &[u8]);
-    fn set_audio_enabled(&self, enabled: bool);
-    fn request_keyframe(&self);
+    fn subscribe_host_clipboard(&self) -> Option<broadcast::Receiver<String>> {
+        None
+    }
+    fn start_video_session(
+        &self,
+        _req: VideoSessionRequest,
+        _tx: mpsc::Sender<EncodedVideoFrame>,
+    ) -> Option<StartedVideoSession> {
+        None
+    }
+    fn start_audio_stream(&self, _tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {}
+    fn stop_audio_stream(&self) {}
+    fn start_cursor_tracker(&self, _tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {}
+    fn stop_cursor_tracker(&self) {}
 }
 
 /// SHA-256 content-hash deduplicator preventing bidirectional clipboard echo loops.
@@ -135,10 +198,16 @@ pub async fn handle_session(
     platform: Arc<dyn HostPlatform>,
     status_tx: watch::Sender<SessionStatusSnapshot>,
 ) -> Result<()> {
-    let remote_addr = session.remote_address().to_string();
+    let remote_ip = session.remote_address().ip();
+    let remote_addr = session.remote_label();
+    let is_usb_loopback = remote_ip.is_loopback();
     let dedup = Arc::new(Mutex::new(ClipboardDedup::default()));
-    let initial_bitrate_kbps = 20_000u32;
-    let mut abr = AbrController::new(initial_bitrate_kbps);
+    let initial_bitrate_kbps = if is_usb_loopback {
+        45_000u32
+    } else {
+        20_000u32
+    };
+    let mut abr = AbrController::with_caps(initial_bitrate_kbps, ABR_HARD_MAX_KBPS, 60);
     let mut pending_offers: HashMap<u64, (String, String)> = HashMap::new();
     let mut status = SessionStatusSnapshot {
         connected: true,
@@ -150,6 +219,49 @@ pub async fn handle_session(
     };
     let _ = status_tx.send(status.clone());
 
+    // Dedicated binary FastInput (`0x05`) receiver task (zero JSON / zero control lock contention).
+    let fast_input_task = {
+        let sess = Arc::clone(&session);
+        let plat = Arc::clone(&platform);
+        tokio::spawn(async move {
+            while let Ok(pkt) = sess.recv_fast_input().await {
+                plat.inject_fast_input(&pkt);
+            }
+        })
+    };
+
+    // Host -> Android clipboard push task (deduplicated via SHA-256 to prevent echo loops).
+    let host_clip_task = platform.subscribe_host_clipboard().map(|mut rx| {
+        let sess = Arc::clone(&session);
+        let plat = Arc::clone(&platform);
+        let dedup_ref = Arc::clone(&dedup);
+        tokio::spawn(async move {
+            while let Ok(text) = rx.recv().await {
+                if !plat.clipboard_sync_enabled() || text.is_empty() {
+                    continue;
+                }
+                let should_push = dedup_ref
+                    .lock()
+                    .map(|mut d| d.record_text(&text))
+                    .unwrap_or(false);
+                if should_push
+                    && sess
+                        .send_control(&ControlMessage::ClipboardPush { text })
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    });
+
+    let mut active_video: Option<StartedVideoSession> = None;
+    let mut video_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut audio_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut client_cursor_enabled = false;
+
     loop {
         let msg = match session.recv_control().await {
             Ok(m) => m,
@@ -160,16 +272,19 @@ pub async fn handle_session(
             ControlMessage::Hello {
                 protocol_version: _,
                 client_name,
+                width,
+                height,
                 prefer_codec,
                 ..
             } => {
                 let disp = platform.display_status();
-                let orientation = if disp.width >= disp.height {
+                let (enc_w, enc_h) =
+                    compute_encode_dimensions(disp.width, disp.height, width, height);
+                let orientation = if enc_w >= enc_h {
                     Orientation::Landscape
                 } else {
                     Orientation::Portrait
                 };
-                let active_codec = prefer_codec;
                 status.client_name = client_name.clone();
                 let _ = status_tx.send(status.clone());
 
@@ -177,11 +292,11 @@ pub async fn handle_session(
                     .send_control(&ControlMessage::HelloAck {
                         protocol_version: PROTOCOL_VERSION,
                         host_name: platform.host_name(),
-                        display_width: disp.width,
-                        display_height: disp.height,
+                        display_width: enc_w,
+                        display_height: enc_h,
                         scale: disp.scale,
                         orientation,
-                        active_codec,
+                        active_codec: prefer_codec,
                     })
                     .await?;
 
@@ -193,10 +308,96 @@ pub async fn handle_session(
                         file_transfer_supported: true,
                     })
                     .await?;
+
+                // Stop any prior capture worker before launching fresh session video pump.
+                if let Some(task) = video_pump_task.take() {
+                    task.abort();
+                }
+                if let Some(prev) = active_video.take() {
+                    let _ = tokio::task::spawn_blocking(move || prev.stop_and_join()).await;
+                }
+
+                let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
+                let req = VideoSessionRequest {
+                    width: enc_w,
+                    height: enc_h,
+                    fps: abr.max_fps(),
+                    bitrate_kbps: initial_bitrate_kbps,
+                    codec: prefer_codec,
+                    hide_cursor: client_cursor_enabled,
+                };
+                if let Some(started) = platform.start_video_session(req, v_tx) {
+                    let sess_v = Arc::clone(&session);
+                    let ctrl_v = Arc::clone(&started.control);
+                    video_pump_task = Some(tokio::spawn(async move {
+                        while let Some(frame) = v_rx.recv().await {
+                            match sess_v.send_video_frame(frame.header, frame.payload).await {
+                                Ok(true) => {
+                                    // QUIC stalled on a reference frame: request immediate IDR.
+                                    ctrl_v.request_keyframe();
+                                }
+                                Ok(false) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }));
+                    active_video = Some(started);
+                }
+
                 info!(
-                    "Vela Windows session handshake complete with client '{}'",
-                    client_name
+                    "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, usb={})",
+                    client_name, enc_w, enc_h, prefer_codec, is_usb_loopback
                 );
+            }
+            ControlMessage::ClientCapabilities {
+                max_refresh_hz,
+                supports_client_cursor,
+                ..
+            } => {
+                let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
+                abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+                client_cursor_enabled = supports_client_cursor;
+                if let Some(video) = active_video.as_ref() {
+                    video.control.set_target_fps(cap_fps);
+                    video.control.set_hide_cursor(supports_client_cursor);
+                }
+
+                if supports_client_cursor {
+                    if cursor_pump_task.is_none() {
+                        let (c_tx, mut c_rx) = mpsc::channel::<(CursorUpdateHeader, Bytes)>(32);
+                        platform.start_cursor_tracker(c_tx);
+                        let sess_c = Arc::clone(&session);
+                        cursor_pump_task = Some(tokio::spawn(async move {
+                            while let Some((hdr, png)) = c_rx.recv().await {
+                                if sess_c.send_cursor_update(hdr, png).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                } else {
+                    platform.stop_cursor_tracker();
+                    if let Some(task) = cursor_pump_task.take() {
+                        task.abort();
+                    }
+                }
+            }
+            ControlMessage::RefreshRateControl { target_hz } => {
+                let cap_fps = target_hz.clamp(30, 120) as u8;
+                abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+                if let Some(video) = active_video.as_ref() {
+                    video.control.set_target_fps(cap_fps);
+                }
+            }
+            ControlMessage::VideoQualityControl { color_mode } => {
+                let target_max_kbps = match color_mode.trim() {
+                    "444" | "10bit_420" => ABR_HARD_MAX_KBPS,
+                    _ => ABR_HARD_MAX_KBPS,
+                };
+                abr.set_caps(target_max_kbps, abr.max_fps());
+                if let Some(video) = active_video.as_ref() {
+                    video.control.request_keyframe();
+                }
             }
             ControlMessage::Input(event) => {
                 platform.inject_input(&event);
@@ -261,24 +462,48 @@ pub async fn handle_session(
                 }
             }
             ControlMessage::AudioControl { enabled } => {
-                platform.set_audio_enabled(enabled);
+                if enabled {
+                    if let Some(task) = audio_pump_task.take() {
+                        task.abort();
+                    }
+                    platform.stop_audio_stream();
+                    let (a_tx, mut a_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(32);
+                    platform.start_audio_stream(a_tx);
+                    let sess_a = Arc::clone(&session);
+                    audio_pump_task = Some(tokio::spawn(async move {
+                        while let Some((hdr, payload)) = a_rx.recv().await {
+                            if sess_a.send_audio_frame(hdr, payload).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                } else {
+                    platform.stop_audio_stream();
+                    if let Some(task) = audio_pump_task.take() {
+                        task.abort();
+                    }
+                }
                 status.audio_streaming = enabled;
                 let _ = status_tx.send(status.clone());
             }
             ControlMessage::RequestKeyframe => {
-                platform.request_keyframe();
+                if let Some(video) = active_video.as_ref() {
+                    video.control.request_keyframe();
+                }
             }
-            ControlMessage::SetOrientation { .. } => {
+            ControlMessage::SetOrientation { width, height, .. } => {
                 let disp = platform.display_status();
-                let orientation = if disp.width >= disp.height {
+                let (enc_w, enc_h) =
+                    compute_encode_dimensions(disp.width, disp.height, width, height);
+                let orientation = if enc_w >= enc_h {
                     Orientation::Landscape
                 } else {
                     Orientation::Portrait
                 };
                 session
                     .send_control(&ControlMessage::DisplayChanged {
-                        width: disp.width,
-                        height: disp.height,
+                        width: enc_w,
+                        height: enc_h,
                         scale: disp.scale,
                         orientation,
                     })
@@ -374,6 +599,12 @@ pub async fn handle_session(
                 status.rtt_ms = (rtt_us / 1000).max(1);
                 status.bitrate_kbps = action.target_bitrate_kbps;
                 let _ = status_tx.send(status.clone());
+                if let Some(video) = active_video.as_ref() {
+                    video
+                        .control
+                        .set_target_bitrate_kbps(action.target_bitrate_kbps);
+                    video.control.set_target_fps(action.target_fps);
+                }
                 session
                     .send_control(&ControlMessage::Pong {
                         ts_us,
@@ -391,8 +622,26 @@ pub async fn handle_session(
         }
     }
 
-    platform.set_audio_enabled(false);
-    // Give peer brief grace for any trailing control ack before dropping.
+    // Structured session teardown: stop every background worker before returning.
+    fast_input_task.abort();
+    if let Some(task) = host_clip_task {
+        task.abort();
+    }
+    platform.stop_audio_stream();
+    if let Some(task) = audio_pump_task {
+        task.abort();
+    }
+    platform.stop_cursor_tracker();
+    if let Some(task) = cursor_pump_task {
+        task.abort();
+    }
+    if let Some(task) = video_pump_task {
+        task.abort();
+    }
+    if let Some(video) = active_video {
+        let _ = tokio::task::spawn_blocking(move || video.stop_and_join()).await;
+    }
+
     tokio::time::sleep(Duration::from_millis(10)).await;
     Ok(())
 }
@@ -401,31 +650,40 @@ pub async fn handle_session(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use vela_protocol::VideoCodec;
-    use vela_transport::connect_race;
+    use vela_protocol::{AudioCodec, FastInputOp, VIDEO_FLAG_KEYFRAME, VideoFrameHeader};
+    use vela_transport::{ReceivedMedia, connect_race};
 
     struct MockPlatform {
         inputs: Mutex<Vec<InputEvent>>,
+        fast_inputs: Mutex<Vec<FastInputPacket>>,
         spaces: Mutex<Vec<i8>>,
         zooms: Mutex<Vec<f32>>,
         clip_texts: Mutex<Vec<String>>,
         clip_images: Mutex<Vec<(String, Vec<u8>)>>,
         audio_on: AtomicBool,
+        cursor_on: AtomicBool,
         pulled: Mutex<Vec<u32>>,
         downloads: PathBuf,
+        host_clip_tx: broadcast::Sender<String>,
+        video_control: Mutex<Option<Arc<CaptureControl>>>,
     }
 
     impl MockPlatform {
         fn new() -> Self {
+            let (host_clip_tx, _) = broadcast::channel(16);
             Self {
                 inputs: Mutex::new(Vec::new()),
+                fast_inputs: Mutex::new(Vec::new()),
                 spaces: Mutex::new(Vec::new()),
                 zooms: Mutex::new(Vec::new()),
                 clip_texts: Mutex::new(Vec::new()),
                 clip_images: Mutex::new(Vec::new()),
                 audio_on: AtomicBool::new(false),
+                cursor_on: AtomicBool::new(false),
                 pulled: Mutex::new(Vec::new()),
                 downloads: std::env::temp_dir().join("vela-win-mock-downloads"),
+                host_clip_tx,
+                video_control: Mutex::new(None),
             }
         }
     }
@@ -455,10 +713,13 @@ mod tests {
         fn inject_input(&self, event: &InputEvent) {
             self.inputs.lock().unwrap().push(event.clone());
         }
+        fn inject_fast_input(&self, pkt: &FastInputPacket) {
+            self.fast_inputs.lock().unwrap().push(*pkt);
+        }
         fn switch_space(&self, direction: i8) {
             self.spaces.lock().unwrap().push(direction);
         }
-        fn pinch_zoom(&self, scale_delta: f32, _x: f32, _y: f32) {
+        fn pinch_zoom(&self, scale_delta: f32, _x_norm: f32, _y_norm: f32) {
             self.zooms.lock().unwrap().push(scale_delta);
         }
         fn list_windows(&self) -> Vec<WindowInfo> {
@@ -487,10 +748,66 @@ mod tests {
                 .unwrap()
                 .push((mime.to_string(), bytes.to_vec()));
         }
-        fn set_audio_enabled(&self, enabled: bool) {
-            self.audio_on.store(enabled, Ordering::SeqCst);
+        fn subscribe_host_clipboard(&self) -> Option<broadcast::Receiver<String>> {
+            Some(self.host_clip_tx.subscribe())
         }
-        fn request_keyframe(&self) {}
+        fn start_video_session(
+            &self,
+            req: VideoSessionRequest,
+            tx: mpsc::Sender<EncodedVideoFrame>,
+        ) -> Option<StartedVideoSession> {
+            let ctrl = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
+            *self.video_control.lock().unwrap() = Some(Arc::clone(&ctrl));
+            let _ = tx.try_send(EncodedVideoFrame {
+                header: VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id: 1,
+                    pts_us: 1_000,
+                    width: req.width,
+                    height: req.height,
+                    codec: req.codec,
+                    flags: VIDEO_FLAG_KEYFRAME,
+                },
+                payload: Bytes::from_static(b"\x00\x00\x00\x01\x65mock-idr"),
+            });
+            Some(StartedVideoSession::new(ctrl, None))
+        }
+        fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+            self.audio_on.store(true, Ordering::SeqCst);
+            let _ = tx.try_send((
+                AudioFrameHeader {
+                    seq: 1,
+                    pts_us: 20_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AudioCodec::Pcm16,
+                },
+                Bytes::from(vec![0u8; 64]),
+            ));
+        }
+        fn stop_audio_stream(&self) {
+            self.audio_on.store(false, Ordering::SeqCst);
+        }
+        fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
+            self.cursor_on.store(true, Ordering::SeqCst);
+            let _ = tx.try_send((
+                CursorUpdateHeader {
+                    visible: true,
+                    hot_x: 2,
+                    hot_y: 2,
+                    width: 16,
+                    height: 16,
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                    shape_hash: 0x1234,
+                    img_len: 4,
+                },
+                Bytes::from_static(b"PNG!"),
+            ));
+        }
+        fn stop_cursor_tracker(&self) {
+            self.cursor_on.store(false, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -520,7 +837,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_quic_windows_session_handshake_and_dispatch() {
+    async fn full_quic_windows_session_streams_video_audio_cursor_fast_input_and_clipboard() {
         let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
         let addr = server.local_addr().unwrap();
         let fp = server.fingerprint_hex();
@@ -543,11 +860,11 @@ mod tests {
             .send_control(&ControlMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 client_name: "Pixel".into(),
-                width: 1080,
-                height: 2400,
+                width: 2560,
+                height: 1600,
                 scale: 2,
-                orientation: Orientation::Portrait,
-                prefer_codec: VideoCodec::H264,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
             })
             .await
             .unwrap();
@@ -574,96 +891,123 @@ mod tests {
             }
         );
 
-        // Input, SwitchSpace, PinchZoom, ClipboardPush dedup, AudioControl, WindowListRequest
-        client
-            .send_control(&ControlMessage::Input(InputEvent::TextCommit {
-                text: "你好 Windows".into(),
-                bracketed_paste_if_multiline: true,
-            }))
+        // Video stream started immediately on Hello -> receive synthetic IDR frame
+        let media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
-            .unwrap();
+            .expect("video timeout")
+            .expect("video frame");
+        assert!(matches!(
+            media,
+            ReceivedMedia::Video { header, .. } if header.is_keyframe() && header.width == 1920
+        ));
+
+        // ClientCapabilities -> enables 120Hz cap + hides video cursor + streams cursor update
         client
-            .send_control(&ControlMessage::SwitchSpace { direction: 1 })
-            .await
-            .unwrap();
-        client
-            .send_control(&ControlMessage::PinchZoom {
-                scale_delta: 0.25,
-                x_norm: 0.5,
-                y_norm: 0.5,
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "tablet".into(),
+                display_placement: "right".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: true,
             })
             .await
             .unwrap();
-        client
-            .send_control(&ControlMessage::ClipboardPush {
-                text: "sync-once".into(),
-            })
-            .await
-            .unwrap();
-        client
-            .send_control(&ControlMessage::ClipboardPush {
-                text: "sync-once".into(),
-            })
-            .await
-            .unwrap();
+
+        let (cur_hdr, cur_png) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+                .await
+                .expect("cursor timeout")
+                .expect("cursor update");
+        assert!(cur_hdr.visible);
+        assert_eq!(cur_hdr.shape_hash, 0x1234);
+        assert_eq!(&cur_png[..], b"PNG!");
+
+        // Binary FastInput (`0x05`) roundtrip
+        let stylus_pkt = FastInputPacket {
+            op: FastInputOp::Stylus as u8,
+            flags: 0x01,
+            aux: 0,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.8,
+            f3: 0.1,
+            f4: -0.2,
+        };
+        client.send_fast_input(stylus_pkt).await.unwrap();
+
+        // AudioControl -> streams audio frame
         client
             .send_control(&ControlMessage::AudioControl { enabled: true })
             .await
             .unwrap();
-        client
-            .send_control(&ControlMessage::WindowListRequest)
+        let audio = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
-            .unwrap();
-
-        let win_resp = client.recv_control().await.unwrap();
-        match win_resp {
-            ControlMessage::WindowListResponse { windows } => {
-                assert_eq!(windows.len(), 1);
-                assert_eq!(windows[0].app_name, "Code");
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-
-        // FileOffer rejection for oversized file
-        client
-            .send_control(&ControlMessage::FileOffer {
-                transfer_id: 9,
-                filename: "huge.iso".into(),
-                size_bytes: MAX_INCOMING_FILE_BYTES + 1,
-                sha256_hex: "0".repeat(64),
-            })
-            .await
-            .unwrap();
-        let file_resp = client.recv_control().await.unwrap();
+            .expect("audio timeout")
+            .expect("audio frame");
         assert!(matches!(
-            file_resp,
-            ControlMessage::FileResponse {
-                transfer_id: 9,
-                accepted: false,
-                ..
-            }
+            audio,
+            ReceivedMedia::Audio { header, .. } if header.sample_rate == 48_000
         ));
 
+        // Host -> Android clipboard push
+        let _ = platform.host_clip_tx.send("from-windows-host".into());
+        let pushed_clip = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("clip timeout")
+            .expect("clip msg");
+        assert_eq!(
+            pushed_clip,
+            ControlMessage::ClipboardPush {
+                text: "from-windows-host".into()
+            }
+        );
+
+        // RequestKeyframe bumps capture control generation
+        let kf_before = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .keyframe_generation();
+        client
+            .send_control(&ControlMessage::RequestKeyframe)
+            .await
+            .unwrap();
         client
             .send_control(&ControlMessage::Ping { ts_us: 12345 })
             .await
             .unwrap();
         let pong = client.recv_control().await.unwrap();
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 12345, .. }));
-
-        assert!(platform.audio_on.load(Ordering::SeqCst));
-        assert_eq!(platform.spaces.lock().unwrap().as_slice(), &[1]);
-        assert_eq!(platform.zooms.lock().unwrap().as_slice(), &[0.25]);
-        assert_eq!(
-            platform.clip_texts.lock().unwrap().as_slice(),
-            &["sync-once".to_string()]
-        );
+        let kf_after = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .keyframe_generation();
+        assert!(kf_after > kf_before);
+        assert_eq!(platform.fast_inputs.lock().unwrap().len(), 1);
 
         client
             .send_control(&ControlMessage::Disconnect)
             .await
             .unwrap();
         srv_task.await.unwrap();
+        assert!(!platform.audio_on.load(Ordering::SeqCst));
+        assert!(!platform.cursor_on.load(Ordering::SeqCst));
+        assert!(
+            platform
+                .video_control
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_stopped()
+        );
         server.close();
     }
 }

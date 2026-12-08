@@ -21,6 +21,20 @@ class VelaPairingPayloadTest {
         assertEquals(47890, parsed.port)
         assertEquals(validFpLower, parsed.fingerprint)
         assertEquals("", parsed.p2pEndpointId)
+        assertEquals("", parsed.hostOs)
+    }
+
+    @Test
+    fun parsesExplicitHostOsField() {
+        val winRaw = """{"v":1,"name":"DESKTOP-WORK01","lan":"192.168.1.62","ts":"","port":47890,"fp":"$validFpLower","os":"windows"}"""
+        val winParsed = VelaPairingPayload.parse(winRaw)
+        assertNotNull(winParsed)
+        assertEquals("windows", winParsed!!.hostOs)
+
+        val macRaw = """{"v":1,"name":"Studio","lan":"192.168.1.10","port":47890,"os":"macOS"}"""
+        val macParsed = VelaPairingPayload.parse(macRaw)
+        assertNotNull(macParsed)
+        assertEquals("macos", macParsed!!.hostOs)
     }
 
     @Test

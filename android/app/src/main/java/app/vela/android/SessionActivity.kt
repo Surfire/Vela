@@ -100,6 +100,7 @@ import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
 import app.vela.android.prefs.VelaHardwareCapabilities
+import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.ConnectionPathClassifier
@@ -201,6 +202,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var connectLanIp: String = ""
     private var connectRemoteIp: String = ""
     private var connectPort: Int = 47890
+    private var connectHostId: String = ""
     private var connectHostName: String = "My Mac"
     private var disconnectReceiverRegistered = false
 
@@ -334,7 +336,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         )
         isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
-        connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Mac" }
+        connectHostId = intent.getStringExtra("host_id").orEmpty().trim()
+        connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Computer" }
         val lanIp = intent.getStringExtra("lan_ip").orEmpty()
         val remoteIp = intent.getStringExtra("remote_ip").orEmpty()
         connectLanIp = lanIp.trim()
@@ -349,9 +352,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (remoteIp.isNotBlank() && remoteIp != lanIp) add("$remoteIp:$connectPort")
         }
         rfbCandidates = VelaRfbClient.buildRfbEndpoints(lanIp, remoteIp)
-        rfbSuggestedUsername = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
-            .getString("rfb_username", "")
-            .orEmpty()
+        val savedHostEntry = VelaHostStore.load(this).hosts.firstOrNull {
+            connectHostId.isNotBlank() && it.id == connectHostId
+        }
+        savedHostEntry?.normalizedOs?.takeIf { it.isNotBlank() }?.let {
+            hostOs = it
+        }
+        rfbSuggestedUsername = savedHostEntry?.rfbUsername
+            ?.takeIf { it.isNotBlank() }
+            ?: getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+                .getString("rfb_username", "")
+                .orEmpty()
 
         ContextCompat.registerReceiver(
             this,
@@ -400,12 +411,16 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun initiateConnect(isAutoReconnect: Boolean) {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
         val generation = ++connectGeneration
-        val hostPrefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+        val savedForSession = if (connectHostId.isNotBlank()) {
+            VelaHostStore.load(this).hosts.firstOrNull { it.id == connectHostId }
+        } else {
+            null
+        }
         val effectiveFp = connectPinnedFp.ifBlank {
-            hostPrefs.getString("fingerprint", "").orEmpty()
+            savedForSession?.fingerprint.orEmpty()
         }
         val effectiveP2pId = connectP2pEndpointId.ifBlank {
-            hostPrefs.getString("p2p_endpoint_id", "").orEmpty().trim()
+            savedForSession?.p2pEndpointId.orEmpty().trim()
         }
         val p2pEnabled = VelaAppPrefs.isP2pEnabled(this@SessionActivity)
         val customRelayUrl = VelaAppPrefs.getCustomRelayUrl(this@SessionActivity)
@@ -436,7 +451,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         isReconnecting = false
                         reconnectExhausted = true
                         if (lastError.isEmpty()) {
-                            statusText = "连接失败：请确认 Mac 已运行 vela-host (UDP $connectPort)"
+                            statusText = "连接失败：请确认电脑已运行 Vela Host (UDP $connectPort)"
                         }
                     }
                 }
@@ -737,8 +752,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             val outW = (src.width * scale).toInt().coerceAtLeast(1)
             val outH = (src.height * scale).toInt().coerceAtLeast(1)
             val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(src, outW, outH, true) else src
-            val tmp = File(filesDir, "${MainActivity.PREVIEW_SNAPSHOT_FILENAME}.tmp")
-            val dst = File(filesDir, MainActivity.PREVIEW_SNAPSHOT_FILENAME)
+            val dst = VelaHostStore.previewFileForHost(filesDir, connectHostId)
+            val tmp = File(filesDir, "${dst.name}.tmp")
             FileOutputStream(tmp).use { fos ->
                 scaled.compress(Bitmap.CompressFormat.JPEG, 82, fos)
             }
@@ -2263,11 +2278,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 client.setDownloadDir(resolveDownloadDir().absolutePath)
             }
 
-            // Persist TOFU fingerprint on first pair if none saved yet
-            val prefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
-            if (prefs.getString("fingerprint", "").isNullOrBlank() && fingerprintHex.length == 64) {
-                prefs.edit().putString("fingerprint", fingerprintHex).apply()
+            // Persist TOFU fingerprint for this specific host on first pair if none saved yet
+            if (connectPinnedFp.isBlank() && fingerprintHex.length == 64) {
                 connectPinnedFp = fingerprintHex
+                VelaHostStore.updateHostMetadata(
+                    context = this@SessionActivity,
+                    hostId = connectHostId.ifBlank { null },
+                    fingerprint = fingerprintHex
+                )
             }
             refreshBiometricVaultState()
 
@@ -2370,13 +2388,16 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         hostAudioSupported = audioSupported
                         hostP2pEndpointId = p2pEndpointId
                         hostFileTransferSupported = fileTransferSupported
-                        if (p2pEndpointId.isNotEmpty() && p2pEndpointId != connectP2pEndpointId) {
+                        val p2pChanged = p2pEndpointId.isNotEmpty() && p2pEndpointId != connectP2pEndpointId
+                        if (p2pChanged) {
                             connectP2pEndpointId = p2pEndpointId
-                            getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
-                                .edit()
-                                .putString("p2p_endpoint_id", p2pEndpointId)
-                                .apply()
                         }
+                        VelaHostStore.updateHostMetadata(
+                            context = this@SessionActivity,
+                            hostId = connectHostId.ifBlank { null },
+                            p2pEndpointId = if (p2pChanged) p2pEndpointId else null,
+                            hostOs = resolvedOs
+                        )
                         if (audioSupported) {
                             audioPlayer?.setMuted(!remoteAudioEnabled)
                             client.sendAudioControl(remoteAudioEnabled)
@@ -2912,12 +2933,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             rfbError = "未配置 Mac 地址"
             return
         }
-        // Persist username only (NEVER persist plaintext password!)
+        // Persist username only for this host (NEVER persist plaintext password!)
         rfbSuggestedUsername = username
-        getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
-            .edit()
-            .putString("rfb_username", username)
-            .apply()
+        VelaHostStore.updateHostMetadata(
+            context = this@SessionActivity,
+            hostId = connectHostId.ifBlank { null },
+            rfbUsername = username
+        )
 
         rfbConnecting = true
         rfbError = ""

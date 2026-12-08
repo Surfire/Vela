@@ -12,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,7 +39,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.vela.android.prefs.DisplayZoomPreset
+import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.transport.DiscoveredVelaHost
 import app.vela.android.transport.VelaMdnsBrowser
@@ -63,33 +66,22 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyVelaEdgeToEdge()
-        val prefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
 
         setContent {
-            val previewBitmap = remember(previewRefreshNonce) {
-                loadPreviewSnapshot()
-            }
             VelaTheme {
                 VelaHomeScreen(
-                    initialName = prefs.getString("name", "My Mac") ?: "My Mac",
-                    initialLanIp = prefs.getString("lan_ip", "") ?: "",
-                    initialRemoteIp = prefs.getString("remote_ip", "") ?: "",
-                    initialPort = prefs.getString("port", "47890") ?: "47890",
-                    initialFingerprint = prefs.getString("fingerprint", "") ?: "",
-                    initialP2pEndpointId = prefs.getString("p2p_endpoint_id", "") ?: "",
-                    previewBitmap = previewBitmap,
-                    onSaveConfig = { name, lanIp, remoteIp, port, fp, p2pId ->
-                        saveHostPrefs(prefs, name, lanIp, remoteIp, port, fp, p2pId)
-                    },
-                    onConnect = { name, lanIp, remoteIp, port, fp, p2pId ->
-                        saveHostPrefs(prefs, name, lanIp, remoteIp, port, fp, p2pId)
+                    refreshNonce = previewRefreshNonce,
+                    loadPreviewForHost = { hostId -> loadPreviewSnapshot(hostId) },
+                    onConnectHost = { host ->
+                        VelaHostStore.selectHost(this, host.id)
                         val intent = Intent(this, SessionActivity::class.java).apply {
-                            putExtra("name", name.trim().ifEmpty { "My Mac" })
-                            putExtra("lan_ip", lanIp.trim())
-                            putExtra("remote_ip", remoteIp.trim())
-                            putExtra("port", port.trim().toIntOrNull() ?: 47890)
-                            putExtra("fingerprint", fp.trim())
-                            putExtra("p2p_endpoint_id", p2pId.trim())
+                            putExtra("host_id", host.id)
+                            putExtra("name", host.name.trim().ifEmpty { "My Computer" })
+                            putExtra("lan_ip", host.lanIp.trim())
+                            putExtra("remote_ip", host.remoteIp.trim())
+                            putExtra("port", host.port)
+                            putExtra("fingerprint", host.fingerprint.trim())
+                            putExtra("p2p_endpoint_id", host.p2pEndpointId.trim())
                         }
                         startActivity(intent)
                     }
@@ -103,29 +95,16 @@ class MainActivity : FragmentActivity() {
         previewRefreshNonce++
     }
 
-    private fun saveHostPrefs(
-        prefs: android.content.SharedPreferences,
-        name: String,
-        lanIp: String,
-        remoteIp: String,
-        port: String,
-        fp: String,
-        p2pEndpointId: String
-    ) {
-        prefs.edit()
-            .putString("name", name.trim())
-            .putString("lan_ip", lanIp.trim())
-            .putString("remote_ip", remoteIp.trim())
-            .putString("port", port.trim().ifEmpty { "47890" })
-            .putString("fingerprint", fp.trim())
-            .putString("p2p_endpoint_id", p2pEndpointId.trim())
-            .apply()
-    }
-
-    private fun loadPreviewSnapshot(): ImageBitmap? {
+    private fun loadPreviewSnapshot(hostId: String?): ImageBitmap? {
         return try {
-            val file = File(filesDir, PREVIEW_SNAPSHOT_FILENAME)
-            if (!file.exists() || file.length() <= 0L) return null
+            val perHost = VelaHostStore.previewFileForHost(filesDir, hostId)
+            val file = when {
+                perHost.exists() && perHost.length() > 0L -> perHost
+                else -> {
+                    val legacy = File(filesDir, PREVIEW_SNAPSHOT_FILENAME)
+                    if (legacy.exists() && legacy.length() > 0L && hostId == "legacy-host-1") legacy else null
+                }
+            } ?: return null
             BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
         } catch (_: Throwable) {
             null
@@ -140,25 +119,34 @@ class MainActivity : FragmentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VelaHomeScreen(
-    initialName: String,
-    initialLanIp: String,
-    initialRemoteIp: String,
-    initialPort: String,
-    initialFingerprint: String,
-    initialP2pEndpointId: String,
-    previewBitmap: ImageBitmap?,
-    onSaveConfig: (String, String, String, String, String, String) -> Unit,
-    onConnect: (String, String, String, String, String, String) -> Unit
+    refreshNonce: Int,
+    loadPreviewForHost: (String?) -> ImageBitmap?,
+    onConnectHost: (SavedVelaHost) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(initialName) }
-    var lanIp by remember { mutableStateOf(initialLanIp) }
-    var remoteIp by remember { mutableStateOf(initialRemoteIp) }
-    var port by remember { mutableStateOf(initialPort) }
-    var fingerprint by remember { mutableStateOf(initialFingerprint) }
-    var p2pEndpointId by remember { mutableStateOf(initialP2pEndpointId) }
+
+    var hostSnapshot by remember { mutableStateOf(VelaHostStore.load(context)) }
+    LaunchedEffect(refreshNonce) {
+        hostSnapshot = VelaHostStore.load(context)
+    }
+
+    val savedHosts = hostSnapshot.hosts
+    val selectedHost = hostSnapshot.selectedHost
+    val previewBitmap = remember(refreshNonce, selectedHost?.id) {
+        loadPreviewForHost(selectedHost?.id)
+    }
+
+    // Bottom-sheet form fields: `editingHostId == null` adds a brand-new computer; non-null edits that saved host.
+    var editingHostId by remember { mutableStateOf<String?>(null) }
+    var formName by remember { mutableStateOf("") }
+    var formLanIp by remember { mutableStateOf("") }
+    var formRemoteIp by remember { mutableStateOf("") }
+    var formPort by remember { mutableStateOf("47890") }
+    var formFingerprint by remember { mutableStateOf("") }
+    var formP2pEndpointId by remember { mutableStateOf("") }
+    var formHostOs by remember { mutableStateOf("") }
 
     var zoomPreset by remember { mutableStateOf(VelaAppPrefs.loadDisplayZoomPreset(context)) }
     var defaultDirectTouch by remember { mutableStateOf(VelaAppPrefs.loadDefaultDirectTouch(context)) }
@@ -190,16 +178,45 @@ private fun VelaHomeScreen(
         }
     }
 
-    // Silently refresh saved host LAN IP when mDNS discovers a matching certificate fingerprint
-    LaunchedEffect(discoveredHosts, fingerprint, lanIp) {
-        val match = detectLanIpRefresh(
-            savedFingerprint = fingerprint,
-            currentLanIp = lanIp,
-            discoveredHosts = discoveredHosts
-        )
-        if (match != null) {
-            lanIp = match.lanIp
-            onSaveConfig(name, match.lanIp, remoteIp, port, fingerprint, p2pEndpointId)
+    // Silently refresh LAN IP & OS metadata for ANY saved host discovered on LAN by matching fingerprint or IP
+    LaunchedEffect(discoveredHosts, savedHosts) {
+        var latest = hostSnapshot
+        var changed = false
+        for (saved in latest.hosts) {
+            val ipRefresh = detectLanIpRefresh(
+                savedFingerprint = saved.fingerprint,
+                currentLanIp = saved.lanIp,
+                discoveredHosts = discoveredHosts
+            )
+            val matchedDisc = ipRefresh ?: discoveredHosts.firstOrNull { disc ->
+                disc.matchesSavedFingerprint(saved.fingerprint) ||
+                    (disc.lanIp.isNotBlank() && disc.lanIp == saved.lanIp && disc.port == saved.port)
+            }
+            val newLan = ipRefresh?.lanIp
+            val newOs = matchedDisc?.hostOs
+                ?.takeIf { it.isNotBlank() && !it.equals(saved.hostOs, ignoreCase = true) }
+            if (newLan != null || newOs != null) {
+                latest = VelaHostStore.updateHostMetadata(
+                    context = context,
+                    hostId = saved.id,
+                    lanIp = newLan,
+                    hostOs = newOs
+                )
+                changed = true
+            }
+        }
+        if (changed) {
+            hostSnapshot = latest
+        }
+    }
+
+    // Unpaired LAN computers discovered via mDNS (shown even when 1+ hosts are already paired!)
+    val unpairedDiscoveredHosts = remember(discoveredHosts, savedHosts) {
+        discoveredHosts.filter { disc ->
+            savedHosts.none { saved ->
+                disc.matchesSavedFingerprint(saved.fingerprint) ||
+                    (disc.lanIp.isNotBlank() && saved.lanIp == disc.lanIp && saved.port == disc.port)
+            }
         }
     }
 
@@ -311,14 +328,40 @@ private fun VelaHomeScreen(
         }
     }
 
-    val hasAnyEndpoint = lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()
+    val hasAnyEndpoint = selectedHost?.hasAnyEndpoint == true
     var showConfigSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    val vaultHostKey = remember(fingerprint, lanIp, remoteIp, name) {
-        VelaCredentialVault.resolveHostKey(fingerprint, lanIp, remoteIp, name)
+    fun openAddHostSheet() {
+        editingHostId = null
+        formName = ""
+        formLanIp = ""
+        formRemoteIp = ""
+        formPort = "47890"
+        formFingerprint = ""
+        formP2pEndpointId = ""
+        formHostOs = ""
+        sheetFeedback = null
+        showConfigSheet = true
+    }
+
+    fun openEditHostSheet(host: SavedVelaHost) {
+        editingHostId = host.id
+        formName = host.name
+        formLanIp = host.lanIp
+        formRemoteIp = host.remoteIp
+        formPort = host.port.toString()
+        formFingerprint = host.fingerprint
+        formP2pEndpointId = host.p2pEndpointId
+        formHostOs = host.hostOs
+        sheetFeedback = null
+        showConfigSheet = true
+    }
+
+    val vaultHostKey = remember(formFingerprint, formLanIp, formRemoteIp, formName) {
+        VelaCredentialVault.resolveHostKey(formFingerprint, formLanIp, formRemoteIp, formName)
     }
     var hasSavedBiometric by remember { mutableStateOf(false) }
     LaunchedEffect(showConfigSheet, vaultHostKey) {
@@ -327,52 +370,59 @@ private fun VelaHomeScreen(
         }
     }
 
-    fun applyDiscoveredHost(host: DiscoveredVelaHost, saveImmediately: Boolean) {
-        val resolvedName = host.hostName.ifBlank { name.ifBlank { "My Mac" } }
-        val resolvedPort = host.port.toString()
+    fun upsertDiscoveredHost(host: DiscoveredVelaHost, connectNow: Boolean) {
+        val existing = savedHosts.firstOrNull { host.matchesSavedFingerprint(it.fingerprint) }
+        val resolvedName = host.hostName.ifBlank { existing?.name ?: "My Computer" }
         val resolvedFp = when {
             host.fullFingerprint.isNotBlank() -> host.fullFingerprint
-            host.matchesSavedFingerprint(fingerprint) -> fingerprint
+            existing != null -> existing.fingerprint
             else -> ""
         }
-        name = resolvedName
-        lanIp = host.lanIp
-        remoteIp = host.tailscaleIp
-        port = resolvedPort
-        fingerprint = resolvedFp
-        if (saveImmediately) {
-            onSaveConfig(resolvedName, host.lanIp, host.tailscaleIp, resolvedPort, resolvedFp, p2pEndpointId)
+        val (updated, saved) = VelaHostStore.upsertHost(
+            context = context,
+            explicitHostId = existing?.id,
+            name = resolvedName,
+            lanIp = host.lanIp,
+            remoteIp = host.tailscaleIp.ifBlank { existing?.remoteIp.orEmpty() },
+            port = host.port,
+            fingerprint = resolvedFp,
+            p2pEndpointId = existing?.p2pEndpointId.orEmpty(),
+            hostOs = host.hostOs,
+            markConnectedNow = connectNow
+        )
+        hostSnapshot = updated
+        if (connectNow) {
+            onConnectHost(saved)
         }
     }
 
     fun applyPairingPayload(payload: VelaPairingPayload, autoConnect: Boolean) {
-        val resolvedName = payload.name.ifBlank { name.ifBlank { "My Mac" } }
-        val resolvedPort = payload.port.toString()
-        name = resolvedName
-        lanIp = payload.lanIp
-        remoteIp = payload.tailscaleIp
-        port = resolvedPort
-        fingerprint = payload.fingerprint
-        p2pEndpointId = payload.p2pEndpointId
-        onSaveConfig(
-            resolvedName,
-            payload.lanIp,
-            payload.tailscaleIp,
-            resolvedPort,
-            payload.fingerprint,
-            payload.p2pEndpointId
+        val resolvedName = payload.name.ifBlank { "My Computer" }
+        val (updated, saved) = VelaHostStore.upsertHost(
+            context = context,
+            explicitHostId = null, // Deduplicates by fingerprint/P2P ID -> never overwrites a different computer!
+            name = resolvedName,
+            lanIp = payload.lanIp,
+            remoteIp = payload.tailscaleIp,
+            port = payload.port,
+            fingerprint = payload.fingerprint,
+            p2pEndpointId = payload.p2pEndpointId,
+            hostOs = payload.hostOs,
+            markConnectedNow = autoConnect
         )
+        hostSnapshot = updated
+        editingHostId = saved.id
+        formName = saved.name
+        formLanIp = saved.lanIp
+        formRemoteIp = saved.remoteIp
+        formPort = saved.port.toString()
+        formFingerprint = saved.fingerprint
+        formP2pEndpointId = saved.p2pEndpointId
+        formHostOs = saved.hostOs
         if (autoConnect) {
             showQrScanner = false
             showConfigSheet = false
-            onConnect(
-                resolvedName,
-                payload.lanIp,
-                payload.tailscaleIp,
-                resolvedPort,
-                payload.fingerprint,
-                payload.p2pEndpointId
-            )
+            onConnectHost(saved)
         }
     }
 
@@ -387,7 +437,7 @@ private fun VelaHomeScreen(
         val parsed = VelaPairingPayload.parse(raw)
         return if (parsed != null) {
             applyPairingPayload(parsed, autoConnect = false)
-            sheetFeedback = "已解析配对码并自动填入" to false
+            sheetFeedback = "已解析配对码并添加到电脑列表" to false
             true
         } else {
             sheetFeedback = "剪贴板中未找到有效的配对码" to true
@@ -395,24 +445,28 @@ private fun VelaHomeScreen(
         }
     }
 
-    val networkLabel = remember(lanIp, remoteIp, p2pEndpointId) {
+    val activeLan = selectedHost?.lanIp.orEmpty()
+    val activeRemote = selectedHost?.remoteIp.orEmpty()
+    val activeP2p = selectedHost?.p2pEndpointId.orEmpty()
+    val networkLabel = remember(activeLan, activeRemote, activeP2p) {
         when {
-            lanIp.isNotBlank() && remoteIp.isNotBlank() && p2pEndpointId.isNotBlank() -> "局域网 · 远程 · P2P"
-            lanIp.isNotBlank() && remoteIp.isNotBlank() -> "局域网 · 远程"
-            lanIp.isNotBlank() && p2pEndpointId.isNotBlank() -> "局域网 · P2P"
-            lanIp.isNotBlank() -> "局域网 · $lanIp"
-            remoteIp.isNotBlank() && p2pEndpointId.isNotBlank() -> "远程 · P2P"
-            remoteIp.isNotBlank() -> "远程 · $remoteIp"
-            p2pEndpointId.isNotBlank() -> "P2P · ${p2pEndpointId.take(10)}…"
-            else -> "未配置连接地址"
+            activeLan.isNotBlank() && activeRemote.isNotBlank() && activeP2p.isNotBlank() -> "局域网 · 远程 · P2P"
+            activeLan.isNotBlank() && activeRemote.isNotBlank() -> "局域网 · 远程"
+            activeLan.isNotBlank() && activeP2p.isNotBlank() -> "局域网 · P2P"
+            activeLan.isNotBlank() -> "局域网 · $activeLan"
+            activeRemote.isNotBlank() && activeP2p.isNotBlank() -> "远程 · P2P"
+            activeRemote.isNotBlank() -> "远程 · $activeRemote"
+            activeP2p.isNotBlank() -> "P2P · ${activeP2p.take(10)}…"
+            else -> "扫码或点击右上角 + 添加电脑"
         }
     }
 
     val onPrimaryAction: () -> Unit = {
-        if (hasAnyEndpoint) onConnect(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
-        else {
-            sheetFeedback = null
-            showConfigSheet = true
+        val target = selectedHost
+        if (target != null && target.hasAnyEndpoint) {
+            onConnectHost(target)
+        } else {
+            openAddHostSheet()
         }
     }
 
@@ -457,11 +511,8 @@ private fun VelaHomeScreen(
                     )
                     CircularIconButton(
                         icon = VelaIcons.Plus,
-                        contentDescription = "配置主机",
-                        onClick = {
-                            sheetFeedback = null
-                            showConfigSheet = true
-                        }
+                        contentDescription = "添加新电脑",
+                        onClick = { openAddHostSheet() }
                     )
                 }
             }
@@ -483,7 +534,22 @@ private fun VelaHomeScreen(
                 )
             }
 
-            Spacer(Modifier.height(if (isTwoPaneLandscape) 18.dp else 22.dp))
+            Spacer(Modifier.height(if (isTwoPaneLandscape) 12.dp else 14.dp))
+
+            // Multi-host switcher pill strip (shows whenever >=2 computers are paired, so switching Mac <-> Windows is 1 tap!)
+            if (savedHosts.size >= 2) {
+                SavedHostsSwitcherStrip(
+                    hosts = savedHosts,
+                    selectedHostId = selectedHost?.id,
+                    onSelectHost = { host ->
+                        hostSnapshot = VelaHostStore.selectHost(context, host.id)
+                    },
+                    onAddClick = { openAddHostSheet() }
+                )
+                Spacer(Modifier.height(if (isTwoPaneLandscape) 12.dp else 14.dp))
+            } else {
+                Spacer(Modifier.height(if (isTwoPaneLandscape) 6.dp else 8.dp))
+            }
 
             if (isTwoPaneLandscape) {
                 // 2-pane landscape hero for Tablet & Unfolded Foldable
@@ -504,11 +570,12 @@ private fun VelaHomeScreen(
                     )
                     Column(
                         modifier = Modifier.weight(0.45f),
-                        verticalArrangement = Arrangement.spacedBy(22.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
                         horizontalAlignment = Alignment.Start
                     ) {
                         HostIdentityBlock(
-                            hostName = name,
+                            hostName = selectedHost?.name ?: "添加一台电脑",
+                            osLabel = selectedHost?.osDisplayLabel ?: "Mac / Windows",
                             networkLabel = networkLabel,
                             hasAnyEndpoint = hasAnyEndpoint,
                             alignment = Alignment.Start
@@ -517,15 +584,15 @@ private fun VelaHomeScreen(
                             hasAnyEndpoint = hasAnyEndpoint,
                             onConnectClick = onPrimaryAction,
                             onConfigClick = {
-                                sheetFeedback = null
-                                showConfigSheet = true
+                                selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
                             }
                         )
-                        if (!hasAnyEndpoint && discoveredHosts.isNotEmpty()) {
+                        if (unpairedDiscoveredHosts.isNotEmpty()) {
                             DiscoveredHostsSection(
-                                hosts = discoveredHosts,
+                                hosts = unpairedDiscoveredHosts,
+                                title = if (savedHosts.isEmpty()) "局域网发现的电脑" else "局域网发现的新电脑（点击添加）",
                                 onSelectHost = { host ->
-                                    applyDiscoveredHost(host, saveImmediately = true)
+                                    upsertDiscoveredHost(host, connectNow = false)
                                 }
                             )
                         }
@@ -539,36 +606,37 @@ private fun VelaHomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = false)
-                        .heightIn(min = 260.dp, max = 380.dp)
+                        .heightIn(min = 240.dp, max = 360.dp)
                 )
 
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(20.dp))
 
                 HostIdentityBlock(
-                    hostName = name,
+                    hostName = selectedHost?.name ?: "添加一台电脑",
+                    osLabel = selectedHost?.osDisplayLabel ?: "Mac / Windows",
                     networkLabel = networkLabel,
                     hasAnyEndpoint = hasAnyEndpoint,
                     alignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(Modifier.height(26.dp))
+                Spacer(Modifier.height(22.dp))
 
                 HostPrimaryActionsRow(
                     hasAnyEndpoint = hasAnyEndpoint,
                     onConnectClick = onPrimaryAction,
                     onConfigClick = {
-                        sheetFeedback = null
-                        showConfigSheet = true
+                        selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
                     }
                 )
 
-                if (!hasAnyEndpoint && discoveredHosts.isNotEmpty()) {
-                    Spacer(Modifier.height(16.dp))
+                if (unpairedDiscoveredHosts.isNotEmpty()) {
+                    Spacer(Modifier.height(14.dp))
                     DiscoveredHostsSection(
-                        hosts = discoveredHosts,
+                        hosts = unpairedDiscoveredHosts,
+                        title = if (savedHosts.isEmpty()) "局域网发现的电脑" else "局域网发现的新电脑（点击添加）",
                         onSelectHost = { host ->
-                            applyDiscoveredHost(host, saveImmediately = true)
+                            upsertDiscoveredHost(host, connectNow = false)
                         }
                     )
                 }
@@ -599,13 +667,13 @@ private fun VelaHomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "主机连接配置",
+                    text = if (editingHostId != null) "编辑电脑配置" else "添加新电脑",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
                 )
                 Text(
-                    text = "扫码或填写 Mac 连接地址，支持局域网与远程自动择优。",
+                    text = "支持同时配对多台 Mac 与 Windows，扫码或粘贴配对码会自动新增并保留已有电脑。",
                     fontSize = 13.sp,
                     color = VelaColors.TextSecondary
                 )
@@ -691,62 +759,72 @@ private fun VelaHomeScreen(
                 if (discoveredHosts.isNotEmpty()) {
                     DiscoveredHostsSection(
                         hosts = discoveredHosts,
+                        title = "局域网发现的电脑",
                         onSelectHost = { host ->
-                            applyDiscoveredHost(host, saveImmediately = false)
+                            formName = host.hostName.ifBlank { formName.ifBlank { "My Computer" } }
+                            formLanIp = host.lanIp
+                            formRemoteIp = host.tailscaleIp
+                            formPort = host.port.toString()
+                            formHostOs = host.hostOs
+                            if (host.fullFingerprint.isNotBlank()) {
+                                formFingerprint = host.fullFingerprint
+                            }
                             sheetFeedback = "已自动填入局域网发现的 ${host.hostName}" to false
                         }
                     )
                 }
 
                 VelaSheetField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = "Mac 名称",
-                    placeholder = "例如 MacBook Pro"
+                    value = formName,
+                    onValueChange = { formName = it },
+                    label = "电脑名称",
+                    placeholder = "例如 MacBook Pro 或 Windows PC"
                 )
                 VelaSheetField(
-                    value = lanIp,
-                    onValueChange = { lanIp = it },
+                    value = formLanIp,
+                    onValueChange = { formLanIp = it },
                     label = "局域网 IP",
                     placeholder = "例如 192.168.1.100"
                 )
                 VelaSheetField(
-                    value = remoteIp,
-                    onValueChange = { remoteIp = it },
+                    value = formRemoteIp,
+                    onValueChange = { formRemoteIp = it },
                     label = "远程 / Tailscale IP",
                     placeholder = "例如 100.64.x.x"
                 )
                 VelaSheetField(
-                    value = port,
-                    onValueChange = { port = it },
+                    value = formPort,
+                    onValueChange = { formPort = it },
                     label = "端口",
                     placeholder = "47890"
                 )
                 VelaSheetField(
-                    value = fingerprint,
-                    onValueChange = { fingerprint = it },
+                    value = formFingerprint,
+                    onValueChange = { formFingerprint = it },
                     label = "安全指纹（首次留空自动绑定）",
                     placeholder = "64 位十六进制指纹"
                 )
                 VelaSheetField(
-                    value = p2pEndpointId,
-                    onValueChange = { p2pEndpointId = it },
+                    value = formP2pEndpointId,
+                    onValueChange = { formP2pEndpointId = it },
                     label = "P2P 节点 ID（可选，扫码自动填入）",
                     placeholder = "用于无公网 IP 时的 P2P 打洞兜底"
                 )
 
-                if (fingerprint.isNotBlank() || hasSavedBiometric) {
+                if (formFingerprint.isNotBlank() || hasSavedBiometric || editingHostId != null) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (fingerprint.isNotBlank()) {
+                        if (formFingerprint.isNotBlank()) {
                             TextButton(
-                                onClick = { fingerprint = "" },
+                                onClick = { formFingerprint = "" },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
-                                Text("清除已保存指纹", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                                Text("清除指纹", color = VelaColors.DestructiveRed, fontSize = 13.sp)
                             }
                         }
                         if (hasSavedBiometric) {
@@ -758,7 +836,19 @@ private fun VelaHomeScreen(
                                 },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
-                                Text("清除已保存的解锁密码", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                                Text("清除解锁密码", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                            }
+                        }
+                        editingHostId?.let { idToDelete ->
+                            TextButton(
+                                onClick = {
+                                    VelaCredentialVault.clearCredential(context, vaultHostKey)
+                                    hostSnapshot = VelaHostStore.deleteHost(context, idToDelete)
+                                    showConfigSheet = false
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("删除此电脑", color = VelaColors.DestructiveRed, fontSize = 13.sp)
                             }
                         }
                     }
@@ -772,8 +862,23 @@ private fun VelaHomeScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            onSaveConfig(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
-                            showConfigSheet = false
+                            if (formLanIp.isNotBlank() || formRemoteIp.isNotBlank() || formP2pEndpointId.isNotBlank()) {
+                                val (updated, _) = VelaHostStore.upsertHost(
+                                    context = context,
+                                    explicitHostId = editingHostId,
+                                    name = formName,
+                                    lanIp = formLanIp,
+                                    remoteIp = formRemoteIp,
+                                    port = formPort.trim().toIntOrNull() ?: 47890,
+                                    fingerprint = formFingerprint,
+                                    p2pEndpointId = formP2pEndpointId,
+                                    hostOs = formHostOs
+                                )
+                                hostSnapshot = updated
+                                showConfigSheet = false
+                            } else {
+                                sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
+                            }
                         },
                         shape = RoundedCornerShape(24.dp),
                         border = BorderStroke(1.dp, VelaColors.HairlineStrong),
@@ -785,11 +890,24 @@ private fun VelaHomeScreen(
                     }
                     Button(
                         onClick = {
-                            showConfigSheet = false
-                            if (lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()) {
-                                onConnect(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
+                            if (formLanIp.isNotBlank() || formRemoteIp.isNotBlank() || formP2pEndpointId.isNotBlank()) {
+                                val (updated, saved) = VelaHostStore.upsertHost(
+                                    context = context,
+                                    explicitHostId = editingHostId,
+                                    name = formName,
+                                    lanIp = formLanIp,
+                                    remoteIp = formRemoteIp,
+                                    port = formPort.trim().toIntOrNull() ?: 47890,
+                                    fingerprint = formFingerprint,
+                                    p2pEndpointId = formP2pEndpointId,
+                                    hostOs = formHostOs,
+                                    markConnectedNow = true
+                                )
+                                hostSnapshot = updated
+                                showConfigSheet = false
+                                onConnectHost(saved)
                             } else {
-                                onSaveConfig(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
+                                sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
@@ -1404,8 +1522,98 @@ private fun HostPreviewCard(
 }
 
 @Composable
+private fun SavedHostsSwitcherStrip(
+    hosts: List<SavedVelaHost>,
+    selectedHostId: String?,
+    onSelectHost: (SavedVelaHost) -> Unit,
+    onAddClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        hosts.forEach { host ->
+            val selected = host.id == selectedHostId
+            Surface(
+                color = if (selected) VelaColors.AccentBlue.copy(alpha = 0.18f) else VelaColors.CardSurface,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(
+                    width = if (selected) 1.5.dp else 1.dp,
+                    color = if (selected) VelaColors.AccentBlue else VelaColors.Hairline
+                ),
+                modifier = Modifier
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable { onSelectHost(host) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(
+                                color = if (selected) VelaColors.AccentBlue else VelaColors.TextTertiary,
+                                shape = CircleShape
+                            )
+                    )
+                    Text(
+                        text = host.name,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = host.osShortTag,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (selected) VelaColors.AccentBlue else VelaColors.TextTertiary
+                    )
+                }
+            }
+        }
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, VelaColors.Hairline),
+            modifier = Modifier
+                .height(38.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .clickable(onClick = onAddClick)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = VelaIcons.Plus,
+                    contentDescription = "添加电脑",
+                    tint = VelaColors.TextSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "添加",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = VelaColors.TextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun HostIdentityBlock(
     hostName: String,
+    osLabel: String,
     networkLabel: String,
     hasAnyEndpoint: Boolean,
     alignment: Alignment.Horizontal,
@@ -1417,7 +1625,7 @@ private fun HostIdentityBlock(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Text(
-            text = hostName.ifBlank { "My Mac" },
+            text = hostName.ifBlank { "My Computer" },
             fontSize = 26.sp,
             fontWeight = FontWeight.SemiBold,
             color = VelaColors.TextPrimary,
@@ -1435,7 +1643,7 @@ private fun HostIdentityBlock(
                 modifier = Modifier.size(15.dp)
             )
             Text(
-                text = "Mac",
+                text = osLabel,
                 fontSize = 14.sp,
                 color = VelaColors.TextSecondary
             )
@@ -1484,7 +1692,7 @@ private fun HostPrimaryActionsRow(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (hasAnyEndpoint) "连接" else "配置 Mac 地址",
+                    text = if (hasAnyEndpoint) "连接" else "添加电脑",
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextPrimary
@@ -1555,6 +1763,7 @@ private fun CircularIconButton(
 @Composable
 private fun DiscoveredHostsSection(
     hosts: List<DiscoveredVelaHost>,
+    title: String = "局域网发现的电脑",
     onSelectHost: (DiscoveredVelaHost) -> Unit
 ) {
     Surface(
@@ -1579,7 +1788,7 @@ private fun DiscoveredHostsSection(
                         .background(VelaColors.ConnectedGreen, CircleShape)
                 )
                 Text(
-                    text = "局域网发现的电脑",
+                    text = title,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextSecondary

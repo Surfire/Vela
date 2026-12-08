@@ -299,13 +299,14 @@ final class VelaHostCoreTests: XCTestCase {
 
         let data = try XCTUnwrap(json.data(using: .utf8))
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(Set(obj.keys), Set(["v", "name", "lan", "ts", "port", "fp"]))
+        XCTAssertEqual(Set(obj.keys), Set(["v", "name", "lan", "ts", "port", "fp", "os"]))
         XCTAssertEqual((obj["v"] as? NSNumber)?.intValue, 1)
         XCTAssertEqual(obj["name"] as? String, "MacBook-Pro")
         XCTAssertEqual(obj["lan"] as? String, "192.168.1.10")
         XCTAssertEqual(obj["ts"] as? String, "100.64.10.20")
         XCTAssertEqual((obj["port"] as? NSNumber)?.uint16Value, 47890)
         XCTAssertEqual(obj["fp"] as? String, fp)
+        XCTAssertEqual(obj["os"] as? String, "macos")
 
         // Verify empty LAN/TS still serialize with exact keys and empty strings
         let minimal = VelaPairingInfo(
@@ -316,9 +317,10 @@ final class VelaHostCoreTests: XCTestCase {
             fingerprint: fp
         )
         let minObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(minimal.toQRJSONString().utf8)) as? [String: Any])
-        XCTAssertEqual(Set(minObj.keys), Set(["v", "name", "lan", "ts", "port", "fp"]))
+        XCTAssertEqual(Set(minObj.keys), Set(["v", "name", "lan", "ts", "port", "fp", "os"]))
         XCTAssertEqual(minObj["lan"] as? String, "")
         XCTAssertEqual(minObj["ts"] as? String, "")
+        XCTAssertEqual(minObj["os"] as? String, "macos")
     }
 
     func testClassifyIPv4() {
@@ -1571,7 +1573,8 @@ final class VelaHostCoreTests: XCTestCase {
         )
         let objWith = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(withP2P.toQRJSONString().utf8)) as? [String: Any])
         XCTAssertEqual(objWith["p2p"] as? String, "iroh-node-abcdef0123456789")
-        XCTAssertEqual(Set(objWith.keys), Set(["v", "name", "lan", "ts", "port", "fp", "p2p"]))
+        XCTAssertEqual(Set(objWith.keys), Set(["v", "name", "lan", "ts", "port", "fp", "p2p", "os"]))
+        XCTAssertEqual(objWith["os"] as? String, "macos")
     }
 
     // MARK: - v0.3 Tests (120Hz, Extended Placement, FastInput, Stylus, Cursor, USB ADB)

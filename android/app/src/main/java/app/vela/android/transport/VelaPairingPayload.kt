@@ -13,7 +13,8 @@ data class VelaPairingPayload(
     val tailscaleIp: String,
     val port: Int,
     val fingerprint: String,
-    val p2pEndpointId: String = ""
+    val p2pEndpointId: String = "",
+    val hostOs: String = ""
 ) {
     companion object {
         const val DEFAULT_PORT: Int = 47890
@@ -39,6 +40,7 @@ data class VelaPairingPayload(
                 val tailscaleIp = obj.optCleanString("ts") ?: return null
                 val fpRaw = obj.optCleanString("fp") ?: return null
                 val p2pEndpointId = obj.optCleanString("p2p") ?: return null
+                val hostOs = (obj.optCleanString("os") ?: "").lowercase()
 
                 val port = if (obj.has("port") && !obj.isNull("port")) {
                     obj.optStrictInt("port") ?: return null
@@ -60,7 +62,8 @@ data class VelaPairingPayload(
                     tailscaleIp = tailscaleIp,
                     port = port,
                     fingerprint = fpRaw.lowercase(),
-                    p2pEndpointId = p2pEndpointId
+                    p2pEndpointId = p2pEndpointId,
+                    hostOs = hostOs
                 )
             } catch (_: Throwable) {
                 null

@@ -2,22 +2,34 @@
 //! Native Windows 10/11 Host entrypoint (`vela-win`).
 
 use anyhow::Result;
+use bytes::Bytes;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
-use vela_protocol::{InputEvent, WindowInfo};
+use vela_protocol::{
+    AudioFrameHeader, CursorUpdateHeader, FastInputPacket, InputEvent, VideoCodec, WindowInfo,
+};
 use vela_transport::VelaServer;
 use vela_win::audio::WasapiLoopbackController;
+use vela_win::capture::{
+    CaptureConfig, CaptureControl, CapturePipeline, EncodedVideoFrame, probe_capture_backend,
+    probe_gpu_encoder_pipeline, spawn_capture_loop,
+};
 use vela_win::clipboard;
 use vela_win::config::{self, HostConfig};
+use vela_win::cursor::CursorTrackerController;
 use vela_win::display::{self, DisplayModeStatus};
 use vela_win::input;
 use vela_win::mdns::MdnsAdvertiser;
 use vela_win::pairing::{self, PairingPayload};
-use vela_win::session::{self, HostPlatform, SessionStatusSnapshot};
+use vela_win::session::{
+    self, HostPlatform, SessionStatusSnapshot, StartedVideoSession, VideoSessionRequest,
+};
+use vela_win::usb_bridge::{DEFAULT_USB_BRIDGE_PORT, UsbAdbBridgeWatcher};
 use vela_win::windows_mgr::WindowManager;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +37,9 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOptions {
     smoke: bool,
+    probe_capture: bool,
+    probe_encoder: bool,
+    headless: bool,
     start_hidden: bool,
     port_override: Option<u16>,
 }
@@ -38,6 +53,12 @@ where
     while let Some(arg) = iter.next() {
         if arg == "--smoke" {
             opts.smoke = true;
+        } else if arg == "--probe-capture" {
+            opts.probe_capture = true;
+        } else if arg == "--probe-encoder" {
+            opts.probe_encoder = true;
+        } else if arg == "--headless" {
+            opts.headless = true;
         } else if arg == "--background" || arg == "--hidden" {
             opts.start_hidden = true;
         } else if arg == "--port" {
@@ -56,31 +77,40 @@ where
     Ok(opts)
 }
 
-/// Live OS-backed `HostPlatform` bridging `SessionController` to Win32 backends.
+/// Live OS-backed `HostPlatform` bridging `SessionController` to Win32/WGC/MF/WASAPI backends.
 struct LiveWindowsPlatform {
     host_name: String,
     p2p_endpoint_id: String,
     config: Arc<RwLock<HostConfig>>,
+    prefer_virtual_flag: Arc<AtomicBool>,
     windows_mgr: WindowManager,
     audio: WasapiLoopbackController,
+    cursor: CursorTrackerController,
+    host_clip_tx: broadcast::Sender<String>,
 }
 
 impl LiveWindowsPlatform {
-    fn new(host_name: String, p2p_endpoint_id: String, config: Arc<RwLock<HostConfig>>) -> Self {
+    fn new(
+        host_name: String,
+        p2p_endpoint_id: String,
+        config: Arc<RwLock<HostConfig>>,
+        prefer_virtual_flag: Arc<AtomicBool>,
+        host_clip_tx: broadcast::Sender<String>,
+    ) -> Self {
         Self {
             host_name,
             p2p_endpoint_id,
             config,
+            prefer_virtual_flag,
             windows_mgr: WindowManager::new(),
             audio: WasapiLoopbackController::new(),
+            cursor: CursorTrackerController::new(),
+            host_clip_tx,
         }
     }
 
     fn prefer_virtual(&self) -> bool {
-        self.config
-            .read()
-            .map(|c| c.prefer_virtual_display)
-            .unwrap_or(true)
+        self.prefer_virtual_flag.load(Ordering::Relaxed)
     }
 }
 
@@ -108,6 +138,11 @@ impl HostPlatform for LiveWindowsPlatform {
     fn inject_input(&self, event: &InputEvent) {
         let bounds = display::target_monitor_bounds(self.prefer_virtual());
         input::dispatch_input_event(event, bounds);
+    }
+
+    fn inject_fast_input(&self, pkt: &FastInputPacket) {
+        let bounds = display::target_monitor_bounds(self.prefer_virtual());
+        input::dispatch_fast_input(pkt, bounds);
     }
 
     fn switch_space(&self, direction: i8) {
@@ -152,19 +187,127 @@ impl HostPlatform for LiveWindowsPlatform {
         }
     }
 
-    fn set_audio_enabled(&self, enabled: bool) {
-        if enabled {
-            if self.config.read().map(|c| c.audio_enabled).unwrap_or(true) {
-                self.audio.start(|_hdr, _payload| {
-                    // Forwarded into active session media sink when capture loop attaches.
-                });
-            }
-        } else {
-            self.audio.stop();
+    fn subscribe_host_clipboard(&self) -> Option<broadcast::Receiver<String>> {
+        Some(self.host_clip_tx.subscribe())
+    }
+
+    fn start_video_session(
+        &self,
+        req: VideoSessionRequest,
+        tx: mpsc::Sender<EncodedVideoFrame>,
+    ) -> Option<StartedVideoSession> {
+        let cfg = CaptureConfig {
+            width: req.width,
+            height: req.height,
+            fps: req.fps,
+            bitrate_kbps: req.bitrate_kbps,
+            codec: req.codec,
+            prefer_virtual_display: self.prefer_virtual(),
+            hide_cursor: req.hide_cursor,
+        };
+        let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
+        let handle = spawn_capture_loop(cfg, Arc::clone(&control), tx);
+        Some(StartedVideoSession::new(control, Some(handle)))
+    }
+
+    fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
+        if self.config.read().map(|c| c.audio_enabled).unwrap_or(true) {
+            self.audio.start(move |hdr, payload| {
+                let _ = tx.try_send((hdr, payload));
+            });
         }
     }
 
-    fn request_keyframe(&self) {}
+    fn stop_audio_stream(&self) {
+        self.audio.stop();
+    }
+
+    fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
+        self.cursor
+            .start(Arc::clone(&self.prefer_virtual_flag), move |hdr, png| {
+                let _ = tx.try_send((hdr, png));
+            });
+    }
+
+    fn stop_cursor_tracker(&self) {
+        self.cursor.stop();
+    }
+}
+
+fn run_probe_capture(prefer_virtual: bool) -> Result<()> {
+    let status = probe_capture_backend(VideoCodec::Hevc);
+    println!(
+        "probe_backend: wgc_available={} mf_hw={} active_codec={:?} fallback={:?}",
+        status.wgc_available,
+        status.mf_hardware_encoder,
+        status.active_codec,
+        status.fallback_reason
+    );
+    let disp = display::probe_displays(prefer_virtual);
+    println!(
+        "display: name='{}' virtual={} {}x{} scale={}",
+        disp.active_monitor_name, disp.has_virtual_display, disp.width, disp.height, disp.scale
+    );
+
+    let cfg = CaptureConfig {
+        width: 2560,
+        height: 1600,
+        fps: 120,
+        bitrate_kbps: 25_000,
+        codec: VideoCodec::Hevc,
+        prefer_virtual_display: prefer_virtual,
+        hide_cursor: false,
+    };
+    let mut pipe = CapturePipeline::start(cfg)?;
+    let (ew, eh) = pipe.active_dimensions();
+    println!(
+        "pipeline_started: {}x{} codec={:?} hw={} gpu_zero_copy={}",
+        ew,
+        eh,
+        pipe.active_codec(),
+        pipe.is_hardware_encoder(),
+        pipe.is_gpu_zero_copy()
+    );
+
+    let t0 = std::time::Instant::now();
+    let mut frames = 0u32;
+    let mut keyframes = 0u32;
+    let mut total_bytes = 0usize;
+    let mut forced_static_idr = false;
+    while t0.elapsed() < std::time::Duration::from_secs(2) && frames < 30 {
+        let want_kf = frames == 0 || (frames == 5 && !forced_static_idr);
+        if frames == 5 && !forced_static_idr {
+            forced_static_idr = true;
+        }
+        if let Some(frame) = pipe.poll_encoded_frame(want_kf)? {
+            frames += 1;
+            if frame.header.is_keyframe() {
+                keyframes += 1;
+            }
+            total_bytes += frame.payload.len();
+            if frames <= 3 || frame.header.is_keyframe() {
+                println!(
+                    "frame #{}: gop={} id={} keyframe={} bytes={} elapsed_ms={}",
+                    frames,
+                    frame.header.gop_id,
+                    frame.header.frame_id,
+                    frame.header.is_keyframe(),
+                    frame.payload.len(),
+                    t0.elapsed().as_millis()
+                );
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    println!(
+        "probe_summary: frames={} keyframes={} total_bytes={} elapsed_ms={}",
+        frames,
+        keyframes,
+        total_bytes,
+        t0.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 fn install_panic_hook() {
@@ -214,6 +357,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if opts.probe_capture {
+        return run_probe_capture(cfg.prefer_virtual_display);
+    }
+
+    if opts.probe_encoder {
+        let hevc = probe_gpu_encoder_pipeline(VideoCodec::Hevc, 2560, 1440, 120, 60)?;
+        println!("{hevc}");
+        let h264 = probe_gpu_encoder_pipeline(VideoCodec::H264, 2560, 1440, 120, 60)?;
+        println!("{h264}");
+        return Ok(());
+    }
+
+    let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
@@ -253,7 +409,7 @@ fn main() -> Result<()> {
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
     let actual_port = server.local_addr()?.port();
     info!(
-        "Vela Windows Host listening on UDP :{actual_port} (fp={}..., p2p={})",
+        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={})",
         &fp[..16],
         if p2p_endpoint_id.is_empty() {
             "off"
@@ -261,6 +417,8 @@ fn main() -> Result<()> {
             &p2p_endpoint_id[..p2p_endpoint_id.len().min(12)]
         }
     );
+
+    let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
 
     let _mdns = match MdnsAdvertiser::start(&host_name, actual_port, &fp, &lan_ip, &ts_ip) {
         Ok(adv) => Some(adv),
@@ -271,10 +429,13 @@ fn main() -> Result<()> {
     };
 
     let (status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
+    let (host_clip_tx, _) = broadcast::channel::<String>(16);
     let platform: Arc<dyn HostPlatform> = Arc::new(LiveWindowsPlatform::new(
         host_name.clone(),
         p2p_endpoint_id.clone(),
         Arc::clone(&config_arc),
+        Arc::clone(&prefer_virtual_flag),
+        host_clip_tx.clone(),
     ));
 
     let server_bg = Arc::clone(&server);
@@ -283,9 +444,28 @@ fn main() -> Result<()> {
         session::run_server_loop(server_bg, platform_bg, status_tx).await;
     });
 
+    if opts.headless {
+        let pairing = PairingPayload::new(
+            &host_name,
+            &lan_ip,
+            &ts_ip,
+            actual_port,
+            &fp,
+            &p2p_endpoint_id,
+        );
+        println!("PAIRING_JSON={}", pairing.to_json());
+        info!("Running Vela Windows Host in --headless mode; press Ctrl+C to exit.");
+        rt.block_on(async {
+            let _ = tokio::signal::ctrl_c().await;
+        });
+        server.close();
+        return Ok(());
+    }
+
     #[cfg(windows)]
     {
         windows_shell::run_desktop_shell(
+            rt.handle().clone(),
             host_name,
             lan_ip,
             ts_ip,
@@ -293,6 +473,8 @@ fn main() -> Result<()> {
             fp,
             p2p_endpoint_id,
             config_arc,
+            prefer_virtual_flag,
+            host_clip_tx,
             status_rx,
             opts.start_hidden,
         )?;
@@ -301,7 +483,7 @@ fn main() -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let _ = (status_rx, opts.start_hidden);
+        let _ = (status_rx, opts.start_hidden, host_clip_tx);
         info!("Running Vela Host headless on non-Windows platform; press Ctrl+C to exit.");
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -318,8 +500,9 @@ mod windows_shell {
     use anyhow::{Context, Result};
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock, mpsc};
-    use tokio::sync::watch;
+    use tokio::sync::{broadcast, watch};
     use vela_win::clipboard;
     use vela_win::config::{self, HostConfig};
     use vela_win::display::{self, VIRTUAL_DISPLAY_GUIDE_URL};
@@ -336,14 +519,15 @@ mod windows_shell {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassExW,
-        SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND,
-        WM_DESTROY, WNDCLASSEXW,
+        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WNDCLASSEXW,
     };
     use windows::core::w;
 
     const WM_VELA_TRAY: u32 = WM_APP + 1;
     const WM_VELA_UI_MSG: u32 = WM_APP + 2;
+    const WM_VELA_STATUS_CHANGED: u32 = WM_APP + 3;
 
     struct ShellState {
         host_name: String,
@@ -353,6 +537,8 @@ mod windows_shell {
         fp: String,
         p2p_endpoint_id: String,
         config: Arc<RwLock<HostConfig>>,
+        prefer_virtual_flag: Arc<AtomicBool>,
+        host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         tray: RefCell<TrayController>,
         ui_window: VelaUiWindow,
@@ -434,6 +620,8 @@ mod windows_shell {
                     config.normalize();
                     let launch_res = config::set_launch_at_login(config.launch_at_login);
                     let save_res = config.save_default();
+                    self.prefer_virtual_flag
+                        .store(config.prefer_virtual_display, Ordering::Relaxed);
                     if let Ok(mut guard) = self.config.write() {
                         *guard = config;
                     }
@@ -496,6 +684,7 @@ mod windows_shell {
 
     #[allow(clippy::too_many_arguments)]
     pub fn run_desktop_shell(
+        rt_handle: tokio::runtime::Handle,
         host_name: String,
         lan_ip: String,
         ts_ip: String,
@@ -503,6 +692,8 @@ mod windows_shell {
         fp: String,
         p2p_endpoint_id: String,
         config: Arc<RwLock<HostConfig>>,
+        prefer_virtual_flag: Arc<AtomicBool>,
+        host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         start_hidden: bool,
     ) -> Result<()> {
@@ -547,6 +738,8 @@ mod windows_shell {
             fp,
             p2p_endpoint_id,
             config,
+            prefer_virtual_flag,
+            host_clip_tx,
             status_rx,
             tray: RefCell::new(TrayController::new()),
             ui_window: VelaUiWindow::new(),
@@ -563,6 +756,19 @@ mod windows_shell {
         if let Err(err) = state.tray.borrow_mut().install(hwnd, WM_VELA_TRAY) {
             tracing::warn!("System tray icon install failed: {err}");
         }
+
+        // Push live session connect/disconnect/RTT updates directly into the Win32 shell thread.
+        let mut status_watch = state.status_rx.clone();
+        let hwnd_raw = hwnd.0 as isize;
+        let status_pump = rt_handle.spawn(async move {
+            while status_watch.changed().await.is_ok() {
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(target), WM_VELA_STATUS_CHANGED, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
 
         if !start_hidden {
             let _ = state.ui_window.show(
@@ -583,6 +789,7 @@ mod windows_shell {
             }
         }
 
+        status_pump.abort();
         clipboard::unregister_clipboard_listener(hwnd);
         state.ui_window.close();
         state.tray.borrow_mut().remove();
@@ -606,6 +813,12 @@ mod windows_shell {
         }
         let state = unsafe { &*ptr };
         match msg {
+            WM_CLIPBOARDUPDATE => {
+                if let Some(text) = clipboard::read_clipboard_text_if_safe() {
+                    let _ = state.host_clip_tx.send(text);
+                }
+                LRESULT(0)
+            }
             WM_VELA_TRAY => {
                 let menu_state = state.tray_menu_state();
                 state
@@ -618,6 +831,15 @@ mod windows_shell {
                 while let Ok(cmd) = state.ui_rx.try_recv() {
                     state.handle_ui_command(cmd);
                 }
+                LRESULT(0)
+            }
+            WM_VELA_STATUS_CHANGED => {
+                state.ui_window.send_to_ui(&state.build_snapshot());
+                let menu_state = state.tray_menu_state();
+                state
+                    .tray
+                    .borrow()
+                    .update_tooltip(&format!("Vela Host · {}", menu_state.status_line));
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -673,14 +895,42 @@ mod tests {
             parse_cli_args(args(&["--background", "--port", "47891"])).unwrap(),
             CliOptions {
                 smoke: false,
+                probe_capture: false,
+                probe_encoder: false,
+                headless: false,
                 start_hidden: true,
                 port_override: Some(47891),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--probe-capture"])).unwrap(),
+            CliOptions {
+                smoke: false,
+                probe_capture: true,
+                probe_encoder: false,
+                headless: false,
+                start_hidden: false,
+                port_override: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--headless"])).unwrap(),
+            CliOptions {
+                smoke: false,
+                probe_capture: false,
+                probe_encoder: false,
+                headless: true,
+                start_hidden: false,
+                port_override: None,
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
+                probe_capture: false,
+                probe_encoder: false,
+                headless: false,
                 start_hidden: false,
                 port_override: None,
             }

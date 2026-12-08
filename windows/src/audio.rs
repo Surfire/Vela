@@ -55,24 +55,43 @@ pub fn i16_to_stereo_pcm16_le(samples: &[i16], src_channels: usize, out: &mut Ve
     }
 }
 
-/// Accumulates PCM16 bytes and slices exact 20ms (`3840`-byte) `AudioFrameHeader` + `Bytes` packets.
-#[derive(Default)]
+/// Accumulates PCM16 bytes and slices exact 20ms `AudioFrameHeader` + `Bytes` packets.
 pub struct AudioPacketizer {
     buf: Vec<u8>,
     seq: u32,
+    sample_rate: u32,
+    packet_bytes: usize,
+}
+
+impl Default for AudioPacketizer {
+    fn default() -> Self {
+        Self::with_sample_rate(TARGET_SAMPLE_RATE)
+    }
 }
 
 impl AudioPacketizer {
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        let sr = sample_rate.clamp(8_000, 192_000);
+        // 20ms stereo 16-bit PCM frame = (sr / 50) frames * 2 channels * 2 bytes.
+        let frames_20ms = (sr as usize / 50).max(160);
+        Self {
+            buf: Vec::new(),
+            seq: 0,
+            sample_rate: sr,
+            packet_bytes: frames_20ms * (TARGET_CHANNELS as usize) * 2,
+        }
+    }
+
     pub fn push_and_drain(&mut self, pcm_le: &[u8], pts_us: u64) -> Vec<(AudioFrameHeader, Bytes)> {
         self.buf.extend_from_slice(pcm_le);
         let mut packets = Vec::new();
-        while self.buf.len() >= PACKET_BYTES {
-            let chunk: Vec<u8> = self.buf.drain(..PACKET_BYTES).collect();
+        while self.buf.len() >= self.packet_bytes {
+            let chunk: Vec<u8> = self.buf.drain(..self.packet_bytes).collect();
             self.seq = self.seq.wrapping_add(1);
             let header = AudioFrameHeader {
                 seq: self.seq,
                 pts_us,
-                sample_rate: TARGET_SAMPLE_RATE,
+                sample_rate: self.sample_rate,
                 channels: TARGET_CHANNELS,
                 codec: AudioCodec::Pcm16,
             };
@@ -189,6 +208,7 @@ mod windows_impl {
         let mix_ptr: *mut WAVEFORMATEX =
             unsafe { client.GetMixFormat() }.context("IAudioClient::GetMixFormat")?;
         let mix = unsafe { *mix_ptr };
+        let sample_rate = mix.nSamplesPerSec;
         let channels = (mix.nChannels as usize).max(1);
         let bits_per_sample = mix.wBitsPerSample;
         let is_float = mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG
@@ -214,7 +234,7 @@ mod windows_impl {
         unsafe { client.Start() }.context("IAudioClient::Start")?;
 
         let started = Instant::now();
-        let mut packetizer = AudioPacketizer::default();
+        let mut packetizer = AudioPacketizer::with_sample_rate(sample_rate);
         let mut scratch = Vec::with_capacity(8192);
 
         while running.load(Ordering::SeqCst) {

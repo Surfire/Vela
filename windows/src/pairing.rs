@@ -27,6 +27,7 @@ pub struct InterfaceIpv4 {
 pub struct PairingPayload {
     pub v: u8,
     pub name: String,
+    pub os: String,
     pub lan: String,
     pub ts: String,
     pub port: u16,
@@ -57,6 +58,7 @@ impl PairingPayload {
         Self {
             v: 1,
             name: host_name.into().trim().to_string(),
+            os: "windows".to_string(),
             lan,
             ts,
             port,
@@ -172,13 +174,19 @@ pub fn select_primary_ips(candidates: &[InterfaceIpv4]) -> (String, String) {
 
     lan.sort_by_key(|c| {
         let lower = c.name.to_ascii_lowercase();
-        let iface_rank: u8 = if lower.contains("ethernet") || lower.starts_with("eth") {
-            0
-        } else if lower.contains("wi-fi") || lower.contains("wifi") || lower.contains("wlan") {
-            1
-        } else {
-            2
-        };
+        let iface_rank: u8 =
+            if lower.contains("ethernet") || lower.starts_with("eth") || c.name.contains("以太网")
+            {
+                0
+            } else if lower.contains("wi-fi")
+                || lower.contains("wifi")
+                || lower.contains("wlan")
+                || c.name.contains("无线")
+            {
+                1
+            } else {
+                2
+            };
         (!c.is_primary, iface_rank, c.name.clone(), c.ip.octets())
     });
 
@@ -395,6 +403,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["v"], 1);
         assert_eq!(parsed["name"], "WIN-STUDIO");
+        assert_eq!(parsed["os"], "windows");
         assert_eq!(parsed["lan"], "192.168.1.42");
         assert_eq!(parsed["ts"], "100.88.1.2");
         assert_eq!(parsed["port"], 47890);

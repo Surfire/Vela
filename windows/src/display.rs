@@ -149,17 +149,61 @@ pub fn target_hmonitor(prefer_virtual: bool) -> Option<windows::Win32::Graphics:
 #[cfg(windows)]
 mod windows_impl {
     use super::{MonitorDescriptor, is_virtual_display_adapter, select_active_display};
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
-        ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW, HMONITOR,
-        MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+        ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW,
+        GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFOEXW, MonitorFromPoint,
     };
-    use windows_core::PCWSTR;
+    use windows_core::{BOOL, PCWSTR};
 
     fn utf16_z_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn fallback_enum_display_monitors() -> Vec<MonitorDescriptor> {
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorDescriptor>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
+            {
+                let r = info.monitorInfo.rcMonitor;
+                let w = (r.right - r.left).clamp(640, i32::from(u16::MAX)) as u16;
+                let h = (r.bottom - r.top).clamp(480, i32::from(u16::MAX)) as u16;
+                let dev_name = utf16_z_to_string(&info.szDevice);
+                let is_primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+                let is_virtual = is_virtual_display_adapter(&dev_name, "");
+                out.push(MonitorDescriptor {
+                    device_name: dev_name.clone(),
+                    adapter_string: if dev_name.is_empty() {
+                        "Primary Display".to_string()
+                    } else {
+                        dev_name
+                    },
+                    is_primary,
+                    is_virtual,
+                    left: r.left,
+                    top: r.top,
+                    width: w,
+                    height: h,
+                    scale: 1,
+                });
+            }
+            BOOL(1)
+        }
+
+        let mut out = Vec::new();
+        let ptr = (&raw mut out) as isize;
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
+        out
     }
 
     pub fn enumerate_monitors_win32() -> Vec<MonitorDescriptor> {
@@ -247,18 +291,26 @@ mod windows_impl {
             });
         }
 
+        if out.is_empty() {
+            return fallback_enum_display_monitors();
+        }
         out
     }
 
     pub fn target_hmonitor_win32(prefer_virtual: bool) -> Option<HMONITOR> {
         let monitors = enumerate_monitors_win32();
-        let chosen = select_active_display(&monitors, prefer_virtual).1?;
-        let center = POINT {
-            x: chosen.left + i32::from(chosen.width) / 2,
-            y: chosen.top + i32::from(chosen.height) / 2,
-        };
-        let hm = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
-        (!hm.is_invalid()).then_some(hm)
+        if let Some(chosen) = select_active_display(&monitors, prefer_virtual).1 {
+            let center = POINT {
+                x: chosen.left + i32::from(chosen.width) / 2,
+                y: chosen.top + i32::from(chosen.height) / 2,
+            };
+            let hm = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+            if !hm.is_invalid() {
+                return Some(hm);
+            }
+        }
+        let fallback = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        (!fallback.is_invalid()).then_some(fallback)
     }
 }
 

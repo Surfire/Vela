@@ -42,6 +42,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
     private struct QRPayload: Encodable {
         let v: Int
         let name: String
+        let os: String
         let lan: String
         let ts: String
         let port: UInt16
@@ -55,6 +56,7 @@ public struct VelaPairingInfo: Sendable, Equatable {
         let payload = QRPayload(
             v: 1,
             name: hostName,
+            os: "macos",
             lan: lanIp,
             ts: tailscaleIp,
             port: port,
