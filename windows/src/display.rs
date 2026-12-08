@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Dynamic Windows Virtual Display Driver (IddCx) lifecycle and mode controller.
+#[path = "vdd.rs"]
+pub mod vdd;
+
 /// Guided install URL surfaced in Settings UI when no IddCx virtual display driver is installed.
 pub const VIRTUAL_DISPLAY_GUIDE_URL: &str =
     "https://github.com/VirtualDrivers/Virtual-Display-Driver";
@@ -44,6 +48,24 @@ pub struct MonitorDescriptor {
     pub width: u16,
     pub height: u16,
     pub scale: u8,
+    pub refresh_hz: u16,
+}
+
+impl Default for MonitorDescriptor {
+    fn default() -> Self {
+        Self {
+            device_name: String::new(),
+            adapter_string: "Primary Display".to_string(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        }
+    }
 }
 
 /// Identifies known Windows IddCx virtual display adapters by `DeviceString` or `DeviceID`.
@@ -55,10 +77,12 @@ pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool
     );
     const MARKERS: &[&str] = &[
         "virtual display",
+        "sudovda",
         "sudomaker",
         "mttvdd",
         "parsec virtual",
         "parsec vdd",
+        "parsecvdd",
         "indirect display",
         "iddsampledriver",
         "iddcx",
@@ -119,6 +143,54 @@ pub fn probe_displays(prefer_virtual: bool) -> DisplayModeStatus {
     select_active_display(&monitors, prefer_virtual).0
 }
 
+/// Probes connected Windows displays and returns both the summary status and the selected
+/// `MonitorDescriptor` (including `device_name`, exact bounds, and `refresh_hz`).
+pub fn probe_displays_detailed(
+    prefer_virtual: bool,
+) -> (DisplayModeStatus, Option<MonitorDescriptor>) {
+    let monitors = enumerate_monitors();
+    select_active_display(&monitors, prefer_virtual)
+}
+
+/// Selects the primary monitor from a monitor list (preferring a physical primary monitor).
+pub fn find_primary_monitor(monitors: &[MonitorDescriptor]) -> Option<MonitorDescriptor> {
+    monitors
+        .iter()
+        .find(|m| m.is_primary && !m.is_virtual)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .cloned()
+}
+
+/// Returns the host's primary monitor descriptor, if any active display is present.
+pub fn primary_monitor() -> Option<MonitorDescriptor> {
+    let monitors = enumerate_monitors();
+    find_primary_monitor(&monitors)
+}
+
+/// Looks up desktop pixel bounds `(left, top, width, height)` for an exact Win32 device name
+/// (e.g. `\\.\DISPLAY2`) inside a monitor list.
+pub fn find_monitor_bounds_for_device(
+    monitors: &[MonitorDescriptor],
+    device_name: &str,
+) -> Option<(i32, i32, i32, i32)> {
+    let needle = device_name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    monitors
+        .iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(needle))
+        .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
+}
+
+/// Returns the desktop bounding rectangle `(left, top, width, height)` for an exact Win32 display
+/// device name (e.g. `\\.\DISPLAY2`), or `None` if that monitor is not currently active.
+pub fn monitor_bounds_for_device(device_name: &str) -> Option<(i32, i32, i32, i32)> {
+    let monitors = enumerate_monitors();
+    find_monitor_bounds_for_device(&monitors, device_name)
+}
+
 /// Returns the target monitor's desktop bounding rectangle `(left, top, width, height)` in pixels.
 pub fn target_monitor_bounds(prefer_virtual: bool) -> (i32, i32, i32, i32) {
     let monitors = enumerate_monitors();
@@ -144,6 +216,14 @@ pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
 #[cfg(windows)]
 pub fn target_hmonitor(prefer_virtual: bool) -> Option<windows::Win32::Graphics::Gdi::HMONITOR> {
     windows_impl::target_hmonitor_win32(prefer_virtual)
+}
+
+/// Returns the exact Win32 `HMONITOR` matching `device_name` (e.g. `\\.\DISPLAY2`).
+#[cfg(windows)]
+pub fn target_hmonitor_for_device(
+    device_name: &str,
+) -> Option<windows::Win32::Graphics::Gdi::HMONITOR> {
+    windows_impl::target_hmonitor_for_device_win32(device_name)
 }
 
 #[cfg(windows)]
@@ -195,6 +275,7 @@ mod windows_impl {
                     width: w,
                     height: h,
                     scale: 1,
+                    refresh_hz: 60,
                 });
             }
             BOOL(1)
@@ -253,7 +334,7 @@ mod windows_impl {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
-            let (left, top, width, height, scale) = if unsafe {
+            let (left, top, width, height, scale, refresh_hz) = if unsafe {
                 EnumDisplaySettingsW(
                     PCWSTR::from_raw(dd.DeviceName.as_ptr()),
                     ENUM_CURRENT_SETTINGS,
@@ -262,12 +343,23 @@ mod windows_impl {
                 .as_bool()
             } {
                 let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
-                let w = devmode.dmPelsWidth.clamp(640, u32::from(u16::MAX)) as u16;
-                let h = devmode.dmPelsHeight.clamp(480, u32::from(u16::MAX)) as u16;
-                let dpi_scale = if devmode.dmLogPixels >= 168 { 2 } else { 1 };
-                (pos.x, pos.y, w, h, dpi_scale)
+                let w = devmode.dmPelsWidth.clamp(360, u32::from(u16::MAX)) as u16;
+                let h = devmode.dmPelsHeight.clamp(360, u32::from(u16::MAX)) as u16;
+                let dpi_scale = if devmode.dmLogPixels >= 264 {
+                    3
+                } else if devmode.dmLogPixels >= 168 {
+                    2
+                } else {
+                    1
+                };
+                let hz = if (24..=480).contains(&devmode.dmDisplayFrequency) {
+                    devmode.dmDisplayFrequency as u16
+                } else {
+                    60
+                };
+                (pos.x, pos.y, w, h, dpi_scale, hz)
             } else {
-                (0, 0, 1920, 1080, 1)
+                (0, 0, 1920, 1080, 1, 60)
             };
 
             let display_label = if !monitor_string.trim().is_empty()
@@ -288,6 +380,7 @@ mod windows_impl {
                 width,
                 height,
                 scale,
+                refresh_hz,
             });
         }
 
@@ -297,9 +390,69 @@ mod windows_impl {
         out
     }
 
+    pub fn target_hmonitor_for_device_win32(device_name: &str) -> Option<HMONITOR> {
+        let needle = device_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+
+        struct SearchCtx<'a> {
+            needle: &'a str,
+            found: Option<HMONITOR>,
+        }
+
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut SearchCtx<'_>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
+            {
+                let dev_name = utf16_z_to_string(&info.szDevice);
+                if dev_name.eq_ignore_ascii_case(ctx.needle) {
+                    ctx.found = Some(hmon);
+                    return BOOL(0); // Stop enumeration once matched.
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = SearchCtx {
+            needle,
+            found: None,
+        };
+        let ptr = (&raw mut ctx) as isize;
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
+        if ctx.found.is_some() {
+            return ctx.found;
+        }
+
+        // Fallback: look up center point from enumerated monitor bounds.
+        if let Some((left, top, width, height)) =
+            super::find_monitor_bounds_for_device(&enumerate_monitors_win32(), needle)
+        {
+            let center = POINT {
+                x: left + width / 2,
+                y: top + height / 2,
+            };
+            let hm = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+            if !hm.is_invalid() {
+                return Some(hm);
+            }
+        }
+        None
+    }
+
     pub fn target_hmonitor_win32(prefer_virtual: bool) -> Option<HMONITOR> {
         let monitors = enumerate_monitors_win32();
         if let Some(chosen) = select_active_display(&monitors, prefer_virtual).1 {
+            if let Some(exact) = target_hmonitor_for_device_win32(&chosen.device_name) {
+                return Some(exact);
+            }
             let center = POINT {
                 x: chosen.left + i32::from(chosen.width) / 2,
                 y: chosen.top + i32::from(chosen.height) / 2,
@@ -350,6 +503,7 @@ mod tests {
             width: 3840,
             height: 2160,
             scale: 2,
+            refresh_hz: 60,
         };
         let virtual_disp = MonitorDescriptor {
             device_name: r"\\.\DISPLAY2".into(),
@@ -361,6 +515,7 @@ mod tests {
             width: 1920,
             height: 1080,
             scale: 1,
+            refresh_hz: 120,
         };
 
         let (status_v, chosen_v) =
@@ -368,11 +523,53 @@ mod tests {
         assert!(status_v.has_virtual_display);
         assert_eq!(status_v.active_monitor_name, "SudoMaker Virtual Display");
         assert_eq!(status_v.width, 1920);
-        assert_eq!(chosen_v.unwrap().device_name, r"\\.\DISPLAY2");
+        let chosen_v = chosen_v.unwrap();
+        assert_eq!(chosen_v.device_name, r"\\.\DISPLAY2");
+        assert_eq!(chosen_v.refresh_hz, 120);
 
         let (status_p, _) = select_active_display(&[physical], true);
         assert!(!status_p.has_virtual_display);
         assert_eq!(status_p.active_monitor_name, "Dell U2723QE");
         assert_eq!(status_p.width, 3840);
+    }
+
+    #[test]
+    fn finds_primary_and_device_bounds_case_insensitively() {
+        let primary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "Primary LCD".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1,
+            refresh_hz: 144,
+        };
+        let virtual_disp = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 2560,
+            top: 1440,
+            width: 1260,
+            height: 2800,
+            scale: 2,
+            refresh_hz: 120,
+        };
+        let list = [virtual_disp.clone(), primary.clone()];
+
+        let found_primary = find_primary_monitor(&list).unwrap();
+        assert_eq!(found_primary.device_name, r"\\.\DISPLAY1");
+        assert_eq!(found_primary.refresh_hz, 144);
+
+        assert_eq!(
+            find_monitor_bounds_for_device(&list, r"\\.\display2"),
+            Some((2560, 1440, 1260, 2800))
+        );
+        assert_eq!(find_monitor_bounds_for_device(&list, r"\\.\DISPLAY9"), None);
+        assert_eq!(find_monitor_bounds_for_device(&list, "   "), None);
     }
 }

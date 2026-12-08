@@ -1,0 +1,1716 @@
+//! Dynamic Windows Virtual Display Driver (IddCx) management for Vela.
+//!
+//! Brings macOS `CGVirtualDisplay`-class capabilities to Windows 10/11 when an IddCx
+//! virtual display driver (`SudoVDA` / `SudoMaker`, `MTT Virtual-Display-Driver`,
+//! `Parsec VDD`, or `IddSampleDriver`) is installed:
+//! - Automatic IddCx driver classification (`VddDriverKind`) + `HKLM\SOFTWARE\SudoMaker\SudoVDA` detection
+//! - Dynamic resolution, portrait/landscape orientation, refresh rate (60/90/120Hz+),
+//!   per-monitor DPI scale (via CCD `DisplayConfigSetDeviceInfo`), and macOS-parity placement
+//!   (`Corner`, `Right`, `Left`)
+//! - Atomic `DEVMODEW` snapshots & automatic RAII `Drop` restoration so crashes or disconnects
+//!   never leave orphaned display resolution, layout, or DPI changes
+//! - Strict primary-physical-monitor protection (`allow_physical_resize` defaults to `false`).
+
+use crate::display::{
+    MonitorDescriptor, VIRTUAL_DISPLAY_GUIDE_URL, enumerate_monitors, find_primary_monitor,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+#[cfg(windows)]
+use tracing::{info, warn};
+use vela_protocol::Orientation;
+
+/// Official SudoMaker SudoVDA releases page surfaced in guided installer UI.
+pub const SUDOVDA_RELEASE_URL: &str = "https://github.com/SudoMaker/SudoVDA/releases";
+
+/// Official MTT Virtual-Display-Driver guided installer URL.
+pub const VDD_GUIDE_URL: &str = VIRTUAL_DISPLAY_GUIDE_URL;
+
+/// Windows registry key created/used by SudoMaker's SudoVDA driver.
+pub const SUDOVDA_REGISTRY_SUBKEY: &str = r"SOFTWARE\SudoMaker\SudoVDA";
+
+/// Windows standard DPI percentage ladder used by CCD relative DPI scaling.
+const WINDOWS_DPI_SCALE_STEPS: &[u32] =
+    &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// Windows `DEVMODEW` display orientation raw constants (matching `DMDO_*`).
+pub const DMDO_DEFAULT_RAW: u32 = 0;
+pub const DMDO_90_RAW: u32 = 1;
+pub const DMDO_180_RAW: u32 = 2;
+pub const DMDO_270_RAW: u32 = 3;
+
+/// Classification of installed Windows IddCx virtual display drivers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VddDriverKind {
+    /// SudoMaker Virtual Display Adapter (`SudoVDA` / Apollo virtual display).
+    SudoVda,
+    /// MikeTheTech / VirtualDrivers `Virtual-Display-Driver` (`MttVDD`).
+    MttVdd,
+    /// Parsec Virtual Display Driver (`Parsec VDD`).
+    ParsecVdd,
+    /// Generic Microsoft `IddSampleDriver` or other IddCx virtual display adapter.
+    GenericIdd,
+    /// No virtual display driver detected.
+    #[default]
+    None,
+}
+
+impl VddDriverKind {
+    /// Returns `true` when any supported virtual display driver is available.
+    pub fn is_available(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Human-readable driver label for Settings UI and diagnostics.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::SudoVda => "SudoMaker Virtual Display (SudoVDA)",
+            Self::MttVdd => "MTT Virtual Display Driver",
+            Self::ParsecVdd => "Parsec Virtual Display",
+            Self::GenericIdd => "Indirect Display Driver (IddCx)",
+            Self::None => "None",
+        }
+    }
+
+    /// Recommended setup/download URL for this driver kind.
+    pub fn guide_url(self) -> &'static str {
+        match self {
+            Self::SudoVda => SUDOVDA_RELEASE_URL,
+            _ => VDD_GUIDE_URL,
+        }
+    }
+
+    /// Priority rank when multiple virtual display drivers are present (higher wins).
+    fn priority(self) -> u8 {
+        match self {
+            Self::SudoVda => 4,
+            Self::MttVdd => 3,
+            Self::ParsecVdd => 2,
+            Self::GenericIdd => 1,
+            Self::None => 0,
+        }
+    }
+}
+
+/// Relative placement of the virtual monitor against the primary physical monitor.
+///
+/// Mirrors macOS `VelaDisplayPlacement` (`corner`, `right`, `left`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayPlacement {
+    /// Diagonal corner contact (`(main.right, main.bottom)`) so the physical mouse never
+    /// accidentally wanders onto the phone/tablet screen (default for phones).
+    #[default]
+    Corner,
+    /// Flush right edge (`(main.right, main.top)`), matching Sidecar-style seamless pointer glide.
+    Right,
+    /// Flush left edge (`(main.left - virt_w, main.top)`).
+    Left,
+}
+
+impl DisplayPlacement {
+    /// Parses wire string (`"corner"`, `"right"`, `"left"`), defaulting safely to `Corner`.
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" => Self::Right,
+            "left" => Self::Left,
+            _ => Self::Corner,
+        }
+    }
+
+    /// Returns canonical wire string matching macOS & Android protocol values.
+    pub fn wire_value(self) -> &'static str {
+        match self {
+            Self::Corner => "corner",
+            Self::Right => "right",
+            Self::Left => "left",
+        }
+    }
+}
+
+/// Desired virtual display configuration requested by a connected client session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplaySpec {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u16,
+    pub scale: u8,
+    pub orientation: Orientation,
+    pub placement: DisplayPlacement,
+}
+
+impl Default for VirtualDisplaySpec {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            scale: 1,
+            orientation: Orientation::Landscape,
+            placement: DisplayPlacement::Corner,
+        }
+    }
+}
+
+impl VirtualDisplaySpec {
+    /// Returns a sanitized copy with clamped even dimensions matching `orientation`,
+    /// clamped `scale` (`1..=3`), and clamped `refresh_hz` (`30..=240`).
+    pub fn normalized(self) -> Self {
+        let (width, height) =
+            normalize_target_dimensions(self.width, self.height, self.orientation);
+        Self {
+            width,
+            height,
+            refresh_hz: normalize_refresh_hz(self.refresh_hz),
+            scale: self.scale.clamp(1, 3),
+            orientation: self.orientation,
+            placement: self.placement,
+        }
+    }
+}
+
+/// Pure-Rust representation of one display mode enumerated via `EnumDisplaySettingsExW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayModeCandidate {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u16,
+    pub orientation_raw: u32,
+}
+
+/// Snapshot of a display's pre-session geometry, mode, orientation, and DPI relative step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplaySnapshot {
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub orientation_raw: u32,
+    pub dpi_scale_rel: Option<i32>,
+}
+
+/// Active virtual display descriptor returned after `ensure_display` succeeds on a VDD monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveVirtualDisplay {
+    pub driver: VddDriverKind,
+    pub monitor: MonitorDescriptor,
+    pub applied_spec: VirtualDisplaySpec,
+    pub dpi_applied: bool,
+}
+
+/// Result of `VirtualDisplayManager::ensure_display`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VirtualDisplayResult {
+    /// A real Windows virtual display monitor is active and configured.
+    VirtualActive(ActiveVirtualDisplay),
+    /// No active virtual display was found (or could not be modified) and physical resize
+    /// was NOT enabled: the physical monitor was left completely untouched.
+    FallbackPhysical {
+        driver_detected: VddDriverKind,
+        monitor: Option<MonitorDescriptor>,
+        reason: String,
+    },
+    /// Explicit opt-in (`allow_physical_resize == true`) applied settings to a physical monitor.
+    PhysicalConfigured {
+        monitor: MonitorDescriptor,
+        applied_spec: VirtualDisplaySpec,
+        dpi_applied: bool,
+    },
+}
+
+impl VirtualDisplayResult {
+    /// Returns the target `MonitorDescriptor` selected for capture & input binding.
+    pub fn monitor(&self) -> Option<&MonitorDescriptor> {
+        match self {
+            Self::VirtualActive(a) => Some(&a.monitor),
+            Self::FallbackPhysical { monitor, .. } => monitor.as_ref(),
+            Self::PhysicalConfigured { monitor, .. } => Some(monitor),
+        }
+    }
+
+    /// Returns the target Win32 device name (e.g. `\\.\DISPLAY2`), if known.
+    pub fn device_name(&self) -> Option<&str> {
+        self.monitor().map(|m| m.device_name.as_str())
+    }
+
+    /// Returns `true` when streaming from a genuine virtual display monitor.
+    pub fn is_virtual(&self) -> bool {
+        matches!(self, Self::VirtualActive(_))
+    }
+
+    /// Returns `(left, top, width, height)` desktop pixel bounds for the chosen monitor.
+    pub fn bounds(&self) -> (i32, i32, i32, i32) {
+        match self.monitor() {
+            Some(m) => (m.left, m.top, i32::from(m.width), i32::from(m.height)),
+            None => (0, 0, 1920, 1080),
+        }
+    }
+}
+
+/// Classifies an IddCx virtual display driver from its adapter/monitor string and PnP device ID.
+pub fn detect_driver_kind(adapter_string: &str, device_id: &str) -> VddDriverKind {
+    let combined = format!(
+        "{} {}",
+        adapter_string.to_ascii_lowercase(),
+        device_id.to_ascii_lowercase()
+    );
+
+    if combined.contains("sudovda")
+        || combined.contains("sudomaker")
+        || combined.contains("apollo virtual")
+    {
+        return VddDriverKind::SudoVda;
+    }
+    if combined.contains("mttvdd")
+        || combined.contains("mtt virtual")
+        || combined.contains("virtual-display-driver")
+        || combined.contains("mike the tech")
+    {
+        return VddDriverKind::MttVdd;
+    }
+    if combined.contains("parsec virtual")
+        || combined.contains("parsec vdd")
+        || combined.contains("parsecvdd")
+    {
+        return VddDriverKind::ParsecVdd;
+    }
+    if combined.contains("iddsampledriver")
+        || combined.contains("iddcx")
+        || combined.contains("indirect display")
+        || combined.contains("virtual display")
+        || combined.contains("usb mobile monitor")
+        || combined.contains("spacedesk")
+        || combined.contains("amyuni")
+    {
+        return VddDriverKind::GenericIdd;
+    }
+    VddDriverKind::None
+}
+
+/// Detects the highest-priority virtual display driver present in a slice of monitor descriptors.
+pub fn detect_driver_kind_from_monitors(monitors: &[MonitorDescriptor]) -> VddDriverKind {
+    monitors
+        .iter()
+        .map(|m| detect_driver_kind(&m.adapter_string, &m.device_name))
+        .max_by_key(|k| k.priority())
+        .unwrap_or(VddDriverKind::None)
+}
+
+/// Probes the local Windows host for installed IddCx virtual display drivers (active monitors,
+/// inactive `EnumDisplayDevicesW` adapters, and `HKLM\SOFTWARE\SudoMaker\SudoVDA` registry).
+pub fn detect_installed_vdd_driver() -> VddDriverKind {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut best = detect_driver_kind_from_monitors(&enumerate_monitors());
+    #[cfg(windows)]
+    {
+        let adapter_kind = windows_impl::detect_driver_from_all_adapters_win32();
+        if adapter_kind.priority() > best.priority() {
+            best = adapter_kind;
+        }
+        if windows_impl::has_sudovda_registry_key()
+            && VddDriverKind::SudoVda.priority() > best.priority()
+        {
+            best = VddDriverKind::SudoVda;
+        }
+    }
+    best
+}
+
+/// Normalizes target `(width, height)` into safe even pixel dimensions obeying `orientation`.
+///
+/// - Clamps the longer side to `640..=3840` and the shorter side to `360..=2400`.
+/// - Rounds both sides down to even integers (`& !1`) for NV12/P010 encoder alignment.
+/// - Guarantees `w < h` for `Orientation::Portrait` (when sides are unequal) and `w >= h`
+///   for `Orientation::Landscape`.
+pub fn normalize_target_dimensions(
+    width: u16,
+    height: u16,
+    orientation: Orientation,
+) -> (u16, u16) {
+    let raw_w = if width == 0 { 1920 } else { width };
+    let raw_h = if height == 0 { 1080 } else { height };
+    let raw_long = raw_w.max(raw_h);
+    let raw_short = raw_w.min(raw_h);
+
+    let clamped_long = (raw_long.clamp(640, 3840)) & !1;
+    let clamped_short = (raw_short.clamp(360, 2400)) & !1;
+
+    match orientation {
+        Orientation::Portrait => {
+            if clamped_short < clamped_long {
+                (clamped_short, clamped_long)
+            } else {
+                // Degenerate square input requested as portrait: keep strictly w < h
+                // by nudging width down by 2px if needed while remaining >= 360 and even.
+                (
+                    (clamped_short.saturating_sub(2)).max(360) & !1,
+                    clamped_long,
+                )
+            }
+        }
+        Orientation::Landscape => (clamped_long, clamped_short),
+    }
+}
+
+/// Normalizes a requested refresh rate into a safe display range (`30..=240` Hz; `0` -> `60`).
+pub fn normalize_refresh_hz(hz: u16) -> u16 {
+    if hz == 0 { 60 } else { hz.clamp(30, 240) }
+}
+
+/// Computes the virtual monitor's top-left desktop origin `(x, y)` relative to the primary display.
+///
+/// `main_bounds` is `(left, top, width, height)`:
+/// - `DisplayPlacement::Corner`: `(main_right, main_bottom)` — non-overlapping diagonal corner
+///   touch so the physical mouse never drifts accidentally into the phone/tablet screen.
+/// - `DisplayPlacement::Right`: `(main_right, main_top)` — flush right edge.
+/// - `DisplayPlacement::Left`: `(main_left - virt_width, main_top)` — flush left edge.
+pub fn compute_virtual_placement_origin(
+    main_bounds: (i32, i32, i32, i32),
+    virt_width: u16,
+    _virt_height: u16,
+    placement: DisplayPlacement,
+) -> (i32, i32) {
+    let (main_left, main_top, main_width, main_height) = main_bounds;
+    let main_right = main_left.saturating_add(main_width.max(1));
+    let main_bottom = main_top.saturating_add(main_height.max(1));
+
+    match placement {
+        DisplayPlacement::Corner => (main_right, main_bottom),
+        DisplayPlacement::Right => (main_right, main_top),
+        DisplayPlacement::Left => (main_left.saturating_sub(i32::from(virt_width)), main_top),
+    }
+}
+
+/// Computes the Windows CCD relative DPI scale step (`scaleRel`) for `target_scale` (`1`, `2`, `3`).
+///
+/// Windows CCD encodes `scaleRel = 0` as the display's recommended DPI and `min_scale_rel` as 100%
+/// (index `0` in `WINDOWS_DPI_SCALE_STEPS`). Returns the target relative step clamped to
+/// `[min_scale_rel, max_scale_rel]`.
+pub fn compute_relative_dpi_scale_step(
+    target_scale: u8,
+    min_scale_rel: i32,
+    max_scale_rel: i32,
+) -> i32 {
+    let target_pct = u32::from(target_scale.clamp(1, 3)) * 100;
+    let target_idx = WINDOWS_DPI_SCALE_STEPS
+        .iter()
+        .position(|&pct| pct == target_pct)
+        .unwrap_or(0) as i32;
+    let recommended_idx = (-min_scale_rel).clamp(0, (WINDOWS_DPI_SCALE_STEPS.len() - 1) as i32);
+    let desired_rel = target_idx - recommended_idx;
+    desired_rel.clamp(min_scale_rel, max_scale_rel)
+}
+
+/// Selects the best matching `DisplayModeCandidate` for `(target_width, target_height, target_refresh_hz)`.
+///
+/// Scoring hierarchy:
+/// 1. Same orientation (portrait vs landscape) strongly preferred over flipped orientation.
+/// 2. Exact `(width, height)` match prioritized; otherwise minimizes aspect-ratio distortion
+///    and Manhattan pixel distance.
+/// 3. Among equivalent geometry matches, prefers exact refresh rate match, then closest rate
+///    (breaking ties in favor of `>= target_refresh_hz`).
+pub fn choose_best_display_mode(
+    modes: &[DisplayModeCandidate],
+    target_width: u16,
+    target_height: u16,
+    target_refresh_hz: u16,
+) -> Option<DisplayModeCandidate> {
+    if modes.is_empty() || target_width == 0 || target_height == 0 {
+        return None;
+    }
+    let want_portrait = target_height > target_width;
+    let want_hz = normalize_refresh_hz(target_refresh_hz);
+    let target_aspect = f64::from(target_width) / f64::from(target_height);
+
+    modes
+        .iter()
+        .copied()
+        .filter(|m| m.width >= 360 && m.height >= 360)
+        .min_by_key(|m| {
+            let is_portrait = m.height > m.width;
+            let orientation_penalty: u64 = if is_portrait == want_portrait { 0 } else { 1 };
+            let exact_res_penalty: u64 = if m.width == target_width && m.height == target_height {
+                0
+            } else {
+                1
+            };
+            let cand_aspect = f64::from(m.width) / f64::from(m.height);
+            let aspect_diff_milli = ((cand_aspect - target_aspect).abs() * 1000.0).round() as u64;
+            let pixel_distance = u64::from(m.width.abs_diff(target_width))
+                + u64::from(m.height.abs_diff(target_height));
+            let hz_diff = u64::from(m.refresh_hz.abs_diff(want_hz));
+            let hz_under_penalty: u64 = if m.refresh_hz < want_hz { 1 } else { 0 };
+            let default_orient_tiebreak: u64 = u64::from(m.orientation_raw);
+
+            (
+                orientation_penalty,
+                exact_res_penalty,
+                aspect_diff_milli,
+                pixel_distance,
+                hz_diff,
+                hz_under_penalty,
+                default_orient_tiebreak,
+            )
+        })
+}
+
+/// Desired Windows `DMDO_*` orientation constant for a target orientation when rotating a
+/// landscape-native display mode into portrait (or returning to landscape).
+pub fn desired_orientation_raw(
+    chosen_mode: Option<DisplayModeCandidate>,
+    target_orientation: Orientation,
+) -> u32 {
+    if let Some(m) = chosen_mode {
+        let mode_is_portrait = m.height > m.width;
+        let want_portrait = matches!(target_orientation, Orientation::Portrait);
+        if mode_is_portrait == want_portrait {
+            return m.orientation_raw;
+        }
+    }
+    match target_orientation {
+        Orientation::Landscape => DMDO_DEFAULT_RAW,
+        Orientation::Portrait => DMDO_90_RAW,
+    }
+}
+
+#[derive(Default)]
+struct ManagerState {
+    active_device: Option<String>,
+    active_spec: Option<VirtualDisplaySpec>,
+    active_driver: VddDriverKind,
+    active_is_virtual: bool,
+    simulated_only: bool,
+    original_snapshot: Option<DisplaySnapshot>,
+    #[cfg(windows)]
+    original_devmode: Option<windows::Win32::Graphics::Gdi::DEVMODEW>,
+}
+
+/// Thread-safe Windows Virtual Display controller with automatic RAII restoration on `Drop`.
+pub struct VirtualDisplayManager {
+    allow_physical_resize: bool,
+    state: Mutex<ManagerState>,
+}
+
+impl Default for VirtualDisplayManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualDisplayManager {
+    /// Creates a manager with primary physical monitor protection enabled (`allow_physical_resize = false`).
+    pub fn new() -> Self {
+        Self::with_allow_physical_resize(false)
+    }
+
+    /// Creates a manager with explicit control over whether physical monitor mutation is allowed
+    /// when no virtual display driver is active.
+    pub fn with_allow_physical_resize(allow_physical_resize: bool) -> Self {
+        Self {
+            allow_physical_resize,
+            state: Mutex::new(ManagerState::default()),
+        }
+    }
+
+    /// Returns whether explicit opt-in physical monitor resizing is permitted.
+    pub fn allow_physical_resize(&self) -> bool {
+        self.allow_physical_resize
+    }
+
+    /// Detects the highest-priority installed IddCx virtual display driver on the host.
+    pub fn detected_driver(&self) -> VddDriverKind {
+        detect_installed_vdd_driver()
+    }
+
+    /// Returns a copy of the saved pre-mutation display snapshot, if a display is currently managed.
+    pub fn active_snapshot(&self) -> Option<DisplaySnapshot> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.original_snapshot.clone())
+    }
+
+    /// Returns the currently managed Win32 device name (e.g. `\\.\DISPLAY2`), if active.
+    pub fn active_device_name(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|g| g.active_device.clone())
+    }
+
+    /// Ensures the Windows virtual display matches `spec` (resolution, orientation, refresh rate,
+    /// placement, and DPI scale), snapshotting original settings before the first mutation.
+    ///
+    /// If no virtual display monitor is active and `allow_physical_resize == false`, leaves the
+    /// user's physical display untouched and returns `VirtualDisplayResult::FallbackPhysical`.
+    pub fn ensure_display(&self, spec: VirtualDisplaySpec) -> VirtualDisplayResult {
+        let norm = spec.normalized();
+
+        #[cfg(windows)]
+        {
+            self.ensure_display_win32(norm)
+        }
+        #[cfg(not(windows))]
+        {
+            let monitors = enumerate_monitors();
+            self.ensure_display_simulated(norm, &monitors, &[])
+        }
+    }
+
+    /// Updates the placement (`Corner`, `Right`, `Left`) of an already active managed display.
+    pub fn set_placement(&self, placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
+        let next_spec = {
+            let guard = self.state.lock().ok()?;
+            let mut spec = guard.active_spec?;
+            spec.placement = placement;
+            spec
+        };
+        Some(self.ensure_display(next_spec))
+    }
+
+    /// Pure-Rust simulation of `ensure_display` using caller-supplied monitors and modes.
+    ///
+    /// Exercises the exact driver detection, physical-display protection, snapshot retention,
+    /// mode selection, and placement geometry logic without invoking Win32 APIs.
+    pub fn ensure_display_simulated(
+        &self,
+        spec: VirtualDisplaySpec,
+        monitors: &[MonitorDescriptor],
+        available_modes: &[DisplayModeCandidate],
+    ) -> VirtualDisplayResult {
+        let norm = spec.normalized();
+        let driver = detect_driver_kind_from_monitors(monitors);
+        let primary = find_primary_monitor(monitors);
+        let virtual_mon = monitors.iter().find(|m| m.is_virtual).cloned();
+
+        let (target, is_virtual) = match virtual_mon {
+            Some(vm) => (vm, true),
+            None if self.allow_physical_resize => match primary.clone() {
+                Some(pm) => (pm, false),
+                None => {
+                    return VirtualDisplayResult::FallbackPhysical {
+                        driver_detected: driver,
+                        monitor: None,
+                        reason: "no active display monitors found".to_string(),
+                    };
+                }
+            },
+            None => {
+                return VirtualDisplayResult::FallbackPhysical {
+                    driver_detected: driver,
+                    monitor: primary,
+                    reason: if driver.is_available() {
+                        format!(
+                            "{} detected, but no virtual monitor is currently active",
+                            driver.display_name()
+                        )
+                    } else {
+                        format!(
+                            "no Windows virtual display driver installed (install SudoVDA or MTT VDD: {VDD_GUIDE_URL})"
+                        )
+                    },
+                };
+            }
+        };
+
+        let chosen =
+            choose_best_display_mode(available_modes, norm.width, norm.height, norm.refresh_hz);
+        let (applied_w, applied_h, applied_hz) = match chosen {
+            Some(m) => {
+                let want_portrait = matches!(norm.orientation, Orientation::Portrait);
+                let mode_is_portrait = m.height > m.width;
+                if mode_is_portrait == want_portrait {
+                    (m.width, m.height, m.refresh_hz)
+                } else {
+                    (m.height, m.width, m.refresh_hz)
+                }
+            }
+            None => (norm.width, norm.height, norm.refresh_hz),
+        };
+
+        let main_bounds = primary
+            .as_ref()
+            .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+            .unwrap_or((0, 0, 1920, 1080));
+        let (pos_x, pos_y) = if is_virtual {
+            compute_virtual_placement_origin(main_bounds, applied_w, applied_h, norm.placement)
+        } else {
+            (target.left, target.top)
+        };
+
+        let applied_spec = VirtualDisplaySpec {
+            width: applied_w,
+            height: applied_h,
+            refresh_hz: applied_hz,
+            scale: norm.scale,
+            orientation: if applied_h > applied_w {
+                Orientation::Portrait
+            } else {
+                Orientation::Landscape
+            },
+            placement: norm.placement,
+        };
+
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.original_snapshot.is_none() {
+                guard.original_snapshot = Some(DisplaySnapshot {
+                    device_name: target.device_name.clone(),
+                    width: u32::from(target.width),
+                    height: u32::from(target.height),
+                    refresh_hz: u32::from(target.refresh_hz),
+                    pos_x: target.left,
+                    pos_y: target.top,
+                    orientation_raw: if target.height > target.width {
+                        DMDO_90_RAW
+                    } else {
+                        DMDO_DEFAULT_RAW
+                    },
+                    dpi_scale_rel: None,
+                });
+            }
+            guard.active_device = Some(target.device_name.clone());
+            guard.active_spec = Some(applied_spec);
+            guard.active_driver = driver;
+            guard.active_is_virtual = is_virtual;
+            guard.simulated_only = true;
+        }
+
+        let updated_monitor = MonitorDescriptor {
+            left: pos_x,
+            top: pos_y,
+            width: applied_w,
+            height: applied_h,
+            scale: applied_spec.scale,
+            refresh_hz: applied_hz,
+            ..target
+        };
+
+        if is_virtual {
+            VirtualDisplayResult::VirtualActive(ActiveVirtualDisplay {
+                driver: if driver.is_available() {
+                    driver
+                } else {
+                    VddDriverKind::GenericIdd
+                },
+                monitor: updated_monitor,
+                applied_spec,
+                dpi_applied: true,
+            })
+        } else {
+            VirtualDisplayResult::PhysicalConfigured {
+                monitor: updated_monitor,
+                applied_spec,
+                dpi_applied: true,
+            }
+        }
+    }
+
+    /// Restores the original display mode, position, orientation, and DPI scale (if mutated)
+    /// and clears active session state. Safe and idempotent to call multiple times.
+    pub fn restore_and_release(&self) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let snapshot = guard.original_snapshot.take();
+        let simulated = guard.simulated_only;
+        #[cfg(windows)]
+        let saved_devmode = guard.original_devmode.take();
+
+        guard.active_device = None;
+        guard.active_spec = None;
+        guard.active_driver = VddDriverKind::None;
+        guard.active_is_virtual = false;
+        guard.simulated_only = false;
+        drop(guard);
+
+        let Some(snap) = snapshot else {
+            return false;
+        };
+
+        if simulated {
+            return true;
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(dm) = saved_devmode
+                && let Err(code) = windows_impl::restore_devmode_win32(&snap.device_name, &dm)
+            {
+                warn!(
+                    "Failed to restore original DEVMODEW for '{}' (DISP_CHANGE={code})",
+                    snap.device_name
+                );
+            }
+            if let Some(orig_dpi_rel) = snap.dpi_scale_rel
+                && !windows_impl::set_dpi_scale_rel_win32(&snap.device_name, orig_dpi_rel)
+            {
+                warn!(
+                    "Failed to restore original DPI scale step ({orig_dpi_rel}) for '{}'",
+                    snap.device_name
+                );
+            }
+            info!(
+                "Restored Windows display '{}' to {}x{}@{}Hz at ({}, {})",
+                snap.device_name, snap.width, snap.height, snap.refresh_hz, snap.pos_x, snap.pos_y
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = snap;
+        }
+
+        true
+    }
+
+    #[cfg(windows)]
+    fn ensure_display_win32(&self, norm: VirtualDisplaySpec) -> VirtualDisplayResult {
+        let monitors = enumerate_monitors();
+        let driver = detect_installed_vdd_driver();
+        let primary = find_primary_monitor(&monitors);
+        let virtual_mon = monitors.iter().find(|m| m.is_virtual).cloned();
+
+        let (target, is_virtual) = match virtual_mon {
+            Some(vm) => (vm, true),
+            None if self.allow_physical_resize => match primary.clone() {
+                Some(pm) => (pm, false),
+                None => {
+                    return VirtualDisplayResult::FallbackPhysical {
+                        driver_detected: driver,
+                        monitor: None,
+                        reason: "no active display monitors found".to_string(),
+                    };
+                }
+            },
+            None => {
+                return VirtualDisplayResult::FallbackPhysical {
+                    driver_detected: driver,
+                    monitor: primary,
+                    reason: if driver.is_available() {
+                        format!(
+                            "{} detected, but no virtual monitor is currently attached",
+                            driver.display_name()
+                        )
+                    } else {
+                        format!("no Windows virtual display driver installed (see {VDD_GUIDE_URL})")
+                    },
+                };
+            }
+        };
+
+        // Snapshot original DEVMODEW & DPI scale before the first mutation of this target.
+        {
+            if let Ok(mut guard) = self.state.lock()
+                && guard.original_snapshot.is_none()
+                && let Some((orig_dm, mut orig_snap)) =
+                    windows_impl::snapshot_devmode_win32(&target.device_name)
+            {
+                orig_snap.dpi_scale_rel =
+                    windows_impl::get_dpi_scale_info_win32(&target.device_name)
+                        .map(|(_, cur, _)| cur);
+                guard.original_devmode = Some(orig_dm);
+                guard.original_snapshot = Some(orig_snap);
+            }
+        }
+
+        let modes = windows_impl::enumerate_modes_win32(&target.device_name);
+        let chosen = choose_best_display_mode(&modes, norm.width, norm.height, norm.refresh_hz);
+        let (req_w, req_h, req_hz, req_orient) = match chosen {
+            Some(m) => {
+                let want_portrait = matches!(norm.orientation, Orientation::Portrait);
+                let mode_is_portrait = m.height > m.width;
+                let (w, h) = if mode_is_portrait == want_portrait {
+                    (m.width, m.height)
+                } else {
+                    (m.height, m.width)
+                };
+                let orient = desired_orientation_raw(Some(m), norm.orientation);
+                (w, h, m.refresh_hz, orient)
+            }
+            None => (
+                norm.width,
+                norm.height,
+                norm.refresh_hz,
+                desired_orientation_raw(None, norm.orientation),
+            ),
+        };
+
+        let main_bounds = primary
+            .as_ref()
+            .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+            .unwrap_or((0, 0, 1920, 1080));
+        let (pos_x, pos_y) = if is_virtual {
+            compute_virtual_placement_origin(main_bounds, req_w, req_h, norm.placement)
+        } else {
+            (target.left, target.top)
+        };
+
+        let mut mode_applied = windows_impl::apply_devmode_win32(
+            &target.device_name,
+            req_w,
+            req_h,
+            req_hz,
+            pos_x,
+            pos_y,
+            req_orient,
+        );
+
+        // If pure diagonal corner placement (main_right, main_bottom) is rejected by a strict
+        // Win32 GDI topology validator, retry with non-overlapping 1px bottom-right contact.
+        if mode_applied.is_err() && is_virtual && matches!(norm.placement, DisplayPlacement::Corner)
+        {
+            mode_applied = windows_impl::apply_devmode_win32(
+                &target.device_name,
+                req_w,
+                req_h,
+                req_hz,
+                pos_x.saturating_sub(1),
+                pos_y,
+                req_orient,
+            );
+        }
+
+        if let Err(code) = mode_applied {
+            warn!(
+                "ChangeDisplaySettingsExW failed for '{}' ({}x{}@{}Hz, orient={}, code={code}); keeping live monitor mode",
+                target.device_name, req_w, req_h, req_hz, req_orient
+            );
+        }
+
+        // Apply per-monitor DPI scaling via CCD `DisplayConfigSetDeviceInfo` (best-effort).
+        let dpi_applied = windows_impl::apply_dpi_scale_win32(&target.device_name, norm.scale);
+
+        // Re-read actual live monitor state after applying changes.
+        let live_monitors = enumerate_monitors();
+        let final_monitor = live_monitors
+            .into_iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(&target.device_name))
+            .unwrap_or(MonitorDescriptor {
+                left: pos_x,
+                top: pos_y,
+                width: req_w,
+                height: req_h,
+                scale: norm.scale,
+                refresh_hz: req_hz,
+                ..target
+            });
+
+        let applied_spec = VirtualDisplaySpec {
+            width: final_monitor.width,
+            height: final_monitor.height,
+            refresh_hz: final_monitor.refresh_hz,
+            scale: if dpi_applied {
+                norm.scale
+            } else {
+                final_monitor.scale
+            },
+            orientation: if final_monitor.height > final_monitor.width {
+                Orientation::Portrait
+            } else {
+                Orientation::Landscape
+            },
+            placement: norm.placement,
+        };
+
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_device = Some(final_monitor.device_name.clone());
+            guard.active_spec = Some(applied_spec);
+            guard.active_driver = driver;
+            guard.active_is_virtual = is_virtual;
+            guard.simulated_only = false;
+        }
+
+        info!(
+            "Configured Windows {} display '{}' ({:?}) -> {}x{}@{}Hz at ({}, {}) scale={}x (dpi_applied={})",
+            if is_virtual { "virtual" } else { "physical" },
+            final_monitor.device_name,
+            driver,
+            final_monitor.width,
+            final_monitor.height,
+            final_monitor.refresh_hz,
+            final_monitor.left,
+            final_monitor.top,
+            applied_spec.scale,
+            dpi_applied,
+        );
+
+        if is_virtual {
+            VirtualDisplayResult::VirtualActive(ActiveVirtualDisplay {
+                driver: if driver.is_available() {
+                    driver
+                } else {
+                    VddDriverKind::GenericIdd
+                },
+                monitor: final_monitor,
+                applied_spec,
+                dpi_applied,
+            })
+        } else {
+            VirtualDisplayResult::PhysicalConfigured {
+                monitor: final_monitor,
+                applied_spec,
+                dpi_applied,
+            }
+        }
+    }
+}
+
+impl Drop for VirtualDisplayManager {
+    fn drop(&mut self) {
+        let _ = self.restore_and_release();
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{
+        DisplayModeCandidate, DisplaySnapshot, SUDOVDA_REGISTRY_SUBKEY, VddDriverKind,
+        compute_relative_dpi_scale_step, detect_driver_kind,
+    };
+    use tracing::warn;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
+    use windows::Win32::Foundation::{ERROR_SUCCESS, LUID, POINTL};
+    use windows::Win32::Graphics::Gdi::{
+        CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
+        DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW,
+        DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+        EDS_ROTATEDMODE, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+        ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
+    };
+    use windows_core::PCWSTR;
+
+    /// Undocumented Windows CCD device info type for querying per-monitor DPI scaling.
+    const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+        DISPLAYCONFIG_DEVICE_INFO_TYPE(-3);
+    /// Undocumented Windows CCD device info type for setting per-monitor DPI scaling.
+    const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+        DISPLAYCONFIG_DEVICE_INFO_TYPE(-4);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DisplayConfigSourceDpiScaleGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        min_scale_rel: i32,
+        cur_scale_rel: i32,
+        max_scale_rel: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DisplayConfigSourceDpiScaleSet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        scale_rel: i32,
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// Checks whether `HKLM\SOFTWARE\SudoMaker\SudoVDA` exists on the machine.
+    pub fn has_sudovda_registry_key() -> bool {
+        let subkey = to_wide_null(SUDOVDA_REGISTRY_SUBKEY);
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                Some(0),
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Scans all Win32 display adapters (including inactive/detached ones) to classify installed VDDs.
+    pub fn detect_driver_from_all_adapters_win32() -> VddDriverKind {
+        let mut best = VddDriverKind::None;
+        let mut idx = 0u32;
+        while idx < 128 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() };
+            if !ok {
+                break;
+            }
+            idx += 1;
+
+            let adapter_str = utf16_z_to_string(&dd.DeviceString);
+            let device_id = utf16_z_to_string(&dd.DeviceID);
+            let k1 = detect_driver_kind(&adapter_str, &device_id);
+            if k1.priority() > best.priority() {
+                best = k1;
+            }
+
+            let mut mon_dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if unsafe {
+                EnumDisplayDevicesW(PCWSTR::from_raw(dd.DeviceName.as_ptr()), 0, &mut mon_dd, 0)
+                    .as_bool()
+            } {
+                let mon_str = utf16_z_to_string(&mon_dd.DeviceString);
+                let mon_id = utf16_z_to_string(&mon_dd.DeviceID);
+                let k2 = detect_driver_kind(&mon_str, &mon_id);
+                if k2.priority() > best.priority() {
+                    best = k2;
+                }
+            }
+        }
+        best
+    }
+
+    /// Snapshots the live `DEVMODEW` of `device_name` before mutating it.
+    pub fn snapshot_devmode_win32(device_name: &str) -> Option<(DEVMODEW, DisplaySnapshot)> {
+        let dev_w = to_wide_null(device_name);
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        };
+        if !ok {
+            return None;
+        }
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        let orient = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+        let snap = DisplaySnapshot {
+            device_name: device_name.to_string(),
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            refresh_hz: dm.dmDisplayFrequency,
+            pos_x: pos.x,
+            pos_y: pos.y,
+            orientation_raw: orient,
+            dpi_scale_rel: None,
+        };
+        Some((dm, snap))
+    }
+
+    /// Enumerates all supported modes (including rotated portrait modes) for `device_name`.
+    pub fn enumerate_modes_win32(device_name: &str) -> Vec<DisplayModeCandidate> {
+        let dev_w = to_wide_null(device_name);
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        while idx < 4096 {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ok = unsafe {
+                EnumDisplaySettingsExW(
+                    PCWSTR::from_raw(dev_w.as_ptr()),
+                    ENUM_DISPLAY_SETTINGS_MODE(idx),
+                    &mut dm,
+                    EDS_ROTATEDMODE,
+                )
+                .as_bool()
+            };
+            if !ok {
+                break;
+            }
+            idx += 1;
+
+            if dm.dmBitsPerPel < 16 || dm.dmPelsWidth < 360 || dm.dmPelsHeight < 360 {
+                continue;
+            }
+            if dm.dmPelsWidth > u32::from(u16::MAX) || dm.dmPelsHeight > u32::from(u16::MAX) {
+                continue;
+            }
+            let hz = if (24..=480).contains(&dm.dmDisplayFrequency) {
+                dm.dmDisplayFrequency as u16
+            } else {
+                60
+            };
+            let orient = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+            out.push(DisplayModeCandidate {
+                width: dm.dmPelsWidth as u16,
+                height: dm.dmPelsHeight as u16,
+                refresh_hz: hz,
+                orientation_raw: orient,
+            });
+        }
+        out
+    }
+
+    /// Applies resolution, refresh rate, position, and orientation atomically to `device_name`.
+    pub fn apply_devmode_win32(
+        device_name: &str,
+        width: u16,
+        height: u16,
+        refresh_hz: u16,
+        pos_x: i32,
+        pos_y: i32,
+        orientation_raw: u32,
+    ) -> Result<(), i32> {
+        let dev_w = to_wide_null(device_name);
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        };
+        if !ok {
+            return Err(-1);
+        }
+
+        dm.dmPelsWidth = u32::from(width);
+        dm.dmPelsHeight = u32::from(height);
+        dm.dmDisplayFrequency = u32::from(refresh_hz);
+        unsafe {
+            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: pos_x, y: pos_y };
+            dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+                DEVMODE_DISPLAY_ORIENTATION(orientation_raw);
+        }
+        dm.dmFields = DM_PELSWIDTH
+            | DM_PELSHEIGHT
+            | DM_DISPLAYFREQUENCY
+            | DM_POSITION
+            | DM_DISPLAYORIENTATION;
+
+        let staged = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                Some(&raw const dm),
+                None,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            )
+        };
+        if staged != DISP_CHANGE_SUCCESSFUL {
+            return Err(staged.0);
+        }
+
+        let committed =
+            unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+        if committed != DISP_CHANGE_SUCCESSFUL {
+            return Err(committed.0);
+        }
+        Ok(())
+    }
+
+    /// Restores a previously snapshotted `DEVMODEW` atomically.
+    pub fn restore_devmode_win32(device_name: &str, saved: &DEVMODEW) -> Result<(), i32> {
+        let dev_w = to_wide_null(device_name);
+        let mut dm = *saved;
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        dm.dmFields = DM_PELSWIDTH
+            | DM_PELSHEIGHT
+            | DM_DISPLAYFREQUENCY
+            | DM_POSITION
+            | DM_DISPLAYORIENTATION;
+
+        let staged = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                Some(&raw const dm),
+                None,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            )
+        };
+        if staged != DISP_CHANGE_SUCCESSFUL {
+            return Err(staged.0);
+        }
+
+        let committed =
+            unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+        if committed != DISP_CHANGE_SUCCESSFUL {
+            return Err(committed.0);
+        }
+        Ok(())
+    }
+
+    /// Finds the CCD `(adapter_id, source_id)` matching a Win32 GDI device name (`\\.\DISPLAYx`).
+    fn find_ccd_source_for_device(device_name: &str) -> Option<(LUID, u32)> {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let sz_err = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if sz_err != ERROR_SUCCESS || path_count == 0 {
+            return None;
+        }
+
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let q_err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if q_err != ERROR_SUCCESS {
+            return None;
+        }
+        paths.truncate(path_count as usize);
+
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            let rc = unsafe {
+                DisplayConfigGetDeviceInfo(
+                    (&raw mut src_name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+                )
+            };
+            if rc == ERROR_SUCCESS.0 as i32 {
+                let gdi_name = utf16_z_to_string(&src_name.viewGdiDeviceName);
+                if gdi_name.eq_ignore_ascii_case(device_name) {
+                    return Some((path.sourceInfo.adapterId, path.sourceInfo.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Queries `(min_scale_rel, cur_scale_rel, max_scale_rel)` for `device_name` via CCD.
+    pub fn get_dpi_scale_info_win32(device_name: &str) -> Option<(i32, i32, i32)> {
+        let (adapter_id, source_id) = find_ccd_source_for_device(device_name)?;
+        let mut pkt = DisplayConfigSourceDpiScaleGet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE,
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            min_scale_rel: 0,
+            cur_scale_rel: 0,
+            max_scale_rel: 0,
+        };
+        let rc = unsafe {
+            DisplayConfigGetDeviceInfo((&raw mut pkt).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+        };
+        if rc == ERROR_SUCCESS.0 as i32 {
+            Some((pkt.min_scale_rel, pkt.cur_scale_rel, pkt.max_scale_rel))
+        } else {
+            None
+        }
+    }
+
+    /// Sets an exact relative DPI scale step (`scaleRel`) for `device_name` via CCD.
+    pub fn set_dpi_scale_rel_win32(device_name: &str, scale_rel: i32) -> bool {
+        let Some((adapter_id, source_id)) = find_ccd_source_for_device(device_name) else {
+            return false;
+        };
+        let pkt = DisplayConfigSourceDpiScaleSet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE,
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
+                adapterId: adapter_id,
+                id: source_id,
+            },
+            scale_rel,
+        };
+        let rc = unsafe {
+            DisplayConfigSetDeviceInfo((&raw const pkt).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+        };
+        rc == ERROR_SUCCESS.0 as i32
+    }
+
+    /// Applies requested `scale` (`1` = 100%, `2` = 200%, `3` = 300%) to `device_name` via CCD.
+    /// Fails gracefully (logs a warning and returns `false`) if unsupported on this Windows build.
+    pub fn apply_dpi_scale_win32(device_name: &str, target_scale: u8) -> bool {
+        let Some((min_rel, cur_rel, max_rel)) = get_dpi_scale_info_win32(device_name) else {
+            return false;
+        };
+        let desired_rel = compute_relative_dpi_scale_step(target_scale, min_rel, max_rel);
+        if desired_rel == cur_rel {
+            return true;
+        }
+        let ok = set_dpi_scale_rel_win32(device_name, desired_rel);
+        if !ok {
+            warn!(
+                "DisplayConfigSetDeviceInfo(SET_DPI_SCALE={desired_rel}) unsupported or rejected for '{device_name}'"
+            );
+        }
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn physical_monitor() -> MonitorDescriptor {
+        MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            adapter_string: "NVIDIA GeForce RTX 4080".to_string(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            refresh_hz: 144,
+        }
+    }
+
+    fn virtual_monitor() -> MonitorDescriptor {
+        MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".to_string(),
+            adapter_string: "SudoMaker Virtual Display Adapter".to_string(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        }
+    }
+
+    #[test]
+    fn classifies_all_known_iddcx_drivers() {
+        assert_eq!(
+            detect_driver_kind("SudoMaker Virtual Display Adapter", r"ROOT\SudoVDA"),
+            VddDriverKind::SudoVda
+        );
+        assert_eq!(
+            detect_driver_kind("Apollo Virtual Display", r"ROOT\DISPLAY\0002"),
+            VddDriverKind::SudoVda
+        );
+        assert_eq!(
+            detect_driver_kind("Virtual Display Driver", r"ROOT\MttVDD"),
+            VddDriverKind::MttVdd
+        );
+        assert_eq!(
+            detect_driver_kind("Parsec Virtual Display Adapter", r"ROOT\DISPLAY\0001"),
+            VddDriverKind::ParsecVdd
+        );
+        assert_eq!(
+            detect_driver_kind("Indirect Display Device", "IddSampleDriver"),
+            VddDriverKind::GenericIdd
+        );
+        assert_eq!(
+            detect_driver_kind("AMD Radeon RX 7900 XTX", r"PCI\VEN_1002"),
+            VddDriverKind::None
+        );
+    }
+
+    #[test]
+    fn placement_origin_matches_macos_corner_right_and_left() {
+        let main = (0, 0, 2560, 1440);
+        // Corner: diagonal anti-drift at (main.right, main.bottom)
+        assert_eq!(
+            compute_virtual_placement_origin(main, 1260, 2800, DisplayPlacement::Corner),
+            (2560, 1440)
+        );
+        // Right: flush right edge (main.right, main.top)
+        assert_eq!(
+            compute_virtual_placement_origin(main, 1260, 2800, DisplayPlacement::Right),
+            (2560, 0)
+        );
+        // Left: flush left edge (main.left - virt_w, main.top)
+        assert_eq!(
+            compute_virtual_placement_origin(main, 1260, 2800, DisplayPlacement::Left),
+            (-1260, 0)
+        );
+
+        // Non-zero main display origin (e.g., secondary monitor to the left in negative space)
+        let shifted_main = (1920, 100, 1920, 1080);
+        assert_eq!(
+            compute_virtual_placement_origin(shifted_main, 1200, 800, DisplayPlacement::Left),
+            (720, 100)
+        );
+        assert_eq!(
+            compute_virtual_placement_origin(shifted_main, 1200, 800, DisplayPlacement::Corner),
+            (3840, 1180)
+        );
+    }
+
+    #[test]
+    fn placement_wire_roundtrip() {
+        assert_eq!(
+            DisplayPlacement::from_wire("corner"),
+            DisplayPlacement::Corner
+        );
+        assert_eq!(
+            DisplayPlacement::from_wire("RIGHT"),
+            DisplayPlacement::Right
+        );
+        assert_eq!(
+            DisplayPlacement::from_wire(" left "),
+            DisplayPlacement::Left
+        );
+        assert_eq!(
+            DisplayPlacement::from_wire("unknown"),
+            DisplayPlacement::Corner
+        );
+        assert_eq!(DisplayPlacement::Corner.wire_value(), "corner");
+        assert_eq!(DisplayPlacement::Right.wire_value(), "right");
+        assert_eq!(DisplayPlacement::Left.wire_value(), "left");
+    }
+
+    #[test]
+    fn normalizes_even_dimensions_for_portrait_and_landscape() {
+        // Odd phone portrait pixels -> clamped even w < h
+        let (pw, ph) = normalize_target_dimensions(1261, 2801, Orientation::Portrait);
+        assert_eq!((pw, ph), (1260, 2800));
+        assert!(pw < ph);
+        assert_eq!(pw % 2, 0);
+        assert_eq!(ph % 2, 0);
+
+        // Passing portrait numbers with Landscape orientation flips to w > h
+        let (lw, lh) = normalize_target_dimensions(1261, 2801, Orientation::Landscape);
+        assert_eq!((lw, lh), (2800, 1260));
+        assert!(lw > lh);
+
+        // Extreme high resolution clamps safely to 3840x2400
+        assert_eq!(
+            normalize_target_dimensions(5120, 3200, Orientation::Landscape),
+            (3840, 2400)
+        );
+        // Tiny / zero dimensions clamp safely above minimum
+        assert_eq!(
+            normalize_target_dimensions(100, 100, Orientation::Portrait),
+            (360, 640)
+        );
+    }
+
+    #[test]
+    fn chooses_best_display_mode_for_120hz_and_orientation() {
+        let modes = vec![
+            DisplayModeCandidate {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 1200,
+                height: 2400,
+                refresh_hz: 120,
+                orientation_raw: DMDO_90_RAW,
+            },
+        ];
+
+        // Tablet landscape 120Hz selects exact 2560x1600@120Hz
+        let best_land = choose_best_display_mode(&modes, 2560, 1600, 120).unwrap();
+        assert_eq!(best_land.width, 2560);
+        assert_eq!(best_land.height, 1600);
+        assert_eq!(best_land.refresh_hz, 120);
+
+        // Phone portrait 120Hz selects native portrait mode over landscape modes
+        let best_port = choose_best_display_mode(&modes, 1260, 2520, 120).unwrap();
+        assert_eq!(best_port.width, 1200);
+        assert_eq!(best_port.height, 2400);
+        assert_eq!(best_port.orientation_raw, DMDO_90_RAW);
+    }
+
+    #[test]
+    fn computes_windows_ccd_relative_dpi_steps() {
+        // Monitor whose recommended DPI is 150% => index 2 => min_scale_rel = -2, max = +4
+        assert_eq!(compute_relative_dpi_scale_step(1, -2, 4), -2); // 100%
+        assert_eq!(compute_relative_dpi_scale_step(2, -2, 4), 2); // 200% (index 4 - 2)
+        assert_eq!(compute_relative_dpi_scale_step(3, -2, 4), 4); // 300% (index 7 - 2 = 5 -> clamped to 4)
+
+        // Monitor whose recommended DPI is 100% => min_scale_rel = 0, max = 4
+        assert_eq!(compute_relative_dpi_scale_step(1, 0, 4), 0);
+        assert_eq!(compute_relative_dpi_scale_step(2, 0, 4), 4);
+    }
+
+    #[test]
+    fn protects_physical_monitor_by_default_and_snapshots_virtual_display() {
+        let phys = physical_monitor();
+        let virt = virtual_monitor();
+        let modes = vec![
+            DisplayModeCandidate {
+                width: 2560,
+                height: 1600,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 1260,
+                height: 2800,
+                refresh_hz: 120,
+                orientation_raw: DMDO_90_RAW,
+            },
+        ];
+
+        // 1. Without a virtual monitor and default allow_physical_resize=false -> FallbackPhysical, untouched!
+        let mgr_safe = VirtualDisplayManager::new();
+        assert!(!mgr_safe.allow_physical_resize());
+        let spec = VirtualDisplaySpec {
+            width: 1260,
+            height: 2800,
+            refresh_hz: 120,
+            scale: 2,
+            orientation: Orientation::Portrait,
+            placement: DisplayPlacement::Corner,
+        };
+        let fallback = mgr_safe.ensure_display_simulated(spec, std::slice::from_ref(&phys), &modes);
+        match fallback {
+            VirtualDisplayResult::FallbackPhysical {
+                driver_detected,
+                monitor,
+                ..
+            } => {
+                assert_eq!(driver_detected, VddDriverKind::None);
+                assert_eq!(monitor.unwrap().device_name, r"\\.\DISPLAY1");
+            }
+            other => panic!("expected FallbackPhysical, got {other:?}"),
+        }
+        assert!(mgr_safe.active_snapshot().is_none());
+
+        // 2. With a virtual monitor -> configures virtual display, snapshots original, and restores cleanly
+        let res = mgr_safe.ensure_display_simulated(spec, &[phys.clone(), virt.clone()], &modes);
+        match res {
+            VirtualDisplayResult::VirtualActive(active) => {
+                assert_eq!(active.driver, VddDriverKind::SudoVda);
+                assert_eq!(active.monitor.device_name, r"\\.\DISPLAY2");
+                assert_eq!(active.monitor.width, 1260);
+                assert_eq!(active.monitor.height, 2800);
+                assert_eq!(active.monitor.refresh_hz, 120);
+                assert_eq!(active.monitor.left, 3840);
+                assert_eq!(active.monitor.top, 2160);
+                assert_eq!(active.applied_spec.scale, 2);
+            }
+            other => panic!("expected VirtualActive, got {other:?}"),
+        }
+
+        // Snapshot captured original 1920x1080@60Hz at (3840, 0)
+        let snap = mgr_safe.active_snapshot().unwrap();
+        assert_eq!(snap.device_name, r"\\.\DISPLAY2");
+        assert_eq!((snap.width, snap.height, snap.refresh_hz), (1920, 1080, 60));
+        assert_eq!((snap.pos_x, snap.pos_y), (3840, 0));
+
+        // Second ensure_display preserves the FIRST original snapshot (does not overwrite it!)
+        let land_spec = VirtualDisplaySpec {
+            width: 2560,
+            height: 1600,
+            refresh_hz: 120,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            placement: DisplayPlacement::Right,
+        };
+        let res2 = mgr_safe.ensure_display_simulated(land_spec, &[phys.clone(), virt], &modes);
+        assert!(res2.is_virtual());
+        assert_eq!(res2.bounds(), (3840, 0, 2560, 1600));
+        let snap_after = mgr_safe.active_snapshot().unwrap();
+        assert_eq!((snap_after.width, snap_after.height), (1920, 1080));
+
+        // restore_and_release clears snapshot and is idempotent
+        assert!(mgr_safe.restore_and_release());
+        assert!(mgr_safe.active_snapshot().is_none());
+        assert!(!mgr_safe.restore_and_release());
+
+        // 3. Explicit opt-in allow_physical_resize=true permits physical fallback configuration
+        let mgr_opt_in = VirtualDisplayManager::with_allow_physical_resize(true);
+        let phys_res = mgr_opt_in.ensure_display_simulated(land_spec, &[phys], &modes);
+        assert!(matches!(
+            phys_res,
+            VirtualDisplayResult::PhysicalConfigured { .. }
+        ));
+        assert!(mgr_opt_in.active_snapshot().is_some());
+    }
+
+    #[test]
+    fn desired_orientation_and_driver_metadata_are_consistent() {
+        let port_mode = DisplayModeCandidate {
+            width: 1200,
+            height: 2400,
+            refresh_hz: 120,
+            orientation_raw: DMDO_270_RAW,
+        };
+        assert_eq!(
+            desired_orientation_raw(Some(port_mode), Orientation::Portrait),
+            DMDO_270_RAW
+        );
+        assert_eq!(
+            desired_orientation_raw(Some(port_mode), Orientation::Landscape),
+            DMDO_DEFAULT_RAW
+        );
+        assert_eq!(
+            desired_orientation_raw(None, Orientation::Portrait),
+            DMDO_90_RAW
+        );
+
+        assert!(VddDriverKind::SudoVda.is_available());
+        assert!(!VddDriverKind::None.is_available());
+        assert_eq!(VddDriverKind::SudoVda.guide_url(), SUDOVDA_RELEASE_URL);
+        assert_eq!(VddDriverKind::MttVdd.guide_url(), VDD_GUIDE_URL);
+        assert_eq!(VddDriverKind::None.guide_url(), VDD_GUIDE_URL);
+    }
+
+    #[test]
+    fn drop_invokes_restore_cleanly_without_panicking() {
+        let phys = physical_monitor();
+        let virt = virtual_monitor();
+        let mgr = VirtualDisplayManager::new();
+        let spec = VirtualDisplaySpec {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 120,
+            scale: 2,
+            orientation: Orientation::Landscape,
+            placement: DisplayPlacement::Left,
+        };
+        let res = mgr.ensure_display_simulated(spec, &[phys, virt], &[]);
+        assert_eq!(res.device_name(), Some(r"\\.\DISPLAY2"));
+        assert_eq!(res.bounds(), (-1920, 0, 1920, 1080));
+        assert_eq!(mgr.active_device_name().as_deref(), Some(r"\\.\DISPLAY2"));
+        drop(mgr);
+    }
+}
