@@ -74,18 +74,24 @@ struct VelaHostMain {
                 return ids
             }
             let beforeIDs = activeDisplayIDs()
-            if let p = controller.displayManager.ensureDisplay(physWidth: 1260, physHeight: 2800, scale: 2, orientation: .portrait) {
+            let createdDisplayID: CGDirectDisplayID? = autoreleasepool {
+                guard let p = controller.displayManager.ensureDisplay(physWidth: 1260, physHeight: 2800, scale: 2, orientation: .portrait) else {
+                    return nil
+                }
                 print("[self-test] Portrait VirtualDisplay OK: displayID=\(p.0) \(p.1)x\(p.2) @\(p.3)x")
                 if let l = controller.displayManager.ensureDisplay(physWidth: 2800, physHeight: 1260, scale: 2, orientation: .landscape) {
                     print("[self-test] Landscape VirtualDisplay In-Place Switch OK: displayID=\(l.0) (same=\(l.0 == p.0)) \(l.1)x\(l.2) @\(l.3)x")
                 }
                 controller.displayManager.teardownNow()
+                return p.0
+            }
+            if let displayID = createdDisplayID {
                 usleep(800_000)
                 let afterIDs = activeDisplayIDs()
-                let leaked = afterIDs.contains(p.0)
+                let leaked = afterIDs.contains(displayID)
                 print("[self-test] VirtualDisplay Teardown OK (before=\(beforeIDs.count) after=\(afterIDs.count) leaked=\(leaked))")
                 if leaked {
-                    fputs("[self-test] ERROR: VirtualDisplay \(p.0) leaked after teardownNow()!\n", stderr)
+                    fputs("[self-test] ERROR: VirtualDisplay \(displayID) leaked after teardownNow()!\n", stderr)
                     controller.stop()
                     exit(1)
                 }
