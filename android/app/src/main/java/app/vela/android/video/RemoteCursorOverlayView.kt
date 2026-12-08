@@ -26,6 +26,20 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         private const val LOCAL_HIDE_GRACE_MS = 100L
         private const val RECONCILE_SNAP_THRESHOLD = 0.12f
         private const val RECONCILE_BLEND_ALPHA = 0.35f
+        private const val TARGET_CURSOR_DP = 20f
+        private const val MIN_CURSOR_SCALE = 0.45f
+        private const val MAX_CURSOR_SCALE = 1.45f
+
+        /**
+         * Compute a density-normalized scale so 32px, 48px, and 64px HiDPI host cursor bitmaps
+         * render at a clean ~20dp physical pointer size across phones (3x-3.5x) and tablets (2x).
+         */
+        fun computeCursorDrawScale(bitmapWidth: Int, bitmapHeight: Int, density: Float): Float {
+            val maxDim = maxOf(bitmapWidth, bitmapHeight).coerceAtLeast(1).toFloat()
+            val safeDensity = if (density.isFinite()) density.coerceIn(1f, 4f) else 1f
+            val targetPx = TARGET_CURSOR_DP * safeDensity
+            return (targetPx / maxDim).coerceIn(MIN_CURSOR_SCALE, MAX_CURSOR_SCALE)
+        }
     }
 
     private data class CachedCursorShape(
@@ -54,7 +68,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
     private val arrowStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f * context.resources.displayMetrics.density
+        strokeWidth = 1.25f * context.resources.displayMetrics.density
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
@@ -184,11 +198,7 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
 
         val cached = if (activeShapeHash != 0L) shapeCache[activeShapeHash] else null
         if (cached != null && !cached.bitmap.isRecycled) {
-            val scale = if (cached.width > 36) {
-                (density / 2f).coerceIn(0.75f, 1.5f)
-            } else {
-                (density / 1.25f).coerceIn(0.85f, 2.0f)
-            }
+            val scale = computeCursorDrawScale(cached.width, cached.height, density)
             val drawW = cached.width * scale
             val drawH = cached.height * scale
             val left = px - cached.hotX * scale
@@ -208,12 +218,12 @@ class RemoteCursorOverlayView(context: Context) : View(context) {
         val s = density
         arrowPath.reset()
         arrowPath.moveTo(0f, 0f)
-        arrowPath.lineTo(0f, 17.5f * s)
-        arrowPath.lineTo(4.6f * s, 13.6f * s)
-        arrowPath.lineTo(7.8f * s, 20.5f * s)
-        arrowPath.lineTo(10.6f * s, 19.2f * s)
-        arrowPath.lineTo(7.4f * s, 12.4f * s)
-        arrowPath.lineTo(13.2f * s, 12.4f * s)
+        arrowPath.lineTo(0f, 13.5f * s)
+        arrowPath.lineTo(3.6f * s, 10.6f * s)
+        arrowPath.lineTo(6.1f * s, 16.0f * s)
+        arrowPath.lineTo(8.3f * s, 15.0f * s)
+        arrowPath.lineTo(5.8f * s, 9.7f * s)
+        arrowPath.lineTo(10.3f * s, 9.7f * s)
         arrowPath.close()
     }
 }

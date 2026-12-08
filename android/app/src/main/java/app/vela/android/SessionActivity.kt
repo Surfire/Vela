@@ -152,6 +152,14 @@ data class MacWindowItem(
 )
 
 class SessionActivity : FragmentActivity(), VelaNativeCallback {
+    companion object {
+        internal const val GEOMETRY_RESIZE_DEBOUNCE_MS = 250L
+        internal const val UNLOCK_RETRY_WATCHDOG_MS = 5500L
+        internal const val MAC_AUTO_BIOMETRIC_DELAY_MS = 180L
+        internal const val WINDOWS_AUTO_BIOMETRIC_DELAY_MS = 220L
+        internal const val WINDOWS_UNLOCK_FALLBACK_RETURN_DELAY_MS = 180L
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = VelaNativeClient()
     private val rfbClient = VelaRfbClient()
@@ -401,7 +409,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         if (pendingAutoBiometricUnlock) {
             pendingAutoBiometricUnlock = false
-            scheduleAutoBiometricUnlock()
+            val decision = currentLockDecision()
+            if (decision.useMacRfb) {
+                scheduleAutoBiometricUnlock()
+            } else if (decision.canSendSas) {
+                scheduleAutoWindowsBiometricUnlock()
+            }
         }
     }
 
@@ -413,6 +426,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun markIntentionalDisconnect() {
         val alreadyMarked = intentionalDisconnect
         intentionalDisconnect = true
+        clearPendingUnlockRetry()
         reconnectBackoff.cancel()
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
@@ -566,7 +580,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             return
         }
 
-        // 500ms debounce so accidental tilts or split-screen drags don't flap Mac VirtualDisplay.
+        // 250ms debounce for snappy orientation changes without flapping the host display.
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
             if (!isConnected || orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) {
@@ -594,7 +608,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             showToast(toastMsg)
         }
         geometryResizeDebounce = task
-        mainHandler.postDelayed(task, 500L)
+        mainHandler.postDelayed(task, GEOMETRY_RESIZE_DEBOUNCE_MS)
     }
 
     private fun openWindowsOverview() {
@@ -3047,10 +3061,24 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                         hasFirstFrame = true
                                     }
                                     client.requestKeyframe()
+                                    if (
+                                        decision.canSendSas &&
+                                        hasSavedBiometricCredential &&
+                                        biometricAvailable &&
+                                        !biometricAttemptedThisLock &&
+                                        !biometricPromptInFlight
+                                    ) {
+                                        biometricAttemptedThisLock = true
+                                        scheduleAutoWindowsBiometricUnlock()
+                                    }
                                 } else {
                                     // Case B: Windows user/portable mode — show clean non-RFB informational card.
                                     hasFirstFrame = false
                                     showWindowsPasswordDialog = false
+                                    autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+                                    autoBiometricRunnable = null
+                                    pendingAutoBiometricUnlock = false
+                                    clearPendingUnlockRetry()
                                 }
                             }
                         } else {
@@ -3059,6 +3087,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             showWindowsPasswordDialog = false
                             windowsUnlockError = ""
                             biometricAttemptedThisLock = false
+                            autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+                            autoBiometricRunnable = null
                             pendingAutoBiometricUnlock = false
                             clearPendingUnlockRetry()
                             if (wasLocked) {
@@ -3132,7 +3162,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             }
         }
         unlockRetryRunnable = r
-        mainHandler.postDelayed(r, 3400L)
+        mainHandler.postDelayed(r, UNLOCK_RETRY_WATCHDOG_MS)
     }
 
     private fun scheduleAutoBiometricUnlock() {
@@ -3159,7 +3189,33 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         autoBiometricRunnable = r
         // Give the Activity window 180ms to complete launch/focus transition on Chinese ROMs
         // so BiometricPrompt never auto-cancels before window focus settles.
-        mainHandler.postDelayed(r, 180L)
+        mainHandler.postDelayed(r, MAC_AUTO_BIOMETRIC_DELAY_MS)
+    }
+
+    private fun scheduleAutoWindowsBiometricUnlock() {
+        autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            pendingAutoBiometricUnlock = true
+            return
+        }
+        val r = Runnable {
+            autoBiometricRunnable = null
+            val decision = currentLockDecision()
+            if (
+                isMacLocked &&
+                !decision.useMacRfb &&
+                decision.canSendSas &&
+                hasSavedBiometricCredential &&
+                biometricAvailable &&
+                !biometricPromptInFlight &&
+                !isFinishing &&
+                !isDestroyed
+            ) {
+                triggerWindowsBiometricDecryptUnlock()
+            }
+        }
+        autoBiometricRunnable = r
+        mainHandler.postDelayed(r, WINDOWS_AUTO_BIOMETRIC_DELAY_MS)
     }
 
     private fun triggerBiometricDecryptUnlock() {
@@ -3457,13 +3513,58 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun submitWindowsUnlockPassword(password: String) {
         if (password.isEmpty()) return
+        clearPendingUnlockRetry()
+        sendWindowsUnlockPasswordNow(password)
+        showToast("正在唤醒并解锁 Windows…", 1800L)
+        if (isMacLocked && currentLockDecision().canSendSas) {
+            scheduleWindowsUnlockRetryWatchdog(password.toCharArray())
+        }
+    }
+
+    private fun sendWindowsUnlockPasswordNow(password: String) {
         client.sendTextCommit(password, bracketedPasteIfMultiline = false)
+        val returnDelayMs = maxOf(
+            WindowsLockUnlockPolicy.PASSWORD_ENTER_DELAY_MS,
+            WINDOWS_UNLOCK_FALLBACK_RETURN_DELAY_MS
+        )
         mainHandler.postDelayed({
-            if (!isFinishing && !isDestroyed) {
+            if (!isFinishing && !isDestroyed && isConnected && isMacLocked && currentLockDecision().canSendSas) {
                 client.sendKeyTap(WindowsLockUnlockPolicy.RETURN_MAC_KEYCODE)
             }
-        }, WindowsLockUnlockPolicy.PASSWORD_ENTER_DELAY_MS)
-        showToast("已提交密码/PIN", 1500L)
+        }, returnDelayMs)
+    }
+
+    private fun scheduleWindowsUnlockRetryWatchdog(passwordCopy: CharArray) {
+        clearPendingUnlockRetry()
+        pendingUnlockRetryChars = passwordCopy
+        val r = Runnable {
+            unlockRetryRunnable = null
+            val retryChars = pendingUnlockRetryChars
+            pendingUnlockRetryChars = null
+            if (retryChars == null) return@Runnable
+            val decision = currentLockDecision()
+            if (
+                isConnected &&
+                isMacLocked &&
+                !decision.useMacRfb &&
+                decision.canSendSas &&
+                !intentionalDisconnect &&
+                !isFinishing &&
+                !isDestroyed
+            ) {
+                val pass = try {
+                    String(retryChars)
+                } finally {
+                    VelaCredentialVault.wipeChars(retryChars)
+                }
+                sendWindowsUnlockPasswordNow(pass)
+                showToast("正在重试解锁 Windows…", 1800L)
+            } else {
+                VelaCredentialVault.wipeChars(retryChars)
+            }
+        }
+        unlockRetryRunnable = r
+        mainHandler.postDelayed(r, UNLOCK_RETRY_WATCHDOG_MS)
     }
 
     private fun triggerWindowsBiometricDecryptUnlock() {
