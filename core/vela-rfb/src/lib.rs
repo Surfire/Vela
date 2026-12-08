@@ -1337,7 +1337,7 @@ mod tests {
 
         // Dark-mode lock screen (black wallpaper with bright clock / password box ~5% of frame) -> true
         let mut dark_mode_lock = [0u8, 0, 0, 255].repeat(100 * 100);
-        for px in dark_mode_lock[..500 * 4].chunks_exact_mut(4) {
+        for px in dark_mode_lock[..500 * 4].as_chunks_mut::<4>().0 {
             px[0] = 220;
             px[1] = 225;
             px[2] = 235;
