@@ -60,6 +60,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -76,6 +78,10 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -103,6 +109,8 @@ import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
+import app.vela.android.session.LockScreenDecision
+import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaFileTransferUtils
@@ -203,7 +211,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var connectRemoteIp: String = ""
     private var connectPort: Int = 47890
     private var connectHostId: String = ""
-    private var connectHostName: String = "My Mac"
+    private var connectHostName: String = "My Computer"
     private var disconnectReceiverRegistered = false
 
     private val disconnectReceiver = object : BroadcastReceiver() {
@@ -261,11 +269,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var voiceCapsuleText by mutableStateOf<String?>(null)
     private var isListeningVoice by mutableStateOf(false)
 
-    // macOS Lock-Screen remote unlock & Apple RFB fallback state
+    // Cross-OS Lock-Screen remote unlock state (macOS Apple RFB + Windows live Winlogon SAS/Biometric)
     private var isMacLocked by mutableStateOf(false)
     private var macScreenSharingAvailable by mutableStateOf(true)
     private var rfbSuggestedUsername by mutableStateOf("")
     private var showRfbUnlockUi by mutableStateOf(false)
+    private var showWindowsPasswordDialog by mutableStateOf(false)
+    private var windowsUnlockError by mutableStateOf("")
     private var rfbConnecting by mutableStateOf(false)
     private var rfbConnected by mutableStateOf(false)
     private var rfbError by mutableStateOf("")
@@ -355,8 +365,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val savedHostEntry = VelaHostStore.load(this).hosts.firstOrNull {
             connectHostId.isNotBlank() && it.id == connectHostId
         }
-        savedHostEntry?.normalizedOs?.takeIf { it.isNotBlank() }?.let {
-            hostOs = it
+        val intentOs = intent.getStringExtra("host_os").orEmpty().trim()
+        val initialOs = savedHostEntry?.normalizedOs?.takeIf { it.isNotBlank() }
+            ?: intentOs.takeIf { it.isNotBlank() }
+        if (initialOs != null) {
+            hostOs = initialOs
         }
         rfbSuggestedUsername = savedHostEntry?.rfbUsername
             ?.takeIf { it.isNotBlank() }
@@ -658,7 +671,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             presenter?.detachSurface()
             mainHandler.post {
                 videoStillOverlay?.visibility = View.GONE
-                if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && !isMacLocked) {
+                if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && currentLockDecision().keepLiveStream) {
                     hasFirstFrame = true
                 }
             }
@@ -780,7 +793,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             }
         }
 
-        // Pure OLED black canvas; displayCutoutPadding protects macOS menu bar from punch-holes
+        val lockDecision = WindowsLockUnlockPolicy.resolve(
+            hostOs = hostOs,
+            locked = isMacLocked,
+            screenSharingAvailable = macScreenSharingAvailable
+        )
+
+        // Pure OLED black canvas; displayCutoutPadding protects host menu/top bar from punch-holes
         // while keeping Android system status bar and navigation bar completely hidden.
         Box(
             modifier = Modifier
@@ -797,7 +816,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             // Calm centered connecting/loading state so the user never stares at a dead black screen
             // during handshake or right before the first frame / lock-screen unlock prompt arrives.
             AnimatedVisibility(
-                visible = !hasFirstFrame && !showRfbUnlockUi && !reconnectExhausted,
+                visible = !hasFirstFrame && !showRfbUnlockUi && !lockDecision.showWindowsUserModeCard && !reconnectExhausted,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.Center)
@@ -836,7 +855,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 exit = fadeOut(),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
+                    .padding(top = if (lockDecision.showWindowsUnlockBar) 64.dp else 10.dp)
             ) {
                 Surface(
                     color = VelaColors.GlassPillHigh,
@@ -880,7 +899,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
                             }
-                            if (rfbCandidates.isNotEmpty()) {
+                            if (WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock(hostOs, rfbCandidates.isNotEmpty())) {
                                 Surface(
                                     color = VelaColors.ElevatedSurface,
                                     shape = RoundedCornerShape(12.dp),
@@ -1678,6 +1697,368 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                 )
             }
+
+            // Windows Case A: Live Winlogon Lock-Screen Floating Unlock Bar (SYSTEM Service active)
+            if (lockDecision.showWindowsUnlockBar) {
+                Surface(
+                    color = VelaColors.GlassPillHigh,
+                    shape = RoundedCornerShape(24.dp),
+                    border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp, start = 14.dp, end = 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(VelaColors.AccentBlue, CircleShape)
+                        )
+                        Text(
+                            text = "Windows 锁屏",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextSecondary
+                        )
+                        Surface(
+                            color = VelaColors.ElevatedSurface,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { sendWindowsSas() }
+                        ) {
+                            Text(
+                                text = "Ctrl+Alt+Del",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                        if (biometricAvailable && hasSavedBiometricCredential) {
+                            Surface(
+                                color = VelaColors.AccentBlue,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { triggerWindowsBiometricDecryptUnlock() }
+                            ) {
+                                Text(
+                                    text = "指纹解锁",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            color = if (biometricAvailable && hasSavedBiometricCredential) {
+                                VelaColors.ElevatedSurface
+                            } else {
+                                VelaColors.AccentBlue
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            border = if (biometricAvailable && hasSavedBiometricCredential) {
+                                BorderStroke(1.dp, VelaColors.HairlineStrong)
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable {
+                                    windowsUnlockError = ""
+                                    showWindowsPasswordDialog = true
+                                }
+                        ) {
+                            Text(
+                                text = "输入密码/PIN",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (biometricAvailable && hasSavedBiometricCredential) {
+                                    VelaColors.TextPrimary
+                                } else {
+                                    Color.White
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Windows Case A: Compact in-window Password / PIN input & Biometric Vault save modal
+            if (lockDecision.showWindowsUnlockBar && showWindowsPasswordDialog) {
+                var winPassword by remember { mutableStateOf("") }
+                var rememberBiometric by remember(hasSavedBiometricCredential) { mutableStateOf(false) }
+                DisposableEffect(Unit) {
+                    onDispose { winPassword = "" }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x99000000))
+                        .imePadding()
+                        .clickable {
+                            showWindowsPasswordDialog = false
+                            windowsUnlockError = ""
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier
+                            .padding(horizontal = 20.dp)
+                            .widthIn(max = 400.dp)
+                            .fillMaxWidth()
+                            .clickable(enabled = false) {}
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Windows 密码 / PIN 解锁",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.TextPrimary
+                            )
+                            Text(
+                                text = "输入 $connectHostName 的登录密码或 PIN，提交后自动发送回车",
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                            OutlinedTextField(
+                                value = winPassword,
+                                onValueChange = { winPassword = it },
+                                label = { Text("Windows 密码 / PIN", fontSize = 13.sp) },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = {
+                                        if (winPassword.isNotEmpty() && !biometricPromptInFlight) {
+                                            if (rememberBiometric && biometricAvailable) {
+                                                triggerWindowsBiometricEncryptAndUnlock(winPassword)
+                                            } else {
+                                                submitWindowsUnlockPassword(winPassword)
+                                                showWindowsPasswordDialog = false
+                                            }
+                                        }
+                                    }
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = VelaColors.AccentBlue,
+                                    unfocusedBorderColor = VelaColors.Hairline,
+                                    focusedContainerColor = VelaColors.ElevatedSurface,
+                                    unfocusedContainerColor = VelaColors.ElevatedSurface,
+                                    focusedTextColor = VelaColors.TextPrimary,
+                                    unfocusedTextColor = VelaColors.TextPrimary
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (biometricAvailable) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { rememberBiometric = !rememberBiometric }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = rememberBiometric,
+                                        onCheckedChange = { rememberBiometric = it },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = VelaColors.AccentBlue,
+                                            uncheckedColor = VelaColors.HairlineStrong,
+                                            checkmarkColor = Color.White
+                                        )
+                                    )
+                                    Text(
+                                        text = if (hasSavedBiometricCredential) {
+                                            "用指纹 / 面容更新已保存密码/PIN"
+                                        } else {
+                                            "用指纹 / 面容记住密码/PIN"
+                                        },
+                                        fontSize = 13.sp,
+                                        color = VelaColors.TextSecondary
+                                    )
+                                }
+                            }
+                            if (windowsUnlockError.isNotBlank()) {
+                                Text(
+                                    text = windowsUnlockError,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = VelaColors.DestructiveRed
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    if (rememberBiometric && biometricAvailable) {
+                                        triggerWindowsBiometricEncryptAndUnlock(winPassword)
+                                    } else {
+                                        submitWindowsUnlockPassword(winPassword)
+                                        showWindowsPasswordDialog = false
+                                    }
+                                },
+                                enabled = winPassword.isNotEmpty() && !biometricPromptInFlight,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = VelaColors.AccentBlue,
+                                    disabledContainerColor = VelaColors.ElevatedSurface
+                                ),
+                                shape = RoundedCornerShape(22.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                            ) {
+                                Text(
+                                    text = "提交解锁",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (hasSavedBiometricCredential) {
+                                    TextButton(
+                                        onClick = {
+                                            VelaCredentialVault.clearCredential(
+                                                this@SessionActivity,
+                                                currentVaultHostKey()
+                                            )
+                                            hasSavedBiometricCredential = false
+                                            showToast("已清除已保存的解锁凭据", 1600L)
+                                        }
+                                    ) {
+                                        Text(
+                                            text = "清除已保存凭据",
+                                            color = VelaColors.TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(1.dp))
+                                }
+                                TextButton(
+                                    onClick = {
+                                        showWindowsPasswordDialog = false
+                                        windowsUnlockError = ""
+                                    }
+                                ) {
+                                    Text("取消", color = VelaColors.TextSecondary, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Windows Case B: User/Portable Mode Locked Notice Card (no SYSTEM service, never Apple RFB)
+            if (lockDecision.showWindowsUserModeCard) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VelaColors.OledBlack),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(26.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier
+                            .padding(horizontal = 20.dp, vertical = 16.dp)
+                            .widthIn(max = 420.dp)
+                            .fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(22.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Surface(
+                                color = VelaColors.ElevatedSurface,
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = VelaIcons.Lock,
+                                        contentDescription = null,
+                                        tint = VelaColors.AccentBlue,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Windows 已锁屏",
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.TextPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "当前主机未运行 Vela 系统服务，请在本机解锁，或重新安装时勾选「Vela 系统服务」以开启远程解锁",
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = VelaColors.TextSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                            Button(
+                                onClick = {
+                                    client.requestKeyframe()
+                                    showToast("已请求刷新画面", 1400L)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                            ) {
+                                Text(
+                                    text = "刷新画面",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    markIntentionalDisconnect()
+                                    finish()
+                                }
+                            ) {
+                                Text("断开连接", color = VelaColors.DestructiveRed, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2077,6 +2458,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun isRemoteHardwareInputActive(): Boolean =
         isConnected &&
             !showRfbUnlockUi &&
+            !showWindowsPasswordDialog &&
+            !currentLockDecision().showWindowsUserModeCard &&
             voiceCapsuleText == null &&
             !showWindowsSheet &&
             !showMoreSheet &&
@@ -2372,7 +2755,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         }
                         if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !hasFirstFrame) {
                             mainHandler.postDelayed({
-                                if (videoDecodeRoute.ndkActive && isConnected && !isMacLocked) {
+                                if (videoDecodeRoute.ndkActive && isConnected && currentLockDecision().keepLiveStream) {
                                     hasFirstFrame = true
                                 }
                             }, 120L)
@@ -2385,6 +2768,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val p2pEndpointId = o.optString("p2p_endpoint_id", "").trim()
                         val fileTransferSupported = o.optBoolean("file_transfer_supported", false)
                         hostOs = resolvedOs
+                        if (WindowsLockUnlockPolicy.isWindowsHost(resolvedOs) && showRfbUnlockUi) {
+                            stopRfbUnlock(hideUi = true)
+                        }
                         hostAudioSupported = audioSupported
                         hostP2pEndpointId = p2pEndpointId
                         hostFileTransferSupported = fileTransferSupported
@@ -2624,28 +3010,54 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         if (suggestedUser.isNotBlank() && rfbSuggestedUsername.isBlank()) {
                             rfbSuggestedUsername = suggestedUser
                         }
+                        val decision = WindowsLockUnlockPolicy.resolve(
+                            hostOs = hostOs,
+                            locked = locked,
+                            screenSharingAvailable = sharingAvail
+                        )
                         if (locked) {
                             isMacLocked = true
-                            hasFirstFrame = false
-                            showRfbUnlockUi = true
+                            windowsUnlockError = ""
                             refreshBiometricVaultState()
-                            if (rfbConnected) {
-                                // Resume RFB live lock-screen view if the idle keepalive socket is already open
-                                rfbClient.setPaused(false)
-                            }
-                            if (
-                                hasSavedBiometricCredential &&
-                                biometricAvailable &&
-                                !biometricAttemptedThisLock &&
-                                !rfbConnecting &&
-                                !biometricPromptInFlight
-                            ) {
-                                biometricAttemptedThisLock = true
-                                scheduleAutoBiometricUnlock()
+                            if (decision.useMacRfb) {
+                                hasFirstFrame = false
+                                showRfbUnlockUi = true
+                                if (rfbConnected) {
+                                    // Resume RFB live lock-screen view if the idle keepalive socket is already open
+                                    rfbClient.setPaused(false)
+                                }
+                                if (
+                                    hasSavedBiometricCredential &&
+                                    biometricAvailable &&
+                                    !biometricAttemptedThisLock &&
+                                    !rfbConnecting &&
+                                    !biometricPromptInFlight
+                                ) {
+                                    biometricAttemptedThisLock = true
+                                    scheduleAutoBiometricUnlock()
+                                }
+                            } else {
+                                // Windows host: NEVER start Apple RFB :5900!
+                                if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
+                                    stopRfbUnlock(hideUi = true)
+                                }
+                                if (decision.keepLiveStream) {
+                                    // Case A: Windows SYSTEM service active — keep live Winlogon stream visible.
+                                    if (videoDecodeRoute.ndkActive && remoteVideoWidth > 0 && remoteVideoHeight > 0) {
+                                        hasFirstFrame = true
+                                    }
+                                    client.requestKeyframe()
+                                } else {
+                                    // Case B: Windows user/portable mode — show clean non-RFB informational card.
+                                    hasFirstFrame = false
+                                    showWindowsPasswordDialog = false
+                                }
                             }
                         } else {
                             val wasLocked = isMacLocked || showRfbUnlockUi
                             isMacLocked = false
+                            showWindowsPasswordDialog = false
+                            windowsUnlockError = ""
                             biometricAttemptedThisLock = false
                             pendingAutoBiometricUnlock = false
                             clearPendingUnlockRetry()
@@ -2664,7 +3076,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     client.requestKeyframe()
                                     hasFirstFrame = true
                                 }
-                                showToast("Mac 已解锁", 1800L)
+                                showToast(WindowsLockUnlockPolicy.unlockedToastText(hostOs), 1800L)
                             }
                         }
                     }
@@ -3019,6 +3431,191 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                 }
             }
+        }
+    }
+
+    private fun currentLockDecision(): LockScreenDecision =
+        WindowsLockUnlockPolicy.resolve(
+            hostOs = hostOs,
+            locked = isMacLocked,
+            screenSharingAvailable = macScreenSharingAvailable
+        )
+
+    private fun sendWindowsSas() {
+        client.sendKey(
+            macKeycode = WindowsLockUnlockPolicy.SAS_MAC_KEYCODE,
+            modifiers = WindowsLockUnlockPolicy.SAS_MODIFIERS,
+            down = true
+        )
+        client.sendKey(
+            macKeycode = WindowsLockUnlockPolicy.SAS_MAC_KEYCODE,
+            modifiers = WindowsLockUnlockPolicy.SAS_MODIFIERS,
+            down = false
+        )
+        showToast("已发送 Ctrl+Alt+Del", 1500L)
+    }
+
+    private fun submitWindowsUnlockPassword(password: String) {
+        if (password.isEmpty()) return
+        client.sendTextCommit(password, bracketedPasteIfMultiline = false)
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                client.sendKeyTap(WindowsLockUnlockPolicy.RETURN_MAC_KEYCODE)
+            }
+        }, WindowsLockUnlockPolicy.PASSWORD_ENTER_DELAY_MS)
+        showToast("已提交密码/PIN", 1500L)
+    }
+
+    private fun triggerWindowsBiometricDecryptUnlock() {
+        if (biometricPromptInFlight || isFinishing || isDestroyed) return
+        val hostKey = currentVaultHostKey()
+        val cipher = VelaCredentialVault.createDecryptCipher(this, hostKey)
+        if (cipher == null) {
+            hasSavedBiometricCredential = false
+            windowsUnlockError = "生物识别密钥已失效，请重新输入密码/PIN"
+            showWindowsPasswordDialog = true
+            return
+        }
+
+        biometricPromptInFlight = true
+        windowsUnlockError = ""
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    biometricPromptInFlight = false
+                    val authedCipher = result.cryptoObject?.cipher
+                    if (authedCipher == null) {
+                        windowsUnlockError = "生物识别校验失败，请手动输入密码/PIN"
+                        showWindowsPasswordDialog = true
+                        return
+                    }
+                    val decryptedChars = VelaCredentialVault.decryptPassword(
+                        this@SessionActivity,
+                        hostKey,
+                        authedCipher
+                    )
+                    if (decryptedChars == null || decryptedChars.isEmpty()) {
+                        VelaCredentialVault.wipeChars(decryptedChars)
+                        hasSavedBiometricCredential = false
+                        windowsUnlockError = "已保存凭据解密失败，请重新输入"
+                        showWindowsPasswordDialog = true
+                        return
+                    }
+                    val ephemeralPass = try {
+                        String(decryptedChars)
+                    } finally {
+                        VelaCredentialVault.wipeChars(decryptedChars)
+                    }
+                    submitWindowsUnlockPassword(ephemeralPass)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    biometricPromptInFlight = false
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        windowsUnlockError = "生物识别失败：$errString"
+                        showToast("生物识别失败：$errString", 2000L)
+                    }
+                }
+            }
+        )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("解锁 $connectHostName")
+            .setSubtitle("验证指纹或面容以自动填入 Windows 密码/PIN")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButtonText("手动输入")
+            .build()
+
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (t: Throwable) {
+            biometricPromptInFlight = false
+            windowsUnlockError = "无法启动生物识别：${t.message.orEmpty()}"
+            showWindowsPasswordDialog = true
+        }
+    }
+
+    private fun triggerWindowsBiometricEncryptAndUnlock(password: String) {
+        if (biometricPromptInFlight || isFinishing || isDestroyed) return
+        val hostKey = currentVaultHostKey()
+        val passChars = password.toCharArray()
+        val cipher = try {
+            VelaCredentialVault.createEncryptCipher(hostKey)
+        } catch (t: Throwable) {
+            VelaCredentialVault.wipeChars(passChars)
+            windowsUnlockError = "无法初始化安全密钥：${t.message.orEmpty()}"
+            return
+        }
+
+        biometricPromptInFlight = true
+        windowsUnlockError = ""
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    biometricPromptInFlight = false
+                    val authedCipher = result.cryptoObject?.cipher
+                    if (authedCipher == null) {
+                        VelaCredentialVault.wipeChars(passChars)
+                        windowsUnlockError = "生物识别加密失败，请重试"
+                        return
+                    }
+                    val ephemeralPass = try {
+                        VelaCredentialVault.persistEncryptedCredential(
+                            context = this@SessionActivity,
+                            hostKey = hostKey,
+                            username = rfbSuggestedUsername.ifBlank { "windows" },
+                            passwordChars = passChars,
+                            authenticatedCipher = authedCipher
+                        )
+                        hasSavedBiometricCredential = true
+                        String(passChars)
+                    } catch (t: Throwable) {
+                        windowsUnlockError = "保存加密凭据失败：${t.message.orEmpty()}"
+                        return
+                    } finally {
+                        VelaCredentialVault.wipeChars(passChars)
+                    }
+                    showWindowsPasswordDialog = false
+                    submitWindowsUnlockPassword(ephemeralPass)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    biometricPromptInFlight = false
+                    VelaCredentialVault.wipeChars(passChars)
+                    if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        showToast("已取消保存凭据，可取消勾选后直接提交", 2000L)
+                    } else {
+                        windowsUnlockError = "生物识别验证失败：$errString"
+                    }
+                }
+            }
+        )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("记住 $connectHostName 解锁密码/PIN")
+            .setSubtitle("凭据仅通过系统硬件密钥加密保存，永不存明文")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButtonText("取消")
+            .build()
+
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (t: Throwable) {
+            biometricPromptInFlight = false
+            VelaCredentialVault.wipeChars(passChars)
+            windowsUnlockError = "无法启动生物识别：${t.message.orEmpty()}"
         }
     }
 
