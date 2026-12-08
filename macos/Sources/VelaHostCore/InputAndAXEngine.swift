@@ -21,6 +21,8 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     private var virtualCursorPos: CGPoint = .zero
     private var pressedMouseButton: VelaMouseButton?
+    private var isStylusDown: Bool = false
+    private var isStylusBarrelDown: Bool = false
     private var lastPinchZoomUptime: TimeInterval = 0
     public static let pinchZoomDebounceIntervalSec: TimeInterval = 0.12
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
@@ -122,8 +124,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func resetPressedButtons() {
         stateLock.lock()
         let prev = pressedMouseButton
+        let wasStylusDown = isStylusDown
+        let wasStylusBarrel = isStylusBarrelDown
         let pt = virtualCursorPos
         pressedMouseButton = nil
+        isStylusDown = false
+        isStylusBarrelDown = false
         stateLock.unlock()
 
         if let prev {
@@ -135,6 +141,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
             }()
             if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
+                ev.post(tap: .cgSessionEventTap)
+            }
+        }
+        if wasStylusDown || wasStylusBarrel {
+            let upType: CGEventType = wasStylusBarrel ? .rightMouseUp : .leftMouseUp
+            let upBtn: CGMouseButton = wasStylusBarrel ? .right : .left
+            if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: upBtn) {
+                ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
+                ev.setDoubleValueField(.tabletEventPointPressure, value: 0.0)
                 ev.post(tap: .cgSessionEventTap)
             }
         }
@@ -262,6 +277,84 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
             scroll.post(tap: .cgSessionEventTap)
         }
+    }
+
+    /// Computes the macOS mouse/tablet CGEvent transition for a native stylus packet.
+    /// Flags: `0x01` = down/contact, `0x02` = hover, `0x04` = barrel button, `0x08` = eraser.
+    public static func stylusEventTransition(
+        wasDown: Bool,
+        wasBarrel: Bool,
+        flags: UInt8
+    ) -> (eventType: CGEventType, button: CGMouseButton, nowDown: Bool, nowBarrel: Bool) {
+        let isDown = (flags & VelaStylusFlags.down) != 0
+        let isBarrel = (flags & VelaStylusFlags.barrel) != 0
+
+        if !wasDown && isDown {
+            let useRight = isBarrel
+            return (useRight ? .rightMouseDown : .leftMouseDown, useRight ? .right : .left, true, useRight)
+        }
+        if wasDown && isDown {
+            let useRight = wasBarrel || isBarrel
+            return (useRight ? .rightMouseDragged : .leftMouseDragged, useRight ? .right : .left, true, useRight)
+        }
+        if wasDown && !isDown {
+            let useRight = wasBarrel
+            return (useRight ? .rightMouseUp : .leftMouseUp, useRight ? .right : .left, false, false)
+        }
+        // Not touching screen: check hover barrel-button click transitions or pure hover move.
+        if !wasBarrel && isBarrel {
+            return (.rightMouseDown, .right, false, true)
+        }
+        if wasBarrel && !isBarrel {
+            return (.rightMouseUp, .right, false, false)
+        }
+        return (.mouseMoved, .left, false, false)
+    }
+
+    /// Posts native macOS `CGEvent` tablet-point stylus events with pressure, tilt, hover,
+    /// barrel button, and eraser metadata while strictly obeying the macOS physical HID idle gate.
+    public func handleStylus(
+        xNorm: Double,
+        yNorm: Double,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        flags: UInt8,
+        displayBounds: CGRect
+    ) {
+        let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+        stateLock.lock()
+        virtualCursorPos = pt
+        let wasDown = isStylusDown
+        let wasBarrel = isStylusBarrelDown
+        let transition = Self.stylusEventTransition(wasDown: wasDown, wasBarrel: wasBarrel, flags: flags)
+        isStylusDown = transition.nowDown
+        isStylusBarrelDown = transition.nowBarrel
+        stateLock.unlock()
+
+        guard !isMacPhysicalHidActive() else { return }
+
+        guard let ev = CGEvent(
+            mouseEventSource: syntheticEventSource,
+            mouseType: transition.eventType,
+            mouseCursorPosition: pt,
+            mouseButton: transition.button
+        ) else { return }
+
+        let clampedPressure = Double(max(0.0, min(1.0, pressure)))
+        let clampedTiltX = Double(max(-1.0, min(1.0, tiltX)))
+        let clampedTiltY = Double(max(-1.0, min(1.0, tiltY)))
+        let isDown = (flags & VelaStylusFlags.down) != 0
+        let isBarrel = (flags & VelaStylusFlags.barrel) != 0
+        let isEraser = (flags & VelaStylusFlags.eraser) != 0
+
+        ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
+        ev.setDoubleValueField(.tabletEventPointPressure, value: isDown ? clampedPressure : 0.0)
+        ev.setDoubleValueField(.tabletEventTiltX, value: clampedTiltX)
+        ev.setDoubleValueField(.tabletEventTiltY, value: clampedTiltY)
+        let buttonMask: Int64 = (isDown ? 1 : 0) | (isBarrel ? 2 : 0) | (isEraser ? 4 : 0)
+        ev.setIntegerValueField(.tabletEventPointButtons, value: buttonMask)
+        ev.post(tap: .cgSessionEventTap)
     }
 
     public func handleKey(macKeycode: UInt16, modifiers: UInt32, down: Bool) {

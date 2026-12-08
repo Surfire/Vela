@@ -24,21 +24,80 @@ public struct EncodedVideoCallback: Sendable {
     }
 }
 
+/// Video color/chroma profile requested for VideoToolbox + ScreenCaptureKit.
+public enum VelaVideoColorMode: String, Sendable, Equatable {
+    case sdr8Bit420 = "8bit_420"
+    case hdr10Bit420 = "10bit_420"
+    case chroma444 = "444"
+    case auto = "auto"
+
+    public init(wireValue: String) {
+        switch wireValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "10bit_420", "10bit":
+            self = .hdr10Bit420
+        case "444", "chroma444", "4:4:4":
+            self = .chroma444
+        case "auto":
+            self = .auto
+        default:
+            self = .sdr8Bit420
+        }
+    }
+}
+
 /// Captures a target display via ScreenCaptureKit and encodes motion frames with VideoToolbox
-/// (HEVC/H.264 4:2:0 low-latency) using a unified sRGB / ITU-R BT.709 Full-Range color pipeline.
+/// (HEVC/H.264 8-bit 4:2:0, HEVC Main10 10-bit 4:2:0, or HEVC 4:4:4 low-latency) using a
+/// unified sRGB / ITU-R BT.709 Full-Range color pipeline.
 public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public nonisolated(unsafe) static let preferredColorSpaceName: CFString = CGColorSpace.sRGB
     public static let initialBitrateKbps: UInt32 = 20_000
     public static let minBitrateKbps: UInt32 = 2_000
     public static let maxBitrateKbps: UInt32 = 25_000
+    public static let maxHighRefreshBitrateKbps: UInt32 = 50_000
     public static let maxKeyFrameIntervalFrames: Int = 600
     public static let maxKeyFrameIntervalSeconds: Double = 10.0
     public static let idlePolishDelayMs: Int = 140
     public static let autoStillOverlayEnabled = false
 
-    /// Clamps requested ABR bitrate into the supported macOS encoder range (`2_000...25_000` kbps).
+    public static let videoFlagKeyframe: UInt8 = 0x01
+    public static let videoFlagDisposable: UInt8 = 0x02
+    public static let videoFlagTenBit: UInt8 = 0x04
+    public static let videoFlagChroma444: UInt8 = 0x08
+
+    /// Clamps requested ABR bitrate into the standard macOS encoder range (`2_000...25_000` kbps).
     public static func clampBitrateKbps(_ kbps: UInt32) -> UInt32 {
-        max(minBitrateKbps, min(maxBitrateKbps, kbps))
+        clampBitrateKbps(kbps, maxKbps: maxBitrateKbps)
+    }
+
+    /// Clamps requested ABR bitrate into `2_000...maxKbps` kbps.
+    public static func clampBitrateKbps(_ kbps: UInt32, maxKbps: UInt32) -> UInt32 {
+        let upper = max(minBitrateKbps, maxKbps)
+        return max(minBitrateKbps, min(upper, kbps))
+    }
+
+    /// Resolves the ScreenCaptureKit CVPixelBuffer format for the active codec & color mode.
+    public static func pixelFormat(for colorMode: VelaVideoColorMode, codec: VelaVideoCodec) -> OSType {
+        guard codec == .hevc else {
+            return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        }
+        switch colorMode {
+        case .hdr10Bit420:
+            return kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        case .chroma444:
+            return kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        case .sdr8Bit420, .auto:
+            return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        }
+    }
+
+    /// Returns the v0.3 video header color flags (`0x04` = 10-bit, `0x08` = 4:4:4) for the active mode.
+    public static func videoColorFlags(for colorMode: VelaVideoColorMode, codec: VelaVideoCodec) -> UInt8 {
+        guard codec == .hevc else { return 0x00 }
+        switch colorMode {
+        case .hdr10Bit420: return videoFlagTenBit
+        case .chroma444: return videoFlagChroma444
+        case .sdr8Bit420, .auto: return 0x00
+        }
     }
 
     private let callbacks: EncodedVideoCallback
@@ -46,6 +105,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private let audioQueue = DispatchQueue(label: "app.vela.audio", qos: .userInteractive)
     private let audioEncoder: AudioCaptureEncoder
     private let stateLock = NSLock()
+    private let annexBLock = NSLock()
+    private var reusableAnnexB = Data(capacity: 256 * 1024)
 
     private var stream: SCStream?
     private var compressionSession: VTCompressionSession?
@@ -53,7 +114,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var width: UInt16 = 1260
     private var height: UInt16 = 2800
     private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
+    private var explicitMaxBitrateKbps: UInt32 = CapturePipeline.maxBitrateKbps
     private var targetFps: Int = 60
+    private var activeColorModeStorage: VelaVideoColorMode = .sdr8Bit420
+    private var hideCursorStorage: Bool = false
     private var audioEnabled: Bool = true
 
     private var gopId: UInt32 = 1
@@ -70,6 +134,32 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     /// Returns the currently configured encoder target bitrate in kbps.
     public var currentBitrateKbps: UInt32 {
         stateLock.withLock { bitrateKbps }
+    }
+
+    /// Returns the currently configured encoder target FPS (`15...120`).
+    public var currentTargetFps: Int {
+        stateLock.withLock { targetFps }
+    }
+
+    /// Returns the actually active video color mode (after any hardware fallback).
+    public var activeColorMode: VelaVideoColorMode {
+        stateLock.withLock { activeColorModeStorage }
+    }
+
+    /// Dynamic maximum bitrate ceiling in kbps. Automatically raises to `50_000` kbps when
+    /// `targetFps > 60`, and may also be explicitly raised/lowered by the host controller.
+    public var dynamicMaxBitrateKbps: UInt32 {
+        get {
+            stateLock.withLock {
+                let fpsCeiling = (targetFps > 60) ? Self.maxHighRefreshBitrateKbps : Self.maxBitrateKbps
+                return max(explicitMaxBitrateKbps, fpsCeiling)
+            }
+        }
+        set {
+            stateLock.withLock {
+                explicitMaxBitrateKbps = max(Self.minBitrateKbps, min(Self.maxHighRefreshBitrateKbps, newValue))
+            }
+        }
     }
 
     /// Whether live 48kHz system audio emission is currently active.
@@ -104,8 +194,19 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         super.init()
     }
 
-    public func start(displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec) async throws {
+    public func start(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        targetFps: Int = 60,
+        colorMode: VelaVideoColorMode = .sdr8Bit420,
+        hideCursor: Bool = false
+    ) async throws {
         await stop()
+
+        let clampedFps = max(30, min(120, targetFps))
+        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
@@ -116,21 +217,31 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             self.codec = codec
             self.width = width
             self.height = height
+            self.targetFps = clampedFps
+            self.hideCursorStorage = hideCursor
             self.gopId &+= 1
             self.frameId = 0
             self.forceNextKeyframe = true
             self.loggedFirstKeyframe = false
         }
 
-        try configureEncoder(width: Int32(width), height: Int32(height), codec: codec)
+        let resolvedMode = try configureEncoder(
+            width: Int32(width),
+            height: Int32(height),
+            codec: codec,
+            colorMode: requestedMode
+        )
+        stateLock.withLock {
+            self.activeColorModeStorage = resolvedMode
+        }
 
         let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
         let config = SCStreamConfiguration()
         config.width = Int(width)
         config.height = Int(height)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFps))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        config.showsCursor = true
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+        config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
+        config.showsCursor = !hideCursor
         config.queueDepth = 3
         // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
         config.colorSpaceName = Self.preferredColorSpaceName
@@ -173,9 +284,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     @discardableResult
     public func updateBitrate(kbps: UInt32, fps: UInt8) -> Bool {
-        let clampedKbps = Self.clampBitrateKbps(kbps)
-        let clampedFps = Int(max(15, min(60, fps)))
+        let clampedFps = Int(max(15, min(120, fps)))
         stateLock.lock()
+        let effectiveMaxKbps = max(
+            explicitMaxBitrateKbps,
+            clampedFps > 60 ? Self.maxHighRefreshBitrateKbps : Self.maxBitrateKbps
+        )
+        let clampedKbps = Self.clampBitrateKbps(kbps, maxKbps: effectiveMaxKbps)
         let bitrateChanged = (clampedKbps != self.bitrateKbps)
         let fpsChanged = (clampedFps != self.targetFps)
         self.bitrateKbps = clampedKbps
@@ -215,13 +330,20 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
-    private func configureEncoder(width: Int32, height: Int32, codec: VelaVideoCodec) throws {
-        teardownEncoder()
-
+    private func createCompressionSession(
+        width: Int32,
+        height: Int32,
+        codec: VelaVideoCodec,
+        colorMode: VelaVideoColorMode
+    ) throws -> VTCompressionSession {
         let codecType: CMVideoCodecType = (codec == .hevc) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let encoderSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
+        ]
+        let pixelFmt = Self.pixelFormat(for: colorMode, codec: codec)
+        let imageBufferAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: pixelFmt,
         ]
 
         var sessionOut: VTCompressionSession?
@@ -231,7 +353,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             height: height,
             codecType: codecType,
             encoderSpecification: encoderSpec as CFDictionary,
-            imageBufferAttributes: nil,
+            imageBufferAttributes: imageBufferAttrs as CFDictionary,
             compressedDataAllocator: nil,
             outputCallback: vtOutputCallback,
             refcon: Unmanaged.passUnretained(self).toOpaque(),
@@ -241,26 +363,73 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             throw NSError(domain: "VelaCapture", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionCreate failed: \(status)"])
         }
 
+        let (curFps, curBitrate) = stateLock.withLock { (targetFps, bitrateKbps) }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Self.maxKeyFrameIntervalFrames as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: Self.maxKeyFrameIntervalSeconds as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (Int(bitrateKbps) * 1000) as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (Int(curBitrate) * 1000) as CFNumber)
         Self.applyUnifiedColorProperties(to: session)
 
+        let profileStatus: OSStatus
         if codec == .hevc {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            switch colorMode {
+            case .hdr10Bit420:
+                profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main10_AutoLevel)
+            case .chroma444:
+                // Symbol exported in VideoToolbox.tbd as kVTProfileLevel_HEVC_Main444_AutoLevel ("HEVC_Main444_AutoLevel")
+                profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: "HEVC_Main444_AutoLevel" as CFString)
+            case .sdr8Bit420, .auto:
+                profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            }
         } else {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            profileStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         }
 
-        VTCompressionSessionPrepareToEncodeFrames(session)
+        if colorMode != .sdr8Bit420 && profileStatus != noErr {
+            VTCompressionSessionInvalidate(session)
+            throw NSError(domain: "VelaCapture", code: Int(profileStatus), userInfo: [NSLocalizedDescriptionKey: "HEVC \(colorMode.rawValue) profile unsupported: \(profileStatus)"])
+        }
+
+        let prepStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+        if colorMode != .sdr8Bit420 && prepStatus != noErr {
+            VTCompressionSessionInvalidate(session)
+            throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(colorMode.rawValue): \(prepStatus)"])
+        }
+
+        return session
+    }
+
+    private func configureEncoder(
+        width: Int32,
+        height: Int32,
+        codec: VelaVideoCodec,
+        colorMode: VelaVideoColorMode
+    ) throws -> VelaVideoColorMode {
+        teardownEncoder()
+
+        let resolvedMode: VelaVideoColorMode
+        let session: VTCompressionSession
+        if codec == .hevc && (colorMode == .hdr10Bit420 || colorMode == .chroma444) {
+            do {
+                session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: colorMode)
+                resolvedMode = colorMode
+            } catch {
+                print("[vela-capture] \(colorMode.rawValue) unavailable (\(error.localizedDescription)); falling back to 8-bit 4:2:0")
+                session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
+                resolvedMode = .sdr8Bit420
+            }
+        } else {
+            session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
+            resolvedMode = .sdr8Bit420
+        }
 
         stateLock.lock()
         self.compressionSession = session
         stateLock.unlock()
+        return resolvedMode
     }
 
     private func teardownEncoder() {
@@ -497,10 +666,24 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let curCodec = codec
         let curW = width
         let curH = height
+        let curColorMode = activeColorModeStorage
         stateLock.unlock()
 
-        var annexB = Data()
+        // Convert AVCC/HVCC 4-byte length-prefixed NALUs to Annex-B using a pre-allocated reusable buffer
+        // to eliminate per-frame heap thrashing at 120fps.
+        var totalLen = 0
+        var rawPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == noErr,
+              let basePtr = rawPtr else { return }
+
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let ptsUs = UInt64(max(0, CMTimeGetSeconds(pts) * 1_000_000.0))
+        let flags: UInt8 = (isKeyframe ? Self.videoFlagKeyframe : 0x00) | Self.videoColorFlags(for: curColorMode, codec: curCodec)
+
+        annexBLock.lock()
+        reusableAnnexB.removeAll(keepingCapacity: true)
+        reusableAnnexB.reserveCapacity(max(256 * 1024, totalLen + 256))
 
         // Prepend VPS/SPS/PPS in Annex-B format on every keyframe so MediaCodec can recover immediately.
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
@@ -512,8 +695,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     var size = 0
                     if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
                        let ptr {
-                        annexB.append(contentsOf: startCode)
-                        annexB.append(ptr, count: size)
+                        reusableAnnexB.append(contentsOf: startCode)
+                        reusableAnnexB.append(ptr, count: size)
                     }
                 }
             } else {
@@ -524,18 +707,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     var size = 0
                     if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
                        let ptr {
-                        annexB.append(contentsOf: startCode)
-                        annexB.append(ptr, count: size)
+                        reusableAnnexB.append(contentsOf: startCode)
+                        reusableAnnexB.append(ptr, count: size)
                     }
                 }
             }
         }
-
-        // Convert AVCC/HVCC 4-byte length-prefixed NALUs to Annex-B
-        var totalLen = 0
-        var rawPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == noErr,
-              let basePtr = rawPtr else { return }
 
         var offset = 0
         while offset + 4 <= totalLen {
@@ -546,18 +723,18 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
             offset += 4
             guard nalLen > 0, offset + nalLen <= totalLen else { break }
-            annexB.append(contentsOf: startCode)
-            annexB.append(UnsafeRawPointer(basePtr.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: nalLen)
+            reusableAnnexB.append(contentsOf: startCode)
+            reusableAnnexB.append(UnsafeRawPointer(basePtr.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: nalLen)
             offset += nalLen
         }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let ptsUs = UInt64(max(0, CMTimeGetSeconds(pts) * 1_000_000.0))
-        let flags: UInt8 = isKeyframe ? 0x01 : 0x00
+        let payload = reusableAnnexB
+        let payloadCount = payload.count
+        annexBLock.unlock()
 
-        callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, annexB)
+        callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
         if shouldLogFirstKeyframe {
-            print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) bytes=\(annexB.count)")
+            print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) mode=\(curColorMode.rawValue) bytes=\(payloadCount)")
         }
     }
 

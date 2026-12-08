@@ -1573,4 +1573,280 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(objWith["p2p"] as? String, "iroh-node-abcdef0123456789")
         XCTAssertEqual(Set(objWith.keys), Set(["v", "name", "lan", "ts", "port", "fp", "p2p"]))
     }
+
+    // MARK: - v0.3 Tests (120Hz, Extended Placement, FastInput, Stylus, Cursor, USB ADB)
+
+    func testDisplayPlacementOriginMathAndRefreshNormalization() {
+        XCTAssertEqual(VelaDisplayPlacement(wireValue: "corner"), .corner)
+        XCTAssertEqual(VelaDisplayPlacement(wireValue: "right"), .right)
+        XCTAssertEqual(VelaDisplayPlacement(wireValue: "LEFT"), .left)
+        XCTAssertEqual(VelaDisplayPlacement(wireValue: "unknown"), .corner)
+        XCTAssertEqual(VelaDisplayPlacement.corner.rawValue, 0)
+        XCTAssertEqual(VelaDisplayPlacement.right.rawValue, 1)
+        XCTAssertEqual(VelaDisplayPlacement.left.rawValue, 2)
+
+        let mainBounds = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        XCTAssertEqual(
+            VirtualDisplayManager.origin(for: .corner, mainBounds: mainBounds, virtualLogicalWidth: 1280),
+            CGPoint(x: 2559, y: 1439)
+        )
+        XCTAssertEqual(
+            VirtualDisplayManager.origin(for: .right, mainBounds: mainBounds, virtualLogicalWidth: 1280),
+            CGPoint(x: 2560, y: 0)
+        )
+        XCTAssertEqual(
+            VirtualDisplayManager.origin(for: .left, mainBounds: mainBounds, virtualLogicalWidth: 1280),
+            CGPoint(x: -1280, y: 0)
+        )
+
+        let offsetBounds = CGRect(x: 100, y: 50, width: 1728, height: 1117)
+        XCTAssertEqual(
+            VirtualDisplayManager.origin(for: .left, mainBounds: offsetBounds, virtualLogicalWidth: 1100),
+            CGPoint(x: -1000, y: 50)
+        )
+
+        XCTAssertEqual(VirtualDisplayManager.normalizeRefreshHz(60), 60)
+        XCTAssertEqual(VirtualDisplayManager.normalizeRefreshHz(75), 60)
+        XCTAssertEqual(VirtualDisplayManager.normalizeRefreshHz(90), 120)
+        XCTAssertEqual(VirtualDisplayManager.normalizeRefreshHz(120), 120)
+    }
+
+    func testCapturePipelineV03HighRefreshBitrateAndColorModeInvariants() {
+        XCTAssertEqual(CapturePipeline.maxBitrateKbps, 25_000)
+        XCTAssertEqual(CapturePipeline.maxHighRefreshBitrateKbps, 50_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(48_000), 25_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(48_000, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 48_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(80_000, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 50_000)
+        XCTAssertEqual(CapturePipeline.clampBitrateKbps(500, maxKbps: CapturePipeline.maxHighRefreshBitrateKbps), 2_000)
+
+        let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        XCTAssertEqual(pipeline.dynamicMaxBitrateKbps, 25_000)
+        XCTAssertEqual(pipeline.currentTargetFps, 60)
+
+        // Switching to 120fps automatically unlocks the 50_000 kbps ceiling.
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 45_000, fps: 120))
+        XCTAssertEqual(pipeline.currentTargetFps, 120)
+        XCTAssertEqual(pipeline.currentBitrateKbps, 45_000)
+        XCTAssertEqual(pipeline.dynamicMaxBitrateKbps, 50_000)
+
+        // Clamps above 120fps down to 120fps and above 50_000 kbps down to 50_000 kbps.
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 90_000, fps: 240))
+        XCTAssertEqual(pipeline.currentTargetFps, 120)
+        XCTAssertEqual(pipeline.currentBitrateKbps, 50_000)
+
+        // Video color mode pixel formats & header flags
+        XCTAssertEqual(VelaVideoColorMode(wireValue: "10bit_420"), .hdr10Bit420)
+        XCTAssertEqual(VelaVideoColorMode(wireValue: "444"), .chroma444)
+        XCTAssertEqual(VelaVideoColorMode(wireValue: "auto"), .auto)
+        XCTAssertEqual(VelaVideoColorMode(wireValue: "8bit_420"), .sdr8Bit420)
+
+        XCTAssertEqual(CapturePipeline.pixelFormat(for: .sdr8Bit420, codec: .hevc), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        XCTAssertEqual(CapturePipeline.pixelFormat(for: .hdr10Bit420, codec: .hevc), kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        XCTAssertEqual(CapturePipeline.pixelFormat(for: .chroma444, codec: .hevc), kCVPixelFormatType_444YpCbCr8BiPlanarFullRange)
+        XCTAssertEqual(CapturePipeline.pixelFormat(for: .hdr10Bit420, codec: .h264), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+
+        XCTAssertEqual(CapturePipeline.videoColorFlags(for: .sdr8Bit420, codec: .hevc), 0x00)
+        XCTAssertEqual(CapturePipeline.videoColorFlags(for: .hdr10Bit420, codec: .hevc), 0x04)
+        XCTAssertEqual(CapturePipeline.videoColorFlags(for: .chroma444, codec: .hevc), 0x08)
+        XCTAssertEqual(CapturePipeline.videoColorFlags(for: .chroma444, codec: .h264), 0x00)
+    }
+
+    func testFastInputPacket24ByteBigEndianDecoding() throws {
+        // 1. PointerMove (op=1) verified against exact raw big-endian wire bytes
+        var rawMove = [UInt8](repeating: 0, count: 24)
+        rawMove[0] = 1 // PointerMove
+        rawMove[1] = 0
+        rawMove[2] = 0x00
+        rawMove[3] = 0x00
+        // f0 = 0.5 (0x3F000000), f1 = 0.25 (0x3E800000)
+        rawMove[4] = 0x3F; rawMove[5] = 0x00; rawMove[6] = 0x00; rawMove[7] = 0x00
+        rawMove[8] = 0x3E; rawMove[9] = 0x80; rawMove[10] = 0x00; rawMove[11] = 0x00
+        let decodedMove = try XCTUnwrap(FastInputPacket.decode(Data(rawMove)))
+        XCTAssertEqual(decodedMove.op, .pointerMove)
+        XCTAssertEqual(decodedMove.f0, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(decodedMove.f1, 0.25, accuracy: 1e-6)
+
+        // 2. PointerDelta (op=2)
+        let deltaPkt = FastInputPacket(op: .pointerDelta, f0: -12.5, f1: 7.25)
+        let deltaBytes = deltaPkt.encode()
+        XCTAssertEqual(deltaBytes.count, 24)
+        XCTAssertEqual(FastInputPacket.decode(deltaBytes), deltaPkt)
+
+        // 3. Scroll (op=3)
+        let scrollPkt = FastInputPacket(op: .scroll, f0: 0.4, f1: 0.6, f2: -3.0, f3: 18.5)
+        XCTAssertEqual(FastInputPacket.decode(scrollPkt.encode()), scrollPkt)
+
+        // 4. Stylus (op=4) with pressure, tilt, flags, and aux
+        let stylusFlags = VelaStylusFlags.down | VelaStylusFlags.barrel | VelaStylusFlags.eraser
+        let stylusPkt = FastInputPacket(
+            op: .stylus,
+            flags: stylusFlags,
+            aux: 0x0102,
+            f0: 0.35,
+            f1: 0.75,
+            f2: 0.88,
+            f3: -0.25,
+            f4: 0.40
+        )
+        let stylusData = stylusPkt.encode()
+        XCTAssertEqual(stylusData.count, 24)
+        XCTAssertEqual(stylusData[0], 4)
+        XCTAssertEqual(stylusData[1], stylusFlags)
+        XCTAssertEqual(stylusData[2], 0x01)
+        XCTAssertEqual(stylusData[3], 0x02)
+        XCTAssertEqual(FastInputPacket.decode(stylusData), stylusPkt)
+
+        // Truncated & invalid opcode packets must be rejected cleanly
+        XCTAssertNil(FastInputPacket.decode(Data(repeating: 1, count: 23)))
+        var badOp = [UInt8](repeating: 0, count: 24)
+        badOp[0] = 99
+        XCTAssertNil(FastInputPacket.decode(Data(badOp)))
+    }
+
+    func testStylusEventTransitionStateMachine() {
+        let hover = InputAndAXEngine.stylusEventTransition(wasDown: false, wasBarrel: false, flags: VelaStylusFlags.hover)
+        XCTAssertEqual(hover.eventType, .mouseMoved)
+        XCTAssertFalse(hover.nowDown)
+
+        let penDown = InputAndAXEngine.stylusEventTransition(wasDown: false, wasBarrel: false, flags: VelaStylusFlags.down)
+        XCTAssertEqual(penDown.eventType, .leftMouseDown)
+        XCTAssertEqual(penDown.button, .left)
+        XCTAssertTrue(penDown.nowDown)
+
+        let penDrag = InputAndAXEngine.stylusEventTransition(wasDown: true, wasBarrel: false, flags: VelaStylusFlags.down)
+        XCTAssertEqual(penDrag.eventType, .leftMouseDragged)
+        XCTAssertTrue(penDrag.nowDown)
+
+        let penUp = InputAndAXEngine.stylusEventTransition(wasDown: true, wasBarrel: false, flags: VelaStylusFlags.hover)
+        XCTAssertEqual(penUp.eventType, .leftMouseUp)
+        XCTAssertFalse(penUp.nowDown)
+
+        let barrelDown = InputAndAXEngine.stylusEventTransition(
+            wasDown: false,
+            wasBarrel: false,
+            flags: VelaStylusFlags.down | VelaStylusFlags.barrel
+        )
+        XCTAssertEqual(barrelDown.eventType, .rightMouseDown)
+        XCTAssertEqual(barrelDown.button, .right)
+        XCTAssertTrue(barrelDown.nowDown)
+        XCTAssertTrue(barrelDown.nowBarrel)
+
+        let barrelUp = InputAndAXEngine.stylusEventTransition(wasDown: true, wasBarrel: true, flags: 0)
+        XCTAssertEqual(barrelUp.eventType, .rightMouseUp)
+        XCTAssertFalse(barrelUp.nowDown)
+        XCTAssertFalse(barrelUp.nowBarrel)
+    }
+
+    func testProtocolCodecV03ControlRoundtrips() throws {
+        // ClientCapabilities
+        let capsData = try XCTUnwrap(ProtocolCodec.clientCapabilities(
+            maxRefreshHz: 120,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: true,
+            supportsHevc444: true,
+            supportsClientCursor: true,
+            supportsStylus: true
+        ))
+        guard case let .clientCapabilities(
+            maxHz,
+            formFactor,
+            placement,
+            hevc10,
+            hevc444,
+            clientCursor,
+            stylus
+        ) = ProtocolCodec.decodeControl(capsData) else {
+            return XCTFail("Expected .clientCapabilities")
+        }
+        XCTAssertEqual(maxHz, 120)
+        XCTAssertEqual(formFactor, "tablet")
+        XCTAssertEqual(placement, "right")
+        XCTAssertTrue(hevc10)
+        XCTAssertTrue(hevc444)
+        XCTAssertTrue(clientCursor)
+        XCTAssertTrue(stylus)
+
+        // DisplayPlacementControl
+        let placementData = try XCTUnwrap(ProtocolCodec.displayPlacementControl(placement: "left"))
+        guard case let .displayPlacementControl(decodedPlacement) = ProtocolCodec.decodeControl(placementData) else {
+            return XCTFail("Expected .displayPlacementControl")
+        }
+        XCTAssertEqual(decodedPlacement, "left")
+
+        // RefreshRateControl
+        let refreshData = try XCTUnwrap(ProtocolCodec.refreshRateControl(targetHz: 120))
+        guard case let .refreshRateControl(decodedHz) = ProtocolCodec.decodeControl(refreshData) else {
+            return XCTFail("Expected .refreshRateControl")
+        }
+        XCTAssertEqual(decodedHz, 120)
+
+        // VideoQualityControl
+        let qualityData = try XCTUnwrap(ProtocolCodec.videoQualityControl(colorMode: "10bit_420"))
+        guard case let .videoQualityControl(decodedColorMode) = ProtocolCodec.decodeControl(qualityData) else {
+            return XCTFail("Expected .videoQualityControl")
+        }
+        XCTAssertEqual(decodedColorMode, "10bit_420")
+    }
+
+    func testCursorOverlayTrackerFnv1aStabilityAndRasterize() throws {
+        // Canonical FNV-1a 64-bit vectors
+        XCTAssertEqual(CursorOverlayTracker.fnv1a64(Data()), 0xcbf2_9ce4_8422_2325)
+        XCTAssertEqual(CursorOverlayTracker.fnv1a64(Data("foobar".utf8)), 0x8594_4171_f739_67e8)
+
+        let sampleA = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        let sampleB = Data([1, 2, 3, 4, 5, 6, 7, 9])
+        XCTAssertEqual(CursorOverlayTracker.fnv1a64(sampleA), CursorOverlayTracker.fnv1a64(sampleA))
+        XCTAssertNotEqual(CursorOverlayTracker.fnv1a64(sampleA), CursorOverlayTracker.fnv1a64(sampleB))
+
+        // Verify rasterizeCursorImage caps oversized 128x128 cursor images to <=64x64 PNG
+        let bigImg = NSImage(size: NSSize(width: 128, height: 128))
+        bigImg.lockFocus()
+        NSColor.systemBlue.setFill()
+        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 128, height: 128)).fill()
+        bigImg.unlockFocus()
+
+        let snap = try XCTUnwrap(CursorOverlayTracker.rasterizeCursorImage(bigImg, hotSpot: NSPoint(x: 32, y: 64)))
+        XCTAssertLessThanOrEqual(Int(snap.width), CursorOverlayTracker.maxCursorDimension)
+        XCTAssertLessThanOrEqual(Int(snap.height), CursorOverlayTracker.maxCursorDimension)
+        XCTAssertEqual(snap.hotX, 16)
+        XCTAssertEqual(snap.hotY, 32)
+        XCTAssertFalse(snap.pngBytes.isEmpty)
+        XCTAssertEqual(snap.shapeHash, CursorOverlayTracker.fnv1a64(snap.pngBytes))
+    }
+
+    func testUsbAdbBridgeWatcherSerialParserAndUsbEthernetDetection() {
+        let adbOutput = """
+        * daemon not running; starting now at tcp:5037
+        * daemon started successfully
+        List of devices attached
+        USBDEV0001\tdevice
+        192.168.1.50:5555\tdevice
+        10.0.0.12:37123\tdevice
+        adb-wireless-test._adb-tls-connect._tcp\tdevice
+        USBDEV0002\toffline
+        USBDEV0003\tunauthorized
+        USBDEV0004\tdevice
+        USBDEV0001\tdevice
+        """
+        let usbSerials = UsbAdbBridgeWatcher.parseUsbDeviceSerials(fromAdbDevicesOutput: adbOutput)
+        XCTAssertEqual(usbSerials, ["USBDEV0001", "USBDEV0004"])
+
+        XCTAssertNil(UsbAdbBridgeWatcher.findAdbExecutable(homeDirectory: "/Users/example", isExecutable: { _ in false }))
+        XCTAssertEqual(
+            UsbAdbBridgeWatcher.findAdbExecutable(
+                homeDirectory: "/Users/example",
+                isExecutable: { $0 == "/Users/example/Library/Android/sdk/platform-tools/adb" }
+            ),
+            "/Users/example/Library/Android/sdk/platform-tools/adb"
+        )
+
+        XCTAssertTrue(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.42.129", ifaceName: "en7"))
+        XCTAssertTrue(VelaPairingInfo.isLikelyUsbEthernetIPv4("172.20.10.2", ifaceName: "en8"))
+        XCTAssertFalse(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.1.50", ifaceName: "en0"))
+        XCTAssertFalse(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.42.129", ifaceName: "utun3"))
+    }
 }

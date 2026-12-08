@@ -30,6 +30,109 @@ public enum VelaScrollPhase: String, Sendable {
     case momentum = "Momentum"
 }
 
+/// Binary fast-input operation codes (`UniStreamKind::FastInput = 0x05`, `VELA_EVENT_FAST_INPUT = 7`).
+public enum VelaFastInputOp: UInt8, Sendable, Equatable {
+    case pointerMove = 1
+    case pointerDelta = 2
+    case scroll = 3
+    case stylus = 4
+}
+
+/// Bitfield flags for `FastInputPacket` when `op == .stylus`.
+public enum VelaStylusFlags {
+    public static let down: UInt8 = 0x01
+    public static let hover: UInt8 = 0x02
+    public static let barrel: UInt8 = 0x04
+    public static let eraser: UInt8 = 0x08
+}
+
+/// Frozen 24-byte big-endian binary fast-input packet:
+/// `[op:u8, flags:u8, aux:u16, f0:f32, f1:f32, f2:f32, f3:f32, f4:f32]`.
+public struct FastInputPacket: Sendable, Equatable {
+    public static let wireLength: Int = 24
+
+    public let op: VelaFastInputOp
+    public let flags: UInt8
+    public let aux: UInt16
+    public let f0: Float
+    public let f1: Float
+    public let f2: Float
+    public let f3: Float
+    public let f4: Float
+
+    public init(
+        op: VelaFastInputOp,
+        flags: UInt8 = 0,
+        aux: UInt16 = 0,
+        f0: Float = 0,
+        f1: Float = 0,
+        f2: Float = 0,
+        f3: Float = 0,
+        f4: Float = 0
+    ) {
+        self.op = op
+        self.flags = flags
+        self.aux = aux
+        self.f0 = f0
+        self.f1 = f1
+        self.f2 = f2
+        self.f3 = f3
+        self.f4 = f4
+    }
+
+    public static func decode(_ data: Data) -> FastInputPacket? {
+        guard data.count >= wireLength else { return nil }
+        return data.withUnsafeBytes { raw -> FastInputPacket? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            guard let op = VelaFastInputOp(rawValue: base[0]) else { return nil }
+            let flags = base[1]
+            let aux = (UInt16(base[2]) << 8) | UInt16(base[3])
+
+            func readBEFloat(_ offset: Int) -> Float {
+                let bits = (UInt32(base[offset]) << 24)
+                    | (UInt32(base[offset + 1]) << 16)
+                    | (UInt32(base[offset + 2]) << 8)
+                    | UInt32(base[offset + 3])
+                return Float(bitPattern: bits)
+            }
+
+            return FastInputPacket(
+                op: op,
+                flags: flags,
+                aux: aux,
+                f0: readBEFloat(4),
+                f1: readBEFloat(8),
+                f2: readBEFloat(12),
+                f3: readBEFloat(16),
+                f4: readBEFloat(20)
+            )
+        }
+    }
+
+    public func encode() -> Data {
+        var bytes = [UInt8](repeating: 0, count: Self.wireLength)
+        bytes[0] = op.rawValue
+        bytes[1] = flags
+        bytes[2] = UInt8((aux >> 8) & 0xFF)
+        bytes[3] = UInt8(aux & 0xFF)
+
+        func writeBEFloat(_ value: Float, at offset: Int) {
+            let bits = value.bitPattern
+            bytes[offset] = UInt8((bits >> 24) & 0xFF)
+            bytes[offset + 1] = UInt8((bits >> 16) & 0xFF)
+            bytes[offset + 2] = UInt8((bits >> 8) & 0xFF)
+            bytes[offset + 3] = UInt8(bits & 0xFF)
+        }
+
+        writeBEFloat(f0, at: 4)
+        writeBEFloat(f1, at: 8)
+        writeBEFloat(f2, at: 12)
+        writeBEFloat(f3, at: 16)
+        writeBEFloat(f4, at: 20)
+        return Data(bytes)
+    }
+}
+
 public struct VelaWindowInfo: Sendable {
     public let windowId: UInt32
     public let pid: Int32
@@ -101,6 +204,18 @@ public enum IncomingControl: Sendable {
     case fileOffer(transferId: UInt64, filename: String, sizeBytes: UInt64, sha256Hex: String)
     case fileResponse(transferId: UInt64, accepted: Bool, reason: String)
     case fileProgress(transferId: UInt64, bytesDone: UInt64, totalBytes: UInt64, done: Bool, error: String)
+    case clientCapabilities(
+        maxRefreshHz: UInt16,
+        formFactor: String,
+        displayPlacement: String,
+        supportsHevc10Bit: Bool,
+        supportsHevc444: Bool,
+        supportsClientCursor: Bool,
+        supportsStylus: Bool
+    )
+    case displayPlacementControl(placement: String)
+    case refreshRateControl(targetHz: UInt16)
+    case videoQualityControl(colorMode: String)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -274,6 +389,39 @@ public enum ProtocolCodec {
                 totalBytes: (o["total_bytes"] as? NSNumber)?.uint64Value ?? 0,
                 done: (o["done"] as? Bool) ?? false,
                 error: o["error"] as? String ?? ""
+            )
+
+        case "ClientCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawHz = (o["max_refresh_hz"] as? NSNumber)?.intValue ?? 60
+            let clampedHz = UInt16(max(1, min(Int(UInt16.max), rawHz)))
+            return .clientCapabilities(
+                maxRefreshHz: clampedHz,
+                formFactor: o["form_factor"] as? String ?? "phone",
+                displayPlacement: o["display_placement"] as? String ?? "corner",
+                supportsHevc10Bit: (o["supports_hevc_10bit"] as? Bool) ?? false,
+                supportsHevc444: (o["supports_hevc_444"] as? Bool) ?? false,
+                supportsClientCursor: (o["supports_client_cursor"] as? Bool) ?? false,
+                supportsStylus: (o["supports_stylus"] as? Bool) ?? false
+            )
+
+        case "DisplayPlacementControl":
+            guard let o = val as? [String: Any] else { return nil }
+            return .displayPlacementControl(
+                placement: o["placement"] as? String ?? "corner"
+            )
+
+        case "RefreshRateControl":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawHz = (o["target_hz"] as? NSNumber)?.intValue ?? 60
+            return .refreshRateControl(
+                targetHz: UInt16(max(1, min(Int(UInt16.max), rawHz)))
+            )
+
+        case "VideoQualityControl":
+            guard let o = val as? [String: Any] else { return nil }
+            return .videoQualityControl(
+                colorMode: o["color_mode"] as? String ?? "auto"
             )
 
         case "Ping":
@@ -516,6 +664,52 @@ public enum ProtocolCodec {
             cleaned = String(cleaned.unicodeScalars.prefix(200))
         }
         return cleaned
+    }
+
+    public static func clientCapabilities(
+        maxRefreshHz: UInt16,
+        formFactor: String,
+        displayPlacement: String,
+        supportsHevc10Bit: Bool,
+        supportsHevc444: Bool,
+        supportsClientCursor: Bool,
+        supportsStylus: Bool
+    ) -> Data? {
+        encodeJSON([
+            "ClientCapabilities": [
+                "max_refresh_hz": maxRefreshHz,
+                "form_factor": formFactor,
+                "display_placement": displayPlacement,
+                "supports_hevc_10bit": supportsHevc10Bit,
+                "supports_hevc_444": supportsHevc444,
+                "supports_client_cursor": supportsClientCursor,
+                "supports_stylus": supportsStylus,
+            ]
+        ])
+    }
+
+    public static func displayPlacementControl(placement: String) -> Data? {
+        encodeJSON([
+            "DisplayPlacementControl": [
+                "placement": placement,
+            ]
+        ])
+    }
+
+    public static func refreshRateControl(targetHz: UInt16) -> Data? {
+        encodeJSON([
+            "RefreshRateControl": [
+                "target_hz": targetHz,
+            ]
+        ])
+    }
+
+    public static func videoQualityControl(colorMode: String) -> Data? {
+        encodeJSON([
+            "VideoQualityControl": [
+                "color_mode": colorMode,
+            ]
+        ])
     }
 
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {

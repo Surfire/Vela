@@ -149,6 +149,68 @@ public struct VelaPairingInfo: Sendable, Equatable {
         return sorted.first?.ip ?? ""
     }
 
+    /// Detects whether an IPv4 address / interface pair matches a typical USB Ethernet / RNDIS
+    /// tethering link (`192.168.42.x` Android USB tethering or `172.20.x.x` USB Ethernet) without
+    /// altering existing LAN/Tailscale classification priority.
+    public static func isLikelyUsbEthernetIPv4(_ ip: String, ifaceName: String) -> Bool {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              let a = UInt8(parts[0]),
+              let b = UInt8(parts[1]),
+              let c = UInt8(parts[2]),
+              UInt8(parts[3]) != nil
+        else {
+            return false
+        }
+        guard ifaceName.hasPrefix("en") || ifaceName.hasPrefix("bridge") else {
+            return false
+        }
+        if a == 192 && b == 168 && c == 42 {
+            return true
+        }
+        if a == 172 && b == 20 {
+            return true
+        }
+        return false
+    }
+
+    /// Detects an active USB Ethernet / RNDIS IPv4 address if one is attached, preserving
+    /// existing LAN and Tailscale priority untouched.
+    public static func detectUsbEthernetIPv4() -> String? {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return nil
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let ptr = cursor {
+            defer { cursor = ptr.pointee.ifa_next }
+            let flags = Int32(ptr.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let rc = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard rc == 0 else { continue }
+            let nullIdx = hostBuf.firstIndex(of: 0) ?? hostBuf.count
+            let ip = String(decoding: hostBuf.prefix(nullIdx).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let ifaceName = String(cString: ptr.pointee.ifa_name)
+            if isLikelyUsbEthernetIPv4(ip, ifaceName: ifaceName) {
+                return ip
+            }
+        }
+        return nil
+    }
+
     /// Auto-detects live non-loopback LAN and Tailscale IPv4 addresses via `getifaddrs`.
     public static func detectLocalIPv4s() -> (lan: String, tailscale: String) {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -251,24 +313,28 @@ public struct VelaPairingInfo: Sendable, Equatable {
     }
 }
 
-/// Non-blocking snapshot of the Mac host's LAN and Tailscale reachability for UI display.
+/// Non-blocking snapshot of the Mac host's LAN, Tailscale, and optional USB Ethernet reachability for UI display.
 public struct VelaNetworkSummary: Sendable, Equatable {
     public let lanIp: String
     public let tailscaleIp: String
     public let magicDNSSuffix: String?
+    public let usbEthernetIp: String?
 
     public var hasLan: Bool { !lanIp.isEmpty }
     public var hasTailscale: Bool { !tailscaleIp.isEmpty }
+    public var hasUsbEthernet: Bool { !(usbEthernetIp ?? "").isEmpty }
 
-    public init(lanIp: String, tailscaleIp: String, magicDNSSuffix: String? = nil) {
+    public init(lanIp: String, tailscaleIp: String, magicDNSSuffix: String? = nil, usbEthernetIp: String? = nil) {
         self.lanIp = lanIp
         self.tailscaleIp = tailscaleIp
         self.magicDNSSuffix = magicDNSSuffix
+        self.usbEthernetIp = usbEthernetIp
     }
 
-    /// Detects live LAN IPv4, Tailscale IPv4, and optional `*.ts.net` MagicDNS search suffix without spawning subprocesses.
+    /// Detects live LAN IPv4, Tailscale IPv4, optional USB Ethernet IPv4, and optional `*.ts.net` MagicDNS search suffix without spawning subprocesses.
     public static func detect() -> VelaNetworkSummary {
         let detected = VelaPairingInfo.detectLocalIPv4s()
+        let usbIp = VelaPairingInfo.detectUsbEthernetIPv4()
         let suffix: String?
         if !detected.tailscale.isEmpty,
            let resolv = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) {
@@ -279,7 +345,8 @@ public struct VelaNetworkSummary: Sendable, Equatable {
         return VelaNetworkSummary(
             lanIp: detected.lan,
             tailscaleIp: detected.tailscale,
-            magicDNSSuffix: suffix
+            magicDNSSuffix: suffix,
+            usbEthernetIp: usbIp
         )
     }
 

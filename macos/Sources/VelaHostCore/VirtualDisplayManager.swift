@@ -2,9 +2,35 @@ import CoreGraphics
 import CVelaCore
 import Foundation
 
+/// Relative placement of Vela's virtual display against the Mac's primary display.
+public enum VelaDisplayPlacement: Int, Sendable, Equatable {
+    /// 1px diagonal corner touch so physical Mac mouse never wanders off accidentally (default for phones).
+    case corner = 0
+    /// Flush right edge of main display — physical mouse & windows glide across like Sidecar (default for tablets).
+    case right = 1
+    /// Flush left edge of main display.
+    case left = 2
+
+    public init(wireValue: String) {
+        switch wireValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "right": self = .right
+        case "left": self = .left
+        default: self = .corner
+        }
+    }
+
+    public var wireValue: String {
+        switch self {
+        case .corner: return "corner"
+        case .right: return "right"
+        case .left: return "left"
+        }
+    }
+}
+
 /// Manages a single session-scoped HiDPI virtual display with:
-/// - Paired Portrait + Landscape modes on the same CGDirectDisplayID (zero replug flicker)
-/// - 1px diagonal corner pinning to keep the physical Mac cursor from drifting in
+/// - Paired Portrait + Landscape modes at 60Hz or 120Hz on the same CGDirectDisplayID (zero replug flicker)
+/// - Configurable placement (`corner`, `right`, `left`) relative to the main display
 /// - On-demand session lifecycle (immediate teardown on explicit disconnect, 20s grace on sudden drop)
 public final class VirtualDisplayManager: @unchecked Sendable {
     private let lock = NSLock()
@@ -14,6 +40,8 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private var logicalShort: UInt32 = 540
     private var currentScale: UInt8 = 2
     private var currentOrientation: VelaOrientation = .portrait
+    private var currentRefreshHz: UInt16 = 60
+    private var currentPlacement: VelaDisplayPlacement = .corner
 
     public init() {}
 
@@ -24,9 +52,38 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return s.displayID
     }
 
+    public var refreshHz: UInt16 {
+        lock.withLock { currentRefreshHz }
+    }
+
+    public var placement: VelaDisplayPlacement {
+        lock.withLock { currentPlacement }
+    }
+
     public var currentBounds: CGRect {
         guard let id = displayID else { return CGDisplayBounds(CGMainDisplayID()) }
         return CGDisplayBounds(id)
+    }
+
+    /// Normalizes a requested refresh rate into supported macOS virtual display rates (`60` or `120` Hz).
+    public static func normalizeRefreshHz(_ hz: UInt16) -> UInt16 {
+        hz >= 90 ? 120 : 60
+    }
+
+    /// Pure placement origin math mirroring `VelaVirtualDisplayShim.applyPlacement:`.
+    public static func origin(
+        for placement: VelaDisplayPlacement,
+        mainBounds: CGRect,
+        virtualLogicalWidth: UInt32
+    ) -> CGPoint {
+        switch placement {
+        case .corner:
+            return CGPoint(x: mainBounds.maxX - 1, y: mainBounds.maxY - 1)
+        case .right:
+            return CGPoint(x: mainBounds.maxX, y: mainBounds.minY)
+        case .left:
+            return CGPoint(x: mainBounds.minX - CGFloat(virtualLogicalWidth), y: mainBounds.minY)
+        }
     }
 
     /// Computes even-aligned logical dimensions clamped cleanly for Phone, Foldable, and 11"-13" Tablet
@@ -44,19 +101,23 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return (alignedLong, alignedShort, UInt8(s))
     }
 
-    /// Ensures the virtual display exists and is configured to the requested orientation & aspect ratio.
+    /// Ensures the virtual display exists and is configured to the requested orientation, aspect ratio,
+    /// refresh rate (`60` or `120` Hz), and placement (`corner`, `right`, `left`).
     /// Returns `(displayID, pixelWidth, pixelHeight, scale)`.
     public func ensureDisplay(
         physWidth: UInt16,
         physHeight: UInt16,
         scale: UInt8,
-        orientation: VelaOrientation
+        orientation: VelaOrientation,
+        refreshHz: UInt16 = 60,
+        placement: VelaDisplayPlacement = .corner
     ) -> (CGDirectDisplayID, UInt16, UInt16, UInt8)? {
         lock.lock()
         teardownWorkItem?.cancel()
         teardownWorkItem = nil
 
         let dims = Self.computeLogicalDims(physWidth: physWidth, physHeight: physHeight, scale: scale)
+        let normalizedHz = Self.normalizeRefreshHz(refreshHz)
 
         if let existing = shim, existing.displayID != kCGNullDirectDisplay {
             // Always query LIVE CoreGraphics mode: WindowServer can silently reset a virtual display
@@ -64,7 +125,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             existing.refreshCurrentModeFromDisplay()
             let targetLogW = orientation == .portrait ? dims.short : dims.long
             let targetLogH = orientation == .portrait ? dims.long : dims.short
-            let needsApply = (
+            let needsModeApply = (
                 dims.long != logicalLong
                 || dims.short != logicalShort
                 || dims.scale != currentScale
@@ -72,21 +133,29 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 || existing.currentLogicalWidth != targetLogW
                 || existing.currentLogicalHeight != targetLogH
                 || orientation != currentOrientation
+                || normalizedHz != currentRefreshHz
             )
-            if needsApply {
+            let placementChanged = (placement != currentPlacement || existing.currentPlacement != placement.rawValue)
+            currentPlacement = placement
+
+            if needsModeApply {
                 let ok = existing.applyOrientationPortrait(
                     orientation == .portrait,
                     logicalLong: dims.long,
                     logicalShort: dims.short,
-                    scale: dims.scale
+                    scale: dims.scale,
+                    refreshRate: Double(normalizedHz)
                 )
                 if ok {
                     logicalLong = dims.long
                     logicalShort = dims.short
                     currentScale = existing.currentScale
                     currentOrientation = orientation
-                    _ = existing.pinToMainDisplayCorner()
+                    currentRefreshHz = normalizedHz
+                    _ = existing.applyPlacement(placement.rawValue)
                 }
+            } else if placementChanged {
+                _ = existing.applyPlacement(placement.rawValue)
             }
             let res = (existing.displayID, UInt16(existing.currentWidth), UInt16(existing.currentHeight), existing.currentScale)
             lock.unlock()
@@ -98,7 +167,9 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             logicalLong: dims.long,
             logicalShort: dims.short,
             scale: dims.scale,
-            portrait: orientation == .portrait
+            portrait: orientation == .portrait,
+            refreshRate: Double(normalizedHz),
+            placement: placement.rawValue
         )
         guard let created, created.displayID != kCGNullDirectDisplay else {
             lock.unlock()
@@ -110,9 +181,51 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         self.logicalShort = dims.short
         self.currentScale = created.currentScale
         self.currentOrientation = orientation
+        self.currentRefreshHz = normalizedHz
+        self.currentPlacement = placement
         let res = (created.displayID, UInt16(created.currentWidth), UInt16(created.currentHeight), created.currentScale)
         lock.unlock()
         return res
+    }
+
+    /// Updates virtual display placement live without tearing down or recreating the display.
+    @discardableResult
+    public func setPlacement(_ placement: VelaDisplayPlacement) -> Bool {
+        lock.lock()
+        currentPlacement = placement
+        let existing = shim
+        lock.unlock()
+        guard let existing, existing.displayID != kCGNullDirectDisplay else { return true }
+        return existing.applyPlacement(placement.rawValue)
+    }
+
+    /// Updates virtual display refresh rate (`60` or `120` Hz) live on the same displayID.
+    @discardableResult
+    public func setRefreshHz(_ hz: UInt16) -> Bool {
+        let normalizedHz = Self.normalizeRefreshHz(hz)
+        lock.lock()
+        let changed = (normalizedHz != currentRefreshHz)
+        currentRefreshHz = normalizedHz
+        guard let existing = shim, existing.displayID != kCGNullDirectDisplay else {
+            lock.unlock()
+            return true
+        }
+        guard changed else {
+            lock.unlock()
+            return true
+        }
+        let ok = existing.applyOrientationPortrait(
+            currentOrientation == .portrait,
+            logicalLong: logicalLong,
+            logicalShort: logicalShort,
+            scale: currentScale,
+            refreshRate: Double(normalizedHz)
+        )
+        if ok {
+            _ = existing.applyPlacement(currentPlacement.rawValue)
+        }
+        lock.unlock()
+        return ok
     }
 
     /// Verifies the live CoreGraphics mode of the active virtual display against the desired HiDPI
@@ -137,10 +250,11 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 currentOrientation == .portrait,
                 logicalLong: logicalLong,
                 logicalShort: logicalShort,
-                scale: currentScale
+                scale: currentScale,
+                refreshRate: Double(currentRefreshHz)
             )
             if ok {
-                _ = existing.pinToMainDisplayCorner()
+                _ = existing.applyPlacement(currentPlacement.rawValue)
                 repaired = true
             }
         }
