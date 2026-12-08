@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MACOS_DIR="$ROOT/macos"
 APP_DIR="${VELA_BUILD_APP_DIR:-$MACOS_DIR/build/VelaHost.app}"
-VELA_VERSION="${VELA_VERSION:-0.3.0}"
-VELA_BUILD_NUMBER="${VELA_BUILD_NUMBER:-4}"
+VELA_VERSION="${VELA_VERSION:-0.5.0}"
+VELA_BUILD_NUMBER="${VELA_BUILD_NUMBER:-5}"
 VELA_SKIP_SIGN="${VELA_SKIP_SIGN:-0}"
 LIB_PATH="$MACOS_DIR/Sources/CVelaCore/lib/libvela_ffi.a"
 
