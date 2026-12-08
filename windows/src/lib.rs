@@ -1,0 +1,19 @@
+//! Native Windows 10/11 Host library crate (`vela-win`) for Vela.
+//!
+//! Cross-platform modules compile and pass unit/integration tests on both macOS and Windows.
+//! Native Win32/WGC/MediaFoundation/WASAPI/WebView2 backends are gated behind `#[cfg(windows)]`.
+
+pub mod audio;
+pub mod capture;
+pub mod clipboard;
+pub mod config;
+pub mod display;
+pub mod input;
+pub mod keymap;
+pub mod mdns;
+pub mod pairing;
+pub mod session;
+pub mod tray;
+pub mod ui_window;
+pub mod updater;
+pub mod windows_mgr;

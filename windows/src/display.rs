@@ -1,0 +1,326 @@
+//! Graceful Dual-Mode Virtual Display probing & monitor selection for Windows 10/11.
+//!
+//! Probes installed IddCx indirect/virtual display adapters (e.g. SudoMaker Virtual Display Driver,
+//! Parsec VDD, Indirect Display Driver) via `EnumDisplayDevicesW`, preferring a virtual monitor
+//! when available and falling back seamlessly to the active physical monitor otherwise.
+
+use serde::{Deserialize, Serialize};
+
+/// Guided install URL surfaced in Settings UI when no IddCx virtual display driver is installed.
+pub const VIRTUAL_DISPLAY_GUIDE_URL: &str =
+    "https://github.com/VirtualDrivers/Virtual-Display-Driver";
+
+/// Public status summary exposed to `SessionController` and WebView2 UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayModeStatus {
+    pub has_virtual_display: bool,
+    pub active_monitor_name: String,
+    pub width: u16,
+    pub height: u16,
+    pub scale: u8,
+}
+
+impl Default for DisplayModeStatus {
+    fn default() -> Self {
+        Self {
+            has_virtual_display: false,
+            active_monitor_name: "Primary Display".to_string(),
+            width: 1920,
+            height: 1080,
+            scale: 1,
+        }
+    }
+}
+
+/// Normalized geometry and metadata for one active Windows display adapter/monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorDescriptor {
+    pub device_name: String,
+    pub adapter_string: String,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    pub left: i32,
+    pub top: i32,
+    pub width: u16,
+    pub height: u16,
+    pub scale: u8,
+}
+
+/// Identifies known Windows IddCx virtual display adapters by `DeviceString` or `DeviceID`.
+pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool {
+    let combined = format!(
+        "{} {}",
+        adapter_string.to_ascii_lowercase(),
+        device_id.to_ascii_lowercase()
+    );
+    const MARKERS: &[&str] = &[
+        "virtual display",
+        "sudomaker",
+        "mttvdd",
+        "parsec virtual",
+        "parsec vdd",
+        "indirect display",
+        "iddsampledriver",
+        "iddcx",
+        "usb mobile monitor",
+        "spacedesk",
+        "amyuni",
+        "apollo virtual",
+    ];
+    MARKERS.iter().any(|m| combined.contains(m))
+}
+
+/// Selects the active monitor for capture/input honoring `prefer_virtual`.
+/// Falls back seamlessly to the primary physical monitor if no virtual display is present.
+pub fn select_active_display(
+    monitors: &[MonitorDescriptor],
+    prefer_virtual: bool,
+) -> (DisplayModeStatus, Option<MonitorDescriptor>) {
+    let has_virtual = monitors.iter().any(|m| m.is_virtual);
+    let chosen = if prefer_virtual {
+        monitors
+            .iter()
+            .find(|m| m.is_virtual)
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+    } else {
+        monitors
+            .iter()
+            .find(|m| m.is_primary && !m.is_virtual)
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+    };
+
+    match chosen {
+        Some(m) => {
+            let label = if m.adapter_string.trim().is_empty() {
+                m.device_name.clone()
+            } else {
+                m.adapter_string.clone()
+            };
+            (
+                DisplayModeStatus {
+                    has_virtual_display: has_virtual,
+                    active_monitor_name: label,
+                    width: m.width.max(640),
+                    height: m.height.max(480),
+                    scale: m.scale.clamp(1, 3),
+                },
+                Some(m.clone()),
+            )
+        }
+        None => (DisplayModeStatus::default(), None),
+    }
+}
+
+/// Probes connected Windows displays via `EnumDisplayDevicesW` & `EnumDisplaySettingsW`.
+pub fn probe_displays(prefer_virtual: bool) -> DisplayModeStatus {
+    let monitors = enumerate_monitors();
+    select_active_display(&monitors, prefer_virtual).0
+}
+
+/// Returns the target monitor's desktop bounding rectangle `(left, top, width, height)` in pixels.
+pub fn target_monitor_bounds(prefer_virtual: bool) -> (i32, i32, i32, i32) {
+    let monitors = enumerate_monitors();
+    match select_active_display(&monitors, prefer_virtual).1 {
+        Some(m) => (m.left, m.top, i32::from(m.width), i32::from(m.height)),
+        None => (0, 0, 1920, 1080),
+    }
+}
+
+/// Enumerates active displays on Windows; returns an empty list on non-Windows hosts.
+pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
+    #[cfg(windows)]
+    {
+        windows_impl::enumerate_monitors_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Returns the Win32 `HMONITOR` for the currently selected capture monitor.
+#[cfg(windows)]
+pub fn target_hmonitor(prefer_virtual: bool) -> Option<windows::Win32::Graphics::Gdi::HMONITOR> {
+    windows_impl::target_hmonitor_win32(prefer_virtual)
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{MonitorDescriptor, is_virtual_display_adapter, select_active_display};
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+        ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW, HMONITOR,
+        MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+    };
+    use windows_core::PCWSTR;
+
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    pub fn enumerate_monitors_win32() -> Vec<MonitorDescriptor> {
+        let mut out = Vec::new();
+        let mut idx: u32 = 0;
+
+        loop {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() };
+            if !ok {
+                break;
+            }
+            idx += 1;
+
+            if (dd.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0) == 0 {
+                continue;
+            }
+
+            let device_name = utf16_z_to_string(&dd.DeviceName);
+            let adapter_string = utf16_z_to_string(&dd.DeviceString);
+            let device_id = utf16_z_to_string(&dd.DeviceID);
+            let is_primary = (dd.StateFlags.0 & DISPLAY_DEVICE_PRIMARY_DEVICE.0) != 0;
+
+            // Also inspect the attached monitor string (second-level EnumDisplayDevicesW)
+            // because some IddCx drivers advertise "Virtual Display" on the monitor node.
+            let mut monitor_string = String::new();
+            let mut monitor_id = String::new();
+            let mut mon_dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if unsafe {
+                EnumDisplayDevicesW(PCWSTR::from_raw(dd.DeviceName.as_ptr()), 0, &mut mon_dd, 0)
+                    .as_bool()
+            } {
+                monitor_string = utf16_z_to_string(&mon_dd.DeviceString);
+                monitor_id = utf16_z_to_string(&mon_dd.DeviceID);
+            }
+
+            let is_virtual = is_virtual_display_adapter(&adapter_string, &device_id)
+                || is_virtual_display_adapter(&monitor_string, &monitor_id);
+
+            let mut devmode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let (left, top, width, height, scale) = if unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR::from_raw(dd.DeviceName.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut devmode,
+                )
+                .as_bool()
+            } {
+                let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
+                let w = devmode.dmPelsWidth.clamp(640, u32::from(u16::MAX)) as u16;
+                let h = devmode.dmPelsHeight.clamp(480, u32::from(u16::MAX)) as u16;
+                let dpi_scale = if devmode.dmLogPixels >= 168 { 2 } else { 1 };
+                (pos.x, pos.y, w, h, dpi_scale)
+            } else {
+                (0, 0, 1920, 1080, 1)
+            };
+
+            let display_label = if !monitor_string.trim().is_empty()
+                && !monitor_string.eq_ignore_ascii_case("Generic PnP Monitor")
+            {
+                monitor_string
+            } else {
+                adapter_string
+            };
+
+            out.push(MonitorDescriptor {
+                device_name,
+                adapter_string: display_label,
+                is_primary,
+                is_virtual,
+                left,
+                top,
+                width,
+                height,
+                scale,
+            });
+        }
+
+        out
+    }
+
+    pub fn target_hmonitor_win32(prefer_virtual: bool) -> Option<HMONITOR> {
+        let monitors = enumerate_monitors_win32();
+        let chosen = select_active_display(&monitors, prefer_virtual).1?;
+        let center = POINT {
+            x: chosen.left + i32::from(chosen.width) / 2,
+            y: chosen.top + i32::from(chosen.height) / 2,
+        };
+        let hm = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+        (!hm.is_invalid()).then_some(hm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_known_virtual_display_drivers() {
+        assert!(is_virtual_display_adapter(
+            "SudoMaker Virtual Display Adapter",
+            "ROOT\\MttVDD"
+        ));
+        assert!(is_virtual_display_adapter(
+            "Parsec Virtual Display Adapter",
+            "ROOT\\DISPLAY\\0001"
+        ));
+        assert!(is_virtual_display_adapter(
+            "Indirect Display Device",
+            "IddSampleDriver"
+        ));
+        assert!(!is_virtual_display_adapter(
+            "NVIDIA GeForce RTX 4080",
+            "PCI\\VEN_10DE"
+        ));
+    }
+
+    #[test]
+    fn dual_mode_prefers_virtual_and_falls_back_to_physical() {
+        let physical = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "Dell U2723QE".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2,
+        };
+        let virtual_disp = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+        };
+
+        let (status_v, chosen_v) =
+            select_active_display(&[physical.clone(), virtual_disp.clone()], true);
+        assert!(status_v.has_virtual_display);
+        assert_eq!(status_v.active_monitor_name, "SudoMaker Virtual Display");
+        assert_eq!(status_v.width, 1920);
+        assert_eq!(chosen_v.unwrap().device_name, r"\\.\DISPLAY2");
+
+        let (status_p, _) = select_active_display(&[physical], true);
+        assert!(!status_p.has_virtual_display);
+        assert_eq!(status_p.active_monitor_name, "Dell U2723QE");
+        assert_eq!(status_p.width, 3840);
+    }
+}

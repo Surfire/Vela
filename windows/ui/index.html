@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vela Host</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="vela-shell">
+    <!-- Editorial Sidebar -->
+    <aside class="vela-sidebar">
+      <div class="sidebar-brand">
+        <!-- 13-Facet Vela Origami Wing-Sail Emblem (docs/brand/vela-logo.svg) -->
+        <svg class="brand-emblem" viewBox="100 100 824 824" aria-label="Vela">
+          <rect x="100" y="100" width="824" height="824" rx="185" fill="#052028" />
+          <g shape-rendering="geometricPrecision">
+            <polygon points="420,178 624,354 754,536 650,672 488,636 334,622 404,376" fill="#17C2D6" />
+            <polygon points="224,718 534,728 804,686 706,784 580,814 348,822" fill="#0E88A1" />
+            <polygon points="420,178 518,412 404,376" fill="#B4FAFF" />
+            <polygon points="420,178 624,354 518,412" fill="#50E5F2" />
+            <polygon points="404,376 518,412 334,622" fill="#7AF0FA" />
+            <polygon points="518,412 560,548 334,622" fill="#2AD1E3" />
+            <polygon points="518,412 624,354 560,548" fill="#17B5CA" />
+            <polygon points="624,354 754,536 560,548" fill="#0F91AB" />
+            <polygon points="334,622 560,548 488,636" fill="#159FB8" />
+            <polygon points="488,636 560,548 650,672" fill="#0D7991" />
+            <polygon points="560,548 754,536 650,672" fill="#085970" />
+            <polygon points="224,718 534,728 348,822" fill="#6CEBF7" />
+            <polygon points="534,728 580,814 348,822" fill="#1CB8CE" />
+            <polygon points="534,728 804,686 580,814" fill="#118CA6" />
+            <polygon points="804,686 706,784 580,814" fill="#08576E" />
+          </g>
+        </svg>
+        <div>
+          <div class="brand-name">Vela</div>
+          <div class="brand-sub" data-zh="Windows 宿主机" data-en="Windows Host">Windows 宿主机</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" role="tablist">
+        <button class="nav-item active" data-tab="pair" type="button">
+          <span class="nav-title" data-zh="配对与连接" data-en="Pairing & Status">配对与连接</span>
+          <span class="nav-sub" data-zh="二维码、网络与显示器" data-en="QR, network & display">二维码、网络与显示器</span>
+        </button>
+        <button class="nav-item" data-tab="settings" type="button">
+          <span class="nav-title" data-zh="偏好设置" data-en="Settings">偏好设置</span>
+          <span class="nav-sub" data-zh="自启动、剪贴板与中继" data-en="Startup, clipboard & relay">自启动、剪贴板与中继</span>
+        </button>
+        <button class="nav-item" data-tab="about" type="button">
+          <span class="nav-title" data-zh="更新与关于" data-en="Updates & About">更新与关于</span>
+          <span class="nav-sub" data-zh="版本通道与开源信息" data-en="Release channel & license">版本通道与开源信息</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="status-pill" class="status-pill neutral">
+          <span class="status-dot"></span>
+          <span id="status-pill-text" data-zh="等待连接" data-en="Ready to Pair">等待连接</span>
+        </div>
+        <div id="version-meta" class="version-meta">v0.1.0 · MIT</div>
+      </div>
+    </aside>
+
+    <!-- Main Editorial Canvas -->
+    <main class="vela-canvas">
+      <!-- Panel 1: Pairing & Virtual Display -->
+      <section id="panel-pair" class="panel">
+        <header class="section-header">
+          <div class="section-kicker" data-zh="ANDROID → WINDOWS 远程桌面" data-en="ANDROID → WINDOWS REMOTE DESKTOP">ANDROID → WINDOWS 远程桌面</div>
+          <h1 data-zh="扫码配对这台 Windows" data-en="Pair this Windows PC">扫码配对这台 Windows</h1>
+          <p data-zh="使用 Android 端 Vela 扫描二维码，通过 QUIC 加密直连或 Tailscale 秒级接入。" data-en="Scan with Vela on Android to connect over encrypted QUIC on LAN or Tailscale.">使用 Android 端 Vela 扫描二维码，通过 QUIC 加密直连或 Tailscale 秒级接入。</p>
+        </header>
+
+        <div class="pair-grid">
+          <article class="card qr-card">
+            <div class="card-head">
+              <span class="card-title" data-zh="配对二维码" data-en="PAIRING QR">配对二维码</span>
+              <span id="host-name-badge" class="badge">Windows PC</span>
+            </div>
+            <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
+            <div class="qr-actions">
+              <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对 JSON" data-en="Copy Pairing JSON">复制配对 JSON</button>
+            </div>
+          </article>
+
+          <div class="pair-stack">
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title" data-zh="连接与网络" data-en="NETWORK & TLS">连接与网络</span>
+                <span id="live-rtt-badge" class="badge subtle">-- ms</span>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row">
+                  <span class="kv-key" data-zh="局域网 IPv4" data-en="LAN IPv4">局域网 IPv4</span>
+                  <code id="kv-lan" class="kv-val">--</code>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">Tailscale IPv4</span>
+                  <code id="kv-ts" class="kv-val">--</code>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key" data-zh="QUIC 端口" data-en="QUIC Port">QUIC 端口</span>
+                  <code id="kv-port" class="kv-val">47890</code>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key" data-zh="TLS 指纹" data-en="TLS Fingerprint">TLS 指纹</span>
+                  <code id="kv-fp" class="kv-val mono-truncate">--</code>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title" data-zh="显示器模式" data-en="DISPLAY MODE">显示器模式</span>
+                <span id="vdd-badge" class="badge amber" data-zh="物理显示器" data-en="Physical Monitor">物理显示器</span>
+              </div>
+              <div class="display-summary">
+                <div id="display-name" class="display-name">Primary Display</div>
+                <div id="display-res" class="display-res">1920 × 1080 · 1×</div>
+              </div>
+              <p id="vdd-hint" class="card-desc" data-zh="未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。" data-en="No virtual display driver detected; streaming your active physical monitor seamlessly. Install an open-source IddCx virtual display driver for a dedicated phone canvas.">未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。</p>
+              <div class="inline-actions">
+                <button id="btn-vdd-guide" class="btn secondary" type="button" data-zh="查看虚拟显示器驱动指南" data-en="Virtual Display Driver Guide">查看虚拟显示器驱动指南</button>
+                <button id="btn-refresh-display" class="btn ghost" type="button" data-zh="重新检测" data-en="Re-scan">重新检测</button>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 2: Settings -->
+      <section id="panel-settings" class="panel" hidden>
+        <header class="section-header">
+          <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
+          <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
+          <p data-zh="所有设置保存在 %APPDATA%\Vela\config.json，修改后立即生效。" data-en="Stored in %APPDATA%\Vela\config.json and applied immediately.">所有设置保存在 %APPDATA%\Vela\config.json，修改后立即生效。</p>
+        </header>
+
+        <article class="card settings-card">
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="登录 Windows 时自动启动" data-en="Launch at Windows Sign-in">登录 Windows 时自动启动</div>
+              <div class="row-desc" data-zh="写入 HKCU\...\Run\Vela，开机静默驻留系统托盘" data-en="Starts silently in the system tray via HKCU\...\Run\Vela">写入 HKCU\...\Run\Vela，开机静默驻留系统托盘</div>
+            </div>
+            <input id="opt-launch" type="checkbox" class="switch" />
+          </label>
+          <div class="hairline"></div>
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="双向剪贴板同步（不污染历史）" data-en="Bidirectional Clipboard Sync">双向剪贴板同步（不污染历史）</div>
+              <div class="row-desc" data-zh="自动标记 CanIncludeInClipboardHistory = 0，避免污染 Win+V 历史" data-en="Marks remote pushes with CanIncludeInClipboardHistory = 0 to keep Win+V clean">自动标记 CanIncludeInClipboardHistory = 0，避免污染 Win+V 历史</div>
+            </div>
+            <input id="opt-clipboard" type="checkbox" class="switch" />
+          </label>
+          <div class="hairline"></div>
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="优先使用虚拟显示器" data-en="Prefer Virtual Display">优先使用虚拟显示器</div>
+              <div class="row-desc" data-zh="检测到 SudoMaker / Parsec VDD 时自动切换至虚拟画布" data-en="Automatically stream SudoMaker / Parsec VDD when installed">检测到 SudoMaker / Parsec VDD 时自动切换至虚拟画布</div>
+            </div>
+            <input id="opt-vdd" type="checkbox" class="switch" />
+          </label>
+          <div class="hairline"></div>
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="WASAPI 系统音频串流" data-en="WASAPI System Audio Streaming">WASAPI 系统音频串流</div>
+              <div class="row-desc" data-zh="48kHz 立体声低延迟环回采集，按需开启" data-en="48kHz stereo loopback capture streamed on demand">48kHz 立体声低延迟环回采集，按需开启</div>
+            </div>
+            <input id="opt-audio" type="checkbox" class="switch" />
+          </label>
+          <div class="hairline"></div>
+          <label class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="启用 P2P 穿透与自定义中继" data-en="Enable P2P & Custom Relay">启用 P2P 穿透与自定义中继</div>
+              <div class="row-desc" data-zh="无公网 IP 时通过中继协助建立端到端加密通道" data-en="Assists NAT traversal with optional custom HTTPS relay">无公网 IP 时通过中继协助建立端到端加密通道</div>
+            </div>
+            <input id="opt-p2p" type="checkbox" class="switch" />
+          </label>
+
+          <div class="field-row">
+            <label for="opt-relay" class="row-title" data-zh="自定义 Relay URL（可选，须 https://）" data-en="Custom Relay URL (Optional, https://)">自定义 Relay URL（可选，须 https://）</label>
+            <input id="opt-relay" type="url" class="text-input" placeholder="https://relay.example.com" />
+          </div>
+
+          <div class="field-row split">
+            <div>
+              <label for="opt-port" class="row-title" data-zh="QUIC 监听端口" data-en="QUIC Listen Port">QUIC 监听端口</label>
+              <input id="opt-port" type="number" min="1024" max="65535" class="text-input short" value="47890" />
+            </div>
+            <div>
+              <label for="opt-lang" class="row-title" data-zh="界面语言" data-en="Interface Language">界面语言</label>
+              <select id="opt-lang" class="text-input short">
+                <option value="zh-Hans">简体中文</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="save-bar">
+            <button id="btn-save-config" class="btn primary" type="button" data-zh="保存设置" data-en="Save Settings">保存设置</button>
+          </div>
+        </article>
+      </section>
+
+      <!-- Panel 3: Updates & About -->
+      <section id="panel-about" class="panel" hidden>
+        <header class="section-header">
+          <div class="section-kicker" data-zh="版本与开源" data-en="RELEASES & ABOUT">版本与开源</div>
+          <h1 data-zh="更新与关于" data-en="Updates & About">更新与关于</h1>
+          <p data-zh="纯 Rust 原生 Windows 宿主机（无 Electron、无 FFmpeg），基于 QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI。" data-en="Pure Rust native Windows Host (zero Electron, zero FFmpeg) powered by QUIC Stream-per-Frame, WGC, Media Foundation, and WASAPI.">纯 Rust 原生 Windows 宿主机（无 Electron、无 FFmpeg），基于 QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI。</p>
+        </header>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-title" data-zh="检查更新" data-en="SOFTWARE UPDATES">检查更新</span>
+            <span id="about-version-pill" class="badge">v0.1.0</span>
+          </div>
+          <div class="field-row split">
+            <div>
+              <label for="opt-channel" class="row-title" data-zh="更新通道" data-en="Update Channel">更新通道</label>
+              <select id="opt-channel" class="text-input short">
+                <option value="stable">正式版 Stable</option>
+                <option value="prerelease">抢先测试版 RC</option>
+              </select>
+            </div>
+            <div class="align-end">
+              <button id="btn-check-updates" class="btn primary" type="button" data-zh="立即检查更新" data-en="Check for Updates">立即检查更新</button>
+            </div>
+          </div>
+          <div id="update-status" class="update-status" data-zh="点击检查 GitHub Releases 最新版本（含 SHA-256 校验）。" data-en="Checks GitHub Releases with SHA-256 verification.">点击检查 GitHub Releases 最新版本（含 SHA-256 校验）。</div>
+        </article>
+
+        <!-- Lumen-faithful heart + sparkles colophon -->
+        <div class="about-colophon-wrap">
+          <div id="about-colophon" class="about-colophon" aria-label="用爱和 Gemini 打造">
+            <svg class="about-colophon-heart" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 13.7s-5.3-3.3-5.3-7.1A3.1 3.1 0 0 1 8 4.4a3.1 3.1 0 0 1 5.3 2.2c0 3.8-5.3 7.1-5.3 7.1Z" fill="currentColor" />
+            </svg>
+            <span class="about-colophon-text">
+              <span data-zh="用爱和" data-en="Built with love and">用爱和</span>
+              <span class="about-colophon-brand">Gemini</span>
+              <span id="about-colophon-suffix" data-zh="打造" data-en="">打造</span>
+            </span>
+            <svg class="about-colophon-sparkles" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M9.5 1.8l1 2.7 2.7 1-2.7 1-1 2.7-1-2.7-2.7-1 2.7-1 1-2.7ZM4 8.8l.65 1.65L6.3 11.1l-1.65.65L4 13.4l-.65-1.65-1.65-.65 1.65-.65L4 8.8Z" fill="currentColor" />
+            </svg>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

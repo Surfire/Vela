@@ -1,6 +1,7 @@
 package app.vela.android.prefs
 
 import android.content.SharedPreferences
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,6 +20,27 @@ class VelaAppPrefsTest {
 
         VelaAppPrefs.setRemoteAudioEnabled(prefs, true)
         assertTrue(VelaAppPrefs.isRemoteAudioEnabled(prefs))
+    }
+
+    @Test
+    fun clipboardSyncP2pAndCustomRelayDefaultsAndPersistence() {
+        assertTrue(VelaAppPrefs.DEFAULT_CLIPBOARD_SYNC_ENABLED)
+        assertTrue(VelaAppPrefs.DEFAULT_P2P_ENABLED)
+        assertEquals("", VelaAppPrefs.DEFAULT_CUSTOM_RELAY_URL)
+
+        val prefs = InMemorySharedPreferences()
+        assertTrue(VelaAppPrefs.isClipboardSyncEnabled(prefs))
+        assertTrue(VelaAppPrefs.isP2pEnabled(prefs))
+        assertEquals("", VelaAppPrefs.getCustomRelayUrl(prefs))
+
+        VelaAppPrefs.setClipboardSyncEnabled(prefs, false)
+        assertFalse(VelaAppPrefs.isClipboardSyncEnabled(prefs))
+
+        VelaAppPrefs.setP2pEnabled(prefs, false)
+        assertFalse(VelaAppPrefs.isP2pEnabled(prefs))
+
+        VelaAppPrefs.setCustomRelayUrl(prefs, "  https://relay.vela.example  ")
+        assertEquals("https://relay.vela.example", VelaAppPrefs.getCustomRelayUrl(prefs))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

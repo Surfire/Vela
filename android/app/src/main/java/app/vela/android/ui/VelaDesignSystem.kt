@@ -363,6 +363,48 @@ object VelaIcons {
         }
     }
 
+    val ChevronDown: ImageVector by lazy {
+        icon("ChevronDown") {
+            path(stroke = stroke, strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(6f, 9.5f); lineTo(12f, 15.5f); lineTo(18f, 9.5f)
+            }
+        }
+    }
+
+    val VolumeOn: ImageVector by lazy {
+        icon("VolumeOn") {
+            path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 9.5f); lineTo(8f, 9.5f); lineTo(13f, 5.5f); lineTo(13f, 18.5f); lineTo(8f, 14.5f); lineTo(4f, 14.5f); close()
+                moveTo(16.2f, 8.8f); quadTo(18.6f, 12f, 16.2f, 15.2f)
+                moveTo(18.7f, 6.4f); quadTo(22.2f, 12f, 18.7f, 17.6f)
+            }
+        }
+    }
+
+    val VolumeOff: ImageVector by lazy {
+        icon("VolumeOff") {
+            path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 9.5f); lineTo(8f, 9.5f); lineTo(13f, 5.5f); lineTo(13f, 18.5f); lineTo(8f, 14.5f); lineTo(4f, 14.5f); close()
+                moveTo(16.2f, 9.2f); lineTo(21f, 14.8f)
+                moveTo(21f, 9.2f); lineTo(16.2f, 14.8f)
+            }
+        }
+    }
+
+    val UploadFile: ImageVector by lazy {
+        icon("UploadFile") {
+            path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 15.5f); lineTo(12f, 4.5f)
+                moveTo(8f, 8.5f); lineTo(12f, 4.5f); lineTo(16f, 8.5f)
+                moveTo(4.5f, 14.5f); lineTo(4.5f, 18f)
+                quadTo(4.5f, 19.5f, 6f, 19.5f)
+                lineTo(18f, 19.5f)
+                quadTo(19.5f, 19.5f, 19.5f, 18f)
+                lineTo(19.5f, 14.5f)
+            }
+        }
+    }
+
     val Lock: ImageVector by lazy {
         icon("Lock") {
             path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {

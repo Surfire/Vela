@@ -1,25 +1,26 @@
 //! QUIC Stream-per-Frame transport with:
 //! - Hard 1120B UDP payload cap (safe over 5G IPv6 + FlClash TUN + Tailscale 1280B MTU)
 //! - TLS 1.3 certificate SHA-256 fingerprint pinning (with TOFU first-pair support)
-//! - Happy Eyeballs concurrent LAN / Tailscale endpoint racing
+//! - Happy Eyeballs concurrent LAN / Tailscale / pure-Rust `iroh` P2P endpoint racing
 //! - GOP-epoch fenced Stream-per-Frame video sender/receiver (zero broken reference chains)
 //! - RTT-gradient adaptive bitrate controller (ABR)
 
 pub mod abr;
+pub mod p2p;
 pub mod tls;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use quinn::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream, TransportConfig};
+use quinn::{Endpoint, IdleTimeout, TransportConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use vela_protocol::{
     AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, FileStreamHeader,
     MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD, StillFrameHeader, UniStreamKind,
@@ -27,6 +28,7 @@ use vela_protocol::{
 };
 
 pub use abr::{AbrAction, AbrController};
+pub use p2p::VELA_P2P_ALPN;
 pub use tls::{HostIdentity, format_fingerprint_hex, parse_fingerprint_hex, sha256_fingerprint};
 
 /// Max time a reference video frame stream may remain queued before triggering a new GOP IDR.
@@ -62,10 +64,269 @@ pub enum TransportError {
     Protocol(#[from] vela_protocol::ProtocolError),
     #[error("file transfer error: {0}")]
     FileTransfer(String),
+    #[error("P2P transport error: {0}")]
+    P2p(String),
     #[error("all candidate endpoints failed: {0}")]
     AllEndpointsFailed(String),
     #[error("connection closed")]
     Closed,
+}
+
+struct OwnedP2pEndpoint(iroh::Endpoint);
+
+impl OwnedP2pEndpoint {
+    fn close_async(&self) {
+        if !self.0.is_closed()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let ep = self.0.clone();
+            handle.spawn(async move {
+                ep.close().await;
+            });
+        }
+    }
+}
+
+impl Drop for OwnedP2pEndpoint {
+    fn drop(&mut self) {
+        self.close_async();
+    }
+}
+
+#[derive(Clone)]
+enum QuicConn {
+    Direct(quinn::Connection),
+    P2p {
+        conn: iroh::endpoint::Connection,
+        owned_endpoint: Option<Arc<OwnedP2pEndpoint>>,
+    },
+}
+
+enum QuicSendStream {
+    Direct(quinn::SendStream),
+    P2p(iroh::endpoint::SendStream),
+}
+
+enum QuicRecvStream {
+    Direct(quinn::RecvStream),
+    P2p(iroh::endpoint::RecvStream),
+}
+
+impl QuicConn {
+    async fn open_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), TransportError> {
+        match self {
+            Self::Direct(c) => {
+                let (s, r) = c.open_bi().await?;
+                Ok((QuicSendStream::Direct(s), QuicRecvStream::Direct(r)))
+            }
+            Self::P2p { conn, .. } => {
+                let (s, r) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| TransportError::P2p(format!("open_bi failed: {e}")))?;
+                Ok((QuicSendStream::P2p(s), QuicRecvStream::P2p(r)))
+            }
+        }
+    }
+
+    async fn accept_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), TransportError> {
+        match self {
+            Self::Direct(c) => {
+                let (s, r) = c.accept_bi().await?;
+                Ok((QuicSendStream::Direct(s), QuicRecvStream::Direct(r)))
+            }
+            Self::P2p { conn, .. } => {
+                let (s, r) = conn
+                    .accept_bi()
+                    .await
+                    .map_err(|e| TransportError::P2p(format!("accept_bi failed: {e}")))?;
+                Ok((QuicSendStream::P2p(s), QuicRecvStream::P2p(r)))
+            }
+        }
+    }
+
+    async fn open_uni(&self) -> Result<QuicSendStream, TransportError> {
+        match self {
+            Self::Direct(c) => Ok(QuicSendStream::Direct(c.open_uni().await?)),
+            Self::P2p { conn, .. } => {
+                let s = conn
+                    .open_uni()
+                    .await
+                    .map_err(|e| TransportError::P2p(format!("open_uni failed: {e}")))?;
+                Ok(QuicSendStream::P2p(s))
+            }
+        }
+    }
+
+    async fn accept_uni(&self) -> Result<QuicRecvStream, TransportError> {
+        match self {
+            Self::Direct(c) => Ok(QuicRecvStream::Direct(c.accept_uni().await?)),
+            Self::P2p { conn, .. } => {
+                let r = conn
+                    .accept_uni()
+                    .await
+                    .map_err(|e| TransportError::P2p(format!("accept_uni failed: {e}")))?;
+                Ok(QuicRecvStream::P2p(r))
+            }
+        }
+    }
+
+    fn rtt(&self) -> Duration {
+        match self {
+            Self::Direct(c) => c.rtt(),
+            Self::P2p { conn, .. } => {
+                let paths = conn.paths();
+                paths
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .or_else(|| paths.iter().next())
+                    .map(|p| p.rtt())
+                    .unwrap_or(Duration::from_millis(50))
+            }
+        }
+    }
+
+    fn remote_address(&self) -> SocketAddr {
+        match self {
+            Self::Direct(c) => c.remote_address(),
+            Self::P2p { conn, .. } => {
+                let paths = conn.paths();
+                let chosen = paths
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .or_else(|| paths.iter().next());
+                if let Some(path) = chosen
+                    && let iroh::TransportAddr::Ip(addr) = path.remote_addr()
+                {
+                    return *addr;
+                }
+                SocketAddr::from(([0, 0, 0, 0], 0))
+            }
+        }
+    }
+
+    fn remote_label(&self) -> String {
+        match self {
+            Self::Direct(c) => c.remote_address().to_string(),
+            Self::P2p { conn, .. } => p2p::classify_p2p_path(conn),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Direct(c) => c.close_reason().is_some(),
+            Self::P2p { conn, .. } => conn.close_reason().is_some(),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Direct(c) => c.close(0u32.into(), b"bye"),
+            Self::P2p {
+                conn,
+                owned_endpoint,
+            } => {
+                conn.close(0u32.into(), b"bye");
+                if let Some(ep) = owned_endpoint {
+                    ep.close_async();
+                }
+            }
+        }
+    }
+}
+
+impl QuicSendStream {
+    async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+        match self {
+            Self::Direct(s) => Ok(s.write_all(buf).await?),
+            Self::P2p(s) => s
+                .write_all(buf)
+                .await
+                .map_err(|e| TransportError::P2p(format!("stream write failed: {e}"))),
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            Self::Direct(s) => {
+                let _ = s.finish();
+            }
+            Self::P2p(s) => {
+                let _ = s.finish();
+            }
+        }
+    }
+
+    fn reset(&mut self, code: u32) {
+        match self {
+            Self::Direct(s) => {
+                let _ = s.reset(code.into());
+            }
+            Self::P2p(s) => {
+                let _ = s.reset(code.into());
+            }
+        }
+    }
+
+    async fn stopped(&mut self) {
+        match self {
+            Self::Direct(s) => {
+                let _ = s.stopped().await;
+            }
+            Self::P2p(s) => {
+                let _ = s.stopped().await;
+            }
+        }
+    }
+}
+
+impl QuicRecvStream {
+    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
+        match self {
+            Self::Direct(r) => Ok(r.read_exact(buf).await?),
+            Self::P2p(r) => r
+                .read_exact(buf)
+                .await
+                .map_err(|e| TransportError::P2p(format!("stream read_exact failed: {e}"))),
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransportError> {
+        match self {
+            Self::Direct(r) => r
+                .read(buf)
+                .await
+                .map_err(|e| TransportError::FileTransfer(format!("stream read error: {e}"))),
+            Self::P2p(r) => r
+                .read(buf)
+                .await
+                .map_err(|e| TransportError::P2p(format!("stream read error: {e}"))),
+        }
+    }
+
+    async fn read_to_end(&mut self, size_limit: usize) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::Direct(r) => r
+                .read_to_end(size_limit)
+                .await
+                .map_err(|e| TransportError::P2p(format!("stream read_to_end error: {e}"))),
+            Self::P2p(r) => r
+                .read_to_end(size_limit)
+                .await
+                .map_err(|e| TransportError::P2p(format!("stream read_to_end error: {e}"))),
+        }
+    }
+
+    fn stop(&mut self, code: u32) {
+        match self {
+            Self::Direct(r) => {
+                let _ = r.stop(code.into());
+            }
+            Self::P2p(r) => {
+                let _ = r.stop(code.into());
+            }
+        }
+    }
 }
 
 fn build_transport_config() -> Arc<TransportConfig> {
@@ -85,18 +346,43 @@ fn build_transport_config() -> Arc<TransportConfig> {
 pub struct VelaServer {
     endpoint: Endpoint,
     identity: HostIdentity,
+    p2p_endpoint: Option<iroh::Endpoint>,
+}
+
+enum IncomingKind {
+    Direct(quinn::Incoming),
+    P2p(iroh::endpoint::Incoming),
 }
 
 /// Pending QUIC incoming client connection awaiting TLS + Stream-0 setup.
-pub struct IncomingClient(quinn::Incoming);
+pub struct IncomingClient(IncomingKind);
 
 impl IncomingClient {
     /// Completes the QUIC/TLS handshake and opens the bidirectional control stream.
     /// Bounded by a 10-second handshake timeout so stalled/aborted peers never leak tasks.
     pub async fn accept(self) -> Result<VelaSession, TransportError> {
-        let conn = tokio::time::timeout(Duration::from_secs(10), self.0)
-            .await
-            .map_err(|_| TransportError::Tls("incoming QUIC handshake timed out".into()))??;
+        let conn = match self.0 {
+            IncomingKind::Direct(inc) => {
+                let c = tokio::time::timeout(Duration::from_secs(10), inc)
+                    .await
+                    .map_err(|_| {
+                        TransportError::Tls("incoming QUIC handshake timed out".into())
+                    })??;
+                QuicConn::Direct(c)
+            }
+            IncomingKind::P2p(inc) => {
+                let c = tokio::time::timeout(Duration::from_secs(10), inc)
+                    .await
+                    .map_err(|_| TransportError::P2p("incoming P2P handshake timed out".into()))?
+                    .map_err(|e| {
+                        TransportError::P2p(format!("incoming P2P handshake failed: {e}"))
+                    })?;
+                QuicConn::P2p {
+                    conn: c,
+                    owned_endpoint: None,
+                }
+            }
+        };
         let (ctrl_send, ctrl_recv) =
             tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
                 .await
@@ -116,7 +402,33 @@ impl VelaServer {
         server_config.transport_config(build_transport_config());
 
         let endpoint = Endpoint::server(server_config, bind_addr)?;
-        Ok(Self { endpoint, identity })
+        Ok(Self {
+            endpoint,
+            identity,
+            p2p_endpoint: None,
+        })
+    }
+
+    /// Binds both the direct `quinn` QUIC listener and (when `p2p_enabled`) an `iroh` P2P endpoint.
+    pub async fn bind_with_p2p(
+        bind_addr: SocketAddr,
+        cert_dir: Option<&Path>,
+        p2p_enabled: bool,
+        custom_relay_url: Option<&str>,
+    ) -> Result<Self, TransportError> {
+        let mut server = Self::bind(bind_addr, cert_dir)?;
+        if p2p_enabled {
+            match p2p::bind_p2p_server(cert_dir, custom_relay_url).await {
+                Ok(p2p_ep) => {
+                    server.p2p_endpoint = Some(p2p_ep);
+                }
+                Err(e) => {
+                    server.close();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(server)
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
@@ -127,10 +439,29 @@ impl VelaServer {
         format_fingerprint_hex(&self.identity.fingerprint)
     }
 
+    /// Returns the server's `iroh` P2P EndpointId string when P2P is enabled.
+    pub fn p2p_endpoint_id(&self) -> Option<String> {
+        self.p2p_endpoint.as_ref().map(|ep| ep.id().to_string())
+    }
+
     /// Returns the next raw incoming QUIC connection immediately without blocking on handshake.
+    /// Races both direct `quinn` and `iroh` P2P endpoints when P2P is enabled.
     /// Returns `None` only when the server endpoint itself has been closed.
     pub async fn accept_incoming(&self) -> Option<IncomingClient> {
-        self.endpoint.accept().await.map(IncomingClient)
+        if let Some(p2p_ep) = &self.p2p_endpoint {
+            tokio::select! {
+                direct = self.endpoint.accept() => direct.map(|inc| IncomingClient(IncomingKind::Direct(inc))),
+                p2p_inc = p2p_ep.accept() => match p2p_inc {
+                    Some(inc) => Some(IncomingClient(IncomingKind::P2p(inc))),
+                    None => self.endpoint.accept().await.map(|inc| IncomingClient(IncomingKind::Direct(inc))),
+                },
+            }
+        } else {
+            self.endpoint
+                .accept()
+                .await
+                .map(|inc| IncomingClient(IncomingKind::Direct(inc)))
+        }
     }
 
     /// Accepts the next fully-established client session, skipping any failed/aborted handshakes
@@ -146,6 +477,29 @@ impl VelaServer {
 
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"server shutdown");
+        if let Some(p2p_ep) = &self.p2p_endpoint
+            && !p2p_ep.is_closed()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let ep = p2p_ep.clone();
+            handle.spawn(async move {
+                ep.close().await;
+            });
+        }
+    }
+}
+
+impl Drop for VelaServer {
+    fn drop(&mut self) {
+        if let Some(p2p_ep) = &self.p2p_endpoint
+            && !p2p_ep.is_closed()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let ep = p2p_ep.clone();
+            handle.spawn(async move {
+                ep.close().await;
+            });
+        }
     }
 }
 
@@ -204,6 +558,138 @@ pub async fn connect_race(
     Err(TransportError::AllEndpointsFailed(errors.join("; ")))
 }
 
+/// 3-tier Happy Eyeballs concurrent QUIC race across LAN, Tailscale/secondary IPs, and pure-Rust
+/// `iroh` P2P NAT traversal:
+/// - `t = 0ms`: `candidates[0]` (LAN mDNS)
+/// - `t = +120ms`: `candidates[1..]` (Tailscale / secondary IPs)
+/// - `t = +350ms`: `iroh` P2P dial (only when `p2p_enabled && p2p_endpoint_id` is non-empty;
+///   starts immediately at `t = 0ms` when `candidates` is empty, or wakes early if all direct
+///   candidates fail before 350ms).
+///
+/// Returns `(VelaSession, connected_label, observed_fingerprint_hex)`.
+pub async fn connect_race_with_p2p(
+    candidates: &[SocketAddr],
+    pinned_fp: Option<&str>,
+    p2p_endpoint_id: Option<&str>,
+    p2p_enabled: bool,
+    custom_relay_url: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<(VelaSession, String, String), TransportError> {
+    let p2p_id_owned = p2p_endpoint_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let use_p2p = p2p_enabled && p2p_id_owned.is_some();
+
+    if candidates.is_empty() && !use_p2p {
+        return Err(TransportError::AllEndpointsFailed(
+            "no candidate addresses or P2P endpoint ID".into(),
+        ));
+    }
+
+    tls::install_crypto_provider();
+    let pinned_raw = pinned_fp
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pinned = match pinned_raw.as_deref() {
+        Some(hex) => Some(
+            parse_fingerprint_hex(hex)
+                .map_err(|e| TransportError::Tls(format!("invalid pinned fingerprint: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let relay_owned = custom_relay_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if use_p2p {
+        // Validate relay URL upfront so malformed URLs fail cleanly.
+        let _ = p2p::parse_custom_relay_url(relay_owned.as_deref())?;
+    }
+
+    let total_attempts = candidates.len() + usize::from(use_p2p);
+    let mut handles = Vec::with_capacity(total_attempts);
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<Result<(VelaSession, String, String), String>>(total_attempts);
+
+    let remaining_direct = Arc::new(AtomicUsize::new(candidates.len()));
+    let direct_all_failed = Arc::new(Notify::new());
+
+    for (idx, &addr) in candidates.iter().enumerate() {
+        let tx = tx.clone();
+        let remaining_direct = remaining_direct.clone();
+        let direct_all_failed = direct_all_failed.clone();
+        handles.push(tokio::spawn(async move {
+            if idx > 0 {
+                // Tier 2: Tailscale / secondary IPs start at +120ms (staggered slightly before P2P).
+                let delay_ms = (120 + 30 * (idx as u64 - 1)).min(240);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let res = connect_single(addr, pinned, connect_timeout).await;
+            match res {
+                Ok((sess, a, fp)) => {
+                    let _ = tx.send(Ok((sess, a.to_string(), fp))).await;
+                }
+                Err(e) => {
+                    if remaining_direct.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        direct_all_failed.notify_waiters();
+                    }
+                    let _ = tx.send(Err(format!("{addr}: {e}"))).await;
+                }
+            }
+        }));
+    }
+
+    if let Some(p2p_id) = p2p_id_owned
+        && use_p2p
+    {
+        let tx = tx.clone();
+        let has_direct = !candidates.is_empty();
+        let direct_all_failed = direct_all_failed.clone();
+        let remaining_direct = remaining_direct.clone();
+        let pinned_passthrough = pinned_raw.unwrap_or_default();
+        handles.push(tokio::spawn(async move {
+            if has_direct && remaining_direct.load(Ordering::Acquire) > 0 {
+                // Tier 3: P2P starts at +350ms, or immediately if all direct candidates already failed.
+                let notified = direct_all_failed.notified();
+                if remaining_direct.load(Ordering::Acquire) > 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                        _ = notified => {}
+                    }
+                }
+            }
+            let res = connect_single_p2p(
+                &p2p_id,
+                relay_owned.as_deref(),
+                connect_timeout,
+                pinned_passthrough,
+            )
+            .await;
+            let _ = tx
+                .send(res.map_err(|e| format!("p2p({p2p_id}): {e}")))
+                .await;
+        }));
+    }
+    drop(tx);
+
+    let mut errors = Vec::new();
+    while let Some(res) = rx.recv().await {
+        match res {
+            Ok(winner) => {
+                for h in handles {
+                    h.abort();
+                }
+                return Ok(winner);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(TransportError::AllEndpointsFailed(errors.join("; ")))
+}
+
 async fn connect_single(
     addr: SocketAddr,
     pinned: Option<[u8; 32]>,
@@ -224,14 +710,34 @@ async fn connect_single(
         .await
         .map_err(|_| TransportError::Tls("QUIC handshake timed out".into()))??;
 
-    let (ctrl_send, ctrl_recv) = conn.open_bi().await?;
+    let qconn = QuicConn::Direct(conn);
+    let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
     let fp_hex = observed_fp
         .lock()
         .unwrap()
         .map(|b| format_fingerprint_hex(&b))
         .unwrap_or_default();
 
-    Ok((VelaSession::new(conn, ctrl_send, ctrl_recv), addr, fp_hex))
+    Ok((VelaSession::new(qconn, ctrl_send, ctrl_recv), addr, fp_hex))
+}
+
+async fn connect_single_p2p(
+    endpoint_id_str: &str,
+    custom_relay_url: Option<&str>,
+    timeout: Duration,
+    pinned_passthrough: String,
+) -> Result<(VelaSession, String, String), TransportError> {
+    let (ep, conn, path_label) = p2p::dial_p2p(endpoint_id_str, custom_relay_url, timeout).await?;
+    let qconn = QuicConn::P2p {
+        conn,
+        owned_endpoint: Some(Arc::new(OwnedP2pEndpoint(ep))),
+    };
+    let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
+    Ok((
+        VelaSession::new(qconn, ctrl_send, ctrl_recv),
+        path_label,
+        pinned_passthrough,
+    ))
 }
 
 #[derive(Debug)]
@@ -257,18 +763,19 @@ struct InFlightStream {
     abort_handle: tokio::task::AbortHandle,
 }
 
-/// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client).
+/// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
+/// unified transparently across direct `quinn` QUIC and `iroh` P2P connections).
 pub struct VelaSession {
-    conn: Connection,
-    ctrl_send: Mutex<SendStream>,
-    ctrl_recv: Mutex<RecvStream>,
+    conn: QuicConn,
+    ctrl_send: Mutex<QuicSendStream>,
+    ctrl_recv: Mutex<QuicRecvStream>,
     in_flight_video: Mutex<Vec<InFlightStream>>,
     active_send_gop: Mutex<u32>,
     latest_recv_gop: Mutex<u32>,
 }
 
 impl VelaSession {
-    fn new(conn: Connection, ctrl_send: SendStream, ctrl_recv: RecvStream) -> Self {
+    fn new(conn: QuicConn, ctrl_send: QuicSendStream, ctrl_recv: QuicRecvStream) -> Self {
         Self {
             conn,
             ctrl_send: Mutex::new(ctrl_send),
@@ -287,8 +794,18 @@ impl VelaSession {
         self.conn.remote_address()
     }
 
+    /// Human-readable peer endpoint label: `"ip:port"` for direct QUIC, or
+    /// `"p2p:direct:<short_id>"` / `"p2p:relay:<short_id>"` for `iroh` P2P.
+    pub fn remote_label(&self) -> String {
+        self.conn.remote_label()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.is_closed()
+    }
+
     pub fn close(&self) {
-        self.conn.close(0u32.into(), b"bye");
+        self.conn.close();
     }
 
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), TransportError> {
@@ -365,9 +882,9 @@ impl VelaSession {
         let handle = tokio::spawn(async move {
             if let Ok(mut uni) = conn.open_uni().await {
                 if uni.write_all(&head).await.is_ok() && uni.write_all(&payload).await.is_ok() {
-                    let _ = uni.finish();
+                    uni.finish();
                 } else {
-                    let _ = uni.reset(1u32.into());
+                    uni.reset(1);
                 }
             }
         });
@@ -393,7 +910,7 @@ impl VelaSession {
         let mut uni = self.conn.open_uni().await?;
         uni.write_all(&head).await?;
         uni.write_all(&payload).await?;
-        let _ = uni.finish();
+        uni.finish();
         Ok(())
     }
 
@@ -414,7 +931,7 @@ impl VelaSession {
         let mut uni = self.conn.open_uni().await?;
         uni.write_all(&head).await?;
         uni.write_all(&payload).await?;
-        let _ = uni.finish();
+        uni.finish();
         Ok(())
     }
 
@@ -460,7 +977,7 @@ impl VelaSession {
             file = f;
             buf = b;
             if n == 0 {
-                let _ = send.reset(1u32.into());
+                send.reset(1);
                 return Err(TransportError::FileTransfer(format!(
                     "unexpected EOF while streaming file ({remaining} bytes remaining)"
                 )));
@@ -469,7 +986,7 @@ impl VelaSession {
             send.write_all(&buf[..n]).await?;
             remaining -= n as u64;
         }
-        let _ = send.finish();
+        send.finish();
 
         let mut ack = [0u8; 1];
         recv.read_exact(&mut ack).await?;
@@ -498,7 +1015,7 @@ impl VelaSession {
         recv.read_exact(&mut magic).await?;
         if magic[0] != BIDI_STREAM_FILE_TRANSFER {
             let _ = send.write_all(&[0x00]).await;
-            let _ = send.finish();
+            send.finish();
             return Err(TransportError::Protocol(
                 vela_protocol::ProtocolError::UnknownStreamKind(magic[0]),
             ));
@@ -549,7 +1066,7 @@ impl VelaSession {
                     drop(file);
                     let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
-                    let _ = send.finish();
+                    send.finish();
                     return Err(TransportError::FileTransfer(format!(
                         "truncated file stream: expected {} bytes, got {received}",
                         header.size_bytes
@@ -578,13 +1095,13 @@ impl VelaSession {
                 Ok(Err(io_err)) => {
                     let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
-                    let _ = send.finish();
+                    send.finish();
                     return Err(TransportError::Io(io_err));
                 }
                 Err(join_err) => {
                     let _ = std::fs::remove_file(&temp_path);
                     let _ = send.write_all(&[0x00]).await;
-                    let _ = send.finish();
+                    send.finish();
                     return Err(TransportError::FileTransfer(format!(
                         "file write task failed: {join_err}"
                     )));
@@ -600,7 +1117,7 @@ impl VelaSession {
                 drop(file);
                 let _ = std::fs::remove_file(&temp_path);
                 let _ = send.write_all(&[0x00]).await;
-                let _ = send.finish();
+                send.finish();
                 return Err(TransportError::FileTransfer(
                     "file stream exceeded declared size_bytes".into(),
                 ));
@@ -619,7 +1136,7 @@ impl VelaSession {
             .map_err(|e| TransportError::FileTransfer(format!("file flush task failed: {e}")))??;
 
         send.write_all(&[FILE_STREAM_ACK_OK]).await?;
-        let _ = send.finish();
+        send.finish();
         // Wait for the QUIC peer to acknowledge the 1-byte ack + FIN so an immediate
         // session close on the receiver side never races ahead of the ack packet.
         let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
@@ -661,7 +1178,7 @@ impl VelaSession {
                         if header.is_keyframe() && header.gop_id >= *latest {
                             *latest = header.gop_id;
                         } else if header.gop_id < *latest {
-                            let _ = uni.stop(0u32.into());
+                            uni.stop(0);
                             continue;
                         }
                     }
@@ -699,7 +1216,7 @@ impl VelaSession {
                         continue;
                     };
                     let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
-                        let _ = uni.stop(0u32.into());
+                        uni.stop(0);
                         continue;
                     };
                     return Ok(ReceivedMedia::Audio {
@@ -1074,5 +1591,240 @@ mod tests {
         client.close();
         server_task.await.unwrap();
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn p2p_secret_key_persists_with_0600_and_validates_relay_url() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vela_p2p_key_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let k1 = p2p::load_or_generate_secret_key(Some(&temp_dir)).unwrap();
+        let k2 = p2p::load_or_generate_secret_key(Some(&temp_dir)).unwrap();
+        assert_eq!(k1.public(), k2.public());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(temp_dir.join("p2p_secret.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Ephemeral keys differ
+        let e1 = p2p::load_or_generate_secret_key(None).unwrap();
+        let e2 = p2p::load_or_generate_secret_key(None).unwrap();
+        assert_ne!(e1.public(), e2.public());
+
+        // Relay URL validation
+        assert!(p2p::parse_custom_relay_url(None).unwrap().is_none());
+        assert!(p2p::parse_custom_relay_url(Some("   ")).unwrap().is_none());
+        assert!(
+            p2p::parse_custom_relay_url(Some("https://relay.example.com"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            p2p::parse_custom_relay_url(Some("http://127.0.0.1:3340"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(p2p::parse_custom_relay_url(Some("ftp://relay.example.com")).is_err());
+        assert!(p2p::parse_custom_relay_url(Some("relay.example.com")).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn p2p_loopback_fallback_when_direct_candidates_unreachable() {
+        use vela_protocol::AudioCodec;
+
+        let server = VelaServer::bind_with_p2p("127.0.0.1:0".parse().unwrap(), None, true, None)
+            .await
+            .expect("bind server with p2p");
+        let p2p_id = server
+            .p2p_endpoint_id()
+            .expect("p2p endpoint id must be present");
+        assert!(!p2p_id.is_empty());
+
+        // Allocate and immediately drop a UDP socket to get an unreachable loopback port.
+        let dead_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let unreachable_addr: SocketAddr = format!("127.0.0.1:{dead_port}").parse().unwrap();
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "vela_p2p_xfer_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let src_dir = temp_root.join("src");
+        let dst_dir = temp_root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let file_bytes: Vec<u8> = (0..(96 * 1024 + 13)).map(|i| (i % 251) as u8).collect();
+        let src_file = src_dir.join("p2p_test.bin");
+        std::fs::write(&src_file, &file_bytes).unwrap();
+        let expected_sha256 = {
+            let mut h = Sha256::new();
+            h.update(&file_bytes);
+            let digest: [u8; 32] = h.finalize().into();
+            format_fingerprint_hex(&digest)
+        };
+
+        let src_for_srv = src_file.clone();
+        let expected_for_srv = expected_sha256.clone();
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept p2p session");
+            assert!(session.remote_label().starts_with("p2p:"));
+            let ping = session.recv_control().await.expect("recv p2p ping");
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 2026 }));
+            session
+                .send_control(&ControlMessage::Pong {
+                    ts_us: 2026,
+                    rtt_us: 500,
+                    fps: 60,
+                    bitrate_kbps: 15_000,
+                })
+                .await
+                .expect("send p2p pong");
+
+            session
+                .send_video_frame(
+                    VideoFrameHeader {
+                        gop_id: 1,
+                        frame_id: 1,
+                        pts_us: 2000,
+                        width: 1280,
+                        height: 720,
+                        codec: VideoCodec::Hevc,
+                        flags: VIDEO_FLAG_KEYFRAME,
+                    },
+                    Bytes::from_static(b"\x00\x00\x00\x01P2P_IDR"),
+                )
+                .await
+                .expect("send p2p video");
+
+            session
+                .send_audio_frame(
+                    AudioFrameHeader {
+                        seq: 9,
+                        pts_us: 99_000,
+                        sample_rate: 48_000,
+                        channels: 2,
+                        codec: AudioCodec::Opus,
+                    },
+                    Bytes::from_static(b"P2P_OPUS"),
+                )
+                .await
+                .expect("send p2p audio");
+
+            let (sent_bytes, sent_sha) = session
+                .send_file_stream(55, &src_for_srv)
+                .await
+                .expect("send p2p file");
+            assert_eq!(sent_bytes, (96 * 1024 + 13) as u64);
+            assert_eq!(sent_sha, expected_for_srv);
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.close();
+        });
+
+        let (client, label, _fp) = connect_race_with_p2p(
+            &[unreachable_addr],
+            None,
+            Some(&p2p_id),
+            true,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("p2p fallback connect must succeed");
+        assert!(
+            label.starts_with("p2p:direct:"),
+            "expected direct local p2p path label, got {label}"
+        );
+
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 2026 })
+            .await
+            .expect("send p2p ping");
+        let pong = client.recv_control().await.expect("recv p2p pong");
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 2026, .. }));
+
+        let mut got_video = false;
+        let mut got_audio = false;
+        for _ in 0..2 {
+            match client.recv_media().await.expect("recv p2p media") {
+                ReceivedMedia::Video { payload, .. } => {
+                    assert_eq!(&payload[..], b"\x00\x00\x00\x01P2P_IDR");
+                    got_video = true;
+                }
+                ReceivedMedia::Audio { payload, .. } => {
+                    assert_eq!(&payload[..], b"P2P_OPUS");
+                    got_audio = true;
+                }
+                other => panic!("unexpected media: {other:?}"),
+            }
+        }
+        assert!(got_video && got_audio);
+
+        let (xfer_id, recv_path, recv_bytes, recv_sha) = client
+            .accept_file_stream(&dst_dir)
+            .await
+            .expect("accept p2p file stream");
+        assert_eq!(xfer_id, 55);
+        assert_eq!(recv_bytes, file_bytes.len() as u64);
+        assert_eq!(recv_sha, expected_sha256);
+        assert_eq!(std::fs::read(&recv_path).unwrap(), file_bytes);
+
+        client.close();
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn p2p_empty_candidates_dials_immediately() {
+        let server = VelaServer::bind_with_p2p("127.0.0.1:0".parse().unwrap(), None, true, None)
+            .await
+            .expect("bind server with p2p");
+        let p2p_id = server.p2p_endpoint_id().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let session = server.accept().await.expect("accept");
+            let ping = session.recv_control().await.unwrap();
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 1 }));
+            session
+                .send_control(&ControlMessage::Pong {
+                    ts_us: 1,
+                    rtt_us: 50,
+                    fps: 60,
+                    bitrate_kbps: 10_000,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server.close();
+        });
+
+        let (client, label, _) =
+            connect_race_with_p2p(&[], None, Some(&p2p_id), true, None, Duration::from_secs(5))
+                .await
+                .expect("empty candidates with p2p enabled must connect immediately");
+        assert!(label.starts_with("p2p:direct:"));
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let pong = client.recv_control().await.unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 1, .. }));
+        client.close();
+        srv_task.await.unwrap();
     }
 }

@@ -4,15 +4,16 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
- * Compact QR / clipboard pairing payload shared byte-for-byte with macOS `VelaHost.app`:
- * `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>"}`
+ * Compact QR / clipboard pairing payload shared byte-for-byte with macOS/Windows Vela Host:
+ * `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<endpointId>"}`
  */
 data class VelaPairingPayload(
     val name: String,
     val lanIp: String,
     val tailscaleIp: String,
     val port: Int,
-    val fingerprint: String
+    val fingerprint: String,
+    val p2pEndpointId: String = ""
 ) {
     companion object {
         const val DEFAULT_PORT: Int = 47890
@@ -37,6 +38,7 @@ data class VelaPairingPayload(
                 val lanIp = obj.optCleanString("lan") ?: return null
                 val tailscaleIp = obj.optCleanString("ts") ?: return null
                 val fpRaw = obj.optCleanString("fp") ?: return null
+                val p2pEndpointId = obj.optCleanString("p2p") ?: return null
 
                 val port = if (obj.has("port") && !obj.isNull("port")) {
                     obj.optStrictInt("port") ?: return null
@@ -45,8 +47,11 @@ data class VelaPairingPayload(
                 }
 
                 if (port !in 1..65535) return null
-                if (lanIp.isEmpty() && tailscaleIp.isEmpty()) return null
-                if (lanIp.any { it.isWhitespace() } || tailscaleIp.any { it.isWhitespace() }) return null
+                if (lanIp.isEmpty() && tailscaleIp.isEmpty() && p2pEndpointId.isEmpty()) return null
+                if (lanIp.any { it.isWhitespace() } ||
+                    tailscaleIp.any { it.isWhitespace() } ||
+                    p2pEndpointId.any { it.isWhitespace() }
+                ) return null
                 if (fpRaw.isNotEmpty() && !isValidSha256Hex(fpRaw)) return null
 
                 VelaPairingPayload(
@@ -54,7 +59,8 @@ data class VelaPairingPayload(
                     lanIp = lanIp,
                     tailscaleIp = tailscaleIp,
                     port = port,
-                    fingerprint = fpRaw.lowercase()
+                    fingerprint = fpRaw.lowercase(),
+                    p2pEndpointId = p2pEndpointId
                 )
             } catch (_: Throwable) {
                 null

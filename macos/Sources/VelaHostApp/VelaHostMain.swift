@@ -38,10 +38,21 @@ struct VelaHostMain {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("VelaHost", isDirectory: true)
 
+        let defaults = UserDefaults.standard
+        let enableP2P = defaults.object(forKey: "vela.p2pEnabled.v1") as? Bool ?? true
+        let customRelayURL = defaults.string(forKey: "vela.customRelayURL.v1") ?? ""
+        let clipboardSyncEnabled = defaults.object(forKey: "vela.clipboardSyncEnabled.v1") as? Bool ?? true
+
         let controller = HostSessionController()
+        controller.clipboardSyncEnabled = clipboardSyncEnabled
         let bindAddr = selfTest ? "127.0.0.1:0" : "0.0.0.0:\(port)"
 
-        guard let info = controller.start(bindAddr: bindAddr, certDir: appSupport.path) else {
+        guard let info = controller.start(
+            bindAddr: bindAddr,
+            certDir: appSupport.path,
+            enableP2P: enableP2P,
+            customRelayURL: customRelayURL
+        ) else {
             fputs("[vela-host] ERROR: Failed to bind QUIC server on \(bindAddr)\n", stderr)
             exit(1)
         }

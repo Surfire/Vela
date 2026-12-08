@@ -3,6 +3,7 @@ import CVelaCore
 import CoreGraphics
 import Darwin
 import Foundation
+import UserNotifications
 
 /// Top-level macOS Host coordinator wiring Rust QUIC server (`libvela_ffi.a`)
 /// to VirtualDisplayManager, CapturePipeline, and InputAndAXEngine.
@@ -10,10 +11,13 @@ public final class HostSessionController: @unchecked Sendable {
     private var serverHandle: OpaquePointer?
     public let displayManager = VirtualDisplayManager()
     public let inputEngine = InputAndAXEngine()
+    public let p2pBridge = VelaP2PBridge()
     private var capturePipeline: CapturePipeline?
+    private var clipboardSync: ClipboardSyncManager?
     private var currentCodec: VelaVideoCodec = .hevc
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
+    private let fileQueue = DispatchQueue(label: "app.vela.host.files", qos: .utility)
     private var appActivationObserver: NSObjectProtocol?
     private var screenLockedObserver: NSObjectProtocol?
     private var screenUnlockedObserver: NSObjectProtocol?
@@ -26,9 +30,36 @@ public final class HostSessionController: @unchecked Sendable {
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
     private var pendingWindowReturnItem: DispatchWorkItem?
+    private var nextFileTransferId: UInt64 = 1
+    private var incomingFiles: [UInt64: (filename: String, sizeBytes: UInt64, sha256Hex: String)] = [:]
+    private var outgoingFiles: [UInt64: URL] = [:]
     private let statusLock = NSLock()
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
+    private var _onFileTransferNotice: (@Sendable (_ message: String) -> Void)?
     private var _autoReturnPulledWindows: Bool = true
+    private var _clipboardSyncEnabled: Bool = true
+
+    /// Live P2P endpoint ID advertised via `VelaP2PBridge` (empty when unavailable/disabled).
+    public var p2pEndpointId: String {
+        p2pBridge.currentEndpointId
+    }
+
+    /// Whether bi-directional clipboard sync is enabled while a client is connected (default `true`).
+    public var clipboardSyncEnabled: Bool {
+        get {
+            statusLock.withLock { _clipboardSyncEnabled }
+        }
+        set {
+            statusLock.withLock { _clipboardSyncEnabled = newValue }
+            clipboardSync?.isEnabled = newValue
+        }
+    }
+
+    /// Optional notice callback invoked on incoming/outgoing file transfer milestones.
+    public var onFileTransferNotice: (@Sendable (_ message: String) -> Void)? {
+        get { statusLock.withLock { _onFileTransferNotice } }
+        set { statusLock.withLock { _onFileTransferNotice = newValue } }
+    }
 
     /// Whether pulled windows automatically return to physical displays when the Android client disconnects.
     public var autoReturnPulledWindows: Bool {
@@ -65,19 +96,50 @@ public final class HostSessionController: @unchecked Sendable {
             },
             onStill: { [weak self] gopId, frameId, w, h, fmt, payload in
                 self?.sendStill(gopId: gopId, frameId: frameId, width: w, height: h, format: fmt, data: payload)
+            },
+            onAudio: { [weak self] seq, ptsUs, sampleRate, channels, codec, data in
+                self?.sendAudioFrame(seq: seq, ptsUs: ptsUs, sampleRate: sampleRate, channels: channels, codec: codec, data: data)
             }
         ))
-    }
-
-    public func start(bindAddr: String = "0.0.0.0:47890", certDir: String) -> (port: UInt16, fingerprint: String)? {
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let handle = bindAddr.withCString { bindCStr in
-            certDir.withCString { certCStr in
-                vela_server_start(bindCStr, certCStr, hostEventTrampoline, selfPtr)
+        self.clipboardSync = ClipboardSyncManager(enabled: true) { [weak self] payload in
+            guard let self else { return }
+            self.workQueue.async { [weak self] in
+                guard let self, self.isClientConnected else { return }
+                switch payload {
+                case let .text(text, _):
+                    if let data = ProtocolCodec.clipboardPush(text: text) {
+                        self.sendControl(data)
+                    }
+                case let .image(mime, dataBase64, contentHash):
+                    if let data = ProtocolCodec.clipboardImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash) {
+                        self.sendControl(data)
+                    }
+                }
             }
         }
-        guard let handle else { return nil }
+    }
+
+    public func start(
+        bindAddr: String = "0.0.0.0:47890",
+        certDir: String,
+        enableP2P: Bool = true,
+        customRelayURL: String = ""
+    ) -> (port: UInt16, fingerprint: String)? {
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let config = VelaServerStartConfig(
+            bindAddr: bindAddr,
+            certDir: certDir,
+            enableP2P: enableP2P,
+            customRelayURL: customRelayURL
+        )
+        guard let handle = p2pBridge.startServerEx(
+            config: config,
+            callback: hostEventTrampoline,
+            userdata: selfPtr
+        ) else { return nil }
         self.serverHandle = handle
+        _ = p2pBridge.setFileDownloadDir(handle: handle, directory: VelaP2PBridge.defaultDownloadDirectoryURL.path)
+        _ = p2pBridge.p2pEndpointId(handle: handle)
         installAppActivationObserver()
         installScreenLockObservers()
         refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration: nil, locked: false)
@@ -89,6 +151,64 @@ public final class HostSessionController: @unchecked Sendable {
         return (port, fp)
     }
 
+    /// Computes SHA-256 on a background queue, emits `FileOffer`, and invokes `VelaP2PBridge.sendFile`.
+    public func sendFileToClient(
+        url: URL,
+        completion: @escaping @Sendable (Result<UInt64, Error>) -> Void
+    ) {
+        fileQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                let sizeBytes = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                guard sizeBytes > 0 else {
+                    throw NSError(
+                        domain: "VelaFileTransfer",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "无法发送空文件"]
+                    )
+                }
+                let sha256Hex = try VelaUpdater.sha256Hex(of: url)
+                let safeFilename = ProtocolCodec.sanitizeFilename(url.lastPathComponent)
+
+                self.workQueue.async { [weak self] in
+                    guard let self else { return }
+                    guard self.isClientConnected, self.serverHandle != nil else {
+                        completion(.failure(NSError(
+                            domain: "VelaFileTransfer",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "当前未连接客户端"]
+                        )))
+                        return
+                    }
+                    let transferId = self.nextFileTransferId
+                    self.nextFileTransferId &+= 1
+                    self.outgoingFiles[transferId] = url
+
+                    if let offer = ProtocolCodec.fileOffer(
+                        transferId: transferId,
+                        filename: safeFilename,
+                        sizeBytes: sizeBytes,
+                        sha256Hex: sha256Hex
+                    ) {
+                        self.sendControl(offer)
+                        print("[vela-file] Sent FileOffer #\(transferId): \(safeFilename) (\(sizeBytes) bytes, sha256=\(sha256Hex.prefix(12))); awaiting peer acceptance")
+                        completion(.success(transferId))
+                    } else {
+                        self.outgoingFiles.removeValue(forKey: transferId)
+                        completion(.failure(NSError(
+                            domain: "VelaFileTransfer",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: "无法编码文件发送请求"]
+                        )))
+                    }
+                }
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
     public func teardownVirtualDisplayNow() {
         Task { await self.capturePipeline?.stop() }
         inputEngine.returnAllPulledWindows()
@@ -96,6 +216,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public func stop() {
+        clipboardSync?.stopMonitoring()
         removeAppActivationObserver()
         removeScreenLockObservers()
         if let pipe = capturePipeline {
@@ -125,6 +246,8 @@ public final class HostSessionController: @unchecked Sendable {
                 self.pendingWindowReturnItem?.cancel()
                 self.pendingWindowReturnItem = nil
                 self.explicitDisconnectReceived = false
+                self.capturePipeline?.setAudioEnabled(true)
+                self.clipboardSync?.startMonitoring()
                 self.onStatusChange?(remote)
 
             case UInt32(VELA_EVENT_CLIENT_DISCONNECTED):
@@ -133,6 +256,9 @@ public final class HostSessionController: @unchecked Sendable {
                 self.explicitDisconnectReceived = false
                 self.isClientConnected = false
                 self.activeStreamTarget = nil
+                self.incomingFiles.removeAll()
+                self.outgoingFiles.removeAll()
+                self.clipboardSync?.stopMonitoring()
                 self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
                 Task { await self.capturePipeline?.stop() }
@@ -173,6 +299,9 @@ public final class HostSessionController: @unchecked Sendable {
             case UInt32(VELA_EVENT_CONTROL_JSON):
                 guard let msg = ProtocolCodec.decodeControl(data) else { return }
                 self.handleControl(msg)
+
+            case UInt32(VELA_EVENT_FILE_RECEIVED):
+                self.handleFileReceivedEvent(data)
 
             default:
                 break
@@ -388,7 +517,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .clipboardPush(text):
-            inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: false)
+            clipboardSync?.handleIncomingText(text)
 
         case let .switchSpace(dir):
             inputEngine.switchSpace(direction: dir, displayBounds: displayManager.currentBounds)
@@ -397,10 +526,68 @@ public final class HostSessionController: @unchecked Sendable {
             inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds)
 
         case let .audioControl(enabled):
-            print("[vela-host] AudioControl received (enabled=\(enabled)); Wave 1 no-op")
+            capturePipeline?.setAudioEnabled(enabled)
+            print("[vela-host] AudioControl updated (enabled=\(enabled))")
 
         case let .clipboardImage(mime, dataBase64, contentHash):
-            print("[vela-host] ClipboardImage received (mime=\(mime), b64Len=\(dataBase64.count), hash=\(contentHash.prefix(12))); Wave 1 no-op")
+            clipboardSync?.handleIncomingImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
+
+        case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
+            let safeName = ProtocolCodec.sanitizeFilename(filename)
+            let downloadDir = p2pBridge.downloadDirectory
+            let dirReady = p2pBridge.setFileDownloadDir(handle: serverHandle, directory: downloadDir)
+            guard dirReady, sizeBytes > 0 else {
+                let reason = dirReady ? "empty_file" : "download_dir_unavailable"
+                if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: reason) {
+                    sendControl(reject)
+                }
+                return
+            }
+            incomingFiles[transferId] = (filename: safeName, sizeBytes: sizeBytes, sha256Hex: sha256Hex)
+            if let accept = ProtocolCodec.fileResponse(transferId: transferId, accepted: true, reason: "") {
+                sendControl(accept)
+            }
+            print("[vela-file] Accepted FileOffer #\(transferId): \(safeName) (\(sizeBytes) bytes) -> \(downloadDir)")
+
+        case let .fileResponse(transferId, accepted, reason):
+            if accepted {
+                if let url = outgoingFiles[transferId], let handle = serverHandle {
+                    let started = p2pBridge.sendFile(handle: handle, transferId: transferId, filePath: url.path)
+                    if started {
+                        print("[vela-file] Peer accepted FileOffer #\(transferId); streaming \(url.lastPathComponent)")
+                    } else {
+                        outgoingFiles.removeValue(forKey: transferId)
+                        print("[vela-file] Failed to start file stream #\(transferId)")
+                        onFileTransferNotice?("文件发送失败：无法读取文件")
+                    }
+                } else {
+                    print("[vela-file] Peer accepted unknown/expired FileOffer #\(transferId)")
+                }
+            } else {
+                outgoingFiles.removeValue(forKey: transferId)
+                print("[vela-file] Peer rejected FileOffer #\(transferId): \(reason)")
+                onFileTransferNotice?("对方已拒绝接收文件")
+            }
+
+        case let .fileProgress(transferId, bytesDone, totalBytes, done, error):
+            if done {
+                let incoming = incomingFiles.removeValue(forKey: transferId)
+                let outgoing = outgoingFiles.removeValue(forKey: transferId)
+                let displayName = incoming?.filename ?? outgoing?.lastPathComponent ?? "文件 #\(transferId)"
+                if error.isEmpty {
+                    let savedDir = p2pBridge.downloadDirectory
+                    print("[vela-file] File transfer #\(transferId) completed: \(displayName) (\(bytesDone)/\(totalBytes) bytes, dir=\(savedDir))")
+                    if incoming != nil {
+                        Self.postGentleFileReceivedNotification(filename: displayName, directoryPath: savedDir)
+                        onFileTransferNotice?("已收到文件：\(displayName)")
+                    } else {
+                        onFileTransferNotice?("文件已发送：\(displayName)")
+                    }
+                } else {
+                    print("[vela-file] File transfer #\(transferId) failed: \(displayName) error=\(error)")
+                    onFileTransferNotice?("文件传输失败：\(error)")
+                }
+            }
 
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
@@ -633,14 +820,71 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    private func handleFileReceivedEvent(_ data: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let transferId = (obj["transfer_id"] as? NSNumber)?.uint64Value,
+              let rawPath = obj["path"] as? String,
+              !rawPath.isEmpty
+        else { return }
+
+        let sizeBytes = (obj["size_bytes"] as? NSNumber)?.uint64Value ?? 0
+        let actualSha = (obj["sha256_hex"] as? String ?? "").lowercased()
+        let offered = incomingFiles.removeValue(forKey: transferId)
+        let sourceURL = URL(fileURLWithPath: rawPath)
+
+        if let expectedSha = offered?.sha256Hex.lowercased(), !expectedSha.isEmpty, !actualSha.isEmpty, expectedSha != actualSha {
+            try? FileManager.default.removeItem(at: sourceURL)
+            print("[vela-file] SHA-256 mismatch on incoming transfer #\(transferId); discarded file")
+            onFileTransferNotice?("接收文件校验失败，已自动丢弃")
+            return
+        }
+
+        let downloadDirURL = URL(fileURLWithPath: p2pBridge.downloadDirectory, isDirectory: true)
+        let finalName = offered?.filename ?? sourceURL.lastPathComponent
+        var finalURL = sourceURL
+        if let offeredName = offered?.filename {
+            let dest = VelaP2PBridge.destinationURL(forIncomingFilename: offeredName, in: downloadDirURL)
+            if dest.path != sourceURL.path {
+                do {
+                    try FileManager.default.moveItem(at: sourceURL, to: dest)
+                    finalURL = dest
+                } catch {
+                    print("[vela-file] Kept received file at \(sourceURL.path) (rename failed: \(error))")
+                }
+            }
+        }
+        print("[vela-file] Received file #\(transferId): \(finalURL.lastPathComponent) (\(sizeBytes) bytes) -> \(finalURL.path)")
+        Self.postGentleFileReceivedNotification(filename: finalURL.lastPathComponent, directoryPath: downloadDirURL.path)
+        onFileTransferNotice?("已收到文件：\(finalName)")
+    }
+
     private func emitHostCapabilities() {
+        let endpointId = p2pBridge.p2pEndpointId(handle: serverHandle)
         if let caps = ProtocolCodec.hostCapabilities(
             hostOs: "macos",
-            audioSupported: false,
-            p2pEndpointId: "",
-            fileTransferSupported: false
+            audioSupported: true,
+            p2pEndpointId: endpointId,
+            fileTransferSupported: true
         ) {
             sendControl(caps)
+        }
+    }
+
+    private static func postGentleFileReceivedNotification(filename: String, directoryPath: String) {
+        // UNUserNotificationCenter throws an uncatchable NSException when invoked outside a .app bundle (e.g. CLI/tests).
+        guard Bundle.main.bundlePath.hasSuffix(".app"), Bundle.main.bundleIdentifier != nil else { return }
+        let dirName = URL(fileURLWithPath: directoryPath).lastPathComponent
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Vela 已接收文件"
+            content.body = "\(filename) 已保存至 \(dirName)"
+            let request = UNNotificationRequest(
+                identifier: "vela.file.\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
         }
     }
 
@@ -749,6 +993,14 @@ public final class HostSessionController: @unchecked Sendable {
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             _ = vela_server_send_still(h, gopId, frameId, width, height, format, base, data.count)
+        }
+    }
+
+    private func sendAudioFrame(seq: UInt32, ptsUs: UInt64, sampleRate: UInt32, channels: UInt8, codec: UInt8, data: Data) {
+        guard let h = serverHandle else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            _ = vela_server_send_audio_frame(h, seq, ptsUs, sampleRate, channels, codec, base, data.count)
         }
     }
 }

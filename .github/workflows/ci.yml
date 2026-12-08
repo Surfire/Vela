@@ -133,3 +133,34 @@ jobs:
 
       - name: Run Android unit tests and release assembly
         run: cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            windows/target
+          key: ${{ runner.os }}-cargo-windows-${{ hashFiles('windows/Cargo.toml', 'core/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-windows-
+
+      - name: Verify Windows Host formatting, lints, tests, and release build
+        shell: pwsh
+        run: |
+          cargo fmt --manifest-path windows/Cargo.toml --check
+          cargo clippy --manifest-path windows/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path windows/Cargo.toml
+          cargo build --manifest-path windows/Cargo.toml --release
+          .\windows\target\release\vela-win.exe --smoke

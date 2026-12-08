@@ -12,10 +12,14 @@ import VelaHostCore
 final class VelaMenuBarViewModel: ObservableObject {
     private static let hasEverPairedKey = "vela.hasEverPaired.v1"
     private static let autoReturnKey = "vela.autoReturnPulledWindows.v1"
+    private static let clipboardSyncKey = "vela.clipboardSyncEnabled.v1"
+    private static let p2pEnabledKey = "vela.p2pEnabled.v1"
+    private static let customRelayURLKey = "vela.customRelayURL.v1"
 
     @Published var connectedClient: String?
     @Published var lanIp: String = ""
     @Published var tailscaleIp: String = ""
+    @Published var p2pEndpointId: String = ""
     @Published var magicDNSSuffix: String?
     @Published var isBonjourPublished: Bool = false
     @Published var bonjourServiceName: String?
@@ -27,10 +31,27 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var isQRExpanded: Bool
     @Published var isPermissionsExpanded: Bool = false
     @Published var launchAtLogin: Bool = false
+    @Published var isSendingFile: Bool = false
     @Published var autoReturnPulledWindows: Bool {
         didSet {
             defaults.set(autoReturnPulledWindows, forKey: Self.autoReturnKey)
             controller?.autoReturnPulledWindows = autoReturnPulledWindows
+        }
+    }
+    @Published var clipboardSyncEnabled: Bool {
+        didSet {
+            defaults.set(clipboardSyncEnabled, forKey: Self.clipboardSyncKey)
+            controller?.clipboardSyncEnabled = clipboardSyncEnabled
+        }
+    }
+    @Published var p2pEnabled: Bool {
+        didSet {
+            defaults.set(p2pEnabled, forKey: Self.p2pEnabledKey)
+        }
+    }
+    @Published var customRelayURL: String {
+        didSet {
+            defaults.set(customRelayURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.customRelayURLKey)
         }
     }
 
@@ -72,6 +93,14 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.autoReturnPulledWindows = savedAutoReturn
         controller.autoReturnPulledWindows = savedAutoReturn
 
+        let savedClipboardSync = defaults.object(forKey: Self.clipboardSyncKey) as? Bool ?? true
+        self.clipboardSyncEnabled = savedClipboardSync
+        controller.clipboardSyncEnabled = savedClipboardSync
+
+        self.p2pEnabled = defaults.object(forKey: Self.p2pEnabledKey) as? Bool ?? true
+        self.customRelayURL = defaults.string(forKey: Self.customRelayURLKey) ?? ""
+        self.p2pEndpointId = controller.p2pEndpointId
+
         if self.isRunningFromAppBundle {
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
         }
@@ -90,6 +119,12 @@ final class VelaMenuBarViewModel: ObservableObject {
                 if let client, !client.isEmpty {
                     self.defaults.set(true, forKey: Self.hasEverPairedKey)
                 }
+            }
+        }
+
+        controller.onFileTransferNotice = { [weak self] notice in
+            Task { @MainActor [weak self] in
+                self?.showFeedback(notice)
             }
         }
 
@@ -146,6 +181,10 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.isRunningFromAppBundle = isRunningFromAppBundle
         self.launchAtLogin = launchAtLogin
         self.autoReturnPulledWindows = autoReturnPulledWindows
+        self.clipboardSyncEnabled = true
+        self.p2pEnabled = true
+        self.customRelayURL = ""
+        self.p2pEndpointId = ""
 
         let payload = pairingInfo.toQRJSONString()
         self.lastQRPayload = payload
@@ -197,7 +236,8 @@ final class VelaMenuBarViewModel: ObservableObject {
             lanIp: lanIp,
             tailscaleIp: tailscaleIp,
             port: port,
-            fingerprint: fingerprint
+            fingerprint: fingerprint,
+            p2pEndpointId: p2pEndpointId.isEmpty ? nil : p2pEndpointId
         )
     }
 
@@ -227,6 +267,9 @@ final class VelaMenuBarViewModel: ObservableObject {
         lanIp = network.lanIp
         tailscaleIp = network.tailscaleIp
         magicDNSSuffix = network.magicDNSSuffix
+        if let controller {
+            p2pEndpointId = controller.p2pEndpointId
+        }
 
         bonjour?.updateTXT(
             fingerprint: fingerprint,
@@ -306,6 +349,38 @@ final class VelaMenuBarViewModel: ObservableObject {
     func teardownVirtualDisplay() {
         controller?.teardownVirtualDisplayNow()
         showFeedback("已回收虚拟副屏")
+    }
+
+    func sendFileToPhone() {
+        guard connectedClient != nil, let controller else {
+            showFeedback("请先连接手机客户端")
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "选择要发送到手机的文件"
+        panel.prompt = "发送"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+
+        NSApplication.shared.activate()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let filename = ProtocolCodec.sanitizeFilename(url.lastPathComponent)
+        isSendingFile = true
+        showFeedback("正在准备发送：\(filename)…")
+        controller.sendFileToClient(url: url) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSendingFile = false
+                switch result {
+                case .success:
+                    self.showFeedback("已发起发送：\(filename)")
+                case let .failure(err):
+                    self.showFeedback("发送失败：\(err.localizedDescription)")
+                }
+            }
+        }
     }
 
     func openSettings(tab: VelaSettingsTab) {
@@ -703,12 +778,47 @@ struct VelaMenuBarPopoverView: View {
     // MARK: - Quick Controls
 
     private var quickControlsRow: some View {
-        HStack(spacing: 8) {
-            quickActionButton(title: "归位已拉入窗口", icon: "macwindow.on.rectangle") {
-                model.returnAllWindows()
+        VStack(spacing: 8) {
+            if model.connectedClient != nil {
+                Button {
+                    model.sendFileToPhone()
+                } label: {
+                    HStack(spacing: 6) {
+                        if model.isSendingFile {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "paperplane.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                        }
+                        Text(model.isSendingFile ? "正在计算校验并发送…" : "发送文件到手机…")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7.5)
+                    .padding(.horizontal, 10)
+                    .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(palette.cardBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isSendingFile)
             }
-            quickActionButton(title: "回收虚拟副屏", icon: "display.trianglebadge.exclamationmark") {
-                model.teardownVirtualDisplay()
+
+            HStack(spacing: 8) {
+                quickActionButton(title: "归位已拉入窗口", icon: "macwindow.on.rectangle") {
+                    model.returnAllWindows()
+                }
+                quickActionButton(title: "回收虚拟副屏", icon: "display.trianglebadge.exclamationmark") {
+                    model.teardownVirtualDisplay()
+                }
             }
         }
     }

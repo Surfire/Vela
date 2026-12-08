@@ -20,6 +20,25 @@ class VelaPairingPayloadTest {
         assertEquals("100.64.12.34", parsed.tailscaleIp)
         assertEquals(47890, parsed.port)
         assertEquals(validFpLower, parsed.fingerprint)
+        assertEquals("", parsed.p2pEndpointId)
+    }
+
+    @Test
+    fun parsesOptionalP2pEndpointIdAndP2pOnlyPayload() {
+        val fullWithP2p = """{"v":1,"name":"M4 Mac","lan":"192.168.1.42","ts":"100.64.12.34","port":47890,"fp":"$validFpLower","p2p":"node-iroh-abc123"}"""
+        val parsed = VelaPairingPayload.parse(fullWithP2p)
+        assertNotNull(parsed)
+        assertEquals("node-iroh-abc123", parsed!!.p2pEndpointId)
+
+        val p2pOnly = """{"v":1,"name":"Remote Mac","port":47890,"fp":"$validFpLower","p2p":"node-only-xyz"}"""
+        val parsedP2pOnly = VelaPairingPayload.parse(p2pOnly)
+        assertNotNull(parsedP2pOnly)
+        assertEquals("", parsedP2pOnly!!.lanIp)
+        assertEquals("", parsedP2pOnly.tailscaleIp)
+        assertEquals("node-only-xyz", parsedP2pOnly.p2pEndpointId)
+
+        // Whitespace inside p2p endpoint id must be rejected
+        assertNull(VelaPairingPayload.parse("""{"v":1,"lan":"192.168.1.42","p2p":"bad id"}"""))
     }
 
     @Test

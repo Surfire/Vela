@@ -33,6 +33,12 @@ interface VelaNativeCallback {
         codec: Int,
         payload: ByteArray
     ) {}
+    fun onFileReceived(
+        transferId: Long,
+        path: String,
+        sizeBytes: Long,
+        sha256Hex: String
+    ) {}
 }
 
 /**
@@ -44,6 +50,24 @@ class VelaNativeClient {
     private var handle: Long = 0L
 
     fun connect(endpoints: List<String>, pinnedFingerprint: String, callback: VelaNativeCallback): Boolean {
+        return connectEx(
+            endpoints = endpoints,
+            pinnedFingerprint = pinnedFingerprint,
+            p2pEndpointId = "",
+            p2pEnabled = false,
+            customRelayUrl = "",
+            callback = callback
+        )
+    }
+
+    fun connectEx(
+        endpoints: List<String>,
+        pinnedFingerprint: String,
+        p2pEndpointId: String,
+        p2pEnabled: Boolean,
+        customRelayUrl: String,
+        callback: VelaNativeCallback
+    ): Boolean {
         disconnect()
         var pendingConnected: Pair<String, String>? = null
         val wrapped = object : VelaNativeCallback {
@@ -81,13 +105,51 @@ class VelaNativeClient {
                 codec: Int,
                 payload: ByteArray
             ) = callback.onAudioFrame(seq, ptsUs, sampleRate, channels, codec, payload)
+            override fun onFileReceived(
+                transferId: Long,
+                path: String,
+                sizeBytes: Long,
+                sha256Hex: String
+            ) = callback.onFileReceived(transferId, path, sizeBytes, sha256Hex)
         }
-        val h = nativeConnect(endpoints.toTypedArray(), pinnedFingerprint, wrapped)
+        val endpointArray = endpoints.toTypedArray()
+        val h = try {
+            nativeConnectEx(
+                endpointArray,
+                pinnedFingerprint,
+                p2pEndpointId,
+                p2pEnabled,
+                customRelayUrl,
+                wrapped
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            nativeConnect(endpointArray, pinnedFingerprint, wrapped)
+        }
         handle = h
         if (h != 0L) {
             pendingConnected?.let { (addr, fp) -> callback.onConnected(addr, fp) }
         }
         return h != 0L
+    }
+
+    fun sendFile(transferId: Long, filePath: String): Boolean {
+        val h = handle
+        if (h == 0L || filePath.isBlank()) return false
+        return try {
+            nativeSendFile(h, transferId, filePath)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+    }
+
+    fun setDownloadDir(dirPath: String): Boolean {
+        val h = handle
+        if (h == 0L || dirPath.isBlank()) return false
+        return try {
+            nativeSetDownloadDir(h, dirPath)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
     }
 
     fun sendControlJson(json: String): Boolean {
@@ -288,6 +350,48 @@ class VelaNativeClient {
             ).toString()
         )
 
+    fun sendClipboardPush(text: String) =
+        sendControlJson(
+            JSONObject().put(
+                "ClipboardPush",
+                JSONObject().put("text", text)
+            ).toString()
+        )
+
+    fun sendClipboardImage(mime: String, dataBase64: String, contentHash: String) =
+        sendControlJson(
+            JSONObject().put(
+                "ClipboardImage",
+                JSONObject()
+                    .put("mime", mime)
+                    .put("data_base64", dataBase64)
+                    .put("content_hash", contentHash)
+            ).toString()
+        )
+
+    fun sendFileOffer(transferId: Long, filename: String, sizeBytes: Long, sha256Hex: String) =
+        sendControlJson(
+            JSONObject().put(
+                "FileOffer",
+                JSONObject()
+                    .put("transfer_id", transferId)
+                    .put("filename", filename)
+                    .put("size_bytes", sizeBytes)
+                    .put("sha256_hex", sha256Hex)
+            ).toString()
+        )
+
+    fun sendFileResponse(transferId: Long, accepted: Boolean, reason: String = "") =
+        sendControlJson(
+            JSONObject().put(
+                "FileResponse",
+                JSONObject()
+                    .put("transfer_id", transferId)
+                    .put("accepted", accepted)
+                    .put("reason", reason)
+            ).toString()
+        )
+
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 
     companion object {
@@ -303,7 +407,23 @@ class VelaNativeClient {
         ): Long
 
         @JvmStatic
+        private external fun nativeConnectEx(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            callback: VelaNativeCallback
+        ): Long
+
+        @JvmStatic
         private external fun nativeSendControlJson(handle: Long, jsonBytes: ByteArray): Boolean
+
+        @JvmStatic
+        private external fun nativeSendFile(handle: Long, transferId: Long, filePath: String): Boolean
+
+        @JvmStatic
+        private external fun nativeSetDownloadDir(handle: Long, dirPath: String): Boolean
 
         @JvmStatic
         private external fun nativeDisconnect(handle: Long)

@@ -13,26 +13,30 @@ public enum VelaIPv4Kind: Sendable, Equatable {
 }
 
 /// Compact QR pairing payload shared byte-for-byte with the Android client:
-/// `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>"}`
+/// `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<optional-endpoint-id>"}`
 public struct VelaPairingInfo: Sendable, Equatable {
     public let hostName: String
     public let lanIp: String
     public let tailscaleIp: String
     public let port: UInt16
     public let fingerprint: String
+    public let p2pEndpointId: String?
 
     public init(
         hostName: String,
         lanIp: String,
         tailscaleIp: String,
         port: UInt16,
-        fingerprint: String
+        fingerprint: String,
+        p2pEndpointId: String? = nil
     ) {
         self.hostName = hostName
         self.lanIp = lanIp
         self.tailscaleIp = tailscaleIp
         self.port = port
         self.fingerprint = fingerprint
+        let trimmedP2P = p2pEndpointId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.p2pEndpointId = trimmedP2P.isEmpty ? nil : trimmedP2P
     }
 
     private struct QRPayload: Encodable {
@@ -42,9 +46,11 @@ public struct VelaPairingInfo: Sendable, Equatable {
         let ts: String
         let port: UInt16
         let fp: String
+        let p2p: String?
     }
 
     /// Serializes pairing metadata into the exact compact JSON contract expected by Android.
+    /// Includes `"p2p"` only when `p2pEndpointId` is non-empty.
     public func toQRJSONString() -> String {
         let payload = QRPayload(
             v: 1,
@@ -52,7 +58,8 @@ public struct VelaPairingInfo: Sendable, Equatable {
             lan: lanIp,
             ts: tailscaleIp,
             port: port,
-            fp: fingerprint
+            fp: fingerprint,
+            p2p: p2pEndpointId
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]

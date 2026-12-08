@@ -11,6 +11,17 @@ import VideoToolbox
 public struct EncodedVideoCallback: Sendable {
     public let onVideo: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
+    public let onAudio: EncodedAudioHandler?
+
+    public init(
+        onVideo: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void,
+        onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
+        onAudio: EncodedAudioHandler? = nil
+    ) {
+        self.onVideo = onVideo
+        self.onStill = onStill
+        self.onAudio = onAudio
+    }
 }
 
 /// Captures a target display via ScreenCaptureKit and encodes motion frames with VideoToolbox
@@ -29,6 +40,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     private let callbacks: EncodedVideoCallback
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "app.vela.audio", qos: .userInteractive)
+    private let audioEncoder: AudioCaptureEncoder
     private let stateLock = NSLock()
 
     private var stream: SCStream?
@@ -38,6 +51,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var height: UInt16 = 2800
     private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
     private var targetFps: Int = 60
+    private var audioEnabled: Bool = true
 
     private var gopId: UInt32 = 1
     private var frameId: UInt32 = 0
@@ -49,6 +63,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.withLock { bitrateKbps }
     }
 
+    /// Whether live 48kHz system audio emission is currently active.
+    public var isAudioEnabled: Bool {
+        stateLock.withLock { audioEnabled }
+    }
+
+    /// Gates audio encoding/emission live without restarting the video SCStream.
+    public func setAudioEnabled(_ enabled: Bool) {
+        let shouldReset: Bool = stateLock.withLock {
+            let changed = (audioEnabled != enabled)
+            audioEnabled = enabled
+            return changed && !enabled
+        }
+        if shouldReset {
+            audioEncoder.reset()
+        }
+    }
+
     /// Checked once per process whether this macOS ImageIO runtime supports native WebP encoding.
     public static let supportsWebPEncoding: Bool = {
         let types = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
@@ -57,6 +88,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     public init(callbacks: EncodedVideoCallback) {
         self.callbacks = callbacks
+        let audioCallback = callbacks.onAudio
+        self.audioEncoder = AudioCaptureEncoder { seq, ptsUs, sampleRate, channels, codec, data in
+            audioCallback?(seq, ptsUs, sampleRate, channels, codec, data)
+        }
         super.init()
     }
 
@@ -90,9 +125,16 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         config.queueDepth = 3
         // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
         config.colorSpaceName = Self.preferredColorSpaceName
+        // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
+        config.capturesAudio = true
+        config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
+        config.channelCount = Int(AudioCaptureEncoder.targetChannels)
+        config.excludesCurrentProcessAudio = true
 
+        audioEncoder.reset()
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         try await scStream.startCapture()
 
         stateLock.withLock {
@@ -110,6 +152,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if let oldStream {
             try? await oldStream.stopCapture()
         }
+        audioEncoder.reset()
         teardownEncoder()
     }
 
@@ -211,6 +254,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            guard isAudioEnabled else { return }
+            audioEncoder.process(sampleBuffer: sampleBuffer)
+            return
+        }
+
         guard type == .screen,
               CMSampleBufferIsValid(sampleBuffer),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)

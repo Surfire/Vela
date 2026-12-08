@@ -335,6 +335,22 @@ private struct VelaGeneralSettingsTab: View {
                         Spacer(minLength: 8)
                         VelaSwitch(isOn: $model.autoReturnPulledWindows)
                     }
+
+                    VelaHairline()
+
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("双向剪贴板同步（防历史污染）")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Text("仅在客户端连接期间同步文本与图片；写入剪贴板自动附带 TransientType 标记，不污染 Lumen / Paste 历史。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        VelaSwitch(isOn: $model.clipboardSyncEnabled)
+                    }
                 }
             }
 
@@ -448,6 +464,7 @@ private struct VelaNetworkSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @State private var showTailscaleGuide = false
+    @State private var showP2PAdvanced = false
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
@@ -456,7 +473,7 @@ private struct VelaNetworkSettingsTab: View {
             VelaSectionHeader(
                 kicker: "Network & Pairing",
                 title: "网络与配对",
-                description: "局域网通过 Bonjour mDNS 自动发现，异地网络通过 Tailscale 直连。"
+                description: "局域网通过 Bonjour mDNS 自动发现，异地网络优先 Tailscale 或公网 P2P 直连。"
             )
 
             // Discovery & Endpoints Card
@@ -489,6 +506,87 @@ private struct VelaNetworkSettingsTab: View {
                             : (model.magicDNSSuffix.map { "\(model.tailscaleIp) · \($0)" } ?? model.tailscaleIp),
                         badge: model.tailscaleIp.isEmpty ? ("仅限局域网", .neutral) : ("异地就绪", .accent)
                     )
+                    if !model.p2pEndpointId.isEmpty {
+                        VelaHairline()
+                        infoRow(
+                            label: "P2P 节点",
+                            value: model.p2pEndpointId,
+                            badge: ("P2P 就绪", .accent)
+                        )
+                    }
+                }
+            }
+
+            // Progressive-disclosure P2P & Custom Relay Advanced Card (collapsed by default)
+            VelaEditorialCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showP2PAdvanced.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                            Text("网络与 P2P 打洞（高级）")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Spacer(minLength: 4)
+                            VelaStatusPill(
+                                text: model.p2pEnabled ? "已开启" : "已关闭",
+                                tone: model.p2pEnabled ? .green : .neutral,
+                                showDot: model.p2pEnabled
+                            )
+                            Image(systemName: showP2PAdvanced ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showP2PAdvanced {
+                        VelaHairline()
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("启用公网 P2P 打洞（默认开启，不与 Tailscale 冲突）")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.inkPrimary)
+                                Text("在局域网和 Tailscale 不可达时自动尝试端到端 NAT 穿透；修改后下次重启生效。")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(palette.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            VelaSwitch(isOn: $model.p2pEnabled)
+                        }
+
+                        VelaHairline()
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("自定义 Relay 中继地址")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            TextField("留空使用默认全球 Relay 中继节点", text: $model.customRelayURL)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.inkPrimary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6.5)
+                                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(palette.wellBorder, lineWidth: 1)
+                                )
+                                .disabled(!model.p2pEnabled)
+                                .opacity(model.p2pEnabled ? 1.0 : 0.55)
+                            Text("可选：填写自建中继 HTTPS URL（留空则使用默认全球 Relay）。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(palette.inkTertiary)
+                        }
+                    }
                 }
             }
 

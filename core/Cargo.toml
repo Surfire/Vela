@@ -15,6 +15,7 @@ authors = ["Surfire"]
 
 [workspace.dependencies]
 bytes = "1.10"
+iroh = "1.6"
 postcard = { version = "1.1", features = ["alloc"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }

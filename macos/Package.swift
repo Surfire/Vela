@@ -32,6 +32,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("VideoToolbox"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreGraphics"),
@@ -39,7 +40,8 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("SystemConfiguration"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(

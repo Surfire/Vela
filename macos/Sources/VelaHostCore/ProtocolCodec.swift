@@ -98,6 +98,9 @@ public enum IncomingControl: Sendable {
     case pinchZoom(scaleDelta: Double, xNorm: Double, yNorm: Double)
     case audioControl(enabled: Bool)
     case clipboardImage(mime: String, dataBase64: String, contentHash: String)
+    case fileOffer(transferId: UInt64, filename: String, sizeBytes: UInt64, sha256Hex: String)
+    case fileResponse(transferId: UInt64, accepted: Bool, reason: String)
+    case fileProgress(transferId: UInt64, bytesDone: UInt64, totalBytes: UInt64, done: Bool, error: String)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -246,6 +249,33 @@ public enum ProtocolCodec {
                 contentHash: o["content_hash"] as? String ?? ""
             )
 
+        case "FileOffer":
+            guard let o = val as? [String: Any] else { return nil }
+            return .fileOffer(
+                transferId: (o["transfer_id"] as? NSNumber)?.uint64Value ?? 0,
+                filename: o["filename"] as? String ?? "",
+                sizeBytes: (o["size_bytes"] as? NSNumber)?.uint64Value ?? 0,
+                sha256Hex: o["sha256_hex"] as? String ?? ""
+            )
+
+        case "FileResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            return .fileResponse(
+                transferId: (o["transfer_id"] as? NSNumber)?.uint64Value ?? 0,
+                accepted: (o["accepted"] as? Bool) ?? false,
+                reason: o["reason"] as? String ?? ""
+            )
+
+        case "FileProgress":
+            guard let o = val as? [String: Any] else { return nil }
+            return .fileProgress(
+                transferId: (o["transfer_id"] as? NSNumber)?.uint64Value ?? 0,
+                bytesDone: (o["bytes_done"] as? NSNumber)?.uint64Value ?? 0,
+                totalBytes: (o["total_bytes"] as? NSNumber)?.uint64Value ?? 0,
+                done: (o["done"] as? Bool) ?? false,
+                error: o["error"] as? String ?? ""
+            )
+
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
             return .ping(tsUs: (o["ts_us"] as? NSNumber)?.uint64Value ?? 0)
@@ -391,6 +421,101 @@ public enum ProtocolCodec {
                 "file_transfer_supported": fileTransferSupported,
             ]
         ])
+    }
+
+    public static func clipboardPush(text: String) -> Data? {
+        encodeJSON([
+            "ClipboardPush": [
+                "text": text,
+            ]
+        ])
+    }
+
+    public static func clipboardImage(mime: String, dataBase64: String, contentHash: String) -> Data? {
+        encodeJSON([
+            "ClipboardImage": [
+                "mime": mime,
+                "data_base64": dataBase64,
+                "content_hash": contentHash,
+            ]
+        ])
+    }
+
+    public static func fileOffer(
+        transferId: UInt64,
+        filename: String,
+        sizeBytes: UInt64,
+        sha256Hex: String
+    ) -> Data? {
+        encodeJSON([
+            "FileOffer": [
+                "transfer_id": transferId,
+                "filename": filename,
+                "size_bytes": sizeBytes,
+                "sha256_hex": sha256Hex,
+            ]
+        ])
+    }
+
+    public static func fileResponse(
+        transferId: UInt64,
+        accepted: Bool,
+        reason: String = ""
+    ) -> Data? {
+        encodeJSON([
+            "FileResponse": [
+                "transfer_id": transferId,
+                "accepted": accepted,
+                "reason": reason,
+            ]
+        ])
+    }
+
+    public static func fileProgress(
+        transferId: UInt64,
+        bytesDone: UInt64,
+        totalBytes: UInt64,
+        done: Bool,
+        error: String = ""
+    ) -> Data? {
+        encodeJSON([
+            "FileProgress": [
+                "transfer_id": transferId,
+                "bytes_done": bytesDone,
+                "total_bytes": totalBytes,
+                "done": done,
+                "error": error,
+            ]
+        ])
+    }
+
+    /// Strips directory traversal (`/`, `\`, `..`), hidden leading dots, and ASCII control characters
+    /// from an untrusted peer filename, returning a safe single path component.
+    public static func sanitizeFilename(_ raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+        if normalized.hasSuffix("/") {
+            return "vela-file"
+        }
+        let lastComponent = normalized.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        let withoutControls = String(lastComponent.unicodeScalars.filter { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F
+        })
+        let trimmed = withoutControls.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else {
+            return "vela-file"
+        }
+        var cleaned = trimmed
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else {
+            return "vela-file"
+        }
+        if cleaned.unicodeScalars.count > 200 {
+            cleaned = String(cleaned.unicodeScalars.prefix(200))
+        }
+        return cleaned
     }
 
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {

@@ -2,6 +2,7 @@ package app.vela.android
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,10 +12,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Outline
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -76,6 +81,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import app.vela.android.audio.VelaAudioPlayer
+import app.vela.android.clipboard.VelaClipboardBridge
 import app.vela.android.input.AppAwareShortcutPresets
 import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.TouchpadGestureEngine
@@ -88,7 +95,9 @@ import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
+import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
+import app.vela.android.transport.VelaFileTransferUtils
 import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.transport.VelaRfbCallback
@@ -111,6 +120,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 data class MacWindowItem(
@@ -127,6 +138,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private val client = VelaNativeClient()
     private val rfbClient = VelaRfbClient()
     private var presenter: FrameSurfacePresenter? = null
+    private var audioPlayer: VelaAudioPlayer? = null
+    private var clipboardBridge: VelaClipboardBridge? = null
     private var gestureEngine: TouchpadGestureEngine? = null
     private var imeProxyView: VelaImeProxyView? = null
     private var speechRecognizer: SpeechRecognizer? = null
@@ -166,6 +179,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var connectCandidates: List<String> = emptyList()
     private var rfbCandidates: List<String> = emptyList()
     private var connectPinnedFp: String = ""
+    private var connectP2pEndpointId: String = ""
     private var connectLanIp: String = ""
     private var connectRemoteIp: String = ""
     private var connectPort: Int = 47890
@@ -205,8 +219,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var hostAudioSupported by mutableStateOf(false)
     private var hostP2pEndpointId by mutableStateOf("")
     private var hostFileTransferSupported by mutableStateOf(false)
+    private var remoteAudioEnabled by mutableStateOf(true)
+    private var fileTransferBanner by mutableStateOf<String?>(null)
     private val videoRootLocation = IntArray(2)
     private var customShortcuts by mutableStateOf<List<VelaShortcut>>(VelaShortcutCodec.defaultShortcuts())
+
+    private data class PendingOutgoingFile(
+        val transferId: Long,
+        val filename: String,
+        val tempFile: File,
+        val sizeBytes: Long
+    )
+    private val pendingOutgoingFiles = ConcurrentHashMap<Long, PendingOutgoingFile>()
+    private val nextTransferId = AtomicLong((System.currentTimeMillis() and 0x7FFF_FFFFL).coerceAtLeast(1L))
 
     // Voice preview capsule (physical-level terminal safety: never auto-Enter!)
     private var voiceCapsuleText by mutableStateOf<String?>(null)
@@ -244,6 +269,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            handlePickedOutgoingFile(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
@@ -255,6 +288,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
         customShortcuts = VelaShortcutPrefs.load(this)
         directTouchMode = VelaAppPrefs.loadDefaultDirectTouch(this)
+        remoteAudioEnabled = VelaAppPrefs.isRemoteAudioEnabled(this)
+        audioPlayer = VelaAudioPlayer(initialMuted = !remoteAudioEnabled)
+        clipboardBridge = VelaClipboardBridge(
+            context = this,
+            isEnabled = { isConnected && VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity) },
+            onPushText = { text -> client.sendClipboardPush(text) },
+            onPushImage = { mime, b64, hash -> client.sendClipboardImage(mime, b64, hash) }
+        )
         isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Mac" }
@@ -264,6 +305,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         connectRemoteIp = remoteIp.trim()
         connectPort = intent.getIntExtra("port", 47890)
         connectPinnedFp = intent.getStringExtra("fingerprint").orEmpty()
+        connectP2pEndpointId = intent.getStringExtra("p2p_endpoint_id").orEmpty().trim()
         refreshBiometricVaultState()
 
         connectCandidates = buildList {
@@ -313,11 +355,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun initiateConnect(isAutoReconnect: Boolean) {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
         val generation = ++connectGeneration
+        val hostPrefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
         val effectiveFp = connectPinnedFp.ifBlank {
-            getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
-                .getString("fingerprint", "")
-                .orEmpty()
+            hostPrefs.getString("fingerprint", "").orEmpty()
         }
+        val effectiveP2pId = connectP2pEndpointId.ifBlank {
+            hostPrefs.getString("p2p_endpoint_id", "").orEmpty().trim()
+        }
+        val p2pEnabled = VelaAppPrefs.isP2pEnabled(this@SessionActivity)
+        val customRelayUrl = VelaAppPrefs.getCustomRelayUrl(this@SessionActivity)
         lifecycleScope.launch(Dispatchers.IO) {
             if (!isAutoReconnect) {
                 withContext(Dispatchers.Main) {
@@ -325,7 +371,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     reconnectExhausted = false
                 }
             }
-            val ok = client.connect(connectCandidates, effectiveFp, this@SessionActivity)
+            val ok = client.connectEx(
+                endpoints = connectCandidates,
+                pinnedFingerprint = effectiveFp,
+                p2pEndpointId = effectiveP2pId,
+                p2pEnabled = p2pEnabled,
+                customRelayUrl = customRelayUrl,
+                callback = this@SessionActivity
+            )
             if (!ok) {
                 mainHandler.post {
                     if (generation != connectGeneration || intentionalDisconnect || isDestroyed || isFinishing) {
@@ -614,6 +667,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             val bannerText = when {
                 !isConnected -> statusText
                 transientToast != null -> transientToast
+                fileTransferBanner != null -> fileTransferBanner
                 else -> null
             }
             AnimatedVisibility(
@@ -1054,6 +1108,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 onDismiss = { showMoreSheet = false }
             ) {
                 val hasPulledWindows = windowsList.any { it.onVirtual }
+                val pathKind = remember(connectedAddr) { ConnectionPathClassifier.classify(connectedAddr) }
                 val primaryStatusLine = if (isConnected) {
                     if (!liveStillActive && liveFps > 0) "已连接 · ${liveFps}fps" else "已连接"
                 } else {
@@ -1066,7 +1121,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Clean connection status card (zero protocol/codec jargon)
+                    // Clean connection status card with honest transport path badge
                     Surface(
                         color = VelaColors.CardSurface,
                         shape = RoundedCornerShape(16.dp),
@@ -1103,8 +1158,82 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            if (isConnected) {
+                                val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else Color(0xFFFF9F0A)
+                                Surface(
+                                    color = badgeColor.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.4f))
+                                ) {
+                                    Text(
+                                        text = pathKind.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = badgeColor,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                         }
                     }
+
+                    // 1-tap Remote Audio Mute / Unmute chip
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val audioChipColor = if (remoteAudioEnabled) VelaColors.AccentBlue else VelaColors.TextSecondary
+                        Surface(
+                            color = if (remoteAudioEnabled) VelaColors.AccentBlue.copy(alpha = 0.16f) else VelaColors.CardSurface,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (remoteAudioEnabled) VelaColors.AccentBlue.copy(alpha = 0.45f) else VelaColors.Hairline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { toggleRemoteAudioMute() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
+                                    contentDescription = if (remoteAudioEnabled) "声音开启" else "已静音",
+                                    tint = audioChipColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (remoteAudioEnabled) "声音开启" else "已静音",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (remoteAudioEnabled) VelaColors.TextPrimary else VelaColors.TextSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    SheetActionRow(
+                        icon = VelaIcons.UploadFile,
+                        title = "发送文件到电脑",
+                        tint = if (isConnected) VelaColors.TextPrimary else VelaColors.TextTertiary,
+                        onClick = {
+                            if (!isConnected) {
+                                showToast("尚未连接到电脑", 1500L)
+                                return@SheetActionRow
+                            }
+                            showMoreSheet = false
+                            try {
+                                openDocumentLauncher.launch(arrayOf("*/*"))
+                            } catch (_: Throwable) {
+                                showToast("无法打开文件选择器", 1800L)
+                            }
+                        }
+                    )
 
                     SheetActionRow(
                         icon = VelaIcons.Lock,
@@ -1735,9 +1864,22 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
             connectedAddr = remoteAddr
             isConnected = true
-            val connectedLabel = if (wasReconnect) "已自动重连 $remoteAddr" else "已连接 $remoteAddr"
+            val pathKind = ConnectionPathClassifier.classify(remoteAddr)
+            val connectedLabel = if (wasReconnect) {
+                "已自动重连 · ${pathKind.label}"
+            } else {
+                "已连接 · ${pathKind.label}"
+            }
             statusText = connectedLabel
             showToast(connectedLabel, 1800L)
+
+            audioPlayer?.setMuted(!remoteAudioEnabled)
+            if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
+                clipboardBridge?.start()
+            }
+            lifecycleScope.launch(Dispatchers.IO) {
+                client.setDownloadDir(resolveDownloadDir().absolutePath)
+            }
 
             // Persist TOFU fingerprint on first pair if none saved yet
             val prefs = getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
@@ -1779,6 +1921,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             hasFirstFrame = false
+            fileTransferBanner = null
+            clipboardBridge?.stop()
             if (!isReconnecting) {
                 scheduleAutoReconnect()
             }
@@ -1791,6 +1935,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             lastError = error
+            fileTransferBanner = null
+            clipboardBridge?.stop()
             if (!isReconnecting) {
                 statusText = "连接错误: $error"
             }
@@ -1812,14 +1958,107 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val o = root.getJSONObject("HostCapabilities")
                         val resolvedOs = o.optString("host_os").ifBlank { "macos" }
                         val audioSupported = o.optBoolean("audio_supported", false)
-                        val p2pEndpointId = o.optString("p2p_endpoint_id", "")
+                        val p2pEndpointId = o.optString("p2p_endpoint_id", "").trim()
                         val fileTransferSupported = o.optBoolean("file_transfer_supported", false)
                         hostOs = resolvedOs
                         hostAudioSupported = audioSupported
                         hostP2pEndpointId = p2pEndpointId
                         hostFileTransferSupported = fileTransferSupported
+                        if (p2pEndpointId.isNotEmpty() && p2pEndpointId != connectP2pEndpointId) {
+                            connectP2pEndpointId = p2pEndpointId
+                            getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+                                .edit()
+                                .putString("p2p_endpoint_id", p2pEndpointId)
+                                .apply()
+                        }
                         if (audioSupported) {
-                            client.sendAudioControl(VelaAppPrefs.isRemoteAudioEnabled(this@SessionActivity))
+                            audioPlayer?.setMuted(!remoteAudioEnabled)
+                            client.sendAudioControl(remoteAudioEnabled)
+                        }
+                    }
+                    root.has("ClipboardPush") -> {
+                        val o = root.getJSONObject("ClipboardPush")
+                        clipboardBridge?.applyRemoteText(o.optString("text"))
+                    }
+                    root.has("ClipboardImage") -> {
+                        val o = root.getJSONObject("ClipboardImage")
+                        clipboardBridge?.applyRemoteImage(
+                            mime = o.optString("mime"),
+                            dataBase64 = o.optString("data_base64"),
+                            contentHash = o.optString("content_hash")
+                        )
+                    }
+                    root.has("FileOffer") -> {
+                        val o = root.getJSONObject("FileOffer")
+                        val transferId = o.optLong("transfer_id", 0L)
+                        val safeName = VelaFileTransferUtils.sanitizeFilename(o.optString("filename"))
+                        val sizeBytes = o.optLong("size_bytes", 0L)
+                        if (transferId > 0L) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                client.setDownloadDir(resolveDownloadDir().absolutePath)
+                                client.sendFileResponse(transferId, accepted = true, reason = "")
+                            }
+                            val sizeLabel = if (sizeBytes > 0L) {
+                                " (${VelaFileTransferUtils.formatByteSize(sizeBytes)})"
+                            } else {
+                                ""
+                            }
+                            fileTransferBanner = "正在接收 $safeName$sizeLabel…"
+                            showToast("开始接收文件：$safeName", 1800L)
+                        }
+                    }
+                    root.has("FileResponse") -> {
+                        val o = root.getJSONObject("FileResponse")
+                        val transferId = o.optLong("transfer_id", 0L)
+                        val accepted = o.optBoolean("accepted", false)
+                        val reason = o.optString("reason")
+                        val pending = pendingOutgoingFiles[transferId]
+                        if (pending != null) {
+                            if (accepted) {
+                                fileTransferBanner = "正在发送 ${pending.filename}…"
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val started = client.sendFile(transferId, pending.tempFile.absolutePath)
+                                    if (!started) {
+                                        pendingOutgoingFiles.remove(transferId)
+                                        pending.tempFile.delete()
+                                        withContext(Dispatchers.Main) {
+                                            fileTransferBanner = null
+                                            showToast("发送失败：当前传输内核未就绪", 2400L)
+                                        }
+                                    }
+                                }
+                            } else {
+                                pendingOutgoingFiles.remove(transferId)
+                                pending.tempFile.delete()
+                                fileTransferBanner = null
+                                showToast(
+                                    if (reason.isNotBlank()) "电脑拒绝接收：$reason" else "电脑已拒绝接收 ${pending.filename}",
+                                    2400L
+                                )
+                            }
+                        }
+                    }
+                    root.has("FileProgress") -> {
+                        val o = root.getJSONObject("FileProgress")
+                        val transferId = o.optLong("transfer_id", 0L)
+                        val bytesDone = o.optLong("bytes_done", 0L)
+                        val totalBytes = o.optLong("total_bytes", 0L)
+                        val done = o.optBoolean("done", false)
+                        val error = o.optString("error")
+                        val pending = pendingOutgoingFiles[transferId]
+                        if (error.isNotBlank()) {
+                            pendingOutgoingFiles.remove(transferId)?.tempFile?.delete()
+                            fileTransferBanner = null
+                            showToast("文件传输失败：$error", 2800L)
+                        } else if (done) {
+                            val nameLabel = pending?.filename ?: "文件"
+                            pendingOutgoingFiles.remove(transferId)?.tempFile?.delete()
+                            fileTransferBanner = null
+                            showToast("已发送：$nameLabel", 2200L)
+                        } else if (totalBytes > 0L) {
+                            val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
+                            val label = pending?.filename ?: "文件"
+                            fileTransferBanner = "传输中 $label · $pct%"
                         }
                     }
                     root.has("DisplayChanged") -> {
@@ -2300,8 +2539,154 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         presenter?.submitStillFrame(gopId, frameId, width, height, payload)
     }
 
+    private fun toggleRemoteAudioMute() {
+        val nextEnabled = !remoteAudioEnabled
+        remoteAudioEnabled = nextEnabled
+        audioPlayer?.setMuted(!nextEnabled)
+        client.sendAudioControl(nextEnabled)
+        showToast(if (nextEnabled) "声音已开启" else "已静音", 1400L)
+    }
+
+    private fun resolveDownloadDir(): File {
+        val base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        return File(base, "Vela").apply { mkdirs() }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val raw = cursor.getString(idx)
+                        if (!raw.isNullOrBlank()) {
+                            return VelaFileTransferUtils.sanitizeFilename(raw)
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return VelaFileTransferUtils.sanitizeFilename(uri.lastPathSegment.orEmpty())
+    }
+
+    private fun handlePickedOutgoingFile(uri: Uri) {
+        if (!isConnected) {
+            showToast("尚未连接到电脑", 1600L)
+            return
+        }
+        val filename = resolveDisplayName(uri)
+        val transferId = nextTransferId.incrementAndGet()
+        fileTransferBanner = "正在准备 $filename…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val outDir = File(cacheDir, "outgoing").apply { mkdirs() }
+            val tempFile = File(outDir, "${transferId}_$filename")
+            try {
+                val (sizeBytes, sha256Hex) = contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        VelaFileTransferUtils.copyAndHash(input, output)
+                    }
+                } ?: throw IllegalStateException("无法读取所选文件")
+
+                if (sizeBytes <= 0L) {
+                    tempFile.delete()
+                    withContext(Dispatchers.Main) {
+                        fileTransferBanner = null
+                        showToast("文件为空，未发送", 2000L)
+                    }
+                    return@launch
+                }
+
+                pendingOutgoingFiles[transferId] = PendingOutgoingFile(
+                    transferId = transferId,
+                    filename = filename,
+                    tempFile = tempFile,
+                    sizeBytes = sizeBytes
+                )
+                val offered = client.sendFileOffer(transferId, filename, sizeBytes, sha256Hex)
+                withContext(Dispatchers.Main) {
+                    if (offered) {
+                        fileTransferBanner = "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
+                    } else {
+                        pendingOutgoingFiles.remove(transferId)
+                        tempFile.delete()
+                        fileTransferBanner = null
+                        showToast("发送文件请求失败", 2000L)
+                    }
+                }
+            } catch (t: Throwable) {
+                tempFile.delete()
+                withContext(Dispatchers.Main) {
+                    fileTransferBanner = null
+                    showToast("读取文件失败：${t.message.orEmpty()}", 2400L)
+                }
+            }
+        }
+    }
+
+    private fun exportToPublicDownloads(sourceFile: File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !sourceFile.isFile) return
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, VelaFileTransferUtils.sanitizeFilename(sourceFile.name))
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Vela")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+            resolver.openOutputStream(itemUri)?.use { out ->
+                sourceFile.inputStream().use { input -> input.copyTo(out) }
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(itemUri, values, null, null)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onAudioFrame(
+        seq: Int,
+        ptsUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        codec: Int,
+        payload: ByteArray
+    ) {
+        audioPlayer?.enqueueFrame(seq, ptsUs, sampleRate, channels, codec, payload)
+    }
+
+    override fun onFileReceived(
+        transferId: Long,
+        path: String,
+        sizeBytes: Long,
+        sha256Hex: String
+    ) {
+        val file = File(path)
+        val displayName = VelaFileTransferUtils.sanitizeFilename(file.name)
+        lifecycleScope.launch(Dispatchers.IO) {
+            exportToPublicDownloads(file)
+            withContext(Dispatchers.Main) {
+                fileTransferBanner = null
+                val sizeLabel = if (sizeBytes > 0L) {
+                    " (${VelaFileTransferUtils.formatByteSize(sizeBytes)})"
+                } else {
+                    ""
+                }
+                showToast("已接收：$displayName$sizeLabel · Downloads/Vela", 3200L)
+            }
+        }
+    }
+
     override fun onDestroy() {
         markIntentionalDisconnect()
+        clipboardBridge?.release()
+        clipboardBridge = null
+        audioPlayer?.release()
+        audioPlayer = null
+        for (pending in pendingOutgoingFiles.values) {
+            pending.tempFile.delete()
+        }
+        pendingOutgoingFiles.clear()
         if (disconnectReceiverRegistered) {
             disconnectReceiverRegistered = false
             try {

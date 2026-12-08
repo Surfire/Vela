@@ -1,0 +1,295 @@
+//! WASAPI Loopback audio capture (`AUDCLNT_STREAMFLAGS_LOOPBACK`) streaming 48kHz stereo
+//! 16-bit PCM (`AudioCodec::Pcm16`, 20ms packets = 960 frames = 3840 bytes) over Vela QUIC
+//! with zero external `libopus` C build dependencies on MSVC.
+
+use bytes::Bytes;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use vela_protocol::{AudioCodec, AudioFrameHeader};
+
+/// Standard Vela audio streaming parameters (48 kHz, stereo, 20ms = 960 frames).
+pub const TARGET_SAMPLE_RATE: u32 = 48_000;
+pub const TARGET_CHANNELS: u8 = 2;
+pub const PACKET_FRAMES: usize = 960;
+pub const PACKET_BYTES: usize = PACKET_FRAMES * (TARGET_CHANNELS as usize) * 2;
+
+/// Converts interleaved IEEE f32 stereo/mono samples to clamped 48kHz stereo little-endian PCM16.
+pub fn f32_to_stereo_pcm16_le(samples: &[f32], src_channels: usize, out: &mut Vec<u8>) {
+    if src_channels == 0 || samples.is_empty() {
+        return;
+    }
+    let frames = samples.len() / src_channels;
+    out.reserve(frames * 4);
+    for frame in 0..frames {
+        let base = frame * src_channels;
+        let left = samples[base];
+        let right = if src_channels >= 2 {
+            samples[base + 1]
+        } else {
+            left
+        };
+        let l16 = (left.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let r16 = (right.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&l16.to_le_bytes());
+        out.extend_from_slice(&r16.to_le_bytes());
+    }
+}
+
+/// Converts interleaved PCM16 stereo/mono frames into little-endian stereo PCM16 bytes.
+pub fn i16_to_stereo_pcm16_le(samples: &[i16], src_channels: usize, out: &mut Vec<u8>) {
+    if src_channels == 0 || samples.is_empty() {
+        return;
+    }
+    let frames = samples.len() / src_channels;
+    out.reserve(frames * 4);
+    for frame in 0..frames {
+        let base = frame * src_channels;
+        let left = samples[base];
+        let right = if src_channels >= 2 {
+            samples[base + 1]
+        } else {
+            left
+        };
+        out.extend_from_slice(&left.to_le_bytes());
+        out.extend_from_slice(&right.to_le_bytes());
+    }
+}
+
+/// Accumulates PCM16 bytes and slices exact 20ms (`3840`-byte) `AudioFrameHeader` + `Bytes` packets.
+#[derive(Default)]
+pub struct AudioPacketizer {
+    buf: Vec<u8>,
+    seq: u32,
+}
+
+impl AudioPacketizer {
+    pub fn push_and_drain(&mut self, pcm_le: &[u8], pts_us: u64) -> Vec<(AudioFrameHeader, Bytes)> {
+        self.buf.extend_from_slice(pcm_le);
+        let mut packets = Vec::new();
+        while self.buf.len() >= PACKET_BYTES {
+            let chunk: Vec<u8> = self.buf.drain(..PACKET_BYTES).collect();
+            self.seq = self.seq.wrapping_add(1);
+            let header = AudioFrameHeader {
+                seq: self.seq,
+                pts_us,
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels: TARGET_CHANNELS,
+                codec: AudioCodec::Pcm16,
+            };
+            packets.push((header, Bytes::from(chunk)));
+        }
+        packets
+    }
+}
+
+/// Handle controlling a background WASAPI loopback capture worker.
+pub struct WasapiLoopbackController {
+    running: Arc<AtomicBool>,
+}
+
+impl Default for WasapiLoopbackController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasapiLoopbackController {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Starts WASAPI loopback capture on a background OS thread, invoking `on_packet` for each 20ms PCM16 packet.
+    pub fn start<F>(&self, on_packet: F)
+    where
+        F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
+    {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let flag = Arc::clone(&self.running);
+        #[cfg(windows)]
+        {
+            std::thread::spawn(move || {
+                if let Err(err) = windows_impl::run_wasapi_loopback(&flag, on_packet) {
+                    tracing::warn!("WASAPI loopback capture stopped: {err}");
+                }
+                flag.store(false, Ordering::SeqCst);
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (flag, on_packet);
+        }
+    }
+
+    /// Signals the background WASAPI loopback worker to stop cleanly.
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{AudioPacketizer, f32_to_stereo_pcm16_le, i16_to_stereo_pcm16_le};
+    use anyhow::{Context, Result};
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use vela_protocol::AudioFrameHeader;
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
+    };
+
+    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+
+    struct CoGuard(bool);
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub fn run_wasapi_loopback<F>(running: &AtomicBool, on_packet: F) -> Result<()>
+    where
+        F: Fn(AudioFrameHeader, Bytes) + Send + 'static,
+    {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _co = if hr == S_OK || hr == S_FALSE {
+            CoGuard(true)
+        } else if hr == RPC_E_CHANGED_MODE {
+            CoGuard(false)
+        } else {
+            anyhow::bail!("CoInitializeEx failed: 0x{:08x}", hr.0);
+        };
+
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .context("CoCreateInstance(MMDeviceEnumerator)")?;
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .context("GetDefaultAudioEndpoint(eRender)")?;
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .context("IMMDevice::Activate(IAudioClient)")?;
+
+        let mix_ptr: *mut WAVEFORMATEX =
+            unsafe { client.GetMixFormat() }.context("IAudioClient::GetMixFormat")?;
+        let mix = unsafe { *mix_ptr };
+        let channels = (mix.nChannels as usize).max(1);
+        let bits_per_sample = mix.wBitsPerSample;
+        let is_float = mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG
+            || (mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && bits_per_sample == 32);
+        let is_pcm16 = mix.wFormatTag == WAVE_FORMAT_PCM as u16 && bits_per_sample == 16;
+
+        // 100ms ring buffer in 100ns REFTIME units.
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                1_000_000,
+                0,
+                mix_ptr,
+                None,
+            )
+        };
+        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+        init_res.context("IAudioClient::Initialize(LOOPBACK)")?;
+
+        let capture: IAudioCaptureClient = unsafe { client.GetService() }
+            .context("IAudioClient::GetService(IAudioCaptureClient)")?;
+        unsafe { client.Start() }.context("IAudioClient::Start")?;
+
+        let started = Instant::now();
+        let mut packetizer = AudioPacketizer::default();
+        let mut scratch = Vec::with_capacity(8192);
+
+        while running.load(Ordering::SeqCst) {
+            let mut next_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+            if next_frames == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            while next_frames > 0 && running.load(Ordering::SeqCst) {
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut frames_avail: u32 = 0;
+                let mut flags: u32 = 0;
+                if unsafe {
+                    capture.GetBuffer(&mut data_ptr, &mut frames_avail, &mut flags, None, None)
+                }
+                .is_err()
+                {
+                    break;
+                }
+
+                scratch.clear();
+                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+                if silent || data_ptr.is_null() {
+                    scratch.resize((frames_avail as usize) * 4, 0);
+                } else if is_float {
+                    let count = (frames_avail as usize) * channels;
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(data_ptr.cast::<f32>(), count) };
+                    f32_to_stereo_pcm16_le(slice, channels, &mut scratch);
+                } else if is_pcm16 {
+                    let count = (frames_avail as usize) * channels;
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(data_ptr.cast::<i16>(), count) };
+                    i16_to_stereo_pcm16_le(slice, channels, &mut scratch);
+                } else {
+                    scratch.resize((frames_avail as usize) * 4, 0);
+                }
+
+                unsafe {
+                    let _ = capture.ReleaseBuffer(frames_avail);
+                }
+
+                let pts_us = started.elapsed().as_micros() as u64;
+                for (hdr, payload) in packetizer.push_and_drain(&scratch, pts_us) {
+                    on_packet(hdr, payload);
+                }
+                next_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+            }
+        }
+
+        unsafe {
+            let _ = client.Stop();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32_conversion_and_20ms_packetizer() {
+        let mut pcm = Vec::new();
+        let samples = vec![0.5f32; PACKET_FRAMES * 2];
+        f32_to_stereo_pcm16_le(&samples, 2, &mut pcm);
+        assert_eq!(pcm.len(), PACKET_BYTES);
+
+        let mut pkt = AudioPacketizer::default();
+        let out = pkt.push_and_drain(&pcm, 20_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.seq, 1);
+        assert_eq!(out[0].0.sample_rate, TARGET_SAMPLE_RATE);
+        assert_eq!(out[0].0.channels, TARGET_CHANNELS);
+        assert_eq!(out[0].0.codec, AudioCodec::Pcm16);
+        assert_eq!(out[0].1.len(), PACKET_BYTES);
+    }
+}

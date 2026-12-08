@@ -1,3 +1,5 @@
+import AppKit
+import AudioToolbox
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -1075,5 +1077,496 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.119))
         XCTAssertFalse(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.121))
         XCTAssertFalse(InputAndAXEngine.shouldThrottlePinchZoom(lastUptime: 10.0, nowUptime: 10.50))
+    }
+
+    // MARK: - Wave 2: AudioToolbox Opus/PCM16, Bi-Directional Clipboard, File Transfer & P2P Pairing
+
+    func testAudioCaptureEncoderSyntheticSineWaveOpusAndPCM16Fallback() throws {
+        struct CapturedAudioPacket: Sendable {
+            let seq: UInt32
+            let ptsUs: UInt64
+            let sampleRate: UInt32
+            let channels: UInt8
+            let codec: UInt8
+            let data: Data
+        }
+
+        final class PacketSink: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [CapturedAudioPacket] = []
+            func append(_ pkt: CapturedAudioPacket) {
+                lock.withLock { storage.append(pkt) }
+            }
+            var packets: [CapturedAudioPacket] {
+                lock.withLock { storage }
+            }
+        }
+
+        // 1. Default encoder (prefers native AudioToolbox Opus, cleanly falls back to PCM16 if unavailable)
+        let sink = PacketSink()
+        let encoder = AudioCaptureEncoder(preferOpus: true) { seq, ptsUs, sampleRate, channels, codec, data in
+            sink.append(CapturedAudioPacket(
+                seq: seq,
+                ptsUs: ptsUs,
+                sampleRate: sampleRate,
+                channels: channels,
+                codec: codec,
+                data: data
+            ))
+        }
+
+        // Generate 5 x 20ms (4800 stereo frames = 9600 floats) of 440Hz / 880Hz stereo sine wave
+        let totalFrames = AudioCaptureEncoder.framesPerPacket * 5
+        var interleaved = [Float]()
+        interleaved.reserveCapacity(totalFrames * 2)
+        for i in 0..<totalFrames {
+            let t = Float(i) / Float(AudioCaptureEncoder.targetSampleRate)
+            interleaved.append(0.35 * sinf(2.0 * .pi * 440.0 * t))
+            interleaved.append(0.35 * sinf(2.0 * .pi * 880.0 * t))
+        }
+
+        // Feed in irregular chunks to verify 960-frame accumulation
+        encoder.processInterleavedFloat32(samples: Array(interleaved[0..<1000]), ptsUs: 1_000_000)
+        encoder.processInterleavedFloat32(samples: Array(interleaved[1000..<4500]), ptsUs: 1_010_416)
+        encoder.processInterleavedFloat32(samples: Array(interleaved[4500..<interleaved.count]), ptsUs: 1_046_875)
+
+        let produced = sink.packets
+        XCTAssertGreaterThanOrEqual(produced.count, 4, "Expected >=4 encoded 20ms packets from 100ms audio, got \(produced.count)")
+        for (idx, pkt) in produced.enumerated() {
+            XCTAssertEqual(pkt.seq, UInt32(idx + 1), "Audio seq must be strictly monotonic starting at 1")
+            XCTAssertEqual(pkt.sampleRate, 48_000)
+            XCTAssertEqual(pkt.channels, 2)
+            XCTAssertTrue(pkt.codec == VelaAudioCodec.opus.rawValue || pkt.codec == VelaAudioCodec.pcm16.rawValue)
+            XCTAssertGreaterThan(pkt.data.count, 0)
+            if idx > 0 {
+                XCTAssertGreaterThan(pkt.ptsUs, produced[idx - 1].ptsUs)
+            }
+        }
+
+        // 2. Also verify CMSampleBuffer (non-interleaved stereo Float32, matching ScreenCaptureKit) path
+        let sbSink = PacketSink()
+        let sbEncoder = AudioCaptureEncoder(preferOpus: true) { seq, ptsUs, sampleRate, channels, codec, data in
+            sbSink.append(CapturedAudioPacket(
+                seq: seq,
+                ptsUs: ptsUs,
+                sampleRate: sampleRate,
+                channels: channels,
+                codec: codec,
+                data: data
+            ))
+        }
+        let sb = try makeNonInterleavedStereoFloat32SampleBuffer(frameCount: AudioCaptureEncoder.framesPerPacket * 3)
+        sbEncoder.process(sampleBuffer: sb)
+        let sbPackets = sbSink.packets
+        XCTAssertGreaterThanOrEqual(sbPackets.count, 2)
+        for (idx, pkt) in sbPackets.enumerated() {
+            XCTAssertEqual(pkt.seq, UInt32(idx + 1))
+            XCTAssertGreaterThan(pkt.data.count, 0)
+        }
+
+        // 3. Explicit PCM16 fallback path produces exact 3840-byte 20ms stereo packets
+        let pcmSink = PacketSink()
+        let pcmEncoder = AudioCaptureEncoder(preferOpus: false) { seq, ptsUs, sampleRate, channels, codec, data in
+            pcmSink.append(CapturedAudioPacket(
+                seq: seq,
+                ptsUs: ptsUs,
+                sampleRate: sampleRate,
+                channels: channels,
+                codec: codec,
+                data: data
+            ))
+        }
+        XCTAssertEqual(pcmEncoder.codec, .pcm16)
+        pcmEncoder.processInterleavedFloat32(samples: Array(interleaved[0..<(960 * 2 * 3)]), ptsUs: 500_000)
+        XCTAssertEqual(pcmSink.packets.count, 3)
+        for (idx, pkt) in pcmSink.packets.enumerated() {
+            XCTAssertEqual(pkt.seq, UInt32(idx + 1))
+            XCTAssertEqual(pkt.codec, VelaAudioCodec.pcm16.rawValue)
+            XCTAssertEqual(pkt.data.count, 960 * 2 * 2)
+            XCTAssertEqual(pkt.ptsUs, 500_000 + UInt64(idx) * 20_000)
+        }
+    }
+
+    private func makeNonInterleavedStereoFloat32SampleBuffer(frameCount: Int) throws -> CMSampleBuffer {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+        XCTAssertEqual(fmtStatus, noErr)
+        let desc = try XCTUnwrap(formatDesc)
+
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = [Float](repeating: 0, count: frameCount)
+        for i in 0..<frameCount {
+            let t = Float(i) / 48_000.0
+            left[i] = 0.25 * sinf(2.0 * .pi * 440.0 * t)
+            right[i] = 0.25 * cosf(2.0 * .pi * 440.0 * t)
+        }
+
+        let channelBytes = frameCount * MemoryLayout<Float>.size
+        var combined = Data(capacity: channelBytes * 2)
+        left.withUnsafeBytes { combined.append(contentsOf: $0) }
+        right.withUnsafeBytes { combined.append(contentsOf: $0) }
+
+        var blockBuffer: CMBlockBuffer?
+        let bbStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: combined.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: combined.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        XCTAssertEqual(bbStatus, kCMBlockBufferNoErr)
+        let bb = try XCTUnwrap(blockBuffer)
+        let replaceStatus = combined.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(
+                with: raw.baseAddress!,
+                blockBuffer: bb,
+                offsetIntoDestination: 0,
+                dataLength: combined.count
+            )
+        }
+        XCTAssertEqual(replaceStatus, kCMBlockBufferNoErr)
+
+        var sampleBuffer: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 48_000),
+            presentationTimeStamp: CMTime(value: 48_000, timescale: 48_000),
+            decodeTimeStamp: .invalid
+        )
+        let sbStatus = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: desc,
+            sampleCount: frameCount,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        XCTAssertEqual(sbStatus, noErr)
+        return try XCTUnwrap(sampleBuffer)
+    }
+
+    func testClipboardSyncManagerLoopPreventionTransientMarkerAndImageCap() throws {
+        final class MockPasteboard: VelaPasteboardControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _changeCount = 1
+            private var _types: Set<NSPasteboard.PasteboardType> = []
+            private var _string: String?
+            private var _image: (mime: String, data: Data)?
+            private(set) var lastWrittenMarkers: [NSPasteboard.PasteboardType] = []
+
+            var changeCount: Int { lock.withLock { _changeCount } }
+            func presentTypes() -> Set<NSPasteboard.PasteboardType> { lock.withLock { _types } }
+            func readString() -> String? { lock.withLock { _string } }
+            func readImageData() -> (mime: String, data: Data)? { lock.withLock { _image } }
+
+            func simulateUserCopy(text: String, extraTypes: [NSPasteboard.PasteboardType] = []) {
+                lock.withLock {
+                    _changeCount += 1
+                    _string = text
+                    _image = nil
+                    _types = Set([.string] + extraTypes)
+                }
+            }
+
+            func simulateUserCopy(imageData: Data, mime: String, extraTypes: [NSPasteboard.PasteboardType] = []) {
+                lock.withLock {
+                    _changeCount += 1
+                    _string = nil
+                    _image = (mime, imageData)
+                    let baseType: NSPasteboard.PasteboardType = (mime == "image/jpeg")
+                        ? SystemVelaPasteboard.jpegType
+                        : (mime == "image/tiff" ? .tiff : .png)
+                    _types = Set([baseType] + extraTypes)
+                }
+            }
+
+            func stripMarkersAndBumpChangeCount() {
+                lock.withLock {
+                    _changeCount += 1
+                    _types.subtract(ClipboardSyncManager.ignoredSourceTypes)
+                }
+            }
+
+            func writeTransientString(_ text: String, markerTypes: [NSPasteboard.PasteboardType]) {
+                lock.withLock {
+                    _changeCount += 1
+                    _string = text
+                    _image = nil
+                    _types = Set([.string] + markerTypes)
+                    lastWrittenMarkers = markerTypes
+                }
+            }
+
+            func writeTransientImage(_ data: Data, mime: String, markerTypes: [NSPasteboard.PasteboardType]) {
+                lock.withLock {
+                    _changeCount += 1
+                    _string = nil
+                    _image = (mime, data)
+                    _types = Set([.png] + markerTypes)
+                    lastWrittenMarkers = markerTypes
+                }
+            }
+        }
+
+        final class OutgoingRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [OutgoingClipboardPayload] = []
+            func append(_ item: OutgoingClipboardPayload) { lock.withLock { items.append(item) } }
+            var all: [OutgoingClipboardPayload] { lock.withLock { items } }
+        }
+
+        let pb = MockPasteboard()
+        let recorder = OutgoingRecorder()
+        let mgr = ClipboardSyncManager(pasteboard: pb, enabled: true) { payload in
+            recorder.append(payload)
+        }
+
+        // 1. Incoming text writes TransientType + com.vela.internal so Lumen/Paste history is untouched
+        mgr.handleIncomingText("Hello from Android 🚀")
+        XCTAssertEqual(pb.readString(), "Hello from Android 🚀")
+        XCTAssertTrue(pb.lastWrittenMarkers.contains(ClipboardSyncManager.transientPasteboardType))
+        XCTAssertTrue(pb.lastWrittenMarkers.contains(ClipboardSyncManager.internalPasteboardType))
+        XCTAssertNil(mgr.pollOnce(), "Incoming text must never bounce back on poll")
+
+        // Even if markers are stripped and changeCount advances, SHA-256 hash dedup blocks loop-back!
+        pb.stripMarkersAndBumpChangeCount()
+        XCTAssertNil(mgr.pollOnce(), "SHA-256 recent-received hash must block loop-back even without TransientType")
+
+        // 2. Password manager ConcealedType / TransientType must be ignored
+        pb.simulateUserCopy(text: "super-secret-password", extraTypes: [ClipboardSyncManager.concealedPasteboardType])
+        XCTAssertNil(mgr.pollOnce())
+        pb.simulateUserCopy(text: "transient-temp", extraTypes: [ClipboardSyncManager.transientPasteboardType])
+        XCTAssertNil(mgr.pollOnce())
+        XCTAssertEqual(recorder.all.count, 0)
+
+        // 3. Normal user copy on Mac pushes once and deduplicates identical repeat copy
+        pb.simulateUserCopy(text: "Copied on Mac")
+        let emitted = mgr.pollOnce()
+        guard case let .text(emittedText, emittedHash) = emitted else {
+            return XCTFail("Expected outgoing .text, got \(String(describing: emitted))")
+        }
+        XCTAssertEqual(emittedText, "Copied on Mac")
+        XCTAssertEqual(emittedHash.count, 64)
+        pb.simulateUserCopy(text: "Copied on Mac")
+        XCTAssertNil(mgr.pollOnce(), "Identical repeat copy should be deduplicated")
+        XCTAssertEqual(recorder.all.count, 1)
+
+        // 4. Oversized synthetic image is compressed cleanly <= 1.2 MiB
+        let bigRawImage = try makeLargeNoisyTIFFImageData(width: 1200, height: 900)
+        XCTAssertGreaterThan(bigRawImage.count, ClipboardSyncManager.maxImageBytes, "Test fixture should exceed 1.2 MiB before compression")
+        let prepared = try XCTUnwrap(ClipboardSyncManager.prepareImageForSync(bigRawImage, sourceMime: "image/tiff"))
+        XCTAssertLessThanOrEqual(prepared.data.count, ClipboardSyncManager.maxImageBytes)
+        XCTAssertTrue(prepared.mime == "image/jpeg" || prepared.mime == "image/png")
+
+        pb.simulateUserCopy(imageData: bigRawImage, mime: "image/tiff")
+        let imgEmitted = mgr.pollOnce()
+        guard case let .image(imgMime, b64, imgHash) = imgEmitted else {
+            return XCTFail("Expected outgoing .image, got \(String(describing: imgEmitted))")
+        }
+        XCTAssertTrue(imgMime == "image/jpeg" || imgMime == "image/png")
+        XCTAssertEqual(imgHash.count, 64)
+        let decodedImg = try XCTUnwrap(Data(base64Encoded: b64))
+        XCTAssertLessThanOrEqual(decodedImg.count, ClipboardSyncManager.maxImageBytes)
+
+        // 5. Incoming image marks TransientType and blocks loop-back
+        let remoteImgBytes = prepared.data
+        let remoteHash = ClipboardSyncManager.sha256Hex(of: remoteImgBytes)
+        mgr.handleIncomingImage(mime: prepared.mime, dataBase64: remoteImgBytes.base64EncodedString(), contentHash: remoteHash)
+        XCTAssertTrue(pb.lastWrittenMarkers.contains(ClipboardSyncManager.transientPasteboardType))
+        pb.stripMarkersAndBumpChangeCount()
+        XCTAssertNil(mgr.pollOnce())
+
+        // 6. Disabling sync suppresses both outgoing polls and incoming writes
+        mgr.isEnabled = false
+        pb.simulateUserCopy(text: "Should not sync while disabled")
+        XCTAssertNil(mgr.pollOnce())
+        mgr.handleIncomingText("Blocked incoming")
+        XCTAssertEqual(pb.readString(), "Should not sync while disabled")
+    }
+
+    private func makeLargeNoisyTIFFImageData(width: Int, height: Int) throws -> Data {
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 255, count: bytesPerRow * height)
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            pixels[i] = UInt8((state >> 24) & 0xFF)
+            pixels[i + 1] = UInt8((state >> 32) & 0xFF)
+            pixels[i + 2] = UInt8((state >> 40) & 0xFF)
+            pixels[i + 3] = 255
+        }
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let cgImage: CGImage = try pixels.withUnsafeMutableBytes { buf in
+            let ctx = try XCTUnwrap(CGContext(
+                data: buf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+        let tiffData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(tiffData, "public.tiff" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return tiffData as Data
+    }
+
+    func testProtocolCodecFileTransferRoundtripsAndFilenameSanitization() throws {
+        // FileOffer roundtrip
+        let offerData = try XCTUnwrap(ProtocolCodec.fileOffer(
+            transferId: 42,
+            filename: "report.pdf",
+            sizeBytes: 1_048_576,
+            sha256Hex: String(repeating: "b", count: 64)
+        ))
+        let decodedOffer = ProtocolCodec.decodeControl(offerData)
+        guard case let .fileOffer(tid, fname, size, sha) = decodedOffer else {
+            return XCTFail("Expected .fileOffer, got \(String(describing: decodedOffer))")
+        }
+        XCTAssertEqual(tid, 42)
+        XCTAssertEqual(fname, "report.pdf")
+        XCTAssertEqual(size, 1_048_576)
+        XCTAssertEqual(sha, String(repeating: "b", count: 64))
+
+        // FileResponse roundtrip
+        let respData = try XCTUnwrap(ProtocolCodec.fileResponse(transferId: 42, accepted: true, reason: ""))
+        let decodedResp = ProtocolCodec.decodeControl(respData)
+        guard case let .fileResponse(rtid, accepted, reason) = decodedResp else {
+            return XCTFail("Expected .fileResponse, got \(String(describing: decodedResp))")
+        }
+        XCTAssertEqual(rtid, 42)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(reason, "")
+
+        // FileProgress roundtrip
+        let progData = try XCTUnwrap(ProtocolCodec.fileProgress(
+            transferId: 42,
+            bytesDone: 524_288,
+            totalBytes: 1_048_576,
+            done: false,
+            error: ""
+        ))
+        let decodedProg = ProtocolCodec.decodeControl(progData)
+        guard case let .fileProgress(ptid, bytesDone, totalBytes, done, err) = decodedProg else {
+            return XCTFail("Expected .fileProgress, got \(String(describing: decodedProg))")
+        }
+        XCTAssertEqual(ptid, 42)
+        XCTAssertEqual(bytesDone, 524_288)
+        XCTAssertEqual(totalBytes, 1_048_576)
+        XCTAssertFalse(done)
+        XCTAssertEqual(err, "")
+
+        // ClipboardPush & ClipboardImage encode -> decode roundtrips
+        let clipPush = try XCTUnwrap(ProtocolCodec.clipboardPush(text: "双向同步测试"))
+        guard case let .clipboardPush(decodedText) = ProtocolCodec.decodeControl(clipPush) else {
+            return XCTFail("Expected .clipboardPush")
+        }
+        XCTAssertEqual(decodedText, "双向同步测试")
+
+        let clipImg = try XCTUnwrap(ProtocolCodec.clipboardImage(
+            mime: "image/jpeg",
+            dataBase64: "/9j/4AAQ",
+            contentHash: "abcdef01"
+        ))
+        guard case let .clipboardImage(mime, b64, hash) = ProtocolCodec.decodeControl(clipImg) else {
+            return XCTFail("Expected .clipboardImage")
+        }
+        XCTAssertEqual(mime, "image/jpeg")
+        XCTAssertEqual(b64, "/9j/4AAQ")
+        XCTAssertEqual(hash, "abcdef01")
+
+        // Path traversal & control-char filename sanitization
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("../../etc/passwd"), "passwd")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("..\\..\\Windows\\System32\\cmd.exe"), "cmd.exe")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("/abs/path/to/photo.png"), "photo.png")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("evil\0name\n\r\t.txt"), "evilname.txt")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(".."), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("."), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(""), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("///"), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("folder/sub/"), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(".env"), "env")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("设计稿 2026.pdf"), "设计稿 2026.pdf")
+
+        // Verify VelaP2PBridge destination stays strictly inside download dir
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("vela-p2p-test-\(UUID().uuidString)", isDirectory: true)
+        let safeDest = VelaP2PBridge.destinationURL(forIncomingFilename: "../../etc/passwd", in: tmpDir)
+        XCTAssertEqual(safeDest.deletingLastPathComponent().standardizedFileURL, tmpDir.standardizedFileURL)
+        XCTAssertEqual(safeDest.lastPathComponent, "passwd")
+        XCTAssertTrue(VelaP2PBridge.defaultDownloadDirectoryURL.path.hasSuffix("/Downloads/Vela"))
+    }
+
+    func testPairingInfoQRJSONWithAndWithoutP2PEndpointId() throws {
+        let fp = String(repeating: "c", count: 64)
+
+        // Without p2pEndpointId -> "p2p" key must be omitted
+        let withoutP2P = VelaPairingInfo(
+            hostName: "MacMini",
+            lanIp: "192.168.1.50",
+            tailscaleIp: "100.64.1.2",
+            port: 47890,
+            fingerprint: fp,
+            p2pEndpointId: nil
+        )
+        let objWithout = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(withoutP2P.toQRJSONString().utf8)) as? [String: Any])
+        XCTAssertNil(objWithout["p2p"])
+
+        // Empty/whitespace p2pEndpointId -> "p2p" key must be omitted
+        let emptyP2P = VelaPairingInfo(
+            hostName: "MacMini",
+            lanIp: "192.168.1.50",
+            tailscaleIp: "",
+            port: 47890,
+            fingerprint: fp,
+            p2pEndpointId: "   "
+        )
+        let objEmpty = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(emptyP2P.toQRJSONString().utf8)) as? [String: Any])
+        XCTAssertNil(objEmpty["p2p"])
+
+        // Non-empty p2pEndpointId -> serialized as "p2p"
+        let withP2P = VelaPairingInfo(
+            hostName: "MacMini",
+            lanIp: "192.168.1.50",
+            tailscaleIp: "100.64.1.2",
+            port: 47890,
+            fingerprint: fp,
+            p2pEndpointId: "iroh-node-abcdef0123456789"
+        )
+        let objWith = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(withP2P.toQRJSONString().utf8)) as? [String: Any])
+        XCTAssertEqual(objWith["p2p"] as? String, "iroh-node-abcdef0123456789")
+        XCTAssertEqual(Set(objWith.keys), Set(["v", "name", "lan", "ts", "port", "fp", "p2p"]))
     }
 }

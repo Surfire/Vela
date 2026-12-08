@@ -1,0 +1,837 @@
+//! Native Win32 + WebView2 (`webview2-com`) Editorial UI host locked strictly to `UI_ORIGIN`.
+//!
+//! Serves embedded `windows/ui/{index.html,styles.css,app.js}` via `WebResourceRequested` with
+//! strict CSP and zero external network access inside the WebView2 surface.
+
+use crate::config::HostConfig;
+use crate::display::DisplayModeStatus;
+use crate::session::SessionStatusSnapshot;
+use crate::updater::UpdateCheckOutcome;
+use serde::{Deserialize, Serialize};
+
+/// Virtual HTTPS origin serving the embedded Vela Windows Host UI bundle.
+pub const UI_ORIGIN: &str = "https://vela-ui.invalid";
+
+/// Registered Win32 window class name for Vela's native WebView2 host window.
+pub const VELA_UI_CLASS: &str = "VelaWinHostUI";
+
+const INDEX_HTML: &[u8] = include_bytes!("../ui/index.html");
+const STYLES_CSS: &[u8] = include_bytes!("../ui/styles.css");
+const APP_JS: &[u8] = include_bytes!("../ui/app.js");
+
+/// Host -> WebView2 JSON bridge messages.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostToUi {
+    StateSnapshot {
+        version: String,
+        host_name: String,
+        lan_ip: String,
+        tailscale_ip: String,
+        fingerprint: String,
+        pairing_json: String,
+        qr_svg: String,
+        config: HostConfig,
+        display: DisplayModeStatus,
+        session: SessionStatusSnapshot,
+        virtual_display_guide_url: String,
+    },
+    UpdateResult {
+        outcome: UpdateCheckOutcome,
+    },
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+}
+
+/// WebView2 -> Host JSON bridge commands.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiToHost {
+    RequestState,
+    SaveConfig { config: HostConfig },
+    CopyPairingJson,
+    RefreshDisplays,
+    CheckUpdates,
+    OpenExternalUrl { url: String },
+}
+
+/// Strict CSP header applied to `index.html`.
+pub fn ui_csp_header() -> &'static str {
+    "default-src 'self' https://vela-ui.invalid; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+}
+
+/// Returns `true` only for URLs inside `UI_ORIGIN`.
+pub fn is_allowed_ui_url(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix(UI_ORIGIN) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+}
+
+/// Validates an external URL requested from the Settings UI (strictly HTTPS allow-listed).
+pub fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://github.com/Surfire/Vela")
+        || trimmed.starts_with("https://github.com/VirtualDrivers/Virtual-Display-Driver")
+}
+
+/// Resolves an embedded UI asset by path under `UI_ORIGIN`.
+pub fn resolve_ui_asset(uri: &str) -> Option<(&'static str, &'static [u8], Option<&'static str>)> {
+    if !is_allowed_ui_url(uri) {
+        return None;
+    }
+    let rest = uri.strip_prefix(UI_ORIGIN)?;
+    let path_only = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/');
+    if path_only.contains("..") || path_only.contains('\\') {
+        return None;
+    }
+    match path_only {
+        "" | "index.html" => Some((
+            "text/html; charset=utf-8",
+            INDEX_HTML,
+            Some(ui_csp_header()),
+        )),
+        "styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS, None)),
+        "app.js" => Some(("application/javascript; charset=utf-8", APP_JS, None)),
+        _ => None,
+    }
+}
+
+/// Decodes a `WebMessageAsJson` string from WebView2 into `UiToHost`.
+pub fn decode_ui_message(raw_json: &str) -> anyhow::Result<UiToHost> {
+    match serde_json::from_str::<UiToHost>(raw_json) {
+        Ok(msg) => Ok(msg),
+        Err(first_err) => {
+            if let Ok(inner) = serde_json::from_str::<String>(raw_json)
+                && let Ok(msg) = serde_json::from_str::<UiToHost>(&inner)
+            {
+                return Ok(msg);
+            }
+            Err(first_err.into())
+        }
+    }
+}
+
+/// Opens an allow-listed external HTTPS URL in the user's default Windows browser.
+pub fn open_external_url(url: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_allowed_external_url(url),
+        "refused disallowed external URL: {url}"
+    );
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, PCWSTR, w};
+
+        let target = HSTRING::from(url);
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                &target,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Native Win32 + WebView2 window handle (no-op stub on non-Windows).
+#[derive(Default)]
+pub struct VelaUiWindow {
+    #[cfg(windows)]
+    inner: std::rc::Rc<windows_impl::UiWindowInner>,
+}
+
+impl VelaUiWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn send_to_ui(&self, msg: &HostToUi) {
+        #[cfg(windows)]
+        {
+            self.inner.send_to_ui(msg);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = msg;
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn show(
+        &self,
+        owner_hwnd: Option<windows::Win32::Foundation::HWND>,
+        user_data_dir: &std::path::Path,
+        inbound_tx: std::sync::mpsc::Sender<UiToHost>,
+        notify_msg: u32,
+        dark_mode: bool,
+    ) -> anyhow::Result<()> {
+        windows_impl::show_ui_window(
+            &self.inner,
+            owner_hwnd,
+            user_data_dir,
+            inbound_tx,
+            notify_msg,
+            dark_mode,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn close(&self) {
+        self.inner.close();
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{
+        HostToUi, UI_ORIGIN, UiToHost, VELA_UI_CLASS, decode_ui_message, is_allowed_ui_url,
+        resolve_ui_asset,
+    };
+    use anyhow::{Context, Result};
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::Sender;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
+        ICoreWebView2Environment, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
+    };
+    use webview2_com::{
+        CreateCoreWebView2ControllerCompletedHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
+        NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
+        WebResourceRequestedEventHandler, take_pwstr,
+    };
+    use windows::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_WINDOW, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint,
+    };
+    use windows::Win32::System::Com::STREAM_SEEK_SET;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+        GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW,
+        MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCREATE,
+        WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::{Error, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
+
+    const LOGICAL_W: i32 = 880;
+    const LOGICAL_H: i32 = 640;
+    const MIN_W: i32 = 720;
+    const MIN_H: i32 = 520;
+    const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
+    const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0);
+
+    struct WebViewInstance {
+        controller: ICoreWebView2Controller,
+        webview: ICoreWebView2,
+        web_resource_token: i64,
+        nav_token: i64,
+        new_win_token: i64,
+        msg_token: i64,
+        closed: bool,
+    }
+
+    impl WebViewInstance {
+        fn create(
+            parent_hwnd: HWND,
+            user_data_dir: &Path,
+            inbound_tx: Sender<UiToHost>,
+            notify_msg: u32,
+        ) -> Result<Self> {
+            std::fs::create_dir_all(user_data_dir)?;
+            let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
+            let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> =
+                Rc::new(RefCell::new(None));
+            let env_cb = Rc::clone(&env_slot);
+
+            CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe {
+                    CreateCoreWebView2EnvironmentWithOptions(
+                        PCWSTR::null(),
+                        &user_data_wide,
+                        None::<&ICoreWebView2EnvironmentOptions>,
+                        &handler,
+                    )
+                    .map_err(webview2_com::Error::WindowsError)
+                }),
+                Box::new(move |res, env| {
+                    res?;
+                    *env_cb.borrow_mut() = env;
+                    Ok(())
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!("WebView2 environment failed: {e}"))?;
+
+            let env = env_slot
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("WebView2 environment missing"))?;
+
+            let ctrl_slot: Rc<RefCell<Option<ICoreWebView2Controller>>> =
+                Rc::new(RefCell::new(None));
+            let ctrl_cb = Rc::clone(&ctrl_slot);
+            let env_ctrl = env.clone();
+            CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe {
+                    env_ctrl
+                        .CreateCoreWebView2Controller(parent_hwnd, &handler)
+                        .map_err(webview2_com::Error::WindowsError)
+                }),
+                Box::new(move |res, ctrl| {
+                    res?;
+                    *ctrl_cb.borrow_mut() = ctrl;
+                    Ok(())
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!("WebView2 controller failed: {e}"))?;
+
+            let controller = ctrl_slot
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("WebView2 controller missing"))?;
+            let webview = unsafe { controller.CoreWebView2() }?;
+
+            let settings = unsafe { webview.Settings() }?;
+            unsafe {
+                settings.SetIsScriptEnabled(true)?;
+                settings.SetIsWebMessageEnabled(true)?;
+                settings.SetAreDefaultContextMenusEnabled(false)?;
+                settings.SetAreDevToolsEnabled(false)?;
+                settings.SetIsStatusBarEnabled(false)?;
+                settings.SetAreDefaultScriptDialogsEnabled(false)?;
+                settings.SetIsZoomControlEnabled(false)?;
+                settings.SetAreHostObjectsAllowed(false)?;
+                if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                    let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                }
+                webview.AddWebResourceRequestedFilter(
+                    w!("*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                )?;
+            }
+
+            let env_res = env.clone();
+            let mut web_resource_token = 0i64;
+            let res_handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let req = unsafe { args.Request()? };
+                let mut uri_pwstr = PWSTR::null();
+                unsafe { req.Uri(&mut uri_pwstr)? };
+                let uri = take_pwstr(uri_pwstr);
+                let (status, reason, headers, body) = match resolve_ui_asset(&uri) {
+                    Some((mime, bytes, csp)) => {
+                        let mut hdr = format!(
+                            "Content-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store"
+                        );
+                        if let Some(p) = csp {
+                            hdr.push_str("\r\nContent-Security-Policy: ");
+                            hdr.push_str(p);
+                        }
+                        (200, "OK", hdr, Some(bytes))
+                    }
+                    None => (
+                        403,
+                        "Forbidden",
+                        "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store"
+                            .to_string(),
+                        None,
+                    ),
+                };
+                let stream = unsafe { SHCreateMemStream(body) };
+                if let Some(ref s) = stream {
+                    unsafe {
+                        let _ = s.Seek(0, STREAM_SEEK_SET, None);
+                    }
+                }
+                let resp = unsafe {
+                    env_res.CreateWebResourceResponse(
+                        stream.as_ref(),
+                        status,
+                        &HSTRING::from(reason),
+                        &HSTRING::from(headers.as_str()),
+                    )?
+                };
+                unsafe { args.SetResponse(&resp)? };
+                Ok(())
+            }));
+            unsafe {
+                webview.add_WebResourceRequested(&res_handler, &mut web_resource_token)?;
+            }
+
+            let mut nav_token = 0i64;
+            let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri_pwstr = PWSTR::null();
+                unsafe { args.Uri(&mut uri_pwstr)? };
+                let uri = take_pwstr(uri_pwstr);
+                if !is_allowed_ui_url(&uri) {
+                    unsafe { args.SetCancel(true)? };
+                }
+                Ok(())
+            }));
+            unsafe {
+                webview.add_NavigationStarting(&nav_handler, &mut nav_token)?;
+            }
+
+            let mut new_win_token = 0i64;
+            let new_win_handler =
+                NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        unsafe { args.SetHandled(true)? };
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                webview.add_NewWindowRequested(&new_win_handler, &mut new_win_token)?;
+            }
+
+            let mut msg_token = 0i64;
+            let notify_raw = parent_hwnd.0 as isize;
+            let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut json_pwstr = PWSTR::null();
+                unsafe { args.WebMessageAsJson(&mut json_pwstr)? };
+                let json = take_pwstr(json_pwstr);
+                if let Ok(decoded) = decode_ui_message(&json) {
+                    let _ = inbound_tx.send(decoded);
+                    let hwnd = HWND(notify_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), notify_msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                webview.add_WebMessageReceived(&msg_handler, &mut msg_token)?;
+            }
+
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetClientRect(parent_hwnd, &mut rect);
+                controller.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: rect.right.max(1),
+                    bottom: rect.bottom.max(1),
+                })?;
+                controller.SetIsVisible(true)?;
+                webview.Navigate(&HSTRING::from(format!("{UI_ORIGIN}/index.html").as_str()))?;
+            }
+
+            Ok(Self {
+                controller,
+                webview,
+                web_resource_token,
+                nav_token,
+                new_win_token,
+                msg_token,
+                closed: false,
+            })
+        }
+
+        fn post_message(&self, msg: &HostToUi) -> Result<()> {
+            let json = serde_json::to_string(msg)?;
+            let wide = HSTRING::from(json.as_str());
+            unsafe { self.webview.PostWebMessageAsJson(&wide)? };
+            Ok(())
+        }
+
+        fn resize(&self, w: i32, h: i32) {
+            unsafe {
+                let _ = self.controller.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: w.max(1),
+                    bottom: h.max(1),
+                });
+            }
+        }
+
+        fn set_visible(&self, visible: bool) {
+            unsafe {
+                let _ = self.controller.SetIsVisible(visible);
+            }
+        }
+
+        fn focus(&self) {
+            unsafe {
+                let _ = self
+                    .controller
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
+
+        fn close(&mut self) {
+            if self.closed {
+                return;
+            }
+            self.closed = true;
+            unsafe {
+                let _ = self
+                    .webview
+                    .remove_WebResourceRequested(self.web_resource_token);
+                let _ = self.webview.remove_NavigationStarting(self.nav_token);
+                let _ = self.webview.remove_NewWindowRequested(self.new_win_token);
+                let _ = self.webview.remove_WebMessageReceived(self.msg_token);
+                let _ = self.controller.Close();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct UiWindowInner {
+        hwnd: Cell<isize>,
+        owner_hwnd: Cell<isize>,
+        notify_msg: Cell<u32>,
+        webview: RefCell<Option<WebViewInstance>>,
+    }
+
+    impl UiWindowInner {
+        pub fn send_to_ui(&self, msg: &HostToUi) {
+            if let Ok(guard) = self.webview.try_borrow()
+                && let Some(wv) = guard.as_ref()
+            {
+                let _ = wv.post_message(msg);
+            }
+        }
+
+        pub fn close(&self) {
+            if let Some(mut wv) = self.webview.borrow_mut().take() {
+                wv.close();
+            }
+            let raw = self.hwnd.replace(0);
+            if raw != 0 {
+                unsafe {
+                    let _ = DestroyWindow(HWND(raw as *mut core::ffi::c_void));
+                }
+            }
+        }
+    }
+
+    fn scale_dip(dip: i32, dpi: u32) -> i32 {
+        ((i64::from(dip) * i64::from(dpi.max(96)) + 48) / 96) as i32
+    }
+
+    fn outer_size(w_dip: i32, h_dip: i32, dpi: u32) -> (i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale_dip(w_dip, dpi),
+            bottom: scale_dip(h_dip, dpi),
+        };
+        if unsafe { AdjustWindowRectExForDpi(&mut rect, STYLE, false, EX_STYLE, dpi) }.is_ok() {
+            (
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            )
+        } else {
+            (scale_dip(w_dip, dpi).max(1), scale_dip(h_dip, dpi).max(1))
+        }
+    }
+
+    fn apply_theme(hwnd: HWND, dark_mode: bool) {
+        let corner = DWMWCP_ROUND;
+        let dark_val = i32::from(dark_mode);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    fn ensure_class(hinstance: HINSTANCE) -> Result<()> {
+        static REG: OnceLock<std::result::Result<(), u32>> = OnceLock::new();
+        let res = REG.get_or_init(|| {
+            let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(ui_wnd_proc),
+                hInstance: hinstance,
+                hCursor: cursor,
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut core::ffi::c_void),
+                lpszClassName: w!("VelaWinHostUI"),
+                ..Default::default()
+            };
+            if unsafe { RegisterClassExW(&cls) } == 0 {
+                let err = Error::from_thread();
+                if err.code() != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0) {
+                    return Err(err.code().0 as u32);
+                }
+            }
+            Ok(())
+        });
+        if let Err(code) = res {
+            anyhow::bail!("RegisterClassExW({VELA_UI_CLASS}) failed: 0x{code:08x}");
+        }
+        Ok(())
+    }
+
+    pub fn show_ui_window(
+        inner: &Rc<UiWindowInner>,
+        owner_hwnd: Option<HWND>,
+        user_data_dir: &Path,
+        inbound_tx: Sender<UiToHost>,
+        notify_msg: u32,
+        dark_mode: bool,
+    ) -> Result<()> {
+        inner.owner_hwnd.set(owner_hwnd.map_or(0, |h| h.0 as isize));
+        inner.notify_msg.set(notify_msg);
+
+        let hwnd = if inner.hwnd.get() != 0 {
+            HWND(inner.hwnd.get() as *mut core::ffi::c_void)
+        } else {
+            let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+            ensure_class(hinstance)?;
+
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (wl, wt, wr, wb) = if unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+                (
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                )
+            } else {
+                (0, 0, 1920, 1080)
+            };
+            let (ow, oh) = outer_size(LOGICAL_W, LOGICAL_H, 96);
+            let x = wl + ((wr - wl - ow) / 2).max(0);
+            let y = wt + ((wb - wt - oh) / 2).max(0);
+
+            let raw_ptr = Rc::as_ptr(inner) as *const core::ffi::c_void;
+            let created = unsafe {
+                CreateWindowExW(
+                    EX_STYLE,
+                    w!("VelaWinHostUI"),
+                    w!("Vela Host"),
+                    STYLE,
+                    x,
+                    y,
+                    ow,
+                    oh,
+                    None,
+                    None,
+                    Some(hinstance),
+                    Some(raw_ptr),
+                )
+            }
+            .context("CreateWindowExW failed for VelaWinHostUI")?;
+            inner.hwnd.set(created.0 as isize);
+            apply_theme(created, dark_mode);
+            created
+        };
+
+        if inner.webview.borrow().is_none() {
+            let wv = WebViewInstance::create(hwnd, user_data_dir, inbound_tx, notify_msg)?;
+            *inner.webview.borrow_mut() = Some(wv);
+        }
+
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+            let _ = ShowWindow(
+                hwnd,
+                if IsIconic(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if let Some(wv) = inner.webview.borrow().as_ref() {
+            wv.resize(client.right.max(1), client.bottom.max(1));
+            wv.set_visible(true);
+            wv.focus();
+        }
+        Ok(())
+    }
+
+    unsafe extern "system" fn ui_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            let ptr = cs.lpCreateParams as *const UiWindowInner;
+            if !ptr.is_null() {
+                unsafe {
+                    Rc::increment_strong_count(ptr);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const UiWindowInner;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_NCDESTROY {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            let inner = unsafe { Rc::from_raw(ptr) };
+            inner.hwnd.set(0);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        unsafe { Rc::increment_strong_count(ptr) };
+        let inner = unsafe { Rc::from_raw(ptr) };
+
+        match msg {
+            WM_CLOSE => {
+                if let Ok(g) = inner.webview.try_borrow()
+                    && let Some(wv) = g.as_ref()
+                {
+                    wv.set_visible(false);
+                }
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                LRESULT(0)
+            }
+            WM_SETFOCUS => {
+                if let Ok(g) = inner.webview.try_borrow()
+                    && let Some(wv) = g.as_ref()
+                {
+                    wv.focus();
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rect);
+                }
+                if let Ok(g) = inner.webview.try_borrow()
+                    && let Some(wv) = g.as_ref()
+                {
+                    wv.resize(rect.right.max(1), rect.bottom.max(1));
+                }
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let (mw, mh) = outer_size(MIN_W, MIN_H, dpi);
+                let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                mmi.ptMinTrackSize.x = mw;
+                mmi.ptMinTrackSize.y = mh;
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let r = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(1),
+                        (r.bottom - r.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                LRESULT(0)
+            }
+            _ => {
+                let notify = inner.notify_msg.get();
+                if notify != 0 && msg == notify {
+                    let owner_raw = inner.owner_hwnd.get();
+                    if owner_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(owner_raw as *mut core::ffi::c_void)),
+                                msg,
+                                wparam,
+                                lparam,
+                            );
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_origin_routing_and_security_lockdown() {
+        assert!(is_allowed_ui_url("https://vela-ui.invalid/index.html"));
+        assert!(!is_allowed_ui_url("https://example.com/"));
+        assert!(resolve_ui_asset("https://vela-ui.invalid/").is_some());
+        assert!(resolve_ui_asset("https://vela-ui.invalid/styles.css").is_some());
+        assert!(resolve_ui_asset("https://vela-ui.invalid/app.js").is_some());
+        assert!(resolve_ui_asset("https://vela-ui.invalid/../secret").is_none());
+        assert!(resolve_ui_asset("https://evil.example/index.html").is_none());
+
+        assert!(is_allowed_external_url(
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver"
+        ));
+        assert!(!is_allowed_external_url("https://evil.example/"));
+    }
+
+    #[test]
+    fn decodes_ui_messages_plain_and_double_encoded() {
+        let msg = decode_ui_message(r#"{"type":"request_state"}"#).unwrap();
+        assert_eq!(msg, UiToHost::RequestState);
+        let nested = decode_ui_message(r#""{\"type\":\"check_updates\"}""#).unwrap();
+        assert_eq!(nested, UiToHost::CheckUpdates);
+    }
+}

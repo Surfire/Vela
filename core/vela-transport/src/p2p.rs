@@ -1,0 +1,260 @@
+//! Pure-Rust `iroh` P2P NAT traversal & relay transport for Vela.
+//!
+//! Provides Ed25519 identity persistence (`p2p_secret.key`), custom relay URL support,
+//! NAT hole-punching + encrypted relay fallback over QUIC without any Go runtime or
+//! Android `VpnService` conflict.
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use vela_protocol::SAFE_QUIC_MAX_UDP_PAYLOAD;
+
+use crate::TransportError;
+
+/// ALPN protocol identifier for Vela over `iroh` P2P QUIC connections.
+pub const VELA_P2P_ALPN: &[u8] = b"vela/2";
+
+const P2P_SECRET_KEY_FILENAME: &str = "p2p_secret.key";
+
+#[cfg(test)]
+fn test_memory_lookup() -> &'static iroh::address_lookup::memory::MemoryLookup {
+    static LOOKUP: std::sync::OnceLock<iroh::address_lookup::memory::MemoryLookup> =
+        std::sync::OnceLock::new();
+    LOOKUP.get_or_init(iroh::address_lookup::memory::MemoryLookup::new)
+}
+
+/// Guard that gracefully closes a client `iroh::Endpoint` if a dial future is dropped/aborted
+/// (e.g. when a direct LAN candidate wins the Happy Eyeballs race).
+struct CloseOnDropEndpoint(Option<Endpoint>);
+
+impl CloseOnDropEndpoint {
+    fn new(ep: Endpoint) -> Self {
+        Self(Some(ep))
+    }
+
+    fn take(&mut self) -> Option<Endpoint> {
+        self.0.take()
+    }
+}
+
+impl Drop for CloseOnDropEndpoint {
+    fn drop(&mut self) {
+        if let Some(ep) = self.0.take()
+            && !ep.is_closed()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                ep.close().await;
+            });
+        }
+    }
+}
+
+/// Loads a persistent 32-byte Ed25519 `SecretKey` from `<cert_dir>/p2p_secret.key`,
+/// or generates and saves one (`0600` permissions on Unix).
+/// When `cert_dir` is `None`, generates an ephemeral key in memory.
+pub fn load_or_generate_secret_key(cert_dir: Option<&Path>) -> Result<SecretKey, TransportError> {
+    let Some(dir) = cert_dir else {
+        return Ok(SecretKey::generate());
+    };
+
+    fs::create_dir_all(dir)?;
+    let key_path = dir.join(P2P_SECRET_KEY_FILENAME);
+    if key_path.exists() {
+        let raw = fs::read(&key_path)?;
+        let arr: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+            TransportError::P2p(format!(
+                "invalid {P2P_SECRET_KEY_FILENAME} length: expected 32 bytes, got {}",
+                v.len()
+            ))
+        })?;
+        return Ok(SecretKey::from_bytes(&arr));
+    }
+
+    let key = SecretKey::generate();
+    let bytes = key.to_bytes();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&key_path)?;
+        f.write_all(&bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&key_path, bytes)?;
+    }
+
+    Ok(key)
+}
+
+/// Validates and parses an optional custom relay URL (`https://...` or `http://...`).
+/// Empty or whitespace-only strings return `Ok(None)`.
+pub fn parse_custom_relay_url(raw: Option<&str>) -> Result<Option<RelayUrl>, TransportError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(TransportError::P2p(format!(
+            "custom relay URL must start with https:// or http://: {trimmed}"
+        )));
+    }
+    let url = trimmed
+        .parse::<RelayUrl>()
+        .map_err(|e| TransportError::P2p(format!("invalid custom relay URL '{trimmed}': {e}")))?;
+    Ok(Some(url))
+}
+
+fn build_p2p_transport_config() -> QuicTransportConfig {
+    let mut builder = QuicTransportConfig::builder()
+        .initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD)
+        .min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD)
+        .mtu_discovery_config(None)
+        .keep_alive_interval(Duration::from_secs(5))
+        .max_concurrent_uni_streams(256u32.into())
+        .max_concurrent_bidi_streams(16u32.into());
+    if let Ok(timeout) = Duration::from_secs(20).try_into() {
+        builder = builder.max_idle_timeout(Some(timeout));
+    }
+    builder.build()
+}
+
+/// Binds an `iroh` P2P server endpoint accepting `VELA_P2P_ALPN` connections.
+/// Uses `presets::N0` by default, or `RelayMode::Custom` when `custom_relay_url` is non-empty.
+pub async fn bind_p2p_server(
+    cert_dir: Option<&Path>,
+    custom_relay_url: Option<&str>,
+) -> Result<Endpoint, TransportError> {
+    crate::tls::install_crypto_provider();
+    let secret_key = load_or_generate_secret_key(cert_dir)?;
+    let relay_url = parse_custom_relay_url(custom_relay_url)?;
+
+    let mut builder = Endpoint::builder(presets::N0)
+        .secret_key(secret_key)
+        .alpns(vec![VELA_P2P_ALPN.to_vec()])
+        .transport_config(build_p2p_transport_config());
+
+    if let Some(url) = relay_url {
+        builder = builder.relay_mode(RelayMode::custom([url]));
+    }
+
+    #[cfg(test)]
+    let use_local_test_lookup = custom_relay_url.is_none_or(|s| s.trim().is_empty());
+    #[cfg(test)]
+    if use_local_test_lookup {
+        builder = builder
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
+            .address_lookup(test_memory_lookup().clone());
+    }
+
+    let endpoint = builder
+        .bind()
+        .await
+        .map_err(|e| TransportError::P2p(format!("failed to bind P2P server endpoint: {e}")))?;
+
+    #[cfg(test)]
+    if use_local_test_lookup {
+        let local_addrs = endpoint.bound_sockets().into_iter().map(|mut sock| {
+            if sock.ip().is_unspecified() {
+                sock.set_ip(match sock.ip() {
+                    std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                });
+            }
+            TransportAddr::Ip(sock)
+        });
+        test_memory_lookup()
+            .set_endpoint_info(EndpointAddr::from_parts(endpoint.id(), local_addrs));
+    }
+
+    Ok(endpoint)
+}
+
+/// Classifies an active `iroh` P2P connection path into `"p2p:direct:<short_id>"`
+/// or `"p2p:relay:<short_id>"`.
+pub fn classify_p2p_path(conn: &Connection) -> String {
+    let short_id = conn.remote_id().fmt_short();
+    let paths = conn.paths();
+    let chosen = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next());
+    if chosen.is_some_and(|p| p.is_ip()) {
+        format!("p2p:direct:{short_id}")
+    } else {
+        format!("p2p:relay:{short_id}")
+    }
+}
+
+/// Dials a remote Vela Host by its `EndpointId` over `iroh` P2P (with optional custom relay URL).
+/// Returns `(client_endpoint, connection, path_label)` where `path_label` is
+/// `"p2p:direct:<short_id>"` or `"p2p:relay:<short_id>"`.
+pub async fn dial_p2p(
+    endpoint_id_str: &str,
+    custom_relay_url: Option<&str>,
+    timeout: Duration,
+) -> Result<(Endpoint, Connection, String), TransportError> {
+    crate::tls::install_crypto_provider();
+    let endpoint_id: EndpointId = endpoint_id_str
+        .trim()
+        .parse()
+        .map_err(|e| TransportError::P2p(format!("invalid P2P endpoint ID: {e}")))?;
+    let relay_url = parse_custom_relay_url(custom_relay_url)?;
+
+    let mut builder = Endpoint::builder(presets::N0).transport_config(build_p2p_transport_config());
+    if let Some(ref url) = relay_url {
+        builder = builder.relay_mode(RelayMode::custom([url.clone()]));
+    }
+
+    #[cfg(test)]
+    if relay_url.is_none() {
+        builder = builder
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
+            .address_lookup(test_memory_lookup().clone());
+    }
+
+    let endpoint = builder
+        .bind()
+        .await
+        .map_err(|e| TransportError::P2p(format!("failed to bind P2P client endpoint: {e}")))?;
+    let mut guard = CloseOnDropEndpoint::new(endpoint.clone());
+
+    let target = match relay_url {
+        Some(url) => EndpointAddr::from_parts(endpoint_id, [TransportAddr::Relay(url)]),
+        None => EndpointAddr::new(endpoint_id),
+    };
+
+    let conn = match tokio::time::timeout(timeout, endpoint.connect(target, VELA_P2P_ALPN)).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            if let Some(ep) = guard.take() {
+                ep.close().await;
+            }
+            return Err(TransportError::P2p(format!("P2P connect failed: {e}")));
+        }
+        Err(_) => {
+            if let Some(ep) = guard.take() {
+                ep.close().await;
+            }
+            return Err(TransportError::P2p("P2P handshake timed out".into()));
+        }
+    };
+
+    let path_label = classify_p2p_path(&conn);
+    let owned_ep = guard.take().unwrap_or(endpoint);
+    Ok((owned_ep, conn, path_label))
+}

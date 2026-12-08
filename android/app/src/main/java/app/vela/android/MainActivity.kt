@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -75,18 +76,20 @@ class MainActivity : FragmentActivity() {
                     initialRemoteIp = prefs.getString("remote_ip", "") ?: "",
                     initialPort = prefs.getString("port", "47890") ?: "47890",
                     initialFingerprint = prefs.getString("fingerprint", "") ?: "",
+                    initialP2pEndpointId = prefs.getString("p2p_endpoint_id", "") ?: "",
                     previewBitmap = previewBitmap,
-                    onSaveConfig = { name, lanIp, remoteIp, port, fp ->
-                        saveHostPrefs(prefs, name, lanIp, remoteIp, port, fp)
+                    onSaveConfig = { name, lanIp, remoteIp, port, fp, p2pId ->
+                        saveHostPrefs(prefs, name, lanIp, remoteIp, port, fp, p2pId)
                     },
-                    onConnect = { name, lanIp, remoteIp, port, fp ->
-                        saveHostPrefs(prefs, name, lanIp, remoteIp, port, fp)
+                    onConnect = { name, lanIp, remoteIp, port, fp, p2pId ->
+                        saveHostPrefs(prefs, name, lanIp, remoteIp, port, fp, p2pId)
                         val intent = Intent(this, SessionActivity::class.java).apply {
                             putExtra("name", name.trim().ifEmpty { "My Mac" })
                             putExtra("lan_ip", lanIp.trim())
                             putExtra("remote_ip", remoteIp.trim())
                             putExtra("port", port.trim().toIntOrNull() ?: 47890)
                             putExtra("fingerprint", fp.trim())
+                            putExtra("p2p_endpoint_id", p2pId.trim())
                         }
                         startActivity(intent)
                     }
@@ -106,7 +109,8 @@ class MainActivity : FragmentActivity() {
         lanIp: String,
         remoteIp: String,
         port: String,
-        fp: String
+        fp: String,
+        p2pEndpointId: String
     ) {
         prefs.edit()
             .putString("name", name.trim())
@@ -114,6 +118,7 @@ class MainActivity : FragmentActivity() {
             .putString("remote_ip", remoteIp.trim())
             .putString("port", port.trim().ifEmpty { "47890" })
             .putString("fingerprint", fp.trim())
+            .putString("p2p_endpoint_id", p2pEndpointId.trim())
             .apply()
     }
 
@@ -140,9 +145,10 @@ private fun VelaHomeScreen(
     initialRemoteIp: String,
     initialPort: String,
     initialFingerprint: String,
+    initialP2pEndpointId: String,
     previewBitmap: ImageBitmap?,
-    onSaveConfig: (String, String, String, String, String) -> Unit,
-    onConnect: (String, String, String, String, String) -> Unit
+    onSaveConfig: (String, String, String, String, String, String) -> Unit,
+    onConnect: (String, String, String, String, String, String) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -152,11 +158,16 @@ private fun VelaHomeScreen(
     var remoteIp by remember { mutableStateOf(initialRemoteIp) }
     var port by remember { mutableStateOf(initialPort) }
     var fingerprint by remember { mutableStateOf(initialFingerprint) }
+    var p2pEndpointId by remember { mutableStateOf(initialP2pEndpointId) }
 
     var zoomPreset by remember { mutableStateOf(VelaAppPrefs.loadDisplayZoomPreset(context)) }
     var defaultDirectTouch by remember { mutableStateOf(VelaAppPrefs.loadDefaultDirectTouch(context)) }
     var autoShowKeyboard by remember { mutableStateOf(VelaAppPrefs.loadAutoShowKeyboard(context)) }
     var remoteAudioEnabled by remember { mutableStateOf(VelaAppPrefs.isRemoteAudioEnabled(context)) }
+    var clipboardSyncEnabled by remember { mutableStateOf(VelaAppPrefs.isClipboardSyncEnabled(context)) }
+    var p2pEnabled by remember { mutableStateOf(VelaAppPrefs.isP2pEnabled(context)) }
+    var customRelayUrl by remember { mutableStateOf(VelaAppPrefs.getCustomRelayUrl(context)) }
+    var showAdvancedNetwork by remember { mutableStateOf(false) }
 
     // R1.2: Lifecycle-scoped LAN mDNS discovery (active ONLY while Home screen is resumed)
     val mdnsBrowser = remember(context) { VelaMdnsBrowser(context) }
@@ -188,7 +199,7 @@ private fun VelaHomeScreen(
         )
         if (match != null) {
             lanIp = match.lanIp
-            onSaveConfig(name, match.lanIp, remoteIp, port, fingerprint)
+            onSaveConfig(name, match.lanIp, remoteIp, port, fingerprint, p2pEndpointId)
         }
     }
 
@@ -300,7 +311,7 @@ private fun VelaHomeScreen(
         }
     }
 
-    val hasAnyEndpoint = lanIp.isNotBlank() || remoteIp.isNotBlank()
+    val hasAnyEndpoint = lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()
     var showConfigSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
@@ -330,7 +341,7 @@ private fun VelaHomeScreen(
         port = resolvedPort
         fingerprint = resolvedFp
         if (saveImmediately) {
-            onSaveConfig(resolvedName, host.lanIp, host.tailscaleIp, resolvedPort, resolvedFp)
+            onSaveConfig(resolvedName, host.lanIp, host.tailscaleIp, resolvedPort, resolvedFp, p2pEndpointId)
         }
     }
 
@@ -342,11 +353,26 @@ private fun VelaHomeScreen(
         remoteIp = payload.tailscaleIp
         port = resolvedPort
         fingerprint = payload.fingerprint
-        onSaveConfig(resolvedName, payload.lanIp, payload.tailscaleIp, resolvedPort, payload.fingerprint)
+        p2pEndpointId = payload.p2pEndpointId
+        onSaveConfig(
+            resolvedName,
+            payload.lanIp,
+            payload.tailscaleIp,
+            resolvedPort,
+            payload.fingerprint,
+            payload.p2pEndpointId
+        )
         if (autoConnect) {
             showQrScanner = false
             showConfigSheet = false
-            onConnect(resolvedName, payload.lanIp, payload.tailscaleIp, resolvedPort, payload.fingerprint)
+            onConnect(
+                resolvedName,
+                payload.lanIp,
+                payload.tailscaleIp,
+                resolvedPort,
+                payload.fingerprint,
+                payload.p2pEndpointId
+            )
         }
     }
 
@@ -369,17 +395,21 @@ private fun VelaHomeScreen(
         }
     }
 
-    val networkLabel = remember(lanIp, remoteIp) {
+    val networkLabel = remember(lanIp, remoteIp, p2pEndpointId) {
         when {
+            lanIp.isNotBlank() && remoteIp.isNotBlank() && p2pEndpointId.isNotBlank() -> "局域网 · 远程 · P2P"
             lanIp.isNotBlank() && remoteIp.isNotBlank() -> "局域网 · 远程"
+            lanIp.isNotBlank() && p2pEndpointId.isNotBlank() -> "局域网 · P2P"
             lanIp.isNotBlank() -> "局域网 · $lanIp"
+            remoteIp.isNotBlank() && p2pEndpointId.isNotBlank() -> "远程 · P2P"
             remoteIp.isNotBlank() -> "远程 · $remoteIp"
+            p2pEndpointId.isNotBlank() -> "P2P · ${p2pEndpointId.take(10)}…"
             else -> "未配置连接地址"
         }
     }
 
     val onPrimaryAction: () -> Unit = {
-        if (hasAnyEndpoint) onConnect(name, lanIp, remoteIp, port, fingerprint)
+        if (hasAnyEndpoint) onConnect(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
         else {
             sheetFeedback = null
             showConfigSheet = true
@@ -698,6 +728,12 @@ private fun VelaHomeScreen(
                     label = "安全指纹（首次留空自动绑定）",
                     placeholder = "64 位十六进制指纹"
                 )
+                VelaSheetField(
+                    value = p2pEndpointId,
+                    onValueChange = { p2pEndpointId = it },
+                    label = "P2P 节点 ID（可选，扫码自动填入）",
+                    placeholder = "用于无公网 IP 时的 P2P 打洞兜底"
+                )
 
                 if (fingerprint.isNotBlank() || hasSavedBiometric) {
                     Row(
@@ -736,7 +772,7 @@ private fun VelaHomeScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            onSaveConfig(name, lanIp, remoteIp, port, fingerprint)
+                            onSaveConfig(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
                             showConfigSheet = false
                         },
                         shape = RoundedCornerShape(24.dp),
@@ -750,10 +786,10 @@ private fun VelaHomeScreen(
                     Button(
                         onClick = {
                             showConfigSheet = false
-                            if (lanIp.isNotBlank() || remoteIp.isNotBlank()) {
-                                onConnect(name, lanIp, remoteIp, port, fingerprint)
+                            if (lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()) {
+                                onConnect(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
                             } else {
-                                onSaveConfig(name, lanIp, remoteIp, port, fingerprint)
+                                onSaveConfig(name, lanIp, remoteIp, port, fingerprint, p2pEndpointId)
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
@@ -915,6 +951,159 @@ private fun VelaHomeScreen(
                                 uncheckedBorderColor = VelaColors.HairlineStrong
                             )
                         )
+                    }
+                }
+
+                // 5. 双向剪贴板同步 — Material 3 Switch
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "双向剪贴板同步",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            Text(
+                                text = "仅在会话连接期间自动同步文本与图片",
+                                fontSize = 12.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = clipboardSyncEnabled,
+                            onCheckedChange = { enabled ->
+                                clipboardSyncEnabled = enabled
+                                VelaAppPrefs.setClipboardSyncEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VelaColors.AccentBlue,
+                                uncheckedThumbColor = VelaColors.TextSecondary,
+                                uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                uncheckedBorderColor = VelaColors.HairlineStrong
+                            )
+                        )
+                    }
+                }
+
+                // 6. Collapsible 网络与 P2P 打洞（高级）
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAdvancedNetwork = !showAdvancedNetwork }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "网络与 P2P 打洞（高级）",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary
+                                )
+                                Text(
+                                    text = if (p2pEnabled) {
+                                        if (customRelayUrl.isBlank()) "P2P 已开启 · 自动全球中继" else "P2P 已开启 · 自定义中继"
+                                    } else {
+                                        "仅使用局域网与 Tailscale 直连"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = VelaColors.TextSecondary
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showAdvancedNetwork) VelaIcons.ChevronDown else VelaIcons.ChevronRight,
+                                contentDescription = if (showAdvancedNetwork) "收起高级网络设置" else "展开高级网络设置",
+                                tint = VelaColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showAdvancedNetwork) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                                    .padding(bottom = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                HorizontalDivider(color = VelaColors.Divider)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "启用公网 P2P 打洞兜底",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = VelaColors.TextPrimary
+                                        )
+                                        Text(
+                                            text = "不占 VPN 槽位，可与 FlClash / Tailscale 共存",
+                                            fontSize = 12.sp,
+                                            color = VelaColors.TextSecondary
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Switch(
+                                        checked = p2pEnabled,
+                                        onCheckedChange = { enabled ->
+                                            p2pEnabled = enabled
+                                            VelaAppPrefs.setP2pEnabled(context, enabled)
+                                        },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = VelaColors.AccentBlue,
+                                            uncheckedThumbColor = VelaColors.TextSecondary,
+                                            uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                            uncheckedBorderColor = VelaColors.HairlineStrong
+                                        )
+                                    )
+                                }
+
+                                VelaSheetField(
+                                    value = customRelayUrl,
+                                    onValueChange = { url ->
+                                        customRelayUrl = url
+                                        VelaAppPrefs.setCustomRelayUrl(context, url)
+                                    },
+                                    label = "自定义 Relay 中继地址（可选）",
+                                    placeholder = "留空使用自动全球中继"
+                                )
+                            }
+                        }
                     }
                 }
 

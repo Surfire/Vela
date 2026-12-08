@@ -1,27 +1,39 @@
 //! Android JNI exports for `app.vela.android.transport.VelaNativeClient`.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jlong};
 use tokio::runtime::Runtime;
+use tokio::sync::Notify;
 use vela_protocol::ControlMessage;
-use vela_transport::{ReceivedMedia, VelaSession, connect_race};
+use vela_transport::{ReceivedMedia, VelaSession, connect_race_with_p2p};
 
 struct AndroidClientHandle {
     rt: Runtime,
     session: Arc<VelaSession>,
+    download_dir: Arc<Mutex<Option<PathBuf>>>,
+    download_dir_notify: Arc<Notify>,
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeConnect(
+fn read_jstring_opt(env: &mut JNIEnv, jstr: &JString) -> String {
+    if jstr.is_null() {
+        return String::new();
+    }
+    env.get_string(jstr).map(|s| s.into()).unwrap_or_default()
+}
+
+fn connect_impl(
     mut env: JNIEnv,
-    _cls: JClass,
     endpoints_arr: JObjectArray,
     pinned_fp: JString,
+    p2p_endpoint_id: Option<JString>,
+    p2p_enabled: bool,
+    custom_relay_url: Option<JString>,
     callback_obj: JObject,
 ) -> jlong {
     let Ok(vm) = env.get_java_vm() else {
@@ -31,20 +43,29 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
         return 0;
     };
 
-    let fp_str: String = env
-        .get_string(&pinned_fp)
-        .map(|s| s.into())
+    let fp_str = read_jstring_opt(&mut env, &pinned_fp);
+    let p2p_id_str = p2p_endpoint_id
+        .as_ref()
+        .map(|s| read_jstring_opt(&mut env, s))
+        .unwrap_or_default();
+    let relay_str = custom_relay_url
+        .as_ref()
+        .map(|s| read_jstring_opt(&mut env, s))
         .unwrap_or_default();
 
-    let len = env.get_array_length(&endpoints_arr).unwrap_or(0);
     let mut candidates = Vec::new();
-    for i in 0..len {
-        if let Ok(obj) = env.get_object_array_element(&endpoints_arr, i) {
-            let jstr = JString::from(obj);
-            if let Ok(s) = env.get_string(&jstr) {
-                let s: String = s.into();
-                if let Ok(addr) = s.parse::<SocketAddr>() {
-                    candidates.push(addr);
+    if !endpoints_arr.is_null() {
+        let len = env.get_array_length(&endpoints_arr).unwrap_or(0);
+        for i in 0..len {
+            if let Ok(obj) = env.get_object_array_element(&endpoints_arr, i)
+                && !obj.is_null()
+            {
+                let jstr = JString::from(obj);
+                if let Ok(s) = env.get_string(&jstr) {
+                    let s: String = s.into();
+                    if let Ok(addr) = s.parse::<SocketAddr>() {
+                        candidates.push(addr);
+                    }
                 }
             }
         }
@@ -59,16 +80,28 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
         return 0;
     };
 
-    let pin_opt = if fp_str.is_empty() {
-        None
+    let pin_opt = (!fp_str.trim().is_empty()).then_some(fp_str.as_str());
+    let p2p_id_opt = (!p2p_id_str.trim().is_empty()).then_some(p2p_id_str.as_str());
+    let relay_opt = (!relay_str.trim().is_empty()).then_some(relay_str.as_str());
+    let timeout = if p2p_enabled {
+        Duration::from_secs(10)
     } else {
-        Some(fp_str.as_str())
+        Duration::from_secs(5)
     };
 
-    let connect_res =
-        rt.block_on(async { connect_race(&candidates, pin_opt, Duration::from_secs(5)).await });
+    let connect_res = rt.block_on(async {
+        connect_race_with_p2p(
+            &candidates,
+            pin_opt,
+            p2p_id_opt,
+            p2p_enabled,
+            relay_opt,
+            timeout,
+        )
+        .await
+    });
 
-    let (session, connected_addr, observed_fp) = match connect_res {
+    let (session, connected_label, observed_fp) = match connect_res {
         Ok(ok) => ok,
         Err(e) => {
             emit_error(&vm, &cb_ref, &e.to_string());
@@ -77,11 +110,16 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
     };
 
     let session = Arc::new(session);
-    emit_connected(&vm, &cb_ref, &connected_addr.to_string(), &observed_fp);
+    let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let download_dir_notify = Arc::new(Notify::new());
+    emit_connected(&vm, &cb_ref, &connected_label, &observed_fp);
 
     // Spawn control receive loop
     let ctrl_sess = session.clone();
-    let ctrl_vm = env.get_java_vm().unwrap();
+    let Ok(ctrl_vm) = env.get_java_vm() else {
+        session.close();
+        return 0;
+    };
     let ctrl_cb = cb_ref.clone();
     rt.spawn(async move {
         loop {
@@ -103,8 +141,11 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
 
     // Spawn media receive loop (Video Stream-per-Frame + Still WebP overlays + Audio frames)
     let media_sess = session.clone();
-    let media_vm = env.get_java_vm().unwrap();
-    let media_cb = cb_ref;
+    let Ok(media_vm) = env.get_java_vm() else {
+        session.close();
+        return 0;
+    };
+    let media_cb = cb_ref.clone();
     rt.spawn(async move {
         loop {
             match media_sess.recv_media().await {
@@ -122,7 +163,176 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
         }
     });
 
-    Box::into_raw(Box::new(AndroidClientHandle { rt, session })) as jlong
+    // Spawn incoming file receive loop (activates once nativeSetDownloadDir is called)
+    let file_sess = session.clone();
+    let Ok(file_vm) = env.get_java_vm() else {
+        session.close();
+        return 0;
+    };
+    let file_cb = cb_ref;
+    let dl_slot = download_dir.clone();
+    let dl_notify = download_dir_notify.clone();
+    rt.spawn(async move {
+        loop {
+            let maybe_dir = dl_slot.lock().unwrap().clone();
+            let Some(dir) = maybe_dir else {
+                dl_notify.notified().await;
+                continue;
+            };
+            match file_sess.accept_file_stream(&dir).await {
+                Ok((transfer_id, path, size_bytes, sha256_hex)) => {
+                    let path_str = path.to_string_lossy();
+                    emit_file_received(
+                        &file_vm,
+                        &file_cb,
+                        transfer_id,
+                        &path_str,
+                        size_bytes,
+                        &sha256_hex,
+                    );
+                }
+                Err(_) => {
+                    if file_sess.is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Box::into_raw(Box::new(AndroidClientHandle {
+        rt,
+        session,
+        download_dir,
+        download_dir_notify,
+    })) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeConnect(
+    env: JNIEnv,
+    _cls: JClass,
+    endpoints_arr: JObjectArray,
+    pinned_fp: JString,
+    callback_obj: JObject,
+) -> jlong {
+    connect_impl(
+        env,
+        endpoints_arr,
+        pinned_fp,
+        None,
+        false,
+        None,
+        callback_obj,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeConnectEx(
+    env: JNIEnv,
+    _cls: JClass,
+    endpoints_arr: JObjectArray,
+    pinned_fp: JString,
+    p2p_endpoint_id: JString,
+    p2p_enabled: jboolean,
+    custom_relay_url: JString,
+    callback_obj: JObject,
+) -> jlong {
+    connect_impl(
+        env,
+        endpoints_arr,
+        pinned_fp,
+        Some(p2p_endpoint_id),
+        p2p_enabled != JNI_FALSE,
+        Some(custom_relay_url),
+        callback_obj,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSetDownloadDir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    dir_path: JString,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let path_str = read_jstring_opt(&mut env, &dir_path);
+    if path_str.is_empty() {
+        return JNI_FALSE;
+    }
+    let h = unsafe { &*(handle as *const AndroidClientHandle) };
+    *h.download_dir.lock().unwrap() = Some(PathBuf::from(path_str));
+    h.download_dir_notify.notify_waiters();
+    JNI_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSendFile(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    transfer_id: jlong,
+    file_path: JString,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let path_str = read_jstring_opt(&mut env, &file_path);
+    if path_str.is_empty() {
+        return JNI_FALSE;
+    }
+    let path = PathBuf::from(path_str);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return JNI_FALSE;
+    };
+    if !meta.is_file() {
+        return JNI_FALSE;
+    }
+    let total_bytes = meta.len();
+    let xfer_id = transfer_id as u64;
+
+    let h = unsafe { &*(handle as *const AndroidClientHandle) };
+    let sess = h.session.clone();
+    h.rt.spawn(async move {
+        let _ = sess
+            .send_control(&ControlMessage::FileProgress {
+                transfer_id: xfer_id,
+                bytes_done: 0,
+                total_bytes,
+                done: false,
+                error: String::new(),
+            })
+            .await;
+
+        match sess.send_file_stream(xfer_id, &path).await {
+            Ok((sent_bytes, _sha)) => {
+                let _ = sess
+                    .send_control(&ControlMessage::FileProgress {
+                        transfer_id: xfer_id,
+                        bytes_done: sent_bytes,
+                        total_bytes: sent_bytes,
+                        done: true,
+                        error: String::new(),
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = sess
+                    .send_control(&ControlMessage::FileProgress {
+                        transfer_id: xfer_id,
+                        bytes_done: 0,
+                        total_bytes,
+                        done: true,
+                        error: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+    JNI_TRUE
 }
 
 #[unsafe(no_mangle)]
@@ -287,6 +497,34 @@ fn emit_audio(
                 JValue::Int(h.channels as i32),
                 JValue::Int(h.codec as i32),
                 JValue::Object(&arr),
+            ],
+        );
+        if res.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
+fn emit_file_received(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    transfer_id: u64,
+    path: &str,
+    size_bytes: u64,
+    sha256_hex: &str,
+) {
+    if let Ok(mut env) = vm.attach_current_thread()
+        && let (Ok(jpath), Ok(jsha)) = (env.new_string(path), env.new_string(sha256_hex))
+    {
+        let res = env.call_method(
+            cb.as_obj(),
+            "onFileReceived",
+            "(JLjava/lang/String;JLjava/lang/String;)V",
+            &[
+                JValue::Long(transfer_id as i64),
+                JValue::Object(&jpath),
+                JValue::Long(size_bytes as i64),
+                JValue::Object(&jsha),
             ],
         );
         if res.is_err() && env.exception_check().unwrap_or(false) {

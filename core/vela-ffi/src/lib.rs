@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
+use tokio::sync::Notify;
 use vela_protocol::{
     AudioCodec, AudioFrameHeader, ControlMessage, StillFormat, StillFrameHeader, VideoCodec,
     VideoFrameHeader,
@@ -23,6 +24,7 @@ pub const VELA_EVENT_CLIENT_DISCONNECTED: u32 = 2;
 pub const VELA_EVENT_CONTROL_JSON: u32 = 3;
 pub const VELA_EVENT_ABR_UPDATE: u32 = 4;
 pub const VELA_EVENT_REQUEST_KEYFRAME: u32 = 5;
+pub const VELA_EVENT_FILE_RECEIVED: u32 = 6;
 
 pub type VelaHostEventCallback =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
@@ -48,7 +50,10 @@ pub struct VelaServerHandle {
     rt: Runtime,
     server: Arc<VelaServer>,
     active_session: Arc<Mutex<Option<Arc<VelaSession>>>>,
+    download_dir: Arc<Mutex<Option<PathBuf>>>,
+    download_dir_notify: Arc<Notify>,
     fingerprint: String,
+    p2p_endpoint_id: Option<String>,
     port: u16,
     abr: Arc<Mutex<AbrController>>,
     cb: CallbackCtx,
@@ -63,6 +68,32 @@ pub struct VelaServerHandle {
 pub unsafe extern "C" fn vela_server_start(
     bind_addr: *const c_char,
     cert_dir: *const c_char,
+    callback: VelaHostEventCallback,
+    userdata: *mut c_void,
+) -> *mut VelaServerHandle {
+    unsafe {
+        vela_server_start_ex(
+            bind_addr,
+            cert_dir,
+            false,
+            std::ptr::null(),
+            callback,
+            userdata,
+        )
+    }
+}
+
+/// Starts the Vela QUIC host server on `bind_addr` with optional pure-Rust `iroh` P2P support.
+///
+/// # Safety
+/// `bind_addr` (and `cert_dir` / `custom_relay_url` when non-null) must be valid NUL-terminated
+/// C strings. `userdata` must remain valid for the lifetime of the server until `vela_server_stop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_start_ex(
+    bind_addr: *const c_char,
+    cert_dir: *const c_char,
+    p2p_enabled: bool,
+    custom_relay_url: *const c_char,
     callback: VelaHostEventCallback,
     userdata: *mut c_void,
 ) -> *mut VelaServerHandle {
@@ -84,6 +115,19 @@ pub unsafe extern "C" fn vela_server_start(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     };
+    let relay_url = if custom_relay_url.is_null() {
+        None
+    } else {
+        let Ok(s) = (unsafe { CStr::from_ptr(custom_relay_url) }).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
 
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -94,14 +138,25 @@ pub unsafe extern "C" fn vela_server_start(
         return std::ptr::null_mut();
     };
 
-    let server_res = rt.block_on(async { VelaServer::bind(addr, cert_path.as_deref()) });
+    let server_res = rt.block_on(async {
+        VelaServer::bind_with_p2p(
+            addr,
+            cert_path.as_deref(),
+            p2p_enabled,
+            relay_url.as_deref(),
+        )
+        .await
+    });
     let Ok(server) = server_res else {
         return std::ptr::null_mut();
     };
     let fingerprint = server.fingerprint_hex();
+    let p2p_endpoint_id = server.p2p_endpoint_id();
     let port = server.local_addr().map(|a| a.port()).unwrap_or(addr.port());
     let server = Arc::new(server);
     let active_session: Arc<Mutex<Option<Arc<VelaSession>>>> = Arc::new(Mutex::new(None));
+    let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let download_dir_notify = Arc::new(Notify::new());
     let abr = Arc::new(Mutex::new(AbrController::new(20_000)));
     let cb = CallbackCtx {
         cb: callback,
@@ -112,10 +167,14 @@ pub unsafe extern "C" fn vela_server_start(
     // previous client or aborted Happy Eyeballs loser never blocks or kills future reconnects.
     let srv_clone = server.clone();
     let sess_slot = active_session.clone();
+    let dl_dir_slot = download_dir.clone();
+    let dl_notify = download_dir_notify.clone();
     let abr_clone = abr.clone();
     rt.spawn(async move {
         while let Some(incoming) = srv_clone.accept_incoming().await {
             let sess_slot = sess_slot.clone();
+            let dl_dir_slot = dl_dir_slot.clone();
+            let dl_notify = dl_notify.clone();
             let abr_clone = abr_clone.clone();
             let cb = cb;
             tokio::spawn(async move {
@@ -123,7 +182,7 @@ pub unsafe extern "C" fn vela_server_start(
                     return;
                 };
                 let session = Arc::new(session);
-                let remote = session.remote_address().to_string();
+                let remote = session.remote_label();
                 {
                     let mut guard = sess_slot.lock().unwrap();
                     if let Some(prev) = guard.take() {
@@ -152,6 +211,36 @@ pub unsafe extern "C" fn vela_server_start(
                     }
                 });
 
+                // Background incoming file transfer loop (activates once download_dir is set)
+                let file_sess = session.clone();
+                let file_handle = tokio::spawn(async move {
+                    loop {
+                        let maybe_dir = dl_dir_slot.lock().unwrap().clone();
+                        let Some(dir) = maybe_dir else {
+                            dl_notify.notified().await;
+                            continue;
+                        };
+                        match file_sess.accept_file_stream(&dir).await {
+                            Ok((transfer_id, path, size_bytes, sha256_hex)) => {
+                                let payload = serde_json::json!({
+                                    "transfer_id": transfer_id,
+                                    "path": path.to_string_lossy(),
+                                    "size_bytes": size_bytes,
+                                    "sha256_hex": sha256_hex,
+                                });
+                                if let Ok(json) = serde_json::to_vec(&payload) {
+                                    cb.emit(VELA_EVENT_FILE_RECEIVED, &json);
+                                }
+                            }
+                            Err(_) => {
+                                if file_sess.is_closed() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
                 // Control receive loop
                 loop {
                     match session.recv_control().await {
@@ -174,6 +263,7 @@ pub unsafe extern "C" fn vela_server_start(
                 }
 
                 abr_handle.abort();
+                file_handle.abort();
                 let was_active = {
                     let mut guard = sess_slot.lock().unwrap();
                     if let Some(curr) = guard.as_ref() {
@@ -198,7 +288,10 @@ pub unsafe extern "C" fn vela_server_start(
         rt,
         server,
         active_session,
+        download_dir,
+        download_dir_notify,
         fingerprint,
+        p2p_endpoint_id,
         port,
         abr,
         cb,
@@ -226,6 +319,132 @@ pub unsafe extern "C" fn vela_server_fingerprint(
         *out_buf.add(n) = 0;
     }
     n
+}
+
+/// Copies the host `iroh` P2P EndpointId into `out_buf` (NUL-terminated).
+/// Returns bytes written, or 0 if P2P is disabled.
+///
+/// # Safety
+/// `handle` must be a live handle returned by `vela_server_start*`; `out_buf` must be writable for `out_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_p2p_endpoint_id(
+    handle: *const VelaServerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> usize {
+    if handle.is_null() || out_buf.is_null() || out_len == 0 {
+        return 0;
+    }
+    let h = unsafe { &*handle };
+    let Some(ref id) = h.p2p_endpoint_id else {
+        unsafe { *out_buf = 0 };
+        return 0;
+    };
+    let bytes = id.as_bytes();
+    let n = bytes.len().min(out_len - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+        *out_buf.add(n) = 0;
+    }
+    n
+}
+
+/// Sets the destination directory for incoming peer file transfers.
+/// When set, each active session accepts incoming file streams and emits `VELA_EVENT_FILE_RECEIVED`.
+///
+/// # Safety
+/// `handle` must be a live server handle; `dir_path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_set_file_download_dir(
+    handle: *const VelaServerHandle,
+    dir_path: *const c_char,
+) -> bool {
+    if handle.is_null() || dir_path.is_null() {
+        return false;
+    }
+    let Ok(path_str) = (unsafe { CStr::from_ptr(dir_path) }).to_str() else {
+        return false;
+    };
+    if path_str.is_empty() {
+        return false;
+    }
+    let h = unsafe { &*handle };
+    *h.download_dir.lock().unwrap() = Some(PathBuf::from(path_str));
+    h.download_dir_notify.notify_waiters();
+    true
+}
+
+/// Streams a local file to the active client over a secondary bidi QUIC stream,
+/// sending `ControlMessage::FileProgress` at start and completion/failure.
+///
+/// # Safety
+/// `handle` must be a live server handle; `file_path` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_send_file(
+    handle: *const VelaServerHandle,
+    transfer_id: u64,
+    file_path: *const c_char,
+) -> bool {
+    if handle.is_null() || file_path.is_null() {
+        return false;
+    }
+    let Ok(path_str) = (unsafe { CStr::from_ptr(file_path) }).to_str() else {
+        return false;
+    };
+    if path_str.is_empty() {
+        return false;
+    }
+    let path = PathBuf::from(path_str);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let total_bytes = meta.len();
+
+    let h = unsafe { &*handle };
+    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+        return false;
+    };
+
+    h.rt.spawn(async move {
+        let _ = sess
+            .send_control(&ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: 0,
+                total_bytes,
+                done: false,
+                error: String::new(),
+            })
+            .await;
+
+        match sess.send_file_stream(transfer_id, &path).await {
+            Ok((sent_bytes, _sha)) => {
+                let _ = sess
+                    .send_control(&ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done: sent_bytes,
+                        total_bytes: sent_bytes,
+                        done: true,
+                        error: String::new(),
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = sess
+                    .send_control(&ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done: 0,
+                        total_bytes,
+                        done: true,
+                        error: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+    true
 }
 
 /// Returns the bound UDP port of the server.
@@ -612,5 +831,175 @@ mod tests {
         });
 
         unsafe { vela_server_stop(handle) };
+    }
+
+    #[test]
+    fn ffi_p2p_start_ex_and_file_transfer_callbacks_roundtrip() {
+        struct CaptureState {
+            connected: AtomicBool,
+            file_received_json: Mutex<Option<String>>,
+        }
+
+        extern "C" fn capture_cb(
+            userdata: *mut c_void,
+            event_kind: u32,
+            data: *const u8,
+            len: usize,
+        ) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const CaptureState) };
+            match event_kind {
+                VELA_EVENT_CLIENT_CONNECTED => {
+                    st.connected.store(true, Ordering::SeqCst);
+                }
+                VELA_EVENT_FILE_RECEIVED if !data.is_null() && len > 0 => {
+                    let s = String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, len) })
+                        .into_owned();
+                    *st.file_received_json.lock().unwrap() = Some(s);
+                }
+                _ => {}
+            }
+        }
+
+        let state = Box::new(CaptureState {
+            connected: AtomicBool::new(false),
+            file_received_json: Mutex::new(None),
+        });
+        let state_ptr = &*state as *const CaptureState as *mut c_void;
+
+        let temp_root =
+            std::env::temp_dir().join(format!("vela_ffi_p2p_file_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let cert_dir = temp_root.join("certs");
+        let server_dl = temp_root.join("srv_dl");
+        let client_dl = temp_root.join("cli_dl");
+        std::fs::create_dir_all(&server_dl).unwrap();
+        std::fs::create_dir_all(&client_dl).unwrap();
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let cert_c = CString::new(cert_dir.to_str().unwrap()).unwrap();
+        let handle = unsafe {
+            vela_server_start_ex(
+                bind.as_ptr(),
+                cert_c.as_ptr(),
+                true,
+                std::ptr::null(),
+                capture_cb,
+                state_ptr,
+            )
+        };
+        assert!(!handle.is_null());
+
+        let mut p2p_buf = [0 as c_char; 128];
+        let p2p_len =
+            unsafe { vela_server_p2p_endpoint_id(handle, p2p_buf.as_mut_ptr(), p2p_buf.len()) };
+        assert!(p2p_len > 0, "expected non-empty P2P endpoint ID");
+        let p2p_id = unsafe { CStr::from_ptr(p2p_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(p2p_id.len(), p2p_len);
+
+        let srv_dl_c = CString::new(server_dl.to_str().unwrap()).unwrap();
+        assert!(unsafe { vela_server_set_file_download_dir(handle, srv_dl_c.as_ptr()) });
+
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        // Prepare files for both directions
+        let cli_src = temp_root.join("from_client.bin");
+        let srv_src = temp_root.join("from_server.bin");
+        let cli_payload = b"hello from android client over file stream!".repeat(64);
+        let srv_payload = b"hello from mac host over vela_server_send_file!".repeat(64);
+        std::fs::write(&cli_src, &cli_payload).unwrap();
+        std::fs::write(&srv_src, &srv_payload).unwrap();
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect");
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 7 })
+                .await
+                .unwrap();
+
+            for _ in 0..50 {
+                if state.connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.connected.load(Ordering::SeqCst));
+
+            // 1. Client -> Host file stream should emit VELA_EVENT_FILE_RECEIVED
+            let (sent_bytes, sent_sha) = client.send_file_stream(101, &cli_src).await.unwrap();
+            assert_eq!(sent_bytes, cli_payload.len() as u64);
+
+            for _ in 0..100 {
+                if state.file_received_json.lock().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let json_str = state
+                .file_received_json
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("expected VELA_EVENT_FILE_RECEIVED");
+            let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(parsed["transfer_id"], 101);
+            assert_eq!(parsed["size_bytes"], cli_payload.len() as u64);
+            assert_eq!(parsed["sha256_hex"], sent_sha);
+            let recv_path = parsed["path"].as_str().unwrap();
+            assert_eq!(std::fs::read(recv_path).unwrap(), cli_payload);
+
+            // 2. Host -> Client via vela_server_send_file emits FileProgress + streams file
+            let srv_src_c = CString::new(srv_src.to_str().unwrap()).unwrap();
+            assert!(unsafe { vela_server_send_file(handle, 202, srv_src_c.as_ptr()) });
+
+            let (xfer_id, cli_recv_path, cli_recv_bytes, _sha) =
+                client.accept_file_stream(&client_dl).await.unwrap();
+            assert_eq!(xfer_id, 202);
+            assert_eq!(cli_recv_bytes, srv_payload.len() as u64);
+            assert_eq!(std::fs::read(&cli_recv_path).unwrap(), srv_payload);
+
+            let p1 = client.recv_control().await.unwrap();
+            let p2 = client.recv_control().await.unwrap();
+            assert!(matches!(
+                p1,
+                ControlMessage::FileProgress {
+                    transfer_id: 202,
+                    done: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                p2,
+                ControlMessage::FileProgress {
+                    transfer_id: 202,
+                    done: true,
+                    ..
+                }
+            ));
+
+            client.close();
+        });
+
+        unsafe { vela_server_stop(handle) };
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

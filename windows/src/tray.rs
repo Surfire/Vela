@@ -1,0 +1,316 @@
+//! Win32 System Tray icon lifecycle and localized context menu (`Shell_NotifyIconW`).
+
+pub const CMD_TRAY_SHOW: u16 = 2001;
+pub const CMD_TRAY_COPY_PAIRING: u16 = 2002;
+pub const CMD_TRAY_CHECK_UPDATES: u16 = 2003;
+pub const CMD_TRAY_QUIT: u16 = 2004;
+
+/// Dynamic status rendered into the Windows system tray context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayMenuState {
+    pub is_zh: bool,
+    pub status_line: String,
+    pub detail_line: Option<String>,
+    pub update_available_version: Option<String>,
+}
+
+/// Controller for the Windows notification-area tray icon and menu.
+#[derive(Debug, Default)]
+pub struct TrayController {
+    #[cfg(windows)]
+    hwnd_raw: Option<isize>,
+    #[cfg(windows)]
+    installed: bool,
+}
+
+impl TrayController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(windows)]
+    pub fn install(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        callback_msg: u32,
+    ) -> anyhow::Result<()> {
+        use windows::Win32::UI::Shell::{
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+
+        self.remove();
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: callback_msg,
+            hIcon: icon,
+            szTip: encode_utf16_fixed::<128>("Vela Host"),
+            ..Default::default()
+        };
+
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        if !ok {
+            anyhow::bail!("Shell_NotifyIconW(NIM_ADD) failed");
+        }
+        self.hwnd_raw = Some(hwnd.0 as isize);
+        self.installed = true;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn update_tooltip(&self, tooltip: &str) {
+        if !self.installed {
+            return;
+        }
+        let Some(hwnd) = self.hwnd() else {
+            return;
+        };
+        use windows::Win32::UI::Shell::{NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_TIP,
+            szTip: encode_utf16_fixed::<128>(tooltip),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn handle_callback(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        lparam: windows::Win32::Foundation::LPARAM,
+        state: &TrayMenuState,
+    ) {
+        use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_GRAYED, MF_SEPARATOR,
+            MF_STRING, PostMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONUP,
+            WM_RBUTTONUP,
+        };
+        use windows::core::PCWSTR;
+
+        let event = (lparam.0 as u32) & 0xFFFF;
+        match event {
+            WM_LBUTTONUP => unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_COMMAND,
+                    WPARAM(CMD_TRAY_SHOW as usize),
+                    LPARAM(0),
+                );
+            },
+            WM_RBUTTONUP | WM_CONTEXTMENU => {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+                    return;
+                };
+                let items = build_tray_menu_items(state);
+                unsafe {
+                    for item in &items {
+                        match item {
+                            TrayMenuEntry::Separator => {
+                                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                            }
+                            TrayMenuEntry::Item { id, label, enabled } => {
+                                let wide: Vec<u16> =
+                                    label.encode_utf16().chain(std::iter::once(0)).collect();
+                                let flags = if *enabled {
+                                    MF_STRING
+                                } else {
+                                    MF_STRING | MF_GRAYED
+                                };
+                                let _ = AppendMenuW(
+                                    menu,
+                                    flags,
+                                    usize::from(*id),
+                                    PCWSTR::from_raw(wide.as_ptr()),
+                                );
+                            }
+                        }
+                    }
+                    let selected = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                        pt.x,
+                        pt.y,
+                        None,
+                        hwnd,
+                        None,
+                    );
+                    let _ = DestroyMenu(menu);
+                    if selected.0 != 0 {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_COMMAND,
+                            WPARAM(selected.0 as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn remove(&mut self) {
+        if self.installed
+            && let Some(hwnd) = self.hwnd()
+        {
+            use windows::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+        self.installed = false;
+        self.hwnd_raw = None;
+    }
+
+    #[cfg(windows)]
+    fn hwnd(&self) -> Option<windows::Win32::Foundation::HWND> {
+        self.hwnd_raw
+            .map(|raw| windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+#[cfg(any(windows, test))]
+fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    if N == 0 {
+        return buf;
+    }
+    for (dst, code_unit) in buf[..N - 1].iter_mut().zip(text.encode_utf16()) {
+        *dst = code_unit;
+    }
+    buf
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayMenuEntry {
+    Separator,
+    Item {
+        id: u16,
+        label: String,
+        enabled: bool,
+    },
+}
+
+#[cfg(any(windows, test))]
+pub fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
+    let pick = |zh: &str, en: &str| if state.is_zh { zh } else { en }.to_string();
+    let mut items = vec![TrayMenuEntry::Item {
+        id: 0,
+        label: state.status_line.clone(),
+        enabled: false,
+    }];
+    if let Some(detail) = state
+        .detail_line
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        items.push(TrayMenuEntry::Item {
+            id: 0,
+            label: detail.to_string(),
+            enabled: false,
+        });
+    }
+    let update_label = match state
+        .update_available_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ver) => {
+            let clean = ver.trim_start_matches(['v', 'V']);
+            if state.is_zh {
+                format!("发现新版本 (v{clean})…")
+            } else {
+                format!("Update Available (v{clean})…")
+            }
+        }
+        None => pick("检查更新…", "Check for Updates…"),
+    };
+
+    items.extend([
+        TrayMenuEntry::Separator,
+        TrayMenuEntry::Item {
+            id: CMD_TRAY_SHOW,
+            label: pick("打开 Vela Host", "Open Vela Host"),
+            enabled: true,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_TRAY_COPY_PAIRING,
+            label: pick("复制配对 JSON", "Copy Pairing JSON"),
+            enabled: true,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_TRAY_CHECK_UPDATES,
+            label: update_label,
+            enabled: true,
+        },
+        TrayMenuEntry::Separator,
+        TrayMenuEntry::Item {
+            id: CMD_TRAY_QUIT,
+            label: pick("退出 Vela", "Quit Vela"),
+            enabled: true,
+        },
+    ]);
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_localized_tray_menu_and_encodes_tooltip() {
+        let state = TrayMenuState {
+            is_zh: true,
+            status_line: "等待连接 · 192.168.1.42:47890".into(),
+            detail_line: Some("虚拟显示器已就绪".into()),
+            update_available_version: Some("0.2.0".into()),
+        };
+        let items = build_tray_menu_items(&state);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: CMD_TRAY_SHOW, label, enabled: true } if label == "打开 Vela Host"
+        )));
+        assert!(items.iter().any(|it| matches!(
+            it,
+            TrayMenuEntry::Item { id: CMD_TRAY_CHECK_UPDATES, label, enabled: true } if label == "发现新版本 (v0.2.0)…"
+        )));
+
+        let tip = encode_utf16_fixed::<16>("Vela Host");
+        assert_eq!(tip[0], 'V' as u16);
+        assert_eq!(tip[9], 0);
+    }
+}

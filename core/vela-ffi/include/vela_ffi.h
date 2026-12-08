@@ -17,6 +17,7 @@ typedef struct VelaServerHandle VelaServerHandle;
 #define VELA_EVENT_CONTROL_JSON        3
 #define VELA_EVENT_ABR_UPDATE          4
 #define VELA_EVENT_REQUEST_KEYFRAME    5
+#define VELA_EVENT_FILE_RECEIVED       6
 
 typedef void (*VelaHostEventCallback)(
     void *userdata,
@@ -33,8 +34,35 @@ VelaServerHandle *vela_server_start(
     void *userdata
 );
 
+/// Starts the QUIC server with optional pure-Rust `iroh` P2P NAT traversal and custom relay URL.
+/// `custom_relay_url` may be NULL or empty to use default n0 relays.
+VelaServerHandle *vela_server_start_ex(
+    const char *bind_addr,
+    const char *cert_dir,
+    bool p2p_enabled,
+    const char *custom_relay_url,
+    VelaHostEventCallback callback,
+    void *userdata
+);
+
 /// Copies the 64-char SHA-256 hex certificate fingerprint into `out_buf`. Returns bytes written.
 size_t vela_server_fingerprint(const VelaServerHandle *handle, char *out_buf, size_t out_len);
+
+/// Copies the server's `iroh` P2P EndpointId into `out_buf` (NUL-terminated).
+/// Returns bytes written, or 0 if P2P is disabled.
+size_t vela_server_p2p_endpoint_id(const VelaServerHandle *handle, char *out_buf, size_t out_len);
+
+/// Sets the destination directory for incoming peer file transfers.
+/// When set, incoming file streams emit `VELA_EVENT_FILE_RECEIVED` JSON payloads.
+bool vela_server_set_file_download_dir(const VelaServerHandle *handle, const char *dir_path);
+
+/// Streams a local file to the active connected client over a secondary bidi QUIC stream,
+/// emitting `FileProgress` control messages at start and completion.
+bool vela_server_send_file(
+    const VelaServerHandle *handle,
+    uint64_t transfer_id,
+    const char *file_path
+);
 
 /// Returns the actual bound UDP port (useful when binding to port 0).
 uint16_t vela_server_port(const VelaServerHandle *handle);
