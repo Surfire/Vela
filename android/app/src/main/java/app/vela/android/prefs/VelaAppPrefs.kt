@@ -21,6 +21,9 @@ object VelaAppPrefs {
     private const val KEY_TABLET_DISPLAY_PLACEMENT = "tablet_display_placement"
     private const val KEY_CLIENT_CURSOR_ENABLED = "client_cursor_enabled"
     private const val KEY_VIDEO_COLOR_MODE = "video_color_mode"
+    private const val KEY_SWAP_CTRL_CMD = "swap_ctrl_cmd"
+    private const val KEY_AUTO_ACCEPT_FILES = "auto_accept_files"
+    private const val KEY_TELEMETRY_HUD_ENABLED = "telemetry_hud_enabled"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -30,6 +33,9 @@ object VelaAppPrefs {
     const val DEFAULT_PHONE_DISPLAY_PLACEMENT: String = "corner"
     const val DEFAULT_CLIENT_CURSOR_ENABLED: Boolean = true
     const val DEFAULT_VIDEO_COLOR_MODE: String = "auto"
+    const val DEFAULT_SWAP_CTRL_CMD: Boolean = false
+    const val DEFAULT_AUTO_ACCEPT_FILES: Boolean = false
+    const val DEFAULT_TELEMETRY_HUD_ENABLED: Boolean = false
     const val UPDATE_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
 
     fun loadDisplayZoomPreset(context: Context): DisplayZoomPreset {
@@ -232,4 +238,43 @@ object VelaAppPrefs {
 
     fun setVideoColorMode(context: Context, mode: String) =
         setVideoColorMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), mode)
+
+    internal fun isSwapCtrlCmdEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_SWAP_CTRL_CMD, DEFAULT_SWAP_CTRL_CMD)
+
+    internal fun setSwapCtrlCmdEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SWAP_CTRL_CMD, enabled).apply()
+    }
+
+    fun isSwapCtrlCmdEnabled(context: Context): Boolean =
+        isSwapCtrlCmdEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setSwapCtrlCmdEnabled(context: Context, enabled: Boolean) =
+        setSwapCtrlCmdEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun isAutoAcceptFilesEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_AUTO_ACCEPT_FILES, DEFAULT_AUTO_ACCEPT_FILES)
+
+    internal fun setAutoAcceptFilesEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_ACCEPT_FILES, enabled).apply()
+    }
+
+    fun isAutoAcceptFilesEnabled(context: Context): Boolean =
+        isAutoAcceptFilesEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setAutoAcceptFilesEnabled(context: Context, enabled: Boolean) =
+        setAutoAcceptFilesEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun isTelemetryHudEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_TELEMETRY_HUD_ENABLED, DEFAULT_TELEMETRY_HUD_ENABLED)
+
+    internal fun setTelemetryHudEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TELEMETRY_HUD_ENABLED, enabled).apply()
+    }
+
+    fun isTelemetryHudEnabled(context: Context): Boolean =
+        isTelemetryHudEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setTelemetryHudEnabled(context: Context, enabled: Boolean) =
+        setTelemetryHudEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
 }

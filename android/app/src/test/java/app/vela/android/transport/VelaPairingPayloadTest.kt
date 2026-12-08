@@ -117,4 +117,26 @@ class VelaPairingPayloadTest {
         assertNull(VelaPairingPayload.parse("""{"v":1,"lan":"192.168.1.10"} trailing"""))
         assertNull(VelaPairingPayload.parse("""{"v":1,"lan":12345}"""))
     }
+
+    @Test
+    fun parsesOptionalPairingTokenAndTokenAliasAndRejectsWhitespace() {
+        val withPairingToken = """{"v":1,"name":"M4 Mac","lan":"192.168.1.42","port":47890,"fp":"$validFpLower","pairing_token":"tok_abc123XYZ"}"""
+        val parsed1 = VelaPairingPayload.parse(withPairingToken)
+        assertNotNull(parsed1)
+        assertEquals("tok_abc123XYZ", parsed1!!.pairingToken)
+
+        val withShortAlias = """{"v":1,"name":"M4 Mac","lan":"192.168.1.42","port":47890,"token":"short_tok_99"}"""
+        val parsed2 = VelaPairingPayload.parse(withShortAlias)
+        assertNotNull(parsed2)
+        assertEquals("short_tok_99", parsed2!!.pairingToken)
+
+        // Explicit pairing_token takes precedence over token alias
+        val withBoth = """{"v":1,"lan":"192.168.1.42","pairing_token":"primary_tok","token":"fallback_tok"}"""
+        val parsed3 = VelaPairingPayload.parse(withBoth)
+        assertNotNull(parsed3)
+        assertEquals("primary_tok", parsed3!!.pairingToken)
+
+        // Whitespace inside pairing token must be rejected
+        assertNull(VelaPairingPayload.parse("""{"v":1,"lan":"192.168.1.42","pairing_token":"bad token"}"""))
+    }
 }

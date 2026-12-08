@@ -37,12 +37,72 @@ class VelaUpdateCheckerTest {
     }
 
     @Test
-    fun semVerRejectsMalformedInputs() {
+    fun semVerRejectsMalformedShortAndLeadingZeroInputs() {
         assertNull(VelaSemVer.parse(""))
         assertNull(VelaSemVer.parse("abc"))
+        assertNull(VelaSemVer.parse("0.3"))
+        assertNull(VelaSemVer.parse("v0.3"))
+        assertNull(VelaSemVer.parse("01.0.0"))
+        assertNull(VelaSemVer.parse("1.02.0"))
+        assertNull(VelaSemVer.parse("1.0.03"))
+        assertNull(VelaSemVer.parse("1.0.0-rc.01"))
         assertNull(VelaSemVer.parse("0.1.0-"))
+        assertNull(VelaSemVer.parse("0.1.0+"))
         assertNull(VelaSemVer.parse("0.1.0-rc..1"))
         assertNull(VelaSemVer.parse("-1.0.0"))
+        assertNull(VelaSemVer.parse("1.0.0.1"))
+    }
+
+    @Test
+    fun allowsOnlyPinnedGitHubHttpsHosts() {
+        assertTrue(
+            VelaUpdateChecker.isAllowedDownloadUrl(
+                "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-android-arm64.apk"
+            )
+        )
+        assertTrue(
+            VelaUpdateChecker.isAllowedDownloadUrl(
+                "https://objects.githubusercontent.com/github-production-release-asset-2e65be/12345"
+            )
+        )
+        assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("http://github.com/Surfire/Vela/a.apk"))
+        assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://example.com/vela.apk"))
+        assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://evil-github.com/vela.apk"))
+        assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com.evil.com/vela.apk"))
+        assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com@evil.com/vela.apk"))
+        assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com:8443/vela.apk"))
+
+        // Redirect validation respects the caller's allowedHosts (metadata allows api.github.com -> api.github.com; downloads allow only github.com / objects.githubusercontent.com)
+        assertEquals(
+            "https://api.github.com/repositories/12345/releases?per_page=10",
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = VelaUpdateChecker.RELEASES_API_URL,
+                locationHeader = "https://api.github.com/repositories/12345/releases?per_page=10",
+                allowedHosts = VelaUpdateChecker.ALLOWED_METADATA_HOSTS
+            )
+        )
+        assertEquals(
+            "https://objects.githubusercontent.com/release-asset/123",
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.apk",
+                locationHeader = "https://objects.githubusercontent.com/release-asset/123",
+                allowedHosts = VelaUpdateChecker.ALLOWED_DOWNLOAD_HOSTS
+            )
+        )
+        assertNull(
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.apk",
+                locationHeader = "https://evil.example.com/Vela.apk",
+                allowedHosts = VelaUpdateChecker.ALLOWED_DOWNLOAD_HOSTS
+            )
+        )
+        assertNull(
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.apk",
+                locationHeader = "https://api.github.com/not-a-download",
+                allowedHosts = VelaUpdateChecker.ALLOWED_DOWNLOAD_HOSTS
+            )
+        )
     }
 
     @Test
@@ -55,7 +115,7 @@ class VelaUpdateCheckerTest {
               "url": "https://github.com/Surfire/Vela/releases/download/v0.1.0-rc.2/Vela-android-arm64.apk",
               "sha256": "${sha.uppercase()}",
               "notes": "Biometric vault and mDNS discovery",
-              "min_sdk": 30
+              "min_sdk": 29
             }
         """.trimIndent()
 
@@ -64,22 +124,33 @@ class VelaUpdateCheckerTest {
         assertEquals("0.1.0-rc.2", release!!.version)
         assertEquals(2, release.versionCode)
         assertEquals(sha, release.sha256)
-        assertEquals(30, release.minSdk)
+        assertEquals(29, release.minSdk)
         assertEquals("Biometric vault and mDNS discovery", release.notes)
     }
 
     @Test
-    fun rejectsInsecureUrlOrInvalidSha256InManifest() {
+    fun rejectsUntrustedHostHttpOrInvalidSha256InManifest() {
         val httpJson = """
             {
               "version": "0.2.0",
               "version_code": 2,
-              "url": "http://example.com/vela.apk",
+              "url": "http://github.com/Surfire/Vela/releases/download/v0.2.0/vela.apk",
               "sha256": "${"b".repeat(64)}",
-              "min_sdk": 30
+              "min_sdk": 29
             }
         """.trimIndent()
         assertNull(VelaUpdateChecker.parseReleaseManifest(httpJson))
+
+        val untrustedHostJson = """
+            {
+              "version": "0.2.0",
+              "version_code": 2,
+              "url": "https://cdn.example.com/vela.apk",
+              "sha256": "${"b".repeat(64)}",
+              "min_sdk": 29
+            }
+        """.trimIndent()
+        assertNull(VelaUpdateChecker.parseReleaseManifest(untrustedHostJson))
 
         val badShaJson = """
             {
@@ -87,22 +158,30 @@ class VelaUpdateCheckerTest {
               "version_code": 2,
               "url": "https://github.com/Surfire/Vela/releases/download/v0.2.0/Vela-android-arm64.apk",
               "sha256": "deadbeef",
-              "min_sdk": 30
+              "min_sdk": 29
             }
         """.trimIndent()
         assertNull(VelaUpdateChecker.parseReleaseManifest(badShaJson))
     }
 
     @Test
-    fun selectsHighestMatchingManifestFromGitHubReleasesArray() {
+    fun selectsHighestMatchingAllowlistedManifestFromGitHubReleasesArray() {
         val releasesJson = """
             [
+              {
+                "tag_name": "v0.9.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {"name": "vela-update-android.json", "browser_download_url": "https://evil.example.com/hijack.json"}
+                ]
+              },
               {
                 "tag_name": "v0.2.0-rc.1",
                 "draft": true,
                 "prerelease": true,
                 "assets": [
-                  {"name": "vela-update-android.json", "browser_download_url": "https://example.com/draft.json"}
+                  {"name": "vela-update-android.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/download/v0.2.0-rc.1/vela-update-android.json"}
                 ]
               },
               {
@@ -110,7 +189,7 @@ class VelaUpdateCheckerTest {
                 "draft": false,
                 "prerelease": true,
                 "assets": [
-                  {"name": "vela-update-android.json", "browser_download_url": "https://example.com/rc2.json"}
+                  {"name": "vela-update-android.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/download/v0.1.0-rc.2/vela-update-android.json"}
                 ]
               },
               {
@@ -118,7 +197,7 @@ class VelaUpdateCheckerTest {
                 "draft": false,
                 "prerelease": true,
                 "assets": [
-                  {"name": "vela-update-android.json", "browser_download_url": "https://example.com/rc1.json"}
+                  {"name": "vela-update-android.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/download/v0.1.0-rc.1/vela-update-android.json"}
                 ]
               },
               {
@@ -126,18 +205,18 @@ class VelaUpdateCheckerTest {
                 "draft": false,
                 "prerelease": false,
                 "assets": [
-                  {"name": "vela-update-android.json", "browser_download_url": "https://example.com/stable.json"}
+                  {"name": "vela-update-android.json", "browser_download_url": "https://objects.githubusercontent.com/vela/stable.json"}
                 ]
               }
             ]
         """.trimIndent()
 
         assertEquals(
-            "https://example.com/rc2.json",
+            "https://github.com/Surfire/Vela/releases/download/v0.1.0-rc.2/vela-update-android.json",
             VelaUpdateChecker.findLatestManifestUrlFromGitHubReleases(releasesJson, includePrerelease = true)
         )
         assertEquals(
-            "https://example.com/stable.json",
+            "https://objects.githubusercontent.com/vela/stable.json",
             VelaUpdateChecker.findLatestManifestUrlFromGitHubReleases(releasesJson, includePrerelease = false)
         )
     }
@@ -150,13 +229,13 @@ class VelaUpdateCheckerTest {
             url = "https://github.com/Surfire/Vela/releases/download/v0.1.0/Vela-android-arm64.apk",
             sha256 = "c".repeat(64),
             notes = "",
-            minSdk = 31
+            minSdk = 29
         )
 
-        assertTrue(VelaUpdateChecker.isUpdateAvailable("0.1.0-rc.1", 1, release, deviceSdk = 34))
+        assertTrue(VelaUpdateChecker.isUpdateAvailable("0.1.0-rc.1", 1, release, deviceSdk = 29))
         assertTrue(VelaUpdateChecker.isUpdateAvailable("0.1.0", 1, release, deviceSdk = 34))
         assertFalse(VelaUpdateChecker.isUpdateAvailable("0.1.0", 2, release, deviceSdk = 34))
-        assertFalse(VelaUpdateChecker.isUpdateAvailable("0.1.0-rc.1", 1, release, deviceSdk = 30))
+        assertFalse(VelaUpdateChecker.isUpdateAvailable("0.1.0-rc.1", 1, release, deviceSdk = 28))
     }
 
     @Test

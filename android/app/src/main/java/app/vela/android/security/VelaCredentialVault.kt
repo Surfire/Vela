@@ -1,6 +1,8 @@
 package app.vela.android.security
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -19,13 +21,16 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Hardware-backed Biometric Credential Vault for Mac Lock-Screen RFB unlock.
+ * Hardware-backed Biometric Credential Vault for Mac Lock-Screen RFB & Windows unlock.
  *
  * Security invariants:
  * - Zero plaintext passwords are ever persisted to SharedPreferences, disk, or logs.
- * - Each Mac host gets a dedicated non-exportable 256-bit AES-GCM key inside `AndroidKeyStore`
- *   gated on `AUTH_BIOMETRIC_STRONG` with per-operation authentication (`timeout = 0`).
+ * - Each host gets a dedicated non-exportable 256-bit AES-GCM key inside `AndroidKeyStore`
+ *   gated on per-operation strong biometric auth (API 30+ `AUTH_BIOMETRIC_STRONG` timeout=0;
+ *   API 29 `setUserAuthenticationValidityDurationSeconds(-1)`).
  * - Sensitive `ByteArray` and `CharArray` buffers are zero-wiped immediately in `finally` blocks.
+ * - Supports seamless host-key migration (`lan:<ip>` / `remote:<ip>` -> pinned 64-hex fingerprint)
+ *   on TOFU pinning without losing the existing hardware-backed encrypted credential.
  */
 object VelaCredentialVault {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -37,6 +42,7 @@ object VelaCredentialVault {
     private const val KEY_ALIAS_PREFIX = "vela_rfb_vault_"
     private const val BLOB_PREFIX = "blob_"
     private const val USER_PREFIX = "user_"
+    private const val KEYSTORE_ALIAS_PREFIX = "ks_alias_"
 
     data class EncryptedEnvelope(
         val iv: ByteArray,
@@ -92,6 +98,55 @@ object VelaCredentialVault {
     }
 
     /**
+     * Resolves the active KeyStore alias for [hostKey], honoring any TOFU migration pointer.
+     */
+    internal fun resolveKeyStoreAlias(prefs: SharedPreferences, hostKey: String): String {
+        val logicalAlias = keyAliasForHost(hostKey)
+        return prefs.getString("$KEYSTORE_ALIAS_PREFIX$logicalAlias", null)
+            ?.takeIf { it.isNotBlank() }
+            ?: logicalAlias
+    }
+
+    /**
+     * Migrates a saved encrypted credential & KeyStore alias pointer when TOFU pins a fingerprint
+     * (e.g. `lan:192.168.1.10` -> `<64-hex-fp>`) without requiring biometric decryption during connect.
+     */
+    fun migrateHostKey(context: Context, oldHostKey: String, newHostKey: String): Boolean =
+        migrateHostKey(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), oldHostKey, newHostKey)
+
+    internal fun migrateHostKey(
+        prefs: SharedPreferences,
+        oldHostKey: String,
+        newHostKey: String
+    ): Boolean {
+        val oldLogical = keyAliasForHost(oldHostKey)
+        val newLogical = keyAliasForHost(newHostKey)
+        if (oldLogical == newLogical) return false
+
+        // Do not overwrite an already-saved credential under the new pinned fingerprint.
+        if (!prefs.getString("$BLOB_PREFIX$newLogical", null).isNullOrBlank()) {
+            return false
+        }
+        val oldBlob = prefs.getString("$BLOB_PREFIX$oldLogical", null)
+        if (oldBlob.isNullOrBlank()) return false
+
+        val oldUser = prefs.getString("$USER_PREFIX$oldLogical", null)
+        val effectiveKsAlias = resolveKeyStoreAlias(prefs, oldHostKey)
+        prefs.edit().apply {
+            putString("$BLOB_PREFIX$newLogical", oldBlob)
+            if (oldUser != null) {
+                putString("$USER_PREFIX$newLogical", oldUser)
+            }
+            putString("$KEYSTORE_ALIAS_PREFIX$newLogical", effectiveKsAlias)
+            remove("$BLOB_PREFIX$oldLogical")
+            remove("$USER_PREFIX$oldLogical")
+            remove("$KEYSTORE_ALIAS_PREFIX$oldLogical")
+            apply()
+        }
+        return true
+    }
+
+    /**
      * Pure JVM-testable Base64 envelope serializer (`v1:<iv_b64>:<ciphertext_b64>`).
      */
     fun encodeEnvelope(iv: ByteArray, ciphertext: ByteArray): String {
@@ -135,9 +190,6 @@ object VelaCredentialVault {
         }
     }
 
-    /**
-     * Converts a password [CharArray] directly to UTF-8 bytes without creating an immutable [String].
-     */
     fun charsToUtf8Bytes(chars: CharArray): ByteArray {
         val charBuf = CharBuffer.wrap(chars)
         val byteBuf: ByteBuffer = StandardCharsets.UTF_8.encode(charBuf)
@@ -152,9 +204,6 @@ object VelaCredentialVault {
         }
     }
 
-    /**
-     * Converts decrypted UTF-8 bytes directly to a [CharArray] without creating an immutable [String].
-     */
     fun utf8BytesToChars(bytes: ByteArray): CharArray {
         val byteBuf = ByteBuffer.wrap(bytes)
         val charBuf: CharBuffer = StandardCharsets.UTF_8.decode(byteBuf)
@@ -180,12 +229,13 @@ object VelaCredentialVault {
     }
 
     fun hasSavedCredential(context: Context, hostKey: String): Boolean {
-        val alias = keyAliasForHost(hostKey)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val encoded = prefs.getString("$BLOB_PREFIX$alias", null)
+        val logicalAlias = keyAliasForHost(hostKey)
+        val encoded = prefs.getString("$BLOB_PREFIX$logicalAlias", null)
         if (encoded.isNullOrBlank()) return false
+        val ksAlias = resolveKeyStoreAlias(prefs, hostKey)
         val hasKey = try {
-            loadKeyStore().containsAlias(alias)
+            loadKeyStore().containsAlias(ksAlias)
         } catch (_: Throwable) {
             false
         }
@@ -204,7 +254,7 @@ object VelaCredentialVault {
 
     /**
      * Prepares an `AES/GCM/NoPadding` encryption [Cipher] backed by a per-host hardware
-     * `AndroidKeyStore` key requiring `AUTH_BIOMETRIC_STRONG` per use.
+     * `AndroidKeyStore` key requiring per-use strong biometric authentication.
      */
     fun createEncryptCipher(hostKey: String): Cipher {
         val alias = keyAliasForHost(hostKey)
@@ -224,21 +274,20 @@ object VelaCredentialVault {
 
     /**
      * Prepares a decryption [Cipher] for the host's saved encrypted envelope.
-     * Clears stale data and returns `null` if the key was permanently invalidated
-     * (e.g. new fingerprint enrolled) or missing.
      */
     fun createDecryptCipher(context: Context, hostKey: String): Cipher? {
-        val alias = keyAliasForHost(hostKey)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val encoded = prefs.getString("$BLOB_PREFIX$alias", null) ?: return null
+        val logicalAlias = keyAliasForHost(hostKey)
+        val encoded = prefs.getString("$BLOB_PREFIX$logicalAlias", null) ?: return null
         val envelope = decodeEnvelope(encoded)
         if (envelope == null) {
             clearCredential(context, hostKey)
             return null
         }
+        val ksAlias = resolveKeyStoreAlias(prefs, hostKey)
         return try {
             val ks = loadKeyStore()
-            val key = ks.getKey(alias, null) as? SecretKey
+            val key = ks.getKey(ksAlias, null) as? SecretKey
             if (key == null) {
                 clearCredential(context, hostKey)
                 return null
@@ -272,7 +321,9 @@ object VelaCredentialVault {
         passwordChars: CharArray,
         authenticatedCipher: Cipher
     ) {
-        val alias = keyAliasForHost(hostKey)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val logicalAlias = keyAliasForHost(hostKey)
+        val previousMigratedAlias = prefs.getString("$KEYSTORE_ALIAS_PREFIX$logicalAlias", null)
         val plainBytes = charsToUtf8Bytes(passwordChars)
         var ciphertext: ByteArray? = null
         var iv: ByteArray? = null
@@ -280,11 +331,14 @@ object VelaCredentialVault {
             ciphertext = authenticatedCipher.doFinal(plainBytes)
             iv = authenticatedCipher.iv
             val encoded = encodeEnvelope(iv, ciphertext)
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString("$BLOB_PREFIX$alias", encoded)
-                .putString("$USER_PREFIX$alias", username.trim())
+            prefs.edit()
+                .putString("$BLOB_PREFIX$logicalAlias", encoded)
+                .putString("$USER_PREFIX$logicalAlias", username.trim())
+                .remove("$KEYSTORE_ALIAS_PREFIX$logicalAlias")
                 .apply()
+            if (!previousMigratedAlias.isNullOrBlank() && previousMigratedAlias != logicalAlias) {
+                deleteKeyStoreAlias(previousMigratedAlias)
+            }
         } finally {
             wipeBytes(plainBytes)
             wipeBytes(ciphertext)
@@ -325,13 +379,18 @@ object VelaCredentialVault {
     }
 
     fun clearCredential(context: Context, hostKey: String) {
-        val alias = keyAliasForHost(hostKey)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove("$BLOB_PREFIX$alias")
-            .remove("$USER_PREFIX$alias")
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val logicalAlias = keyAliasForHost(hostKey)
+        val ksAlias = resolveKeyStoreAlias(prefs, hostKey)
+        prefs.edit()
+            .remove("$BLOB_PREFIX$logicalAlias")
+            .remove("$USER_PREFIX$logicalAlias")
+            .remove("$KEYSTORE_ALIAS_PREFIX$logicalAlias")
             .apply()
-        deleteKeyStoreAlias(alias)
+        deleteKeyStoreAlias(logicalAlias)
+        if (ksAlias != logicalAlias) {
+            deleteKeyStoreAlias(ksAlias)
+        }
     }
 
     private fun loadKeyStore(): KeyStore {
@@ -350,7 +409,7 @@ object VelaCredentialVault {
 
     private fun generateSecretKey(alias: String): SecretKey {
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        val spec = KeyGenParameterSpec.Builder(
+        val builder = KeyGenParameterSpec.Builder(
             alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
@@ -358,10 +417,16 @@ object VelaCredentialVault {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
             .setUserAuthenticationRequired(true)
-            .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
             .setInvalidatedByBiometricEnrollment(true)
-            .build()
-        keyGenerator.init(spec)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
+        }
+
+        keyGenerator.init(builder.build())
         return keyGenerator.generateKey()
     }
 

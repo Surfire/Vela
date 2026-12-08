@@ -183,7 +183,7 @@ fun VelaLockUnlockOverlay(
                                 text = "填入密码解锁",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
+                                color = VelaColors.OnAccent,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                             )
                         }
@@ -199,7 +199,7 @@ fun VelaLockUnlockOverlay(
                                 text = "指纹重试解锁",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
+                                color = VelaColors.OnAccent,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                             )
                         }
@@ -324,23 +324,23 @@ fun VelaLockUnlockOverlay(
                         ) {
                             if (isConnecting) {
                                 CircularProgressIndicator(
-                                    color = Color.White,
+                                    color = VelaColors.OnAccent,
                                     strokeWidth = 2.dp,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(10.dp))
-                                Text("正在验证并解锁…", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                Text("正在验证并解锁…", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                             } else {
                                 Icon(
                                     imageVector = VelaIcons.Lock,
                                     contentDescription = null,
-                                    tint = Color.White,
+                                    tint = VelaColors.OnAccent,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = "指纹 / 面容一键解锁",
-                                    color = Color.White,
+                                    color = VelaColors.OnAccent,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -430,9 +430,9 @@ fun VelaLockUnlockOverlay(
                                 onCheckedChange = { if (!isConnecting) rememberBiometric = it },
                                 enabled = !isConnecting,
                                 colors = CheckboxDefaults.colors(
-                                    checkedColor = VelaColors.AccentBlue,
+                                    checkedColor = VelaColors.AccentCyan,
                                     uncheckedColor = VelaColors.HairlineStrong,
-                                    checkmarkColor = Color.White
+                                    checkmarkColor = VelaColors.OnAccent
                                 )
                             )
                             Text(
@@ -476,16 +476,16 @@ fun VelaLockUnlockOverlay(
                     ) {
                         if (isConnecting && manualCtaPrimary) {
                             CircularProgressIndicator(
-                                color = Color.White,
+                                color = VelaColors.OnAccent,
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(10.dp))
-                            Text("正在验证并解锁…", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("正在验证并解锁…", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                         } else {
                             Text(
                                 text = if (manualCtaPrimary) "解锁 Mac" else "使用手动密码解锁",
-                                color = Color.White,
+                                color = if (manualCtaPrimary) VelaColors.OnAccent else VelaColors.TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
                             )

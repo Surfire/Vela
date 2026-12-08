@@ -2,6 +2,7 @@ package app.vela.android.input
 
 import android.view.KeyEvent
 import android.view.MotionEvent
+import app.vela.android.transport.VelaRfbClient
 
 data class MappedHardwareKey(
     val macKeycode: Int,
@@ -9,13 +10,19 @@ data class MappedHardwareKey(
     val isModifierOnly: Boolean = false
 )
 
+data class CapturedPointerButtonAction(
+    val button: String,
+    val down: Boolean
+)
+
 /**
  * Pure Kotlin external hardware keyboard & mouse mapper (zero Android runtime dependency
  * so JVM unit tests verify all tables directly).
  *
  * Translates Android `KeyEvent.KEYCODE_*` and `KeyEvent.metaState` to Vela's ANSI macOS
- * virtual keycode + `MacModifiers` wire format, while explicitly refusing to intercept
- * hardware volume, power, and system back buttons.
+ * virtual keycode + `MacModifiers` wire format, supports configurable `Ctrl <-> Cmd` remapping
+ * for macOS hosts, maps keys for Mac RFB Lock-Screen typing, and explicitly refuses to intercept
+ * hardware volume, power, IME language-switch, and system back buttons.
  */
 object HardwareInputMapper {
 
@@ -24,7 +31,9 @@ object HardwareInputMapper {
         KeyEvent.KEYCODE_VOLUME_DOWN,
         KeyEvent.KEYCODE_VOLUME_MUTE,
         KeyEvent.KEYCODE_POWER,
-        KeyEvent.KEYCODE_BACK
+        KeyEvent.KEYCODE_BACK,
+        KeyEvent.KEYCODE_LANGUAGE_SWITCH,
+        KeyEvent.KEYCODE_SWITCH_CHARSET
     )
 
     private val modifierKeyCodes: Map<Int, Int> = mapOf(
@@ -134,43 +143,129 @@ object HardwareInputMapper {
 
     fun isModifierKeyCode(keyCode: Int): Boolean = keyCode in modifierKeyCodes
 
-    fun mapKeyCodeToMac(keyCode: Int): Int? {
+    fun hasCommandOrControlModifier(metaState: Int): Boolean =
+        (metaState and (KeyEvent.META_CTRL_ON or KeyEvent.META_ALT_ON or KeyEvent.META_META_ON)) != 0
+
+    /**
+     * Returns true when a hardware keyboard event should be allowed to flow into Android's IME
+     * for CJK composing (e.g., user is actively composing Pinyin on a Bluetooth/USB keyboard).
+     * Shortcut chords (Ctrl/Alt/Meta), Escape, Function keys, and standalone modifiers stay on
+     * the direct zero-latency wire path.
+     */
+    fun shouldDelegateToImeForCjk(
+        keyCode: Int,
+        metaState: Int,
+        imeComposingActive: Boolean,
+        imeFocusActive: Boolean
+    ): Boolean {
+        if (!imeComposingActive && !imeFocusActive) return false
+        if (isIgnoredSystemKey(keyCode) || isModifierKeyCode(keyCode)) return false
+        if (hasCommandOrControlModifier(metaState)) return false
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) return false
+        if (keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) return false
+        // While composing, let arrows/space/enter/backspace/digits/letters drive the candidate bar.
+        if (imeComposingActive) return true
+        // When IME proxy is focused for CJK input, let letters/punctuation/space/del/enter pass to IME.
+        return keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z ||
+            keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 ||
+            keyCode == KeyEvent.KEYCODE_SPACE ||
+            keyCode == KeyEvent.KEYCODE_DEL ||
+            keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_COMMA ||
+            keyCode == KeyEvent.KEYCODE_PERIOD ||
+            keyCode == KeyEvent.KEYCODE_SEMICOLON ||
+            keyCode == KeyEvent.KEYCODE_APOSTROPHE ||
+            keyCode == KeyEvent.KEYCODE_SLASH ||
+            keyCode == KeyEvent.KEYCODE_MINUS ||
+            keyCode == KeyEvent.KEYCODE_EQUALS ||
+            keyCode == KeyEvent.KEYCODE_LEFT_BRACKET ||
+            keyCode == KeyEvent.KEYCODE_RIGHT_BRACKET
+    }
+
+    fun mapKeyCodeToMac(
+        keyCode: Int,
+        hostOs: String = "macos",
+        swapCtrlAndCmd: Boolean = false
+    ): Int? {
         if (keyCode in ignoredKeyCodes) return null
+        val shouldSwap = swapCtrlAndCmd && !hostOs.equals("windows", ignoreCase = true)
+        if (shouldSwap) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_CTRL_LEFT -> return 55   // Mac Left Command
+                KeyEvent.KEYCODE_CTRL_RIGHT -> return 54  // Mac Right Command
+                KeyEvent.KEYCODE_META_LEFT -> return 59   // Mac Left Control
+                KeyEvent.KEYCODE_META_RIGHT -> return 62  // Mac Right Control
+            }
+        }
         return keyCodeToMac[keyCode]
     }
 
     /**
      * Maps Android `KeyEvent.metaState` to Vela `MacModifiers` bitmask:
      * `SHIFT = 0x01`, `CONTROL = 0x02`, `OPTION = 0x04`, `COMMAND = 0x08`.
-     *
-     * Respects `hostOs` (`"macos"` vs `"windows"`): both wire protocols use the unified
-     * modifier bitmask (on Windows host, `CONTROL` -> Ctrl, `OPTION` -> Alt, `COMMAND` -> Win).
+     * When [swapCtrlAndCmd] is enabled for a macOS host, Ctrl and Cmd modifiers are swapped so
+     * standard Windows/Android keyboards (`Ctrl+C`, `Ctrl+V`) map cleanly to macOS `Cmd+C`, `Cmd+V`.
      */
-    fun mapMetaStateToModifiers(metaState: Int, hostOs: String = "macos"): Int {
+    fun mapMetaStateToModifiers(
+        metaState: Int,
+        hostOs: String = "macos",
+        swapCtrlAndCmd: Boolean = false
+    ): Int {
+        val shouldSwap = swapCtrlAndCmd && !hostOs.equals("windows", ignoreCase = true)
         var mods = 0
         if ((metaState and KeyEvent.META_SHIFT_ON) != 0) mods = mods or MacModifiers.SHIFT
-        if ((metaState and KeyEvent.META_CTRL_ON) != 0) mods = mods or MacModifiers.CONTROL
         if ((metaState and KeyEvent.META_ALT_ON) != 0) mods = mods or MacModifiers.OPTION
-        if ((metaState and KeyEvent.META_META_ON) != 0) mods = mods or MacModifiers.COMMAND
-        // Keep hostOs normalization explicit for future OS-specific key remapping extensions.
-        @Suppress("UNUSED_EXPRESSION")
-        hostOs.equals("windows", ignoreCase = true)
+        val ctrlOn = (metaState and KeyEvent.META_CTRL_ON) != 0
+        val metaOn = (metaState and KeyEvent.META_META_ON) != 0
+        if (shouldSwap) {
+            if (ctrlOn) mods = mods or MacModifiers.COMMAND
+            if (metaOn) mods = mods or MacModifiers.CONTROL
+        } else {
+            if (ctrlOn) mods = mods or MacModifiers.CONTROL
+            if (metaOn) mods = mods or MacModifiers.COMMAND
+        }
         return mods
     }
 
     /**
      * Translates a hardware keyboard event's `(keyCode, metaState)` into a Vela wire key,
-     * returning `null` for volume/power/back or unmapped keys so Android handles them natively.
+     * returning `null` for volume/power/back/language-switch or unmapped keys.
      */
-    fun mapHardwareKey(keyCode: Int, metaState: Int, hostOs: String = "macos"): MappedHardwareKey? {
+    fun mapHardwareKey(
+        keyCode: Int,
+        metaState: Int,
+        hostOs: String = "macos",
+        swapCtrlAndCmd: Boolean = false
+    ): MappedHardwareKey? {
         if (isIgnoredSystemKey(keyCode)) return null
-        val macCode = keyCodeToMac[keyCode] ?: return null
-        val mods = mapMetaStateToModifiers(metaState, hostOs)
+        val macCode = mapKeyCodeToMac(keyCode, hostOs, swapCtrlAndCmd) ?: return null
+        val mods = mapMetaStateToModifiers(metaState, hostOs, swapCtrlAndCmd)
         return MappedHardwareKey(
             macKeycode = macCode,
             modifiers = mods,
             isModifierOnly = isModifierKeyCode(keyCode)
         )
+    }
+
+    /**
+     * Translates a hardware keyboard event into an X11/RFB keysym for typing directly on
+     * the live Mac RFB Lock-Screen overlay.
+     */
+    fun mapHardwareKeyToRfbKeysym(keyCode: Int, unicodeChar: Int): Int? {
+        if (isIgnoredSystemKey(keyCode)) return null
+        return when (keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> VelaRfbClient.KEYSYM_RETURN
+            KeyEvent.KEYCODE_DEL -> VelaRfbClient.KEYSYM_BACKSPACE
+            KeyEvent.KEYCODE_ESCAPE -> VelaRfbClient.KEYSYM_ESCAPE
+            KeyEvent.KEYCODE_TAB -> 0xFF09
+            KeyEvent.KEYCODE_DPAD_LEFT -> 0xFF51
+            KeyEvent.KEYCODE_DPAD_UP -> 0xFF52
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 0xFF53
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0xFF54
+            else -> {
+                if (unicodeChar > 0) VelaRfbClient.charToKeysym(unicodeChar.toChar()) else null
+            }
+        }
     }
 
     /**
@@ -181,5 +276,25 @@ object HardwareInputMapper {
         MotionEvent.BUTTON_SECONDARY -> "Right"
         MotionEvent.BUTTON_TERTIARY -> "Middle"
         else -> null
+    }
+
+    /**
+     * Resolves a discrete mouse button transition inside `OnCapturedPointerListener`.
+     * Android API 26+ delivers BOTH `ACTION_DOWN` + `ACTION_BUTTON_PRESS` on press and BOTH
+     * `ACTION_BUTTON_RELEASE` + `ACTION_UP` on release; returning non-null ONLY for
+     * `ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` prevents double-clicks and bogus Left-up
+     * emissions when releasing Right/Middle buttons.
+     */
+    fun resolveCapturedPointerButtonAction(
+        actionMasked: Int,
+        actionButton: Int
+    ): CapturedPointerButtonAction? {
+        val down = when (actionMasked) {
+            MotionEvent.ACTION_BUTTON_PRESS -> true
+            MotionEvent.ACTION_BUTTON_RELEASE -> false
+            else -> return null
+        }
+        val button = mapMouseActionButton(actionButton) ?: return null
+        return CapturedPointerButtonAction(button = button, down = down)
     }
 }

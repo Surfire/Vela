@@ -2,6 +2,8 @@ package app.vela.android.ui
 
 import android.app.Activity
 import android.os.Build
+import android.view.HapticFeedbackConstants
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -43,28 +45,83 @@ import androidx.core.view.WindowInsetsControllerCompat
 
 object VelaColors {
     val OledBlack = Color(0xFF000000)
-    val CardSurface = Color(0xFF141416)
-    val ElevatedSurface = Color(0xFF1C1C1F)
-    val SheetSurface = Color(0xFF16171B)
-    val GlassPill = Color(0xD917191E)
-    val GlassPillHigh = Color(0xEB1A1C22)
-    val PrimaryPillButton = Color(0xFF2C2C2E)
-    val CircleButton = Color(0xFF1E1E22)
-    val ActiveChip = Color(0x33FFFFFF)
+    val AbyssalTint = Color(0xFF052028)
+    val CardSurface = Color(0xFF101418)
+    val ElevatedSurface = Color(0xFF171D23)
+    val SheetSurface = Color(0xFF12171C)
+    val GlassPill = Color(0xD911161C)
+    val GlassPillHigh = Color(0xEB151C23)
+    val PrimaryPillButton = Color(0xFF1E262E)
+    val CircleButton = Color(0xFF161C22)
+    val ActiveChip = Color(0x332AD1E3)
     val Hairline = Color(0x28FFFFFF)
     val HairlineStrong = Color(0x3DFFFFFF)
     val Divider = Color(0x26FFFFFF)
-    val AccentBlue = Color(0xFF0A84FF)
+    val AccentCyan = Color(0xFF2AD1E3)
+    val AccentTeal = Color(0xFF149EB8)
+    val AccentBlue = AccentCyan
+    val OnAccent = Color(0xFF03171C)
+    val ComposingAccent = Color(0xFF7AF0FA)
     val ConnectedGreen = Color(0xFF30D158)
+    val WarningAmber = Color(0xFFFF9F0A)
     val DestructiveRed = Color(0xFFFF453A)
-    val TextPrimary = Color(0xFFF5F5F7)
-    val TextSecondary = Color(0xFF8E8E93)
-    val TextTertiary = Color(0xFF636366)
+    val TextPrimary = Color(0xFFF3F7FA)
+    val TextSecondary = Color(0xFF9EA7B3)
+    val TextTertiary = Color(0xFF8F96A0)
+}
+
+/**
+ * API 29-safe tactile haptic choreography across onboarding, dock, window overview, and QR scan.
+ */
+object VelaHaptics {
+    fun tick(view: View?) {
+        if (view == null) return
+        try {
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun confirm(view: View?) {
+        if (view == null) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.VIRTUAL_KEY
+        }
+        try {
+            view.performHapticFeedback(constant)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun gestureEnd(view: View?) {
+        if (view == null) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.GESTURE_END
+        } else {
+            HapticFeedbackConstants.VIRTUAL_KEY
+        }
+        try {
+            view.performHapticFeedback(constant)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun longPress(view: View?) {
+        if (view == null) return
+        try {
+            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        } catch (_: Throwable) {
+        }
+    }
 }
 
 private val VelaDarkScheme = darkColorScheme(
-    primary = VelaColors.AccentBlue,
-    onPrimary = Color.White,
+    primary = VelaColors.AccentCyan,
+    onPrimary = VelaColors.OnAccent,
+    secondary = VelaColors.AccentTeal,
+    onSecondary = Color.White,
     background = VelaColors.OledBlack,
     onBackground = VelaColors.TextPrimary,
     surface = VelaColors.CardSurface,
@@ -556,7 +613,7 @@ private val ColophonPillBrush = Brush.horizontalGradient(
 )
 
 /**
- * Editorial heart + sparkles colophon pill matching Lumen / Vela macOS About badge.
+ * Editorial heart + sparkles colophon pill matching Vela macOS About badge.
  */
 @Composable
 fun VelaLoveGeminiColophon(modifier: Modifier = Modifier) {

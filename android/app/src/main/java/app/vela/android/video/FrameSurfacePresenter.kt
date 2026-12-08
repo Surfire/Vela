@@ -3,6 +3,7 @@ package app.vela.android.video
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
@@ -19,6 +20,117 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
+
+/**
+ * Pure Kotlin codec reconfiguration key matching `vela-protocol` `VideoFrameHeader` flags:
+ * reconfigures hardware MediaCodec whenever dimensions, codec, 10-bit depth, or 4:4:4 chroma changes.
+ */
+internal data class VideoCodecConfigKey(
+    val width: Int,
+    val height: Int,
+    val codecId: Int,
+    val isTenBit: Boolean,
+    val isChroma444: Boolean
+) {
+    companion object {
+        const val VIDEO_FLAG_KEYFRAME: Int = 0x01
+        const val VIDEO_FLAG_DISPOSABLE: Int = 0x02
+        const val VIDEO_FLAG_TEN_BIT: Int = 0x04
+        const val VIDEO_FLAG_CHROMA_444: Int = 0x08
+
+        fun fromFrame(width: Int, height: Int, codecId: Int, flags: Int): VideoCodecConfigKey =
+            VideoCodecConfigKey(
+                width = width,
+                height = height,
+                codecId = codecId,
+                isTenBit = (flags and VIDEO_FLAG_TEN_BIT) != 0,
+                isChroma444 = (flags and VIDEO_FLAG_CHROMA_444) != 0
+            )
+    }
+}
+
+/**
+ * Pure JVM-testable reusable StillFrame bitmap slot coordinator that protects BOTH the currently
+ * displayed bitmap (`displayed`) AND any decoded-but-unposted/in-flight bitmap (`pending`) from
+ * `inBitmap` overwrite races.
+ */
+internal class StillBitmapPoolTracker<B : Any>(capacity: Int = 3) {
+    private val slots = arrayOfNulls<Any>(capacity.coerceAtLeast(2))
+    private var displayed: B? = null
+    private var pending: B? = null
+    private var latestPendingSeq: Long = 0L
+    private var nextCursor: Int = 0
+
+    data class ReusableSlot<B : Any>(
+        val slotIndex: Int,
+        val reusable: B?
+    )
+
+    @Suppress("UNCHECKED_CAST")
+    @Synchronized
+    fun selectSlotForDecode(isReusable: (B) -> Boolean): ReusableSlot<B> {
+        val count = slots.size
+        for (offset in 0 until count) {
+            val i = (nextCursor + offset) % count
+            val candidate = slots[i] as B?
+            if (candidate != null && candidate !== displayed && candidate !== pending && isReusable(candidate)) {
+                return ReusableSlot(slotIndex = i, reusable = candidate)
+            }
+        }
+        for (offset in 0 until count) {
+            val i = (nextCursor + offset) % count
+            val candidate = slots[i] as B?
+            if (candidate == null || (candidate !== displayed && candidate !== pending)) {
+                return ReusableSlot(slotIndex = i, reusable = null)
+            }
+        }
+        return ReusableSlot(slotIndex = -1, reusable = null)
+    }
+
+    @Synchronized
+    fun commitDecodedPending(slotIndex: Int, bitmap: B): Long {
+        if (slotIndex in slots.indices) {
+            slots[slotIndex] = bitmap
+            nextCursor = (slotIndex + 1) % slots.size
+        }
+        latestPendingSeq += 1L
+        pending = bitmap
+        return latestPendingSeq
+    }
+
+    /**
+     * Atomically promotes [bitmap] to [displayed] only if [seq] is still the latest pending frame.
+     * Returns `false` if a newer still frame superseded it or the pool was cleared, preventing
+     * stale main-thread runnables from binding a recycled/reused slot to `ImageView`.
+     */
+    @Synchronized
+    fun tryMarkDisplayed(seq: Long, bitmap: B): Boolean {
+        if (seq != latestPendingSeq || pending !== bitmap) {
+            return false
+        }
+        displayed = bitmap
+        pending = null
+        return true
+    }
+
+    @Synchronized
+    fun clearPendingIf(seq: Long, bitmap: B) {
+        if (seq == latestPendingSeq && pending === bitmap) {
+            pending = null
+        }
+    }
+
+    @Synchronized
+    fun clearAll() {
+        latestPendingSeq += 1L
+        displayed = null
+        pending = null
+        nextCursor = 0
+        for (i in slots.indices) {
+            slots[i] = null
+        }
+    }
+}
 
 /**
  * Pure Kotlin state tracker guarding the 250ms crisp still overlay against stale frames:
@@ -121,11 +233,7 @@ internal enum class EnqueueResult {
 }
 
 /**
- * Bounded input queue for asynchronous MediaCodec feeding with strict IPPP reference safety:
- * - Incoming keyframes always supersede any queued backlog from obsolete GOPs cleanly.
- * - Never silently drops a middle reference P-frame (which would corrupt the IPPP reference
- *   chain until the next IDR); if backlog genuinely exceeds [maxFrames], clears the broken
- *   delta queue and signals [EnqueueResult.OVERFLOW_NEEDS_KEYFRAME] so the caller requests an IDR.
+ * Bounded input queue for asynchronous MediaCodec feeding with strict IPPP reference safety.
  */
 internal class BoundedVideoFrameQueue(private val maxFrames: Int = 8) {
     private val deque = ArrayDeque<PendingVideoFrame>(maxFrames + 1)
@@ -141,7 +249,6 @@ internal class BoundedVideoFrameQueue(private val maxFrames: Int = 8) {
 
     fun enqueue(frame: PendingVideoFrame): EnqueueResult {
         if (frame.isKeyframe) {
-            // A fresh IDR supersedes any queued frames waiting for decode.
             deque.clear()
             deque.addLast(frame)
             return EnqueueResult.ENQUEUED
@@ -165,8 +272,6 @@ internal data class VideoFallbackAction<S>(
 /**
  * Pure JVM-testable, thread-safe state machine coordinating Surface ownership between
  * the NDK Zero-GC AMediaCodec path and the Kotlin [FrameSurfacePresenter] fallback path.
- * Ensures an NDK→Kotlin fallback atomically clears NDK ownership and re-attaches the live
- * Surface to [FrameSurfacePresenter] before decoding the fallback frame (no black screen).
  */
 internal class VideoDecodeRouteState<S : Any> {
     @Volatile
@@ -231,13 +336,43 @@ internal fun computePreviewSnapshotSize(
 }
 
 /**
+ * API 29-safe helper applying refresh rate hint to a Surface:
+ * - API 31+ (Android 12+): uses `CHANGE_FRAME_RATE_ALWAYS` for crisp 60/120Hz switches.
+ * - API 30 (Android 11): uses 2-arg `Surface.setFrameRate`.
+ * - API 29 (Android 10): no-op (window `preferredDisplayModeId` / `preferredRefreshRate` handles it).
+ */
+internal fun applySurfaceFrameRate(surface: Surface?, refreshHz: Float) {
+    if (surface == null || !surface.isValid) return
+    val clamped = refreshHz.coerceIn(60f, 120f)
+    try {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                surface.setFrameRate(
+                    clamped,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                )
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                surface.setFrameRate(
+                    clamped,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                )
+            }
+        }
+    } catch (_: Throwable) {
+    }
+}
+
+/**
  * Unified 2-layer zero-copy presenter (MIT Axiomatic Convergence):
  * 1) VideoStream: Asynchronous MediaCodec.Callback directly bound to SurfaceView
- *    (zero GPU copy, immediate releaseOutputBuffer on decode completion so single-frame
- *    clicks are never trapped in the decoder, low-latency vendor flags, unified BT.709 Full Range).
+ *    (zero GPU copy, immediate releaseOutputBuffer, low-latency vendor flags, keyed on
+ *    `(width, height, codecId, isTenBit, isChroma444)`).
  * 2) BitmapOverlay: Crisp 4:4:4 lossless still frame overlay decoded off the video thread
- *    on a dedicated low-priority single-thread executor so still decode & preview thumbnail
- *    disk I/O never stall 60fps video.
+ *    with a double-buffered reusable `inBitmap` pool to eliminate 8-16MB GC churn,
+ *    and unified `StillFrameGuard` + live stats hooks supporting both Kotlin MediaCodec and
+ *    Wave 1 NDK Zero-GC telemetry seamlessly.
  */
 class FrameSurfacePresenter(
     private val stillOverlayView: ImageView,
@@ -272,9 +407,7 @@ class FrameSurfacePresenter(
     private var targetRefreshHz: Float = initialTargetRefreshHz.coerceIn(60f, 120f)
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
-    private var configuredWidth = 0
-    private var configuredHeight = 0
-    private var configuredCodecId = 0
+    private var configuredKey: VideoCodecConfigKey? = null
     private var waitingForKeyframe = true
     private var hasAcceptedFrame = false
     private var lastAcceptedGopId = 0
@@ -290,6 +423,9 @@ class FrameSurfacePresenter(
     private val stillOverlayVisible = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
 
+    // Triple-buffered reusable StillFrame bitmap pool protecting both displayed & in-flight pending bitmaps
+    private val stillBitmapPool = StillBitmapPoolTracker<Bitmap>(capacity = 3)
+
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
     private val lastPreviewSavedMs = AtomicLong(0L)
@@ -303,13 +439,7 @@ class FrameSurfacePresenter(
         if (released.get()) return
         decodeHandler.post {
             if (released.get()) return@post
-            val s = surface
-            if (s != null && s.isValid) {
-                try {
-                    s.setFrameRate(clamped, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-                } catch (_: Throwable) {
-                }
-            }
+            applySurfaceFrameRate(surface, clamped)
         }
     }
 
@@ -319,10 +449,7 @@ class FrameSurfacePresenter(
             if (released.get()) return@post
             val sameSurface = (surface === newSurface)
             surface = newSurface
-            try {
-                newSurface.setFrameRate(targetRefreshHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-            } catch (_: Throwable) {
-            }
+            applySurfaceFrameRate(newSurface, targetRefreshHz)
             if (!sameSurface) {
                 if (codec != null) {
                     releaseCodecLocked()
@@ -348,6 +475,89 @@ class FrameSurfacePresenter(
         }
     }
 
+    /**
+     * Registers a live Surface owned by the NDK Zero-GC decoder solely for `PixelCopy` preview
+     * snapshots and refresh-rate hinting, without attaching Kotlin MediaCodec to it.
+     */
+    fun bindExternalSurfaceForTelemetry(externalSurface: Surface?) {
+        if (released.get()) return
+        decodeHandler.post {
+            if (released.get()) return@post
+            releaseCodecLocked()
+            surface = externalSurface
+            applySurfaceFrameRate(externalSurface, targetRefreshHz)
+        }
+    }
+
+    /**
+     * Unified hook for Wave 1 NDK Zero-GC decoder telemetry: updates [StillFrameGuard], hides the
+     * 4:4:4 `BitmapOverlay` immediately when motion resumes, reports real `liveFps`, and drives
+     * throttled `PixelCopy` preview thumbnails on the live `SurfaceView`.
+     */
+    fun onExternalVideoFrameMeta(
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        renderedFramesDelta: Int = 1
+    ) {
+        if (released.get()) return
+        val effectiveW = if (width > 0) width else lastReportedVideoWidth
+        val effectiveH = if (height > 0) height else lastReportedVideoHeight
+        val gen = stillGuard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
+        currentVideoGeneration.set(gen)
+
+        if (effectiveW > 0 && effectiveH > 0 &&
+            (effectiveW != lastReportedVideoWidth || effectiveH != lastReportedVideoHeight)
+        ) {
+            lastReportedVideoWidth = effectiveW
+            lastReportedVideoHeight = effectiveH
+            mainHandler.post { onVideoSizeChanged(effectiveW, effectiveH) }
+        }
+
+        if (stillOverlayVisible.compareAndSet(true, false)) {
+            mainHandler.post {
+                if (stillOverlayView.visibility == View.VISIBLE) {
+                    stillOverlayView.visibility = View.GONE
+                }
+            }
+        }
+
+        if (renderedFramesDelta > 0) {
+            recordDecodedFrames(renderedFramesDelta, effectiveW, effectiveH, stillActive = false)
+        }
+    }
+
+    fun onExternalFpsReport(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
+        if (released.get()) return
+        val effectiveW = if (width > 0) width else lastReportedVideoWidth
+        val effectiveH = if (height > 0) height else lastReportedVideoHeight
+        if (gopId > 0 || frameId > 0) {
+            val gen = stillGuard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
+            currentVideoGeneration.set(gen)
+            if (fps > 0 && stillOverlayVisible.compareAndSet(true, false)) {
+                mainHandler.post {
+                    if (stillOverlayView.visibility == View.VISIBLE) {
+                        stillOverlayView.visibility = View.GONE
+                    }
+                }
+            }
+        }
+        if (effectiveW > 0 && effectiveH > 0 &&
+            (effectiveW != lastReportedVideoWidth || effectiveH != lastReportedVideoHeight)
+        ) {
+            lastReportedVideoWidth = effectiveW
+            lastReportedVideoHeight = effectiveH
+            mainHandler.post { onVideoSizeChanged(effectiveW, effectiveH) }
+        }
+        currentFps = fps.coerceAtLeast(0)
+        val stillNow = stillOverlayVisible.get()
+        mainHandler.post { onStatsUpdate(currentFps, effectiveW, effectiveH, stillNow) }
+        if (fps > 0 && effectiveW > 0 && effectiveH > 0) {
+            maybeRequestSurfacePreviewSnapshot(effectiveW, effectiveH, System.currentTimeMillis())
+        }
+    }
+
     fun submitVideoFrame(
         gopId: Int,
         frameId: Int,
@@ -364,8 +574,9 @@ class FrameSurfacePresenter(
             val s = surface ?: return@post
             if (!s.isValid) return@post
 
-            val isKeyframe = (flags and 0x01) != 0
-            if (codec == null || width != configuredWidth || height != configuredHeight || codecId != configuredCodecId) {
+            val isKeyframe = (flags and VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME) != 0
+            val desiredKey = VideoCodecConfigKey.fromFrame(width, height, codecId, flags)
+            if (codec == null || configuredKey != desiredKey) {
                 if (!isKeyframe) {
                     if (!waitingForKeyframe) {
                         waitingForKeyframe = true
@@ -373,7 +584,7 @@ class FrameSurfacePresenter(
                     }
                     return@post
                 }
-                if (!reconfigureCodecLocked(s, width, height, codecId)) {
+                if (!reconfigureCodecLocked(s, desiredKey)) {
                     return@post
                 }
                 waitingForKeyframe = false
@@ -413,16 +624,17 @@ class FrameSurfacePresenter(
             lastAcceptedGopId = gopId
             lastAcceptedFrameId = frameId
 
-            val gen = stillGuard.onVideoFrame(gopId, frameId, configuredWidth, configuredHeight)
+            val activeKey = configuredKey ?: desiredKey
+            val gen = stillGuard.onVideoFrame(gopId, frameId, activeKey.width, activeKey.height)
             currentVideoGeneration.set(gen)
 
-            if (configuredWidth > 0 && configuredHeight > 0 &&
-                (configuredWidth != lastReportedVideoWidth || configuredHeight != lastReportedVideoHeight)
+            if (activeKey.width > 0 && activeKey.height > 0 &&
+                (activeKey.width != lastReportedVideoWidth || activeKey.height != lastReportedVideoHeight)
             ) {
-                lastReportedVideoWidth = configuredWidth
-                lastReportedVideoHeight = configuredHeight
-                val reportedW = configuredWidth
-                val reportedH = configuredHeight
+                lastReportedVideoWidth = activeKey.width
+                lastReportedVideoHeight = activeKey.height
+                val reportedW = activeKey.width
+                val reportedH = activeKey.height
                 mainHandler.post { onVideoSizeChanged(reportedW, reportedH) }
             }
 
@@ -453,8 +665,12 @@ class FrameSurfacePresenter(
                 val genSnapshot = stillGuard.snapshotIfAccepted(gopId, frameId, width, height) ?: return@execute
                 if (currentVideoGeneration.get() != genSnapshot) return@execute
 
-                val bmp: Bitmap = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return@execute
-                if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
+                val decoded = decodeStillWithPooledBitmap(payload, width, height) ?: return@execute
+                val (pendingSeq, bmp) = decoded
+                if (currentVideoGeneration.get() != genSnapshot || released.get()) {
+                    stillBitmapPool.clearPendingIf(pendingSeq, bmp)
+                    return@execute
+                }
 
                 val previewCallback = onPreviewSnapshot ?: onPreviewBitmapReady
                 val nowMs = System.currentTimeMillis()
@@ -469,9 +685,18 @@ class FrameSurfacePresenter(
                     }
                 }
 
-                if (currentVideoGeneration.get() != genSnapshot || released.get()) return@execute
+                if (currentVideoGeneration.get() != genSnapshot || released.get()) {
+                    stillBitmapPool.clearPendingIf(pendingSeq, bmp)
+                    return@execute
+                }
                 mainHandler.post {
-                    if (currentVideoGeneration.get() != genSnapshot || released.get()) return@post
+                    if (currentVideoGeneration.get() != genSnapshot || released.get()) {
+                        stillBitmapPool.clearPendingIf(pendingSeq, bmp)
+                        return@post
+                    }
+                    if (!stillBitmapPool.tryMarkDisplayed(pendingSeq, bmp)) {
+                        return@post
+                    }
                     stillOverlayVisible.set(true)
                     stillOverlayView.setImageBitmap(bmp)
                     stillOverlayView.visibility = View.VISIBLE
@@ -480,6 +705,50 @@ class FrameSurfacePresenter(
             }
         } catch (_: RejectedExecutionException) {
         }
+    }
+
+    /**
+     * Decodes a still frame into an idle pool slot via `BitmapFactory.Options.inBitmap`,
+     * excluding BOTH the currently displayed bitmap AND any in-flight `pending` bitmap,
+     * and never synchronously recycling replaced bitmaps (safe for HWUI RenderThread).
+     */
+    private fun decodeStillWithPooledBitmap(payload: ByteArray, width: Int, height: Int): Pair<Long, Bitmap>? {
+        val neededBytes = width.toLong() * height.toLong() * 4L
+        val slot = stillBitmapPool.selectSlotForDecode { candidate ->
+            !candidate.isRecycled &&
+                candidate.isMutable &&
+                candidate.config == Bitmap.Config.ARGB_8888 &&
+                candidate.allocationByteCount.toLong() >= neededBytes
+        }
+
+        val reusable = slot.reusable
+        val decoded: Bitmap? = if (reusable != null) {
+            val opts = BitmapFactory.Options().apply {
+                inMutable = true
+                inSampleSize = 1
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inBitmap = reusable
+            }
+            try {
+                BitmapFactory.decodeByteArray(payload, 0, payload.size, opts)
+            } catch (_: IllegalArgumentException) {
+                val fallbackOpts = BitmapFactory.Options().apply {
+                    inMutable = true
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeByteArray(payload, 0, payload.size, fallbackOpts)
+            }
+        } else {
+            val freshOpts = BitmapFactory.Options().apply {
+                inMutable = true
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(payload, 0, payload.size, freshOpts)
+        }
+
+        val bmp = decoded ?: return null
+        val seq = stillBitmapPool.commitDecodedPending(slot.slotIndex, bmp)
+        return seq to bmp
     }
 
     private fun drainInputQueueLocked() {
@@ -506,8 +775,8 @@ class FrameSurfacePresenter(
         }
     }
 
-    private fun recordDecodedFrame(width: Int, height: Int, stillActive: Boolean) {
-        val c = framesInWindow.incrementAndGet()
+    private fun recordDecodedFrames(delta: Int, width: Int, height: Int, stillActive: Boolean) {
+        val c = framesInWindow.addAndGet(delta)
         val now = System.currentTimeMillis()
         val elapsed = now - lastFpsTimestampMs
         if (elapsed >= 1000L) {
@@ -520,10 +789,6 @@ class FrameSurfacePresenter(
         }
     }
 
-    /**
-     * Throttled (~15s) PixelCopy snapshot of the live SurfaceView so Home card thumbnails
-     * stay fresh even when the host disables periodic still-frame overlays.
-     */
     private fun maybeRequestSurfacePreviewSnapshot(videoWidth: Int, videoHeight: Int, nowMs: Long) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         if (released.get()) return
@@ -579,28 +844,39 @@ class FrameSurfacePresenter(
         }
     }
 
-    private fun reconfigureCodecLocked(s: Surface, width: Int, height: Int, codecId: Int): Boolean {
+    private fun reconfigureCodecLocked(s: Surface, key: VideoCodecConfigKey): Boolean {
         releaseCodecLocked()
-        val mime = if (codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val mime = if (key.codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val sessionId = ++codecSessionId
         return try {
             val mc = MediaCodec.createDecoderByType(mime)
             val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(60, 120)
-            val buildFormat = { includeOperatingRate: Boolean ->
-                MediaFormat.createVideoFormat(mime, width, height).apply {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            val buildFormat = { includeOperatingRate: Boolean, includeProfileHint: Boolean ->
+                MediaFormat.createVideoFormat(mime, key.width, key.height).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    } else {
+                        setInteger("low-latency", 1)
+                    }
                     setInteger(MediaFormat.KEY_FRAME_RATE, targetFpsInt)
                     if (includeOperatingRate) {
-                        // Use a realistic >=120fps operating rate instead of Short.MAX_VALUE:
-                        // Qualcomm OMX rejects 32767 and falls back to power-saving clock (-1).
                         setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(120, targetFpsInt))
                     }
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
                     setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                     setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
-                    // Unified BT.709 Full Range SDR color metadata matching macOS VideoToolbox encoder
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(key.width * key.height, 2 * 1024 * 1024))
+                    if (includeProfileHint && key.codecId == 2) {
+                        when {
+                            key.isChroma444 && key.isTenBit -> setInteger(MediaFormat.KEY_PROFILE, 0x20000)
+                            key.isChroma444 -> setInteger(MediaFormat.KEY_PROFILE, 0x10000)
+                            key.isTenBit -> setInteger(
+                                MediaFormat.KEY_PROFILE,
+                                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                            )
+                        }
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
                         setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
@@ -624,7 +900,8 @@ class FrameSurfacePresenter(
                         if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
                         try {
                             activeCodec.releaseOutputBuffer(index, true)
-                            recordDecodedFrame(configuredWidth, configuredHeight, false)
+                            val cfg = configuredKey
+                            recordDecodedFrames(1, cfg?.width ?: 0, cfg?.height ?: 0, false)
                         } catch (_: Throwable) {
                             releaseCodecLocked()
                             waitingForKeyframe = true
@@ -645,16 +922,25 @@ class FrameSurfacePresenter(
                 },
                 decodeHandler
             )
-            try {
-                mc.configure(buildFormat(true), s, null, 0)
+            val configured = try {
+                mc.configure(buildFormat(true, key.isTenBit || key.isChroma444), s, null, 0)
+                true
             } catch (_: Throwable) {
-                mc.configure(buildFormat(false), s, null, 0)
+                try {
+                    mc.configure(buildFormat(true, false), s, null, 0)
+                    true
+                } catch (_: Throwable) {
+                    mc.configure(buildFormat(false, false), s, null, 0)
+                    true
+                }
+            }
+            if (!configured) {
+                releaseCodecLocked()
+                return false
             }
             mc.start()
             codec = mc
-            configuredWidth = width
-            configuredHeight = height
-            configuredCodecId = codecId
+            configuredKey = key
             true
         } catch (_: Throwable) {
             releaseCodecLocked()
@@ -676,15 +962,18 @@ class FrameSurfacePresenter(
         } catch (_: Throwable) {
         }
         codec = null
-        configuredWidth = 0
-        configuredHeight = 0
-        configuredCodecId = 0
+        configuredKey = null
         currentVideoGeneration.set(stillGuard.onCodecReleased())
     }
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
         stillExecutor.shutdownNow()
+        mainHandler.post {
+            stillOverlayView.setImageDrawable(null)
+            // Drop pool references without synchronous recycle() so HWUI never draws a recycled bitmap.
+            stillBitmapPool.clearAll()
+        }
         decodeHandler.post {
             releaseCodecLocked()
             surface = null

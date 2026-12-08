@@ -19,6 +19,9 @@ import app.vela.android.SessionActivity
 /**
  * Foreground Service (`dataSync`) keeping an active Vela QUIC remote-display session alive
  * when the user switches apps or briefly locks the screen.
+ *
+ * Implements Android 14/15/16 (`targetSdk = 36`) `onTimeout()` and `onTaskRemoved()` compliance
+ * so FGS quota expiration or Recents swipe-away releases foreground state cleanly without crashes.
  */
 class VelaSessionService : Service() {
 
@@ -46,6 +49,37 @@ class VelaSessionService : Service() {
                 return START_NOT_STICKY
             }
         }
+    }
+
+    /**
+     * Android 14 (API 34) FGS timeout callback — must stop foreground promptly to avoid
+     * `RemoteServiceException` termination.
+     */
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onTimeout(startId: Int) {
+        Log.w(TAG, "Foreground service timeout reached (startId=$startId); releasing FGS cleanly")
+        stopForegroundSafely()
+        stopSelf(startId)
+    }
+
+    /**
+     * Android 15+ (API 35/36) typed `dataSync` FGS timeout callback (6-hour quota compliance).
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); releasing FGS cleanly")
+        stopForegroundSafely()
+        stopSelf(startId)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TAG, "Task removed from Recents; disconnecting active Vela session service")
+        try {
+            sendBroadcast(Intent(ACTION_DISCONNECT_REQUEST).setPackage(packageName))
+        } catch (_: Throwable) {
+        }
+        stopForegroundSafely()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

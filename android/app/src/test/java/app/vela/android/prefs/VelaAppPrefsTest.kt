@@ -90,6 +90,15 @@ class VelaAppPrefsTest {
         assertEquals("8bit_420", VelaAppPrefs.getVideoColorMode(prefs))
         VelaAppPrefs.setVideoColorMode(prefs, "unknown")
         assertEquals("auto", VelaAppPrefs.getVideoColorMode(prefs))
+
+        // Wave 1 preferences: swap Ctrl<->Cmd and auto-accept incoming files default to OFF
+        assertFalse(VelaAppPrefs.isSwapCtrlCmdEnabled(prefs))
+        VelaAppPrefs.setSwapCtrlCmdEnabled(prefs, true)
+        assertTrue(VelaAppPrefs.isSwapCtrlCmdEnabled(prefs))
+
+        assertFalse(VelaAppPrefs.isAutoAcceptFilesEnabled(prefs))
+        VelaAppPrefs.setAutoAcceptFilesEnabled(prefs, true)
+        assertTrue(VelaAppPrefs.isAutoAcceptFilesEnabled(prefs))
     }
 
     @Test

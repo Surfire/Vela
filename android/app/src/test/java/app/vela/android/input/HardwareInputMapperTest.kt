@@ -134,4 +134,103 @@ class HardwareInputMapperTest {
         assertEquals("Middle", HardwareInputMapper.mapMouseActionButton(MotionEvent.BUTTON_TERTIARY))
         assertNull(HardwareInputMapper.mapMouseActionButton(0))
     }
+
+    @Test
+    fun swapCtrlAndCmdRemapsForMacOsButNotWindows() {
+        val macCtrlC = HardwareInputMapper.mapHardwareKey(
+            KeyEvent.KEYCODE_C,
+            KeyEvent.META_CTRL_ON,
+            hostOs = "macos",
+            swapCtrlAndCmd = true
+        )!!
+        assertEquals(8, macCtrlC.macKeycode)
+        assertEquals(MacModifiers.COMMAND, macCtrlC.modifiers)
+
+        val macMetaKey = HardwareInputMapper.mapHardwareKey(
+            KeyEvent.KEYCODE_META_LEFT,
+            KeyEvent.META_META_ON,
+            hostOs = "macos",
+            swapCtrlAndCmd = true
+        )!!
+        assertEquals(59, macMetaKey.macKeycode)
+        assertEquals(MacModifiers.CONTROL, macMetaKey.modifiers)
+
+        val winCtrlC = HardwareInputMapper.mapHardwareKey(
+            KeyEvent.KEYCODE_C,
+            KeyEvent.META_CTRL_ON,
+            hostOs = "windows",
+            swapCtrlAndCmd = true
+        )!!
+        assertEquals(MacModifiers.CONTROL, winCtrlC.modifiers)
+    }
+
+    @Test
+    fun cjkImeDelegationAndRfbLockScreenMappingWorkCleanly() {
+        assertTrue(
+            HardwareInputMapper.shouldDelegateToImeForCjk(
+                keyCode = KeyEvent.KEYCODE_A,
+                metaState = 0,
+                imeComposingActive = true,
+                imeFocusActive = false
+            )
+        )
+        assertFalse(
+            HardwareInputMapper.shouldDelegateToImeForCjk(
+                keyCode = KeyEvent.KEYCODE_C,
+                metaState = KeyEvent.META_CTRL_ON,
+                imeComposingActive = true,
+                imeFocusActive = true
+            )
+        )
+        assertFalse(
+            HardwareInputMapper.shouldDelegateToImeForCjk(
+                keyCode = KeyEvent.KEYCODE_ESCAPE,
+                metaState = 0,
+                imeComposingActive = true,
+                imeFocusActive = true
+            )
+        )
+        assertEquals(0xFF0D, HardwareInputMapper.mapHardwareKeyToRfbKeysym(KeyEvent.KEYCODE_ENTER, 0))
+        assertEquals(0xFF08, HardwareInputMapper.mapHardwareKeyToRfbKeysym(KeyEvent.KEYCODE_DEL, 0))
+        assertEquals('a'.code, HardwareInputMapper.mapHardwareKeyToRfbKeysym(KeyEvent.KEYCODE_A, 'a'.code))
+        assertNull(HardwareInputMapper.mapHardwareKeyToRfbKeysym(KeyEvent.KEYCODE_VOLUME_UP, 0))
+    }
+
+    @Test
+    fun capturedPointerResolvesOnlyButtonPressAndReleaseIgnoringActionDownUpDuplicates() {
+        assertEquals(
+            CapturedPointerButtonAction("Left", down = true),
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.BUTTON_PRIMARY
+            )
+        )
+        assertEquals(
+            CapturedPointerButtonAction("Right", down = false),
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_BUTTON_RELEASE,
+                MotionEvent.BUTTON_SECONDARY
+            )
+        )
+        assertEquals(
+            CapturedPointerButtonAction("Middle", down = true),
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.BUTTON_TERTIARY
+            )
+        )
+        // ACTION_DOWN / ACTION_UP must return null so captured clicks never fire twice or emit bogus Left-up
+        assertNull(
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.BUTTON_PRIMARY
+            )
+        )
+        assertNull(
+            HardwareInputMapper.resolveCapturedPointerButtonAction(
+                MotionEvent.ACTION_UP,
+                0
+            )
+        )
+    }
 }

@@ -5,7 +5,7 @@ import org.json.JSONTokener
 
 /**
  * Compact QR / clipboard pairing payload shared byte-for-byte with macOS/Windows Vela Host:
- * `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<endpointId>"}`
+ * `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<endpointId>","pairing_token":"<token>"}`
  */
 data class VelaPairingPayload(
     val name: String,
@@ -14,7 +14,8 @@ data class VelaPairingPayload(
     val port: Int,
     val fingerprint: String,
     val p2pEndpointId: String = "",
-    val hostOs: String = ""
+    val hostOs: String = "",
+    val pairingToken: String = ""
 ) {
     companion object {
         const val DEFAULT_PORT: Int = 47890
@@ -41,6 +42,9 @@ data class VelaPairingPayload(
                 val fpRaw = obj.optCleanString("fp") ?: return null
                 val p2pEndpointId = obj.optCleanString("p2p") ?: return null
                 val hostOs = (obj.optCleanString("os") ?: "").lowercase()
+                val explicitToken = obj.optCleanString("pairing_token") ?: return null
+                val shortToken = obj.optCleanString("token") ?: return null
+                val pairingToken = explicitToken.ifEmpty { shortToken }
 
                 val port = if (obj.has("port") && !obj.isNull("port")) {
                     obj.optStrictInt("port") ?: return null
@@ -52,7 +56,8 @@ data class VelaPairingPayload(
                 if (lanIp.isEmpty() && tailscaleIp.isEmpty() && p2pEndpointId.isEmpty()) return null
                 if (lanIp.any { it.isWhitespace() } ||
                     tailscaleIp.any { it.isWhitespace() } ||
-                    p2pEndpointId.any { it.isWhitespace() }
+                    p2pEndpointId.any { it.isWhitespace() } ||
+                    pairingToken.any { it.isWhitespace() }
                 ) return null
                 if (fpRaw.isNotEmpty() && !isValidSha256Hex(fpRaw)) return null
 
@@ -63,7 +68,8 @@ data class VelaPairingPayload(
                     port = port,
                     fingerprint = fpRaw.lowercase(),
                     p2pEndpointId = p2pEndpointId,
-                    hostOs = hostOs
+                    hostOs = hostOs,
+                    pairingToken = pairingToken
                 )
             } catch (_: Throwable) {
                 null

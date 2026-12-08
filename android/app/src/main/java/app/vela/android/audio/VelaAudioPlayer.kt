@@ -6,63 +6,576 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Process
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
+
+/**
+ * Clean PCM16 audio output sink boundary decoupling decode/jitter scheduling from the platform
+ * audio backend (Android `AudioTrack` today; ready for Wave 3 native AAudio / Oboe drop-in).
+ */
+internal interface AudioPcmSink {
+    fun configure(sampleRate: Int, channels: Int): Boolean
+    fun ensurePlaying(): Boolean
+    fun writePcm(pcmBytes: ByteArray, size: Int): Boolean
+    fun pauseAndFlush()
+    fun release()
+}
+
+/**
+ * Default Android `AudioTrack` low-latency sink (`PERFORMANCE_MODE_LOW_LATENCY`, `USAGE_MEDIA`).
+ */
+internal class AudioTrackPcmSink : AudioPcmSink {
+    private var audioTrack: AudioTrack? = null
+    private var configuredRate: Int = 0
+    private var configuredChannels: Int = 0
+
+    override fun configure(sampleRate: Int, channels: Int): Boolean {
+        if (audioTrack != null && configuredRate == sampleRate && configuredChannels == channels) {
+            return true
+        }
+        release()
+        return try {
+            val channelMask = if (channels == 1) {
+                AudioFormat.CHANNEL_OUT_MONO
+            } else {
+                AudioFormat.CHANNEL_OUT_STEREO
+            }
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                channelMask,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) return false
+
+            val bufferBytes = VelaAudioPlayer.computeLowLatencyBufferSize(minBuf, sampleRate, channels)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channelMask)
+                .build()
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .setBufferSizeInBytes(bufferBytes)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                return false
+            }
+            track.play()
+            audioTrack = track
+            configuredRate = sampleRate
+            configuredChannels = channels
+            true
+        } catch (_: Throwable) {
+            release()
+            false
+        }
+    }
+
+    override fun ensurePlaying(): Boolean {
+        val track = audioTrack ?: return false
+        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) return true
+        return try {
+            track.play()
+            true
+        } catch (_: Throwable) {
+            release()
+            false
+        }
+    }
+
+    override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean {
+        val track = audioTrack ?: return false
+        if (size <= 0) return true
+        return try {
+            track.write(pcmBytes, 0, size, AudioTrack.WRITE_BLOCKING) >= 0
+        } catch (_: Throwable) {
+            release()
+            false
+        }
+    }
+
+    override fun pauseAndFlush() {
+        try {
+            audioTrack?.let { track ->
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                }
+                track.flush()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun release() {
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            audioTrack?.release()
+        } catch (_: Throwable) {
+        }
+        audioTrack = null
+        configuredRate = 0
+        configuredChannels = 0
+    }
+}
+
+internal data class AudioPacket(
+    val seq: Int,
+    val ptsUs: Long,
+    val sampleRate: Int,
+    val channels: Int,
+    val codec: Int,
+    val payload: ByteArray,
+    val arrivalMs: Long = 0L,
+    val durationMs: Int = DEFAULT_FRAME_DURATION_MS
+) {
+    companion object {
+        const val DEFAULT_FRAME_DURATION_MS: Int = 10
+    }
+}
+
+internal sealed class AudioPlayoutStep {
+    data class Play(val packet: AudioPacket) : AudioPlayoutStep()
+    data class Conceal(
+        val missingSeq: Int,
+        val sampleRate: Int,
+        val channels: Int,
+        val durationMs: Int
+    ) : AudioPlayoutStep()
+
+    data class Wait(val waitMs: Long) : AudioPlayoutStep()
+}
+
+/**
+ * Pure JVM-testable adaptive jitter buffer (15-25ms playout target) supporting:
+ * - Wrap-safe 32-bit sequence reordering
+ * - RFC 3550 EWMA inter-arrival jitter tracking clamped tightly to [minTargetDelayMs, maxTargetDelayMs]
+ * - Bounded sequence-gap concealment triggers (`AudioPlayoutStep.Conceal`) so dropped packets
+ *   smooth cleanly instead of stalling or clicking
+ * - Overflow head-trimming so latency never drifts unboundedly on bursts
+ */
+internal class AudioJitterBuffer(
+    private val minTargetDelayMs: Int = MIN_TARGET_DELAY_MS,
+    private val maxTargetDelayMs: Int = MAX_TARGET_DELAY_MS,
+    private val maxPackets: Int = MAX_BUFFERED_PACKETS
+) {
+    companion object {
+        const val MIN_TARGET_DELAY_MS: Int = 15
+        const val MAX_TARGET_DELAY_MS: Int = 25
+        const val DEFAULT_TARGET_DELAY_MS: Int = 20
+        const val MAX_BUFFERED_PACKETS: Int = 16
+        const val MAX_CONSECUTIVE_CONCEALS: Int = 4
+
+        /** Wrap-safe signed 32-bit sequence comparator: negative if `a` precedes `b`. */
+        fun seqDiff(a: Int, b: Int): Int = a - b
+    }
+
+    private val packets = TreeMap<Int, AudioPacket> { a, b -> seqDiff(a, b) }
+    private var initialized: Boolean = false
+    private var primed: Boolean = false
+    private var nextExpectedSeq: Int = 0
+    private var lastSampleRate: Int = VelaAudioPlayer.DEFAULT_SAMPLE_RATE
+    private var lastChannels: Int = VelaAudioPlayer.DEFAULT_CHANNELS
+    private var lastDurationMs: Int = AudioPacket.DEFAULT_FRAME_DURATION_MS
+    private var firstBufferedAtMs: Long = 0L
+    private var gapStartedAtMs: Long = 0L
+    private var consecutiveConceals: Int = 0
+
+    // EWMA inter-arrival jitter state (ms)
+    private var hasLastTiming: Boolean = false
+    private var lastArrivalMs: Long = 0L
+    private var lastPtsUs: Long = 0L
+    private var ewmaJitterMs: Float = 0f
+
+    var targetDelayMs: Int = DEFAULT_TARGET_DELAY_MS.coerceIn(minTargetDelayMs, maxTargetDelayMs)
+        private set
+
+    val size: Int
+        get() = packets.size
+
+    fun reset() {
+        packets.clear()
+        initialized = false
+        primed = false
+        nextExpectedSeq = 0
+        firstBufferedAtMs = 0L
+        gapStartedAtMs = 0L
+        consecutiveConceals = 0
+        hasLastTiming = false
+        ewmaJitterMs = 0f
+        targetDelayMs = DEFAULT_TARGET_DELAY_MS.coerceIn(minTargetDelayMs, maxTargetDelayMs)
+    }
+
+    fun offer(packet: AudioPacket, nowMs: Long) {
+        val normalizedDuration = estimateDurationMs(packet)
+        val stamped = if (packet.arrivalMs > 0L && packet.durationMs == normalizedDuration) {
+            packet
+        } else {
+            packet.copy(arrivalMs = nowMs, durationMs = normalizedDuration)
+        }
+
+        updateAdaptiveTargetDelay(stamped, nowMs)
+
+        if (!initialized) {
+            initialized = true
+            nextExpectedSeq = stamped.seq
+            firstBufferedAtMs = nowMs
+        } else if (!primed) {
+            if (seqDiff(stamped.seq, nextExpectedSeq) < 0) {
+                if (seqDiff(nextExpectedSeq, stamped.seq) > maxPackets * 4) {
+                    packets.clear()
+                    firstBufferedAtMs = nowMs
+                }
+                nextExpectedSeq = stamped.seq
+            }
+        } else if (seqDiff(stamped.seq, nextExpectedSeq) < 0) {
+            // Re-sync if remote stream restarted with a huge backward jump; otherwise drop stale/duplicate.
+            if (seqDiff(nextExpectedSeq, stamped.seq) > maxPackets * 4) {
+                packets.clear()
+                primed = false
+                nextExpectedSeq = stamped.seq
+                firstBufferedAtMs = nowMs
+                gapStartedAtMs = 0L
+                consecutiveConceals = 0
+            } else {
+                return
+            }
+        }
+
+        lastSampleRate = stamped.sampleRate
+        lastChannels = stamped.channels
+        lastDurationMs = stamped.durationMs
+
+        if (packets.isEmpty() && !primed) {
+            firstBufferedAtMs = nowMs
+        }
+        packets[stamped.seq] = stamped
+
+        // Trim oldest packets if burst exceeds bounded ceiling.
+        while (packets.size > maxPackets) {
+            val oldest = packets.pollFirstEntry()?.value ?: break
+            if (seqDiff(oldest.seq, nextExpectedSeq) >= 0) {
+                nextExpectedSeq = oldest.seq + 1
+            }
+        }
+    }
+
+    fun pollNext(nowMs: Long): AudioPlayoutStep {
+        if (packets.isEmpty()) {
+            if (!primed) {
+                return AudioPlayoutStep.Wait(100L)
+            }
+            if (gapStartedAtMs == 0L) {
+                gapStartedAtMs = nowMs
+                return AudioPlayoutStep.Wait(lastDurationMs.toLong().coerceIn(5L, 20L))
+            }
+            val waitedMs = (nowMs - gapStartedAtMs).coerceAtLeast(0L)
+            if (waitedMs < lastDurationMs) {
+                return AudioPlayoutStep.Wait((lastDurationMs - waitedMs).coerceAtLeast(1L))
+            }
+            if (consecutiveConceals < MAX_CONSECUTIVE_CONCEALS) {
+                val missing = nextExpectedSeq
+                nextExpectedSeq += 1
+                consecutiveConceals += 1
+                gapStartedAtMs = nowMs
+                return AudioPlayoutStep.Conceal(
+                    missingSeq = missing,
+                    sampleRate = lastSampleRate,
+                    channels = lastChannels,
+                    durationMs = lastDurationMs
+                )
+            }
+            // Stream went silent/stalled: re-prime cleanly on next arriving packet.
+            primed = false
+            gapStartedAtMs = 0L
+            consecutiveConceals = 0
+            return AudioPlayoutStep.Wait(100L)
+        }
+
+        val bufferedMs = bufferedDurationMs()
+        if (!primed) {
+            val waitedMs = (nowMs - firstBufferedAtMs).coerceAtLeast(0L)
+            if (bufferedMs < targetDelayMs && waitedMs < targetDelayMs) {
+                return AudioPlayoutStep.Wait((targetDelayMs - waitedMs).coerceIn(1L, maxTargetDelayMs.toLong()))
+            }
+            primed = true
+            // Start cleanly at the earliest buffered packet on initial prime.
+            nextExpectedSeq = packets.firstKey()
+        }
+
+        // Drop any packets strictly behind nextExpectedSeq.
+        while (packets.isNotEmpty() && seqDiff(packets.firstKey(), nextExpectedSeq) < 0) {
+            packets.pollFirstEntry()
+        }
+        if (packets.isEmpty()) {
+            return AudioPlayoutStep.Wait(lastDurationMs.toLong().coerceIn(5L, 20L))
+        }
+        val firstKey = packets.firstKey()
+        if (firstKey == nextExpectedSeq) {
+            val pkt = packets.pollFirstEntry()!!.value
+            nextExpectedSeq = pkt.seq + 1
+            gapStartedAtMs = 0L
+            consecutiveConceals = 0
+            return AudioPlayoutStep.Play(pkt)
+        }
+
+        // Sequence gap: nextExpectedSeq is missing while newer packets are already buffered.
+        val missingCount = seqDiff(firstKey, nextExpectedSeq).coerceAtLeast(1)
+        if (missingCount > MAX_CONSECUTIVE_CONCEALS) {
+            // Large discontinuity: resync immediately to head without long synthetic concealment.
+            val pkt = packets.pollFirstEntry()!!.value
+            nextExpectedSeq = pkt.seq + 1
+            gapStartedAtMs = 0L
+            consecutiveConceals = 0
+            return AudioPlayoutStep.Play(pkt)
+        }
+
+        if (gapStartedAtMs == 0L) {
+            gapStartedAtMs = nowMs
+        }
+        val gapWaitMs = (nowMs - gapStartedAtMs).coerceAtLeast(0L)
+        val allowWaitMs = (targetDelayMs / 2).coerceIn(6, 12).toLong()
+        if (bufferedMs < targetDelayMs && gapWaitMs < allowWaitMs) {
+            return AudioPlayoutStep.Wait((allowWaitMs - gapWaitMs).coerceAtLeast(1L))
+        }
+
+        // Missing packet is overdue (or buffer already holds >= targetDelayMs): conceal this slot!
+        val missingSeq = nextExpectedSeq
+        nextExpectedSeq += 1
+        consecutiveConceals += 1
+        gapStartedAtMs = nowMs
+        return AudioPlayoutStep.Conceal(
+            missingSeq = missingSeq,
+            sampleRate = lastSampleRate,
+            channels = lastChannels,
+            durationMs = lastDurationMs
+        )
+    }
+
+    private fun bufferedDurationMs(): Int {
+        var total = 0
+        for (pkt in packets.values) {
+            total += pkt.durationMs
+        }
+        return total
+    }
+
+    private fun estimateDurationMs(packet: AudioPacket): Int {
+        if (packet.codec == VelaAudioPlayer.CODEC_PCM16 && packet.sampleRate > 0 && packet.channels > 0) {
+            val frameBytes = packet.channels * 2
+            val samples = packet.payload.size / frameBytes
+            val ms = ((samples * 1000L) / packet.sampleRate).toInt()
+            if (ms in 5..60) return ms
+        }
+        if (hasLastTiming && packet.ptsUs > lastPtsUs) {
+            val deltaMs = ((packet.ptsUs - lastPtsUs) / 1000L).toInt()
+            if (deltaMs in 5..40) return deltaMs
+        }
+        return packet.durationMs.coerceIn(5, 40)
+    }
+
+    private fun updateAdaptiveTargetDelay(packet: AudioPacket, nowMs: Long) {
+        if (hasLastTiming && packet.ptsUs > lastPtsUs) {
+            val expectedDeltaMs = ((packet.ptsUs - lastPtsUs) / 1000f).coerceIn(1f, 100f)
+            val actualDeltaMs = (nowMs - lastArrivalMs).coerceAtLeast(0L).toFloat()
+            val transitVariationMs = abs(actualDeltaMs - expectedDeltaMs).coerceAtMost(80f)
+            ewmaJitterMs += (transitVariationMs - ewmaJitterMs) / 16f
+            // Target depth = baseline 15ms + 2 * jitter, strictly clamped into [15ms, 25ms].
+            targetDelayMs = (minTargetDelayMs + (ewmaJitterMs * 2f).roundToInt())
+                .coerceIn(minTargetDelayMs, maxTargetDelayMs)
+        }
+        lastArrivalMs = nowMs
+        lastPtsUs = packet.ptsUs
+        hasLastTiming = true
+    }
+}
+
+/**
+ * Pure JVM-testable PCM16 Packet Loss Concealment (PLC) & recovery crossfade smoother.
+ * Prevents harsh clicks/pops when a packet drops by generating exponentially decaying repeats
+ * of the last played PCM16 frame and applying a short 2ms linear ramp-in upon stream recovery.
+ */
+internal class AudioPcmConcealer {
+    private var lastFrame: ByteArray = ByteArray(0)
+    private var lastFrameSize: Int = 0
+    private var consecutiveLossCount: Int = 0
+    private var needsRecoveryFadeIn: Boolean = false
+    private var concealScratch: ByteArray = ByteArray(0)
+
+    fun reset() {
+        lastFrameSize = 0
+        consecutiveLossCount = 0
+        needsRecoveryFadeIn = false
+    }
+
+    /**
+     * Records a good PCM16 frame (in-place applying a short fade-in if recovering from loss).
+     */
+    fun onGoodPcmFrame(pcmBytes: ByteArray, size: Int, sampleRate: Int, channels: Int) {
+        if (size <= 0) return
+        val frameBytes = channels.coerceIn(1, 2) * 2
+        val alignedSize = (size / frameBytes) * frameBytes
+        if (alignedSize <= 0) return
+
+        if (needsRecoveryFadeIn) {
+            applyLinearFadeIn(pcmBytes, alignedSize, sampleRate, channels)
+            needsRecoveryFadeIn = false
+        }
+        consecutiveLossCount = 0
+
+        if (lastFrame.size < alignedSize) {
+            lastFrame = ByteArray(alignedSize)
+        }
+        System.arraycopy(pcmBytes, 0, lastFrame, 0, alignedSize)
+        lastFrameSize = alignedSize
+    }
+
+    /**
+     * Synthesizes a smooth attenuated concealment PCM16 frame of length `durationMs`.
+     * Returns `(buffer, validByteCount)`.
+     */
+    fun generateConcealmentFrame(
+        sampleRate: Int,
+        channels: Int,
+        durationMs: Int
+    ): Pair<ByteArray, Int> {
+        val ch = channels.coerceIn(1, 2)
+        val frameBytes = ch * 2
+        val targetSamples = ((sampleRate.coerceAtLeast(8_000) * durationMs.coerceIn(5, 40)) / 1000)
+            .coerceAtLeast(1)
+        val targetBytes = targetSamples * frameBytes
+        if (concealScratch.size < targetBytes) {
+            concealScratch = ByteArray(targetBytes)
+        }
+
+        consecutiveLossCount += 1
+        needsRecoveryFadeIn = true
+
+        if (lastFrameSize < frameBytes) {
+            concealScratch.fill(0, 0, targetBytes)
+            return concealScratch to targetBytes
+        }
+
+        val startGain = 0.72.pow(consecutiveLossCount.toDouble()).toFloat()
+        val endGain = 0.72.pow((consecutiveLossCount + 1).toDouble()).toFloat()
+        val srcSamples = lastFrameSize / frameBytes
+
+        for (s in 0 until targetSamples) {
+            val t = if (targetSamples > 1) s.toFloat() / (targetSamples - 1).toFloat() else 1f
+            val gain = startGain + (endGain - startGain) * t
+            val srcSampleIdx = s % srcSamples
+            for (c in 0 until ch) {
+                val srcOffset = (srcSampleIdx * ch + c) * 2
+                val dstOffset = (s * ch + c) * 2
+                val lo = lastFrame[srcOffset].toInt() and 0xFF
+                val hi = lastFrame[srcOffset + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val scaled = (sample * gain).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                concealScratch[dstOffset] = (scaled and 0xFF).toByte()
+                concealScratch[dstOffset + 1] = ((scaled ushr 8) and 0xFF).toByte()
+            }
+        }
+        return concealScratch to targetBytes
+    }
+
+    private fun applyLinearFadeIn(pcmBytes: ByteArray, size: Int, sampleRate: Int, channels: Int) {
+        val ch = channels.coerceIn(1, 2)
+        val frameBytes = ch * 2
+        val totalSamples = size / frameBytes
+        val fadeSamples = ((sampleRate.coerceAtLeast(8_000) * 2) / 1000).coerceIn(1, totalSamples)
+        for (s in 0 until fadeSamples) {
+            val gain = (s + 1).toFloat() / fadeSamples.toFloat()
+            for (c in 0 until ch) {
+                val offset = (s * ch + c) * 2
+                val lo = pcmBytes[offset].toInt() and 0xFF
+                val hi = pcmBytes[offset + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val scaled = (sample * gain).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                pcmBytes[offset] = (scaled and 0xFF).toByte()
+                pcmBytes[offset + 1] = ((scaled ushr 8) and 0xFF).toByte()
+            }
+        }
+    }
+}
 
 /**
  * Low-latency remote audio player supporting:
  * - codec = 1: Opus 48kHz stereo via native Android `MediaCodec("audio/opus")` (zero third-party libopus)
  * - codec = 2: Direct PCM16 little-endian passthrough
+ * - Adaptive 15-25ms [AudioJitterBuffer] with sequence-gap PLC/crossfade smoothing ([AudioPcmConcealer])
+ * - Clean [AudioPcmSink] boundary ready for Wave 3 native AAudio / Oboe
  *
- * Uses `AudioTrack.PERFORMANCE_MODE_LOW_LATENCY` with `USAGE_MEDIA` so physical phone Volume +/-
- * buttons control playback smoothly via `SessionActivity.volumeControlStream = STREAM_MUSIC`.
+ * Threading invariant:
+ * - `setMuted()` NEVER acquires `hwLock` on the UI thread; it flips lock-free `AtomicBoolean` flags
+ *   and signals the jitter buffer condition so `runAudioLoop` pauses/flushes off the UI thread.
  */
-class VelaAudioPlayer(initialMuted: Boolean = false) {
-
-    private data class AudioPacket(
-        val seq: Int,
-        val ptsUs: Long,
-        val sampleRate: Int,
-        val channels: Int,
-        val codec: Int,
-        val payload: ByteArray
+class VelaAudioPlayer internal constructor(
+    initialMuted: Boolean = false,
+    private val pcmSink: AudioPcmSink = AudioTrackPcmSink(),
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+) {
+    constructor(initialMuted: Boolean = false) : this(
+        initialMuted = initialMuted,
+        pcmSink = AudioTrackPcmSink(),
+        clockMs = { SystemClock.elapsedRealtime() }
     )
 
-    private val queue = ArrayBlockingQueue<AudioPacket>(MAX_QUEUE_PACKETS)
+    private val bufferLock = ReentrantLock()
+    private val bufferSignal = bufferLock.newCondition()
+    private val jitterBuffer = AudioJitterBuffer()
+    private val plcConcealer = AudioPcmConcealer()
+
     private val released = AtomicBoolean(false)
+    private val muted = AtomicBoolean(initialMuted)
     private val flushRequested = AtomicBoolean(false)
-    @Volatile
-    private var muted: Boolean = initialMuted
+    private val pauseAndFlushTrackRequested = AtomicBoolean(false)
 
     private val hwLock = Any()
     private var workerThread: Thread? = null
-    private var audioTrack: AudioTrack? = null
     private var opusDecoder: MediaCodec? = null
     private var activeCodec: Int = 0
     private var activeSampleRate: Int = 0
     private var activeChannels: Int = 0
     private var pcmScratch: ByteArray = ByteArray(0)
 
-    fun isMuted(): Boolean = muted
+    fun isMuted(): Boolean = muted.get()
 
+    /**
+     * Lock-free UI-safe mute toggle. Never blocks on `hwLock` or `AudioTrack.write(...)`.
+     */
     fun setMuted(muted: Boolean) {
-        val prev = this.muted
-        this.muted = muted
+        val prev = this.muted.getAndSet(muted)
         if (muted && !prev) {
-            queue.clear()
             flushRequested.set(true)
-            synchronized(hwLock) {
+            pauseAndFlushTrackRequested.set(true)
+            // Signal the audio thread promptly (only acquires the short non-blocking bufferLock).
+            if (bufferLock.tryLock()) {
                 try {
-                    audioTrack?.let { track ->
-                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                            track.pause()
-                        }
-                        track.flush()
-                    }
-                } catch (_: Throwable) {
+                    jitterBuffer.reset()
+                    bufferSignal.signalAll()
+                } finally {
+                    bufferLock.unlock()
                 }
             }
         }
@@ -76,29 +589,36 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         codec: Int,
         payload: ByteArray
     ) {
-        if (released.get() || muted || payload.isEmpty()) return
+        if (released.get() || muted.get() || payload.isEmpty()) return
         if (codec != CODEC_OPUS && codec != CODEC_PCM16) return
         val normalizedRate = if (sampleRate in 8_000..192_000) sampleRate else DEFAULT_SAMPLE_RATE
         val normalizedChannels = channels.coerceIn(1, 2)
 
         ensureWorkerStarted()
+        val nowMs = clockMs()
         val packet = AudioPacket(
             seq = seq,
             ptsUs = ptsUs,
             sampleRate = normalizedRate,
             channels = normalizedChannels,
             codec = codec,
-            payload = payload
+            payload = payload,
+            arrivalMs = nowMs
         )
-        // Drop oldest packet on overflow so playback latency stays bounded instead of drifting.
-        while (!queue.offer(packet)) {
-            if (queue.poll() == null) break
+        bufferLock.withLock {
+            if (!released.get() && !muted.get()) {
+                jitterBuffer.offer(packet, nowMs)
+                bufferSignal.signal()
+            }
         }
     }
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
-        queue.clear()
+        bufferLock.withLock {
+            jitterBuffer.reset()
+            bufferSignal.signalAll()
+        }
         val thread = synchronized(hwLock) {
             val t = workerThread
             workerThread = null
@@ -127,6 +647,21 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         }
     }
 
+    private fun handlePendingPauseAndFlushLocked() {
+        if (!pauseAndFlushTrackRequested.getAndSet(false)) return
+        pcmSink.pauseAndFlush()
+        plcConcealer.reset()
+        bufferLock.withLock {
+            jitterBuffer.reset()
+        }
+        if (flushRequested.getAndSet(false)) {
+            try {
+                opusDecoder?.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun runAudioLoop() {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -136,38 +671,87 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         val bufferInfo = MediaCodec.BufferInfo()
         try {
             while (!released.get() && !Thread.currentThread().isInterrupted) {
-                val packet = try {
-                    queue.poll(100L, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    break
-                } ?: continue
+                if (pauseAndFlushTrackRequested.get()) {
+                    synchronized(hwLock) {
+                        handlePendingPauseAndFlushLocked()
+                    }
+                }
 
-                if (released.get() || muted) continue
-
-                synchronized(hwLock) {
-                    if (released.get() || muted) return@synchronized
-                    if (flushRequested.getAndSet(false)) {
+                val step: AudioPlayoutStep = bufferLock.withLock {
+                    if (released.get()) return@withLock AudioPlayoutStep.Wait(0L)
+                    if (muted.get()) {
+                        jitterBuffer.reset()
                         try {
-                            opusDecoder?.flush()
-                        } catch (_: Throwable) {
+                            bufferSignal.await(100L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                        }
+                        return@withLock AudioPlayoutStep.Wait(0L)
+                    }
+                    val next = jitterBuffer.pollNext(clockMs())
+                    if (next is AudioPlayoutStep.Wait && next.waitMs > 0L) {
+                        try {
+                            bufferSignal.await(next.waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
                         }
                     }
-                    if (!ensurePipelineLocked(packet.codec, packet.sampleRate, packet.channels)) {
-                        return@synchronized
+                    next
+                }
+
+                if (pauseAndFlushTrackRequested.get()) {
+                    synchronized(hwLock) {
+                        handlePendingPauseAndFlushLocked()
                     }
-                    val track = audioTrack ?: return@synchronized
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        try {
-                            track.play()
-                        } catch (_: Throwable) {
-                            releaseHardwareLocked()
-                            return@synchronized
+                }
+
+                if (released.get() || muted.get()) continue
+
+                when (step) {
+                    is AudioPlayoutStep.Wait -> continue
+                    is AudioPlayoutStep.Play -> {
+                        val packet = step.packet
+                        synchronized(hwLock) {
+                            handlePendingPauseAndFlushLocked()
+                            if (released.get() || muted.get()) return@synchronized
+                            if (flushRequested.getAndSet(false)) {
+                                plcConcealer.reset()
+                                try {
+                                    opusDecoder?.flush()
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            if (!ensurePipelineLocked(packet.codec, packet.sampleRate, packet.channels)) {
+                                return@synchronized
+                            }
+                            if (!pcmSink.ensurePlaying()) {
+                                releaseHardwareLocked()
+                                return@synchronized
+                            }
+                            when (packet.codec) {
+                                CODEC_PCM16 -> {
+                                    val copy = packet.payload.copyOf()
+                                    plcConcealer.onGoodPcmFrame(copy, copy.size, packet.sampleRate, packet.channels)
+                                    writePcmLocked(copy, copy.size)
+                                }
+                                CODEC_OPUS -> decodeAndPlayOpusLocked(packet, bufferInfo)
+                            }
                         }
                     }
-
-                    when (packet.codec) {
-                        CODEC_PCM16 -> writePcmLocked(track, packet.payload, packet.payload.size)
-                        CODEC_OPUS -> decodeAndPlayOpusLocked(packet, track, bufferInfo)
+                    is AudioPlayoutStep.Conceal -> {
+                        synchronized(hwLock) {
+                            if (released.get() || muted.get() || activeSampleRate <= 0) return@synchronized
+                            if (!pcmSink.ensurePlaying()) {
+                                releaseHardwareLocked()
+                                return@synchronized
+                            }
+                            val (concealBuf, concealBytes) = plcConcealer.generateConcealmentFrame(
+                                sampleRate = step.sampleRate,
+                                channels = step.channels,
+                                durationMs = step.durationMs
+                            )
+                            writePcmLocked(concealBuf, concealBytes)
+                        }
                     }
                 }
             }
@@ -183,46 +767,14 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
             activeSampleRate != sampleRate ||
             activeChannels != channels
 
-        if (!formatChanged && audioTrack != null && (codec == CODEC_PCM16 || opusDecoder != null)) {
+        if (!formatChanged && activeSampleRate > 0 && (codec == CODEC_PCM16 || opusDecoder != null)) {
             return true
         }
 
         releaseHardwareLocked()
+        plcConcealer.reset()
         return try {
-            val channelMask = if (channels == 1) {
-                AudioFormat.CHANNEL_OUT_MONO
-            } else {
-                AudioFormat.CHANNEL_OUT_STEREO
-            }
-            val minBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            if (minBuf <= 0) return false
-
-            val bufferBytes = computeLowLatencyBufferSize(minBuf, sampleRate, channels)
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
-                .build()
-            val format = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(channelMask)
-                .build()
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(format)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .setBufferSizeInBytes(bufferBytes)
-                .build()
-
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                track.release()
-                return false
-            }
+            if (!pcmSink.configure(sampleRate, channels)) return false
 
             if (codec == CODEC_OPUS) {
                 val mediaFormat = MediaFormat.createAudioFormat(
@@ -240,8 +792,6 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
                 opusDecoder = decoder
             }
 
-            track.play()
-            audioTrack = track
             activeCodec = codec
             activeSampleRate = sampleRate
             activeChannels = channels
@@ -254,7 +804,6 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
 
     private fun decodeAndPlayOpusLocked(
         packet: AudioPacket,
-        track: AudioTrack,
         bufferInfo: MediaCodec.BufferInfo
     ) {
         val decoder = opusDecoder ?: return
@@ -271,7 +820,7 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
             }
 
             var timeoutUs = CODEC_OUTPUT_TIMEOUT_US
-            while (!released.get() && !muted) {
+            while (!released.get() && !muted.get()) {
                 val outputIndex = decoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
                 timeoutUs = 0L
                 when {
@@ -285,7 +834,8 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
                                 pcmScratch = ByteArray(size)
                             }
                             outBuf.get(pcmScratch, 0, size)
-                            writePcmLocked(track, pcmScratch, size)
+                            plcConcealer.onGoodPcmFrame(pcmScratch, size, activeSampleRate, activeChannels)
+                            writePcmLocked(pcmScratch, size)
                         }
                         decoder.releaseOutputBuffer(outputIndex, false)
                     }
@@ -300,11 +850,9 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         }
     }
 
-    private fun writePcmLocked(track: AudioTrack, pcmBytes: ByteArray, size: Int) {
-        if (size <= 0 || released.get() || muted) return
-        try {
-            track.write(pcmBytes, 0, size, AudioTrack.WRITE_BLOCKING)
-        } catch (_: Throwable) {
+    private fun writePcmLocked(pcmBytes: ByteArray, size: Int) {
+        if (size <= 0 || released.get() || muted.get()) return
+        if (!pcmSink.writePcm(pcmBytes, size)) {
             releaseHardwareLocked()
         }
     }
@@ -319,18 +867,8 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         } catch (_: Throwable) {
         }
         opusDecoder = null
-
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            audioTrack?.release()
-        } catch (_: Throwable) {
-        }
-        audioTrack = null
+        pcmSink.release()
+        plcConcealer.reset()
         activeCodec = 0
         activeSampleRate = 0
         activeChannels = 0
@@ -345,20 +883,11 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         const val DEFAULT_OPUS_SEEK_PREROLL_NS: Long = 80_000_000L
         const val OPUS_HEAD_BYTES: Int = 19
 
-        private const val MAX_QUEUE_PACKETS: Int = 16
         private const val CODEC_INPUT_TIMEOUT_US: Long = 5_000L
         private const val CODEC_OUTPUT_TIMEOUT_US: Long = 4_000L
 
         /**
          * Builds an RFC 7845 19-byte `OpusHead` identification header (`csd-0`) for Android `MediaCodec`.
-         * Layout (little-endian):
-         * - 0..7:   "OpusHead" magic ASCII
-         * - 8:      version = 1
-         * - 9:      output channel count (1 or 2)
-         * - 10..11: pre-skip samples at 48kHz (uint16 LE)
-         * - 12..15: input sample rate in Hz (uint32 LE, e.g. 48000)
-         * - 16..17: output gain in Q7.8 dB (int16 LE)
-         * - 18:     channel mapping family = 0
          */
         fun buildOpusHeadCsd0(
             sampleRate: Int = DEFAULT_SAMPLE_RATE,
@@ -379,32 +908,22 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
             return buf.array()
         }
 
-        /**
-         * Builds the 8-byte little-endian `csd-1` codec delay (pre-skip) in nanoseconds.
-         */
         fun buildOpusPreSkipCsd1(preSkipSamples: Int = DEFAULT_OPUS_PRE_SKIP_SAMPLES): ByteArray {
             val delayNs = (preSkipSamples.coerceAtLeast(0).toLong() * 1_000_000_000L) / 48_000L
             return buildLittleEndianLongCsd(delayNs)
         }
 
-        /**
-         * Builds the 8-byte little-endian `csd-2` seek pre-roll in nanoseconds (default 80ms).
-         */
         fun buildOpusSeekPrerollCsd2(prerollNs: Long = DEFAULT_OPUS_SEEK_PREROLL_NS): ByteArray =
             buildLittleEndianLongCsd(prerollNs.coerceAtLeast(0L))
 
         fun buildLittleEndianLongCsd(value: Long): ByteArray =
             ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array()
 
-        /**
-         * Computes a minimal low-jitter `AudioTrack` buffer (~2x `minBufferSize`, at least 40ms PCM16).
-         */
         fun computeLowLatencyBufferSize(minBufferBytes: Int, sampleRate: Int, channels: Int): Int {
             val frameBytes = channels.coerceIn(1, 2) * 2
             val fortyMsBytes = ((sampleRate.coerceAtLeast(8_000) * 40) / 1000) * frameBytes
             val doubledMin = (minBufferBytes.coerceAtLeast(frameBytes)) * 2
             val raw = maxOf(doubledMin, fortyMsBytes)
-            // Align up to whole PCM frame boundary
             val rem = raw % frameBytes
             return if (rem == 0) raw else raw + (frameBytes - rem)
         }

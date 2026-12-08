@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +50,7 @@ import app.vela.android.transport.VelaPairingPayload
 import app.vela.android.transport.detectLanIpRefresh
 import app.vela.android.ui.VelaBrandMark
 import app.vela.android.ui.VelaColors
+import app.vela.android.ui.VelaHaptics
 import app.vela.android.ui.VelaIcons
 import app.vela.android.ui.VelaLoveGeminiColophon
 import app.vela.android.ui.VelaQrScannerOverlay
@@ -57,7 +59,9 @@ import app.vela.android.ui.applyVelaEdgeToEdge
 import app.vela.android.update.VelaAndroidRelease
 import app.vela.android.update.VelaUpdateChannel
 import app.vela.android.update.VelaUpdateChecker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : FragmentActivity() {
@@ -82,6 +86,10 @@ class MainActivity : FragmentActivity() {
                             putExtra("port", host.port)
                             putExtra("fingerprint", host.fingerprint.trim())
                             putExtra("p2p_endpoint_id", host.p2pEndpointId.trim())
+                            putExtra("host_os", host.normalizedOs)
+                            if (host.pairingToken.isNotBlank()) {
+                                putExtra("pairing_token", host.pairingToken.trim())
+                            }
                         }
                         startActivity(intent)
                     }
@@ -124,6 +132,7 @@ private fun VelaHomeScreen(
     onConnectHost: (SavedVelaHost) -> Unit
 ) {
     val context = LocalContext.current
+    val hostView = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -153,9 +162,12 @@ private fun VelaHomeScreen(
     var autoShowKeyboard by remember { mutableStateOf(VelaAppPrefs.loadAutoShowKeyboard(context)) }
     var remoteAudioEnabled by remember { mutableStateOf(VelaAppPrefs.isRemoteAudioEnabled(context)) }
     var clipboardSyncEnabled by remember { mutableStateOf(VelaAppPrefs.isClipboardSyncEnabled(context)) }
+    var swapCtrlCmdEnabled by remember { mutableStateOf(VelaAppPrefs.isSwapCtrlCmdEnabled(context)) }
+    var autoAcceptFilesEnabled by remember { mutableStateOf(VelaAppPrefs.isAutoAcceptFilesEnabled(context)) }
     var p2pEnabled by remember { mutableStateOf(VelaAppPrefs.isP2pEnabled(context)) }
     var customRelayUrl by remember { mutableStateOf(VelaAppPrefs.getCustomRelayUrl(context)) }
     var showAdvancedNetwork by remember { mutableStateOf(false) }
+    var showManualHostForm by remember { mutableStateOf(false) }
 
     // R1.2: Lifecycle-scoped LAN mDNS discovery (active ONLY while Home screen is resumed)
     val mdnsBrowser = remember(context) { VelaMdnsBrowser(context) }
@@ -334,7 +346,7 @@ private fun VelaHomeScreen(
     var showQrScanner by remember { mutableStateOf(false) }
     var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-    fun openAddHostSheet() {
+    fun openAddHostSheet(expandManualForm: Boolean = false) {
         editingHostId = null
         formName = ""
         formLanIp = ""
@@ -344,6 +356,7 @@ private fun VelaHomeScreen(
         formP2pEndpointId = ""
         formHostOs = ""
         sheetFeedback = null
+        showManualHostForm = expandManualForm
         showConfigSheet = true
     }
 
@@ -357,6 +370,7 @@ private fun VelaHomeScreen(
         formP2pEndpointId = host.p2pEndpointId
         formHostOs = host.hostOs
         sheetFeedback = null
+        showManualHostForm = true
         showConfigSheet = true
     }
 
@@ -366,7 +380,9 @@ private fun VelaHomeScreen(
     var hasSavedBiometric by remember { mutableStateOf(false) }
     LaunchedEffect(showConfigSheet, vaultHostKey) {
         if (showConfigSheet) {
-            hasSavedBiometric = VelaCredentialVault.hasSavedCredential(context, vaultHostKey)
+            hasSavedBiometric = withContext(Dispatchers.IO) {
+                VelaCredentialVault.hasSavedCredential(context, vaultHostKey)
+            }
         }
     }
 
@@ -408,7 +424,8 @@ private fun VelaHomeScreen(
             fingerprint = payload.fingerprint,
             p2pEndpointId = payload.p2pEndpointId,
             hostOs = payload.hostOs,
-            markConnectedNow = autoConnect
+            markConnectedNow = autoConnect,
+            pairingToken = payload.pairingToken.takeIf { it.isNotBlank() }
         )
         hostSnapshot = updated
         editingHostId = saved.id
@@ -464,9 +481,10 @@ private fun VelaHomeScreen(
     val onPrimaryAction: () -> Unit = {
         val target = selectedHost
         if (target != null && target.hasAnyEndpoint) {
+            VelaHaptics.confirm(hostView)
             onConnectHost(target)
         } else {
-            openAddHostSheet()
+            showQrScanner = true
         }
     }
 
@@ -542,6 +560,7 @@ private fun VelaHomeScreen(
                     hosts = savedHosts,
                     selectedHostId = selectedHost?.id,
                     onSelectHost = { host ->
+                        VelaHaptics.tick(hostView)
                         hostSnapshot = VelaHostStore.selectHost(context, host.id)
                     },
                     onAddClick = { openAddHostSheet() }
@@ -551,7 +570,36 @@ private fun VelaHomeScreen(
                 Spacer(Modifier.height(if (isTwoPaneLandscape) 6.dp else 8.dp))
             }
 
-            if (isTwoPaneLandscape) {
+            if (savedHosts.isEmpty()) {
+                // First-30-Seconds Onboarding Hero: Primary "扫码配对" + 1-tap mDNS direct connect
+                FirstRunOnboardingHero(
+                    isTwoPaneLandscape = isTwoPaneLandscape,
+                    discoveredHosts = unpairedDiscoveredHosts,
+                    onScanQrClick = {
+                        VelaHaptics.tick(hostView)
+                        showQrScanner = true
+                    },
+                    onPastePairingClick = {
+                        VelaHaptics.tick(hostView)
+                        if (pastePairingFromClipboard()) {
+                            selectedHost?.let(onConnectHost)
+                        } else {
+                            openAddHostSheet(expandManualForm = false)
+                        }
+                    },
+                    onManualAddClick = {
+                        VelaHaptics.tick(hostView)
+                        openAddHostSheet(expandManualForm = true)
+                    },
+                    onDirectConnectDiscovered = { host ->
+                        VelaHaptics.confirm(hostView)
+                        upsertDiscoveredHost(host, connectNow = true)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            } else if (isTwoPaneLandscape) {
                 // 2-pane landscape hero for Tablet & Unfolded Foldable
                 Row(
                     modifier = Modifier
@@ -590,9 +638,11 @@ private fun VelaHomeScreen(
                         if (unpairedDiscoveredHosts.isNotEmpty()) {
                             DiscoveredHostsSection(
                                 hosts = unpairedDiscoveredHosts,
-                                title = if (savedHosts.isEmpty()) "局域网发现的电脑" else "局域网发现的新电脑（点击添加）",
+                                title = "局域网发现的新电脑（一键直连）",
+                                showDirectConnectBadge = true,
                                 onSelectHost = { host ->
-                                    upsertDiscoveredHost(host, connectNow = false)
+                                    VelaHaptics.confirm(hostView)
+                                    upsertDiscoveredHost(host, connectNow = true)
                                 }
                             )
                         }
@@ -634,9 +684,11 @@ private fun VelaHomeScreen(
                     Spacer(Modifier.height(14.dp))
                     DiscoveredHostsSection(
                         hosts = unpairedDiscoveredHosts,
-                        title = if (savedHosts.isEmpty()) "局域网发现的电脑" else "局域网发现的新电脑（点击添加）",
+                        title = "局域网发现的新电脑（一键直连）",
+                        showDirectConnectBadge = true,
                         onSelectHost = { host ->
-                            upsertDiscoveredHost(host, connectNow = false)
+                            VelaHaptics.confirm(hostView)
+                            upsertDiscoveredHost(host, connectNow = true)
                         }
                     )
                 }
@@ -759,7 +811,7 @@ private fun VelaHomeScreen(
                 if (discoveredHosts.isNotEmpty()) {
                     DiscoveredHostsSection(
                         hosts = discoveredHosts,
-                        title = "局域网发现的电脑",
+                        title = "局域网发现的电脑（点击填入）",
                         onSelectHost = { host ->
                             formName = host.hostName.ifBlank { formName.ifBlank { "My Computer" } }
                             formLanIp = host.lanIp
@@ -769,47 +821,86 @@ private fun VelaHomeScreen(
                             if (host.fullFingerprint.isNotBlank()) {
                                 formFingerprint = host.fullFingerprint
                             }
+                            showManualHostForm = true
                             sheetFeedback = "已自动填入局域网发现的 ${host.hostName}" to false
                         }
                     )
                 }
 
-                VelaSheetField(
-                    value = formName,
-                    onValueChange = { formName = it },
-                    label = "电脑名称",
-                    placeholder = "例如 MacBook Pro 或 Windows PC"
-                )
-                VelaSheetField(
-                    value = formLanIp,
-                    onValueChange = { formLanIp = it },
-                    label = "局域网 IP",
-                    placeholder = "例如 192.168.1.100"
-                )
-                VelaSheetField(
-                    value = formRemoteIp,
-                    onValueChange = { formRemoteIp = it },
-                    label = "远程 / Tailscale IP",
-                    placeholder = "例如 100.64.x.x"
-                )
-                VelaSheetField(
-                    value = formPort,
-                    onValueChange = { formPort = it },
-                    label = "端口",
-                    placeholder = "47890"
-                )
-                VelaSheetField(
-                    value = formFingerprint,
-                    onValueChange = { formFingerprint = it },
-                    label = "安全指纹（首次留空自动绑定）",
-                    placeholder = "64 位十六进制指纹"
-                )
-                VelaSheetField(
-                    value = formP2pEndpointId,
-                    onValueChange = { formP2pEndpointId = it },
-                    label = "P2P 节点 ID（可选，扫码自动填入）",
-                    placeholder = "用于无公网 IP 时的 P2P 打洞兜底"
-                )
+                // Progressive disclosure: tuck the 6-field manual form behind an expandable toggle when adding a new host
+                if (editingHostId == null) {
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { showManualHostForm = !showManualHostForm }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "手动填写 IP / 端口与高级参数",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            Icon(
+                                imageVector = if (showManualHostForm) VelaIcons.ChevronDown else VelaIcons.ChevronRight,
+                                contentDescription = if (showManualHostForm) "收起手动配置" else "展开手动配置",
+                                tint = VelaColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = editingHostId != null || showManualHostForm) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        VelaSheetField(
+                            value = formName,
+                            onValueChange = { formName = it },
+                            label = "电脑名称",
+                            placeholder = "例如 MacBook Pro 或 Windows PC"
+                        )
+                        VelaSheetField(
+                            value = formLanIp,
+                            onValueChange = { formLanIp = it },
+                            label = "局域网 IP",
+                            placeholder = "例如 192.168.1.100"
+                        )
+                        VelaSheetField(
+                            value = formRemoteIp,
+                            onValueChange = { formRemoteIp = it },
+                            label = "远程 / Tailscale IP",
+                            placeholder = "例如 100.64.x.x"
+                        )
+                        VelaSheetField(
+                            value = formPort,
+                            onValueChange = { formPort = it },
+                            label = "端口",
+                            placeholder = "47890"
+                        )
+                        VelaSheetField(
+                            value = formFingerprint,
+                            onValueChange = { formFingerprint = it },
+                            label = "安全指纹（首次留空自动绑定）",
+                            placeholder = "64 位十六进制指纹"
+                        )
+                        VelaSheetField(
+                            value = formP2pEndpointId,
+                            onValueChange = { formP2pEndpointId = it },
+                            label = "P2P 节点 ID（可选，扫码自动填入）",
+                            placeholder = "用于无公网 IP 时的 P2P 打洞兜底"
+                        )
+                    }
+                }
 
                 if (formFingerprint.isNotBlank() || hasSavedBiometric || editingHostId != null) {
                     Row(
@@ -910,13 +1001,13 @@ private fun VelaHomeScreen(
                                 sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
+                        colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                         shape = RoundedCornerShape(24.dp),
                         modifier = Modifier
                             .weight(1.3f)
                             .height(48.dp)
                     ) {
-                        Text("保存并连接", fontWeight = FontWeight.SemiBold, color = Color.White)
+                        Text("保存并连接", fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
                     }
                 }
             }
@@ -1014,8 +1105,8 @@ private fun VelaHomeScreen(
                                 VelaAppPrefs.saveAutoShowKeyboard(context, enabled)
                             },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = VelaColors.AccentBlue,
+                                checkedThumbColor = VelaColors.OnAccent,
+                                checkedTrackColor = VelaColors.AccentCyan,
                                 uncheckedThumbColor = VelaColors.TextSecondary,
                                 uncheckedTrackColor = VelaColors.ElevatedSurface,
                                 uncheckedBorderColor = VelaColors.HairlineStrong
@@ -1062,8 +1153,8 @@ private fun VelaHomeScreen(
                                 VelaAppPrefs.setRemoteAudioEnabled(context, enabled)
                             },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = VelaColors.AccentBlue,
+                                checkedThumbColor = VelaColors.OnAccent,
+                                checkedTrackColor = VelaColors.AccentCyan,
                                 uncheckedThumbColor = VelaColors.TextSecondary,
                                 uncheckedTrackColor = VelaColors.ElevatedSurface,
                                 uncheckedBorderColor = VelaColors.HairlineStrong
@@ -1110,8 +1201,104 @@ private fun VelaHomeScreen(
                                 VelaAppPrefs.setClipboardSyncEnabled(context, enabled)
                             },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = VelaColors.AccentBlue,
+                                checkedThumbColor = VelaColors.OnAccent,
+                                checkedTrackColor = VelaColors.AccentCyan,
+                                uncheckedThumbColor = VelaColors.TextSecondary,
+                                uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                uncheckedBorderColor = VelaColors.HairlineStrong
+                            )
+                        )
+                    }
+                }
+
+                // 5b. 外接键盘 Ctrl <-> ⌘ 互换 (macOS)
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "外接键盘 Ctrl ↔ ⌘ 互换",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            Text(
+                                text = "连接 Mac 时将外接键盘 Ctrl 映射为 Command (⌘)",
+                                fontSize = 12.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = swapCtrlCmdEnabled,
+                            onCheckedChange = { enabled ->
+                                swapCtrlCmdEnabled = enabled
+                                VelaAppPrefs.setSwapCtrlCmdEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = VelaColors.OnAccent,
+                                checkedTrackColor = VelaColors.AccentCyan,
+                                uncheckedThumbColor = VelaColors.TextSecondary,
+                                uncheckedTrackColor = VelaColors.ElevatedSurface,
+                                uncheckedBorderColor = VelaColors.HairlineStrong
+                            )
+                        )
+                    }
+                }
+
+                // 5c. 自动接收电脑发来的文件（默认关闭，需逐次确认）
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "自动接收电脑发来的文件",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            Text(
+                                text = "关闭时每次接收文件前弹出确认（单文件上限 512MB）",
+                                fontSize = 12.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = autoAcceptFilesEnabled,
+                            onCheckedChange = { enabled ->
+                                autoAcceptFilesEnabled = enabled
+                                VelaAppPrefs.setAutoAcceptFilesEnabled(context, enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = VelaColors.OnAccent,
+                                checkedTrackColor = VelaColors.AccentCyan,
                                 uncheckedThumbColor = VelaColors.TextSecondary,
                                 uncheckedTrackColor = VelaColors.ElevatedSurface,
                                 uncheckedBorderColor = VelaColors.HairlineStrong
@@ -1330,12 +1517,12 @@ private fun VelaHomeScreen(
                                     release != null -> {
                                         Button(
                                             onClick = { downloadUpdate(release) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
+                                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                                             shape = RoundedCornerShape(16.dp),
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
-                                            Text("下载更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                            Text("下载更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
                                         }
                                     }
                                     else -> {
@@ -1389,7 +1576,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 5. Quiet minimal footer with Vela Origami Sail mark + version + Lumen-style colophon
+                // 5. Quiet minimal footer with Vela Origami Sail mark + version + colophon
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1466,7 +1653,7 @@ private fun <T> SegmentedPillSelector(
                             text = labelOf(option),
                             fontSize = 14.sp,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (isSelected) Color.White else VelaColors.TextSecondary,
+                            color = if (isSelected) VelaColors.OnAccent else VelaColors.TextSecondary,
                             maxLines = 1
                         )
                     }
@@ -1681,9 +1868,9 @@ private fun HostPrimaryActionsRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
-            color = if (hasAnyEndpoint) VelaColors.PrimaryPillButton else VelaColors.AccentBlue,
+            color = VelaColors.AccentCyan,
             shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+            border = BorderStroke(1.dp, Color(0x667AF0FA)),
             modifier = Modifier
                 .weight(1f)
                 .height(56.dp)
@@ -1692,10 +1879,10 @@ private fun HostPrimaryActionsRow(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (hasAnyEndpoint) "连接" else "添加电脑",
+                    text = if (hasAnyEndpoint) "连接" else "扫码配对",
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = VelaColors.TextPrimary
+                    color = VelaColors.OnAccent
                 )
             }
         }
@@ -1717,6 +1904,164 @@ private fun HostPrimaryActionsRow(
                     modifier = Modifier.size(22.dp)
                 )
             }
+        }
+    }
+}
+
+/**
+ * First-30-Seconds Onboarding Hero shown when no computers are paired yet:
+ * puts primary "扫码配对" and 1-tap mDNS LAN discovery front-and-center while keeping
+ * manual 6-field entry cleanly tucked behind a secondary button.
+ */
+@Composable
+private fun FirstRunOnboardingHero(
+    isTwoPaneLandscape: Boolean,
+    discoveredHosts: List<DiscoveredVelaHost>,
+    onScanQrClick: () -> Unit,
+    onPastePairingClick: () -> Unit,
+    onManualAddClick: () -> Unit,
+    onDirectConnectDiscovered: (DiscoveredVelaHost) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.25f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = if (isTwoPaneLandscape) 32.dp else 22.dp, vertical = 26.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                VelaBrandMark(size = 56.dp)
+                Text(
+                    text = "把手机变成电脑的极速副屏",
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VelaColors.TextPrimary,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "打开电脑端 Vela，扫码 3 秒完成配对；同局域网设备下方可直接一键连接。",
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    color = VelaColors.TextSecondary,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(4.dp))
+                Surface(
+                    color = VelaColors.AccentCyan,
+                    shape = RoundedCornerShape(28.dp),
+                    border = BorderStroke(1.dp, Color(0x667AF0FA)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(28.dp))
+                        .clickable(onClick = onScanQrClick)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = VelaIcons.QrCode,
+                            contentDescription = null,
+                            tint = VelaColors.OnAccent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "扫码配对",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.OnAccent
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        color = VelaColors.ElevatedSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onPastePairingClick)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.Clipboard,
+                                contentDescription = null,
+                                tint = VelaColors.TextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "粘贴配对码",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                        }
+                    }
+                    Surface(
+                        color = VelaColors.ElevatedSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(onClick = onManualAddClick)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.Plus,
+                                contentDescription = null,
+                                tint = VelaColors.TextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "手动输入",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (discoveredHosts.isNotEmpty()) {
+            DiscoveredHostsSection(
+                hosts = discoveredHosts,
+                title = "局域网发现的电脑 · 点击一键直连",
+                showDirectConnectBadge = true,
+                onSelectHost = onDirectConnectDiscovered
+            )
         }
     }
 }
@@ -1764,6 +2109,7 @@ private fun CircularIconButton(
 private fun DiscoveredHostsSection(
     hosts: List<DiscoveredVelaHost>,
     title: String = "局域网发现的电脑",
+    showDirectConnectBadge: Boolean = false,
     onSelectHost: (DiscoveredVelaHost) -> Unit
 ) {
     Surface(
@@ -1831,19 +2177,38 @@ private fun DiscoveredHostsSection(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (host.tailscaleIp.isNotBlank()) {
-                            Surface(
-                                color = VelaColors.AccentBlue.copy(alpha = 0.16f),
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, VelaColors.AccentBlue.copy(alpha = 0.35f))
-                            ) {
-                                Text(
-                                    text = "Tailscale",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.AccentBlue,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (host.tailscaleIp.isNotBlank()) {
+                                Surface(
+                                    color = VelaColors.AccentCyan.copy(alpha = 0.14f),
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.35f))
+                                ) {
+                                    Text(
+                                        text = "Tailscale",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = VelaColors.AccentCyan,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            if (showDirectConnectBadge) {
+                                Surface(
+                                    color = VelaColors.AccentCyan,
+                                    shape = CircleShape
+                                ) {
+                                    Text(
+                                        text = "直连",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VelaColors.OnAccent,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }

@@ -1,9 +1,13 @@
 package app.vela.android.clipboard
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class VelaClipboardBridgeTest {
 
@@ -47,5 +51,16 @@ class VelaClipboardBridgeTest {
         assertTrue(VelaClipboardCodec.isWithinImageLimit(1))
         assertTrue(VelaClipboardCodec.isWithinImageLimit(VelaClipboardCodec.MAX_IMAGE_BYTES))
         assertFalse(VelaClipboardCodec.isWithinImageLimit(VelaClipboardCodec.MAX_IMAGE_BYTES + 1))
+    }
+
+    @Test
+    fun readBoundedBytesAbortsBeforeUnboundedAllocationOnOversizedStream() {
+        val exact = ByteArray(1024) { (it and 0x7F).toByte() }
+        val readExact = VelaClipboardCodec.readBoundedBytes(ByteArrayInputStream(exact), maxBytes = 1024)
+        assertNotNull(readExact)
+        assertArrayEquals(exact, readExact)
+
+        val oversized = ByteArray(1025) { 0x42 }
+        assertNull(VelaClipboardCodec.readBoundedBytes(ByteArrayInputStream(oversized), maxBytes = 1024))
     }
 }

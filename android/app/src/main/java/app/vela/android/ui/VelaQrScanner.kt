@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -64,6 +65,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.transport.VelaPairingPayload
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -76,6 +78,92 @@ import java.util.EnumMap
 import kotlin.math.abs
 
 /**
+ * Pure JVM-testable Camera2 TextureView center-crop transform calculator using BOTH
+ * `CameraCharacteristics.SENSOR_ORIENTATION` and the active display rotation so portrait phones,
+ * landscape tablets, and foldables never suffer stretched or sideways QR camera previews.
+ */
+internal data class QrPreviewTransformParams(
+    val rotationDegrees: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+    val swapBufferDimensions: Boolean
+)
+
+internal object QrPreviewTransformCalculator {
+    fun surfaceRotationToDegrees(surfaceRotation: Int): Int = when (surfaceRotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    /**
+     * Computes rotation & center-crop scale for a `TextureView` receiving Camera2 buffers of
+     * `(bufferWidth x bufferHeight)` from a camera sensor mounted at [sensorOrientationDegrees]
+     * while the display is rotated by [displayRotationDegrees].
+     */
+    fun compute(
+        viewWidth: Int,
+        viewHeight: Int,
+        bufferWidth: Int,
+        bufferHeight: Int,
+        displayRotationDegrees: Int,
+        sensorOrientationDegrees: Int,
+        isFrontFacing: Boolean = false
+    ): QrPreviewTransformParams {
+        if (viewWidth <= 0 || viewHeight <= 0 || bufferWidth <= 0 || bufferHeight <= 0) {
+            return QrPreviewTransformParams(0f, 1f, 1f, false)
+        }
+        val normSensor = ((sensorOrientationDegrees % 360) + 360) % 360
+        val normDisplay = ((displayRotationDegrees % 360) + 360) % 360
+
+        // TextureView automatically compensates for the sensor orientation relative to natural
+        // portrait/landscape display orientation; we apply the residual display rotation relative
+        // to the sensor axis so landscape tablets (sensor=0 or 90) and portrait phones align cleanly.
+        val relativeDegrees = if (isFrontFacing) {
+            (normSensor + normDisplay) % 360
+        } else {
+            (normSensor - normDisplay + 360) % 360
+        }
+        val swapDims = (relativeDegrees == 90 || relativeDegrees == 270)
+
+        // Effective upright camera aspect in view coordinates
+        val effectiveW = if (swapDims) bufferHeight.toFloat() else bufferWidth.toFloat()
+        val effectiveH = if (swapDims) bufferWidth.toFloat() else bufferHeight.toFloat()
+
+        val viewW = viewWidth.toFloat()
+        val viewH = viewHeight.toFloat()
+        val fillScale = maxOf(viewW / effectiveW, viewH / effectiveH)
+        val scaledW = effectiveW * fillScale
+        val scaledH = effectiveH * fillScale
+
+        // TextureView's default mapping stretches buffer onto (viewW, viewH); post-scaling by
+        // (scaledW / viewW, scaledH / viewH) restores exact center-crop aspect ratio.
+        val textureRotate = when (normDisplay) {
+            90 -> if (normSensor == 0 || normSensor == 180) 0f else -90f
+            180 -> 180f
+            270 -> if (normSensor == 0 || normSensor == 180) 0f else 90f
+            else -> 0f
+        }
+        return QrPreviewTransformParams(
+            rotationDegrees = textureRotate,
+            scaleX = scaledW / viewW,
+            scaleY = scaledH / viewH,
+            swapBufferDimensions = swapDims
+        )
+    }
+
+    /**
+     * Computes viewfinder square side using `minOf(width, height)` so landscape tablets/foldables
+     * never overflow vertically into top/bottom chrome.
+     */
+    fun computeViewfinderSidePx(widthPx: Float, heightPx: Float, maxSidePx: Float): Float {
+        val minEdge = minOf(widthPx, heightPx).coerceAtLeast(0f)
+        return minOf(minEdge * 0.68f, maxSidePx)
+    }
+}
+
+/**
  * Full-screen OLED QR scanner backed by native Android Camera2 + TextureView + ImageReader
  * (`YUV_420_888` Y-plane -> ZXing `PlanarYUVLuminanceSource`). Zero Play Services / CameraX.
  */
@@ -86,6 +174,7 @@ fun VelaQrScannerOverlay(
     onPasteInstead: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val hostView = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var hasCameraPermission by remember {
@@ -146,12 +235,15 @@ fun VelaQrScannerOverlay(
         if (hasCameraPermission && cameraError == null) {
             Camera2QrPreview(
                 active = isResumed,
-                onPayloadScanned = { payload -> latestOnScanned(payload) },
-                onInvalidQrDetected = { invalidQrHint = "非 Vela 配对码，请对准 Mac 菜单栏 Vela 二维码" },
+                onPayloadScanned = { payload ->
+                    VelaHaptics.confirm(hostView)
+                    latestOnScanned(payload)
+                },
+                onInvalidQrDetected = { invalidQrHint = "非 Vela 配对码，请对准电脑端 Vela 二维码" },
                 onCameraError = { err -> cameraError = err }
             )
 
-            // Translucent OLED scrim with rounded cutout & white corner brackets
+            // Translucent OLED scrim with rounded cutout & Abyssal Cyan corner brackets
             QrViewfinderMask(modifier = Modifier.fillMaxSize())
         } else {
             Column(
@@ -168,7 +260,7 @@ fun VelaQrScannerOverlay(
                     modifier = Modifier.size(44.dp)
                 )
                 Text(
-                    text = cameraError ?: "需要相机权限以扫描 Mac 配对二维码",
+                    text = cameraError ?: "需要相机权限以扫描电脑配对二维码",
                     fontSize = 15.sp,
                     color = VelaColors.TextPrimary,
                     textAlign = TextAlign.Center
@@ -177,10 +269,10 @@ fun VelaQrScannerOverlay(
                     if (!hasCameraPermission) {
                         Button(
                             onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
+                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                             shape = RoundedCornerShape(22.dp)
                         ) {
-                            Text("授予相机权限", color = Color.White, fontWeight = FontWeight.Medium)
+                            Text("授予相机权限", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     if (onPasteInstead != null) {
@@ -224,7 +316,7 @@ fun VelaQrScannerOverlay(
                 shape = CircleShape,
                 border = BorderStroke(1.dp, VelaColors.Hairline),
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable(onClick = onDismiss)
             ) {
@@ -244,7 +336,7 @@ fun VelaQrScannerOverlay(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 34.dp),
+                .padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -257,7 +349,7 @@ fun VelaQrScannerOverlay(
                 )
             ) {
                 Text(
-                    text = invalidQrHint ?: "对准 Mac 菜单栏 Vela 二维码",
+                    text = invalidQrHint ?: "对准电脑端 Vela 配对二维码",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = if (invalidQrHint != null) VelaColors.DestructiveRed else VelaColors.TextPrimary,
@@ -305,9 +397,15 @@ private fun QrViewfinderMask(modifier: Modifier = Modifier) {
             compositingStrategy = CompositingStrategy.Offscreen
         }
     ) {
-        val frameSide = minOf(size.width * 0.68f, 260.dp.toPx())
+        val frameSide = QrPreviewTransformCalculator.computeViewfinderSidePx(
+            widthPx = size.width,
+            heightPx = size.height,
+            maxSidePx = 260.dp.toPx()
+        )
         val left = (size.width - frameSide) / 2f
-        val top = (size.height - frameSide) / 2f - 24.dp.toPx()
+        val verticalShift = if (size.height > size.width) 24.dp.toPx() else 0f
+        val top = ((size.height - frameSide) / 2f - verticalShift)
+            .coerceIn(16.dp.toPx(), (size.height - frameSide - 16.dp.toPx()).coerceAtLeast(16.dp.toPx()))
         val cutoutCorner = 22.dp.toPx()
 
         // Translucent OLED scrim
@@ -331,7 +429,7 @@ private fun QrViewfinderMask(modifier: Modifier = Modifier) {
             style = Stroke(width = 1.dp.toPx())
         )
 
-        // Rounded white corner brackets
+        // Rounded Abyssal Cyan corner brackets
         val strokePx = 3.5.dp.toPx()
         val arm = 28.dp.toPx()
         val r = cutoutCorner
@@ -339,28 +437,24 @@ private fun QrViewfinderMask(modifier: Modifier = Modifier) {
         val bottom = top + frameSide
         val bracketStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
 
-        // Top-left
         val tl = Path().apply {
             moveTo(left, top + arm)
             lineTo(left, top + r)
             arcTo(Rect(left, top, left + 2 * r, top + 2 * r), 180f, 90f, false)
             lineTo(left + arm, top)
         }
-        // Top-right
         val tr = Path().apply {
             moveTo(right - arm, top)
             lineTo(right - r, top)
             arcTo(Rect(right - 2 * r, top, right, top + 2 * r), 270f, 90f, false)
             lineTo(right, top + arm)
         }
-        // Bottom-right
         val br = Path().apply {
             moveTo(right, bottom - arm)
             lineTo(right, bottom - r)
             arcTo(Rect(right - 2 * r, bottom - 2 * r, right, bottom), 0f, 90f, false)
             lineTo(right - arm, bottom)
         }
-        // Bottom-left
         val bl = Path().apply {
             moveTo(left + arm, bottom)
             lineTo(left + r, bottom)
@@ -368,10 +462,10 @@ private fun QrViewfinderMask(modifier: Modifier = Modifier) {
             lineTo(left, bottom - arm)
         }
 
-        drawPath(tl, color = Color.White, style = bracketStroke)
-        drawPath(tr, color = Color.White, style = bracketStroke)
-        drawPath(br, color = Color.White, style = bracketStroke)
-        drawPath(bl, color = Color.White, style = bracketStroke)
+        drawPath(tl, color = VelaColors.AccentCyan, style = bracketStroke)
+        drawPath(tr, color = VelaColors.AccentCyan, style = bracketStroke)
+        drawPath(br, color = VelaColors.AccentCyan, style = bracketStroke)
+        drawPath(bl, color = VelaColors.AccentCyan, style = bracketStroke)
     }
 }
 
@@ -424,6 +518,8 @@ private class Camera2QrController(
     private var textureView: TextureView? = null
     private var previewSize: Size = Size(1280, 720)
     private var analysisSize: Size = Size(1280, 720)
+    private var sensorOrientation: Int = 90
+    private var isFrontFacing: Boolean = false
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -517,6 +613,10 @@ private class Camera2QrController(
             }
 
             val characteristics = manager.getCameraCharacteristics(cameraId)
+            sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            isFrontFacing = characteristics.get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_FRONT
+
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map == null) {
                 mainHandler.post { onCameraError("无法读取相机分辨率配置") }
@@ -727,31 +827,40 @@ private class Camera2QrController(
         val tv = textureView ?: return
         if (viewWidth <= 0 || viewHeight <= 0) return
 
-        val rotation = tv.display?.rotation ?: Surface.ROTATION_0
+        val surfaceRotation = tv.display?.rotation
+            ?: VelaHardwareCapabilities.resolveDisplay(context)?.rotation
+            ?: Surface.ROTATION_0
+        val displayDegrees = QrPreviewTransformCalculator.surfaceRotationToDegrees(surfaceRotation)
+
+        val params = QrPreviewTransformCalculator.compute(
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            bufferWidth = previewSize.width,
+            bufferHeight = previewSize.height,
+            displayRotationDegrees = displayDegrees,
+            sensorOrientationDegrees = sensorOrientation,
+            isFrontFacing = isFrontFacing
+        )
+
         val matrix = Matrix()
         val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
         val centerX = viewRect.centerX()
         val centerY = viewRect.centerY()
 
-        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+        if (params.rotationDegrees == 90f || params.rotationDegrees == -90f) {
             val bufferRect = RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
             bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
             matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
-            val scale = maxOf(
+            val fillScale = maxOf(
                 viewHeight.toFloat() / previewSize.height.toFloat(),
                 viewWidth.toFloat() / previewSize.width.toFloat()
             )
-            matrix.postScale(scale, scale, centerX, centerY)
-            matrix.postRotate(90f * (rotation - 2), centerX, centerY)
+            matrix.postScale(fillScale, fillScale, centerX, centerY)
+            matrix.postRotate(params.rotationDegrees, centerX, centerY)
         } else {
-            val bufferW = previewSize.height.toFloat()
-            val bufferH = previewSize.width.toFloat()
-            val scaleToFill = maxOf(viewWidth / bufferW, viewHeight / bufferH)
-            val sx = (bufferW * scaleToFill) / viewWidth
-            val sy = (bufferH * scaleToFill) / viewHeight
-            matrix.setScale(sx, sy, centerX, centerY)
-            if (rotation == Surface.ROTATION_180) {
-                matrix.postRotate(180f, centerX, centerY)
+            matrix.setScale(params.scaleX, params.scaleY, centerX, centerY)
+            if (params.rotationDegrees != 0f) {
+                matrix.postRotate(params.rotationDegrees, centerX, centerY)
             }
         }
         tv.setTransform(matrix)

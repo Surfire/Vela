@@ -1,6 +1,7 @@
 package app.vela.android.input
 
 import android.content.Context
+import android.graphics.Rect
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
@@ -20,6 +21,7 @@ internal enum class SentinelDeleteDecision {
 
 /**
  * Pure Kotlin state machine for SentinelInputConnection so composing, commit,
+ * accidental focus-loss cancellation (never leaking raw uncommitted Pinyin!),
  * deleteSurroundingText, and deleteSurroundingTextInCodePoints transitions are
  * directly unit-testable on the JVM without Android framework dependencies.
  */
@@ -54,11 +56,23 @@ internal class SentinelImeState(
         reset()
     }
 
-    fun onFinishComposing() {
+    /**
+     * Explicitly finishes composing. When [allowCommit] is `false` (e.g. accidental focus loss,
+     * keyboard dismissal, or InputConnection close), uncommitted raw Pinyin is discarded cleanly
+     * instead of leaking into the remote terminal or editor.
+     */
+    fun onFinishComposing(allowCommit: Boolean = true) {
         val pending = currentComposing
-        if (pending.isNotEmpty()) {
+        if (allowCommit && pending.isNotEmpty()) {
             onCommitText(pending)
         }
+        reset()
+    }
+
+    /**
+     * Discards any uncommitted composing text without emitting `onCommitText`.
+     */
+    fun onCancelComposing() {
         reset()
     }
 
@@ -94,7 +108,7 @@ internal class SentinelImeState(
 
     fun onEnterKeyDown() {
         if (currentComposing.isNotEmpty()) {
-            onFinishComposing()
+            onFinishComposing(allowCommit = true)
         }
         onEnter()
     }
@@ -118,6 +132,8 @@ internal class SentinelImeState(
  *    always trigger cleanly without swallowing or double-committing characters.
  * 3) Streams live composing text locally at 120Hz to a preview pill above the keyboard,
  *    then dispatches clean UTF-8 `onCommitText` over QUIC to Mac's 3-tier Unicode pipeline.
+ * 4) Discards raw uncommitted Pinyin on accidental focus loss / window blur / keyboard hide
+ *    so stray Pinyin letters are never leaked into a remote terminal or code editor.
  */
 class VelaImeProxyView(
     context: Context,
@@ -127,12 +143,19 @@ class VelaImeProxyView(
     private val onEnter: () -> Unit
 ) : View(context) {
 
+    private var activeConnection: SentinelInputConnection? = null
+    @Volatile
+    private var suppressFinishCommit: Boolean = false
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
     }
 
+    fun isComposing(): Boolean = activeConnection?.isComposing() == true
+
     fun showKeyboard() {
+        suppressFinishCommit = false
         requestFocus()
         post {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -141,18 +164,53 @@ class VelaImeProxyView(
     }
 
     fun hideKeyboard() {
+        suppressFinishCommit = true
+        activeConnection?.discardComposing()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    fun discardUncommittedComposing() {
+        suppressFinishCommit = true
+        activeConnection?.discardComposing()
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        if (!gainFocus) {
+            suppressFinishCommit = true
+            activeConnection?.discardComposing()
+        } else {
+            suppressFinishCommit = false
+        }
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (!hasWindowFocus) {
+            suppressFinishCommit = true
+            activeConnection?.discardComposing()
+        } else if (hasFocus()) {
+            suppressFinishCommit = false
+        }
+        super.onWindowFocusChanged(hasWindowFocus)
+    }
+
+    override fun onDetachedFromWindow() {
+        suppressFinishCommit = true
+        activeConnection?.discardComposing()
+        activeConnection = null
+        super.onDetachedFromWindow()
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        suppressFinishCommit = false
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
         outAttrs.initialSelStart = SENTINEL.length
         outAttrs.initialSelEnd = SENTINEL.length
-        return SentinelInputConnection(this)
+        return SentinelInputConnection(this).also { activeConnection = it }
     }
 
     private inner class SentinelInputConnection(targetView: View) : BaseInputConnection(targetView, true) {
@@ -169,16 +227,18 @@ class VelaImeProxyView(
             Selection.setSelection(buffer, SENTINEL.length)
         }
 
+        fun isComposing(): Boolean = state.currentComposing.isNotEmpty()
+
+        fun discardComposing() {
+            state.onCancelComposing()
+        }
+
         override fun getEditable(): Editable = buffer
 
         private fun resetBuffer() {
             removeComposingSpans(buffer)
             buffer.replace(0, buffer.length, SENTINEL)
             Selection.setSelection(buffer, SENTINEL.length)
-        }
-
-        private fun resetSentinel() {
-            state.reset()
         }
 
         private fun syncComposingFromBuffer() {
@@ -193,6 +253,7 @@ class VelaImeProxyView(
         }
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            suppressFinishCommit = false
             val s = text?.toString().orEmpty()
             val cleared = state.onSetComposingText(s)
             val handled = super.setComposingText(text, newCursorPosition)
@@ -203,13 +264,20 @@ class VelaImeProxyView(
         }
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            suppressFinishCommit = false
             state.onCommitTextInput(text?.toString().orEmpty())
             return true
         }
 
         override fun finishComposingText(): Boolean {
-            state.onFinishComposing()
+            val allowCommit = !suppressFinishCommit && hasFocus() && hasWindowFocus()
+            state.onFinishComposing(allowCommit = allowCommit)
             return true
+        }
+
+        override fun closeConnection() {
+            state.onCancelComposing()
+            super.closeConnection()
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {

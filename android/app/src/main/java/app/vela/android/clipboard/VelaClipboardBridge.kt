@@ -12,12 +12,13 @@ import android.util.Base64
 import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * Pure-Kotlin SHA-256 deduplication and payload-limit helpers for bi-directional clipboard sync.
+ * Pure-Kotlin SHA-256 deduplication and bounded-stream payload-limit helpers for bi-directional clipboard sync.
  */
 object VelaClipboardCodec {
     /** 1.2 MiB cap for synced clipboard images so control stream stays responsive. */
@@ -42,6 +43,30 @@ object VelaClipboardCodec {
     fun isWithinTextLimit(text: String): Boolean {
         if (text.isEmpty()) return false
         return text.toByteArray(Charsets.UTF_8).size <= MAX_TEXT_BYTES
+    }
+
+    /**
+     * Reads at most [maxBytes] from [input] in bounded 8 KiB chunks.
+     * Returns `null` immediately without unbounded heap allocation if the stream exceeds [maxBytes].
+     */
+    fun readBoundedBytes(input: InputStream, maxBytes: Int = MAX_IMAGE_BYTES): ByteArray? {
+        if (maxBytes <= 0) return null
+        val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+        val chunk = ByteArray(8 * 1024)
+        var total = 0
+        while (true) {
+            val remaining = maxBytes - total
+            // Read up to remaining + 1 so we detect overflow without buffering excess data.
+            val toRead = minOf(chunk.size, remaining + 1)
+            val n = input.read(chunk, 0, toRead)
+            if (n <= 0) break
+            if (total + n > maxBytes) {
+                return null
+            }
+            out.write(chunk, 0, n)
+            total += n
+        }
+        return out.toByteArray()
     }
 
     fun extensionForMime(mime: String): String = when (mime.trim().lowercase()) {
@@ -125,7 +150,7 @@ class VelaClipboardBridge(
         val cm = clipboardManager ?: return
         started = true
         dedup.reset()
-        // Seed current clipboard text hash so starting a session does not spuriously push stale history.
+        // Seed current clipboard text AND image hashes so starting a session never pushes stale history.
         seedInitialClipHash(cm)
         mainHandler.post {
             if (started) {
@@ -171,6 +196,9 @@ class VelaClipboardBridge(
 
     fun applyRemoteImage(mime: String, dataBase64: String, contentHash: String) {
         if (!started || !isEnabled() || dataBase64.isBlank()) return
+        // Reject obviously oversized base64 strings BEFORE allocating decoded ByteArray.
+        val maxBase64Chars = ((VelaClipboardCodec.MAX_IMAGE_BYTES + 2) / 3) * 4 + 1024
+        if (dataBase64.length > maxBase64Chars) return
         val cm = clipboardManager ?: return
         ioExecutor.execute {
             try {
@@ -182,7 +210,6 @@ class VelaClipboardBridge(
                 if (!dedup.shouldApplyRemote(effectiveHash)) return@execute
 
                 val clipDir = File(appContext.cacheDir, CLIPBOARD_CACHE_DIR).apply { mkdirs() }
-                // Keep clipboard cache tidy (remove stale temp images).
                 clipDir.listFiles()?.forEach { old ->
                     if (old.isFile) old.delete()
                 }
@@ -210,8 +237,23 @@ class VelaClipboardBridge(
         try {
             val clip = cm.primaryClip ?: return
             if (clip.itemCount <= 0) return
-            val text = clip.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
-            if (text.isNotEmpty()) {
+            val item = clip.getItemAt(0) ?: return
+            val uri = item.uri
+            if (uri != null && isImageUri(clip, uri)) {
+                ioExecutor.execute {
+                    try {
+                        val rawBytes = appContext.contentResolver.openInputStream(uri)?.use {
+                            VelaClipboardCodec.readBoundedBytes(it, VelaClipboardCodec.MAX_IMAGE_BYTES)
+                        }
+                        if (rawBytes != null && rawBytes.isNotEmpty()) {
+                            dedup.recordRemoteApplied(VelaClipboardCodec.sha256Hex(rawBytes))
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            val text = item.coerceToText(appContext)?.toString().orEmpty()
+            if (text.isNotEmpty() && VelaClipboardCodec.isWithinTextLimit(text)) {
                 dedup.recordRemoteApplied(VelaClipboardCodec.sha256Hex(text))
             }
         } catch (_: Throwable) {
@@ -268,39 +310,68 @@ class VelaClipboardBridge(
         ioExecutor.execute {
             try {
                 if (!started || !isEnabled()) return@execute
-                val rawBytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: return@execute
-                if (rawBytes.isEmpty()) return@execute
+                // Strictly bound raw stream read to MAX_IMAGE_BYTES BEFORE allocation (prevents OOM on huge photos).
+                val boundedRaw = appContext.contentResolver.openInputStream(uri)?.use {
+                    VelaClipboardCodec.readBoundedBytes(it, VelaClipboardCodec.MAX_IMAGE_BYTES)
+                }
 
-                // Check raw hash first so our own FileProvider URI written by applyRemoteImage never loops back!
-                val rawHash = VelaClipboardCodec.sha256Hex(rawBytes)
-                val mime = appContext.contentResolver.getType(uri).orEmpty().lowercase()
-                if (VelaClipboardCodec.isWithinImageLimit(rawBytes.size) &&
-                    (mime == "image/png" || mime == "image/jpeg" || mime == "image/jpg")
-                ) {
-                    val normalizedMime = if (mime == "image/png") "image/png" else "image/jpeg"
-                    if (!dedup.shouldPushLocal(rawHash)) return@execute
-                    val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
-                    onPushImage(normalizedMime, b64, rawHash)
+                if (boundedRaw != null) {
+                    if (boundedRaw.isEmpty()) return@execute
+                    val rawHash = VelaClipboardCodec.sha256Hex(boundedRaw)
+                    val mime = appContext.contentResolver.getType(uri).orEmpty().lowercase()
+                    if (mime == "image/png" || mime == "image/jpeg" || mime == "image/jpg") {
+                        val normalizedMime = if (mime == "image/png") "image/png" else "image/jpeg"
+                        if (!dedup.shouldPushLocal(rawHash)) return@execute
+                        val b64 = Base64.encodeToString(boundedRaw, Base64.NO_WRAP)
+                        onPushImage(normalizedMime, b64, rawHash)
+                        return@execute
+                    }
+                    val decoded = BitmapFactory.decodeByteArray(boundedRaw, 0, boundedRaw.size) ?: return@execute
+                    try {
+                        encodeAndPushBitmap(decoded)
+                    } finally {
+                        if (!decoded.isRecycled) decoded.recycle()
+                    }
                     return@execute
                 }
 
-                // Re-encode & compress to stay within 1.2 MiB cap.
-                val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return@execute
-                val encoded = compressBitmapWithinLimit(decoded) ?: return@execute
-                val (outMime, outBytes) = encoded
-                val outHash = VelaClipboardCodec.sha256Hex(outBytes)
-                if (!dedup.shouldPushLocal(outHash)) return@execute
-                val b64 = Base64.encodeToString(outBytes, Base64.NO_WRAP)
-                onPushImage(outMime, b64, outHash)
+                // Oversized local image (> MAX_IMAGE_BYTES): probe dimensions with inJustDecodeBounds and
+                // subsample directly from InputStream without ever buffering the full raw file in memory.
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                appContext.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, boundsOpts)
+                }
+                if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return@execute
+                var sampleSize = 1
+                var maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+                while (maxDim / sampleSize > 1600) {
+                    sampleSize *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val decoded = appContext.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, decodeOpts)
+                } ?: return@execute
+                try {
+                    encodeAndPushBitmap(decoded)
+                } finally {
+                    if (!decoded.isRecycled) decoded.recycle()
+                }
             } catch (_: Throwable) {
             }
         }
     }
 
+    private fun encodeAndPushBitmap(decoded: Bitmap) {
+        val encoded = compressBitmapWithinLimit(decoded) ?: return
+        val (outMime, outBytes) = encoded
+        val outHash = VelaClipboardCodec.sha256Hex(outBytes)
+        if (!dedup.shouldPushLocal(outHash)) return
+        val b64 = Base64.encodeToString(outBytes, Base64.NO_WRAP)
+        onPushImage(outMime, b64, outHash)
+    }
+
     private fun compressBitmapWithinLimit(source: Bitmap): Pair<String, ByteArray>? {
         val baos = ByteArrayOutputStream()
-        // Try lossless PNG first if compact
         if (source.width * source.height <= 1280 * 1280) {
             source.compress(Bitmap.CompressFormat.PNG, 100, baos)
             val pngBytes = baos.toByteArray()
@@ -308,7 +379,6 @@ class VelaClipboardBridge(
                 return "image/png" to pngBytes
             }
         }
-        // Fallback to progressive JPEG quality steps
         for (quality in intArrayOf(88, 75, 60)) {
             baos.reset()
             source.compress(Bitmap.CompressFormat.JPEG, quality, baos)
@@ -317,7 +387,6 @@ class VelaClipboardBridge(
                 return "image/jpeg" to jpgBytes
             }
         }
-        // Final downscale pass for ultra-high-res photos
         val maxSide = maxOf(source.width, source.height)
         if (maxSide > 1600) {
             val scale = 1600f / maxSide.toFloat()
