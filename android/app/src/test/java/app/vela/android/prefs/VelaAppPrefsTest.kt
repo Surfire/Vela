@@ -43,6 +43,77 @@ class VelaAppPrefsTest {
         assertEquals("https://relay.vela.example", VelaAppPrefs.getCustomRelayUrl(prefs))
     }
 
+    @Test
+    fun v03DisplayCursorRefreshAndColorPrefsDefaultsAndRoundtrips() {
+        val prefs = InMemorySharedPreferences()
+
+        // Smart defaults on fresh install
+        assertEquals(0, VelaAppPrefs.getPreferredRefreshHz(prefs))
+        assertEquals("right", VelaAppPrefs.getTabletDisplayPlacement(prefs, isTablet = true))
+        assertEquals("corner", VelaAppPrefs.getTabletDisplayPlacement(prefs, isTablet = false))
+        assertTrue(VelaAppPrefs.isClientCursorEnabled(prefs))
+        assertEquals("auto", VelaAppPrefs.getVideoColorMode(prefs))
+
+        // Refresh rate resolution helper
+        assertEquals(120, VelaAppPrefs.resolveTargetRefreshHz(0, 120))
+        assertEquals(60, VelaAppPrefs.resolveTargetRefreshHz(0, 60))
+        assertEquals(60, VelaAppPrefs.resolveTargetRefreshHz(60, 120))
+        assertEquals(120, VelaAppPrefs.resolveTargetRefreshHz(120, 120))
+        assertEquals(60, VelaAppPrefs.resolveTargetRefreshHz(120, 60))
+
+        // Roundtrips & normalization
+        VelaAppPrefs.setPreferredRefreshHz(prefs, 60)
+        assertEquals(60, VelaAppPrefs.getPreferredRefreshHz(prefs))
+        VelaAppPrefs.setPreferredRefreshHz(prefs, 120)
+        assertEquals(120, VelaAppPrefs.getPreferredRefreshHz(prefs))
+        VelaAppPrefs.setPreferredRefreshHz(prefs, 999)
+        assertEquals(0, VelaAppPrefs.getPreferredRefreshHz(prefs))
+
+        VelaAppPrefs.setTabletDisplayPlacement(prefs, "left")
+        assertEquals("left", VelaAppPrefs.getTabletDisplayPlacement(prefs, isTablet = true))
+        assertEquals("left", VelaAppPrefs.getTabletDisplayPlacement(prefs, isTablet = false))
+        VelaAppPrefs.setTabletDisplayPlacement(prefs, "corner")
+        assertEquals("corner", VelaAppPrefs.getTabletDisplayPlacement(prefs, isTablet = true))
+        VelaAppPrefs.setTabletDisplayPlacement(prefs, "invalid")
+        assertEquals("right", VelaAppPrefs.getTabletDisplayPlacement(prefs, isTablet = true))
+
+        VelaAppPrefs.setClientCursorEnabled(prefs, false)
+        assertFalse(VelaAppPrefs.isClientCursorEnabled(prefs))
+        VelaAppPrefs.setClientCursorEnabled(prefs, true)
+        assertTrue(VelaAppPrefs.isClientCursorEnabled(prefs))
+
+        VelaAppPrefs.setVideoColorMode(prefs, "10bit_420")
+        assertEquals("10bit_420", VelaAppPrefs.getVideoColorMode(prefs))
+        VelaAppPrefs.setVideoColorMode(prefs, "444")
+        assertEquals("444", VelaAppPrefs.getVideoColorMode(prefs))
+        VelaAppPrefs.setVideoColorMode(prefs, "8bit_420")
+        assertEquals("8bit_420", VelaAppPrefs.getVideoColorMode(prefs))
+        VelaAppPrefs.setVideoColorMode(prefs, "unknown")
+        assertEquals("auto", VelaAppPrefs.getVideoColorMode(prefs))
+    }
+
+    @Test
+    fun hardwareCapabilitiesRefreshRateAndHevcProfileHelpersWork() {
+        assertEquals(120, VelaHardwareCapabilities.pickMaxRefreshHz(listOf(60f, 119.88f)))
+        assertEquals(120, VelaHardwareCapabilities.pickMaxRefreshHz(listOf(60f, 144f)))
+        assertEquals(60, VelaHardwareCapabilities.pickMaxRefreshHz(listOf(60f)))
+        assertEquals(60, VelaHardwareCapabilities.pickMaxRefreshHz(emptyList()))
+
+        val (tenBitOnly, chroma444Only) = VelaHardwareCapabilities.detectHevcProfileSupport(
+            profiles = intArrayOf(0x02 /* HEVCProfileMain10 */),
+            sdkInt = 34
+        )
+        assertTrue(tenBitOnly)
+        assertFalse(chroma444Only)
+
+        val (tenBitAnd444, has444) = VelaHardwareCapabilities.detectHevcProfileSupport(
+            profiles = intArrayOf(0x02, VelaHardwareCapabilities.HEVC_PROFILE_MAIN_444),
+            sdkInt = 34
+        )
+        assertTrue(tenBitAnd444)
+        assertTrue(has444)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

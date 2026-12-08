@@ -4,6 +4,7 @@ package app.vela.android.transport
  * Honest classification of the active transport path reported by `libvela_ffi`.
  */
 enum class ConnectionPathKind(val label: String, val isDirect: Boolean) {
+    USB_WIRED("USB 有线直连", true),
     LAN_DIRECT("局域网直连", true),
     TAILSCALE_DIRECT("Tailscale 直连", true),
     P2P_DIRECT("P2P 打洞直连", true),
@@ -21,18 +22,20 @@ object ConnectionPathClassifier {
         if (trimmed.isEmpty()) return ConnectionPathKind.REMOTE_DIRECT
 
         val lower = trimmed.lowercase()
+        if (lower == "usb:wired" || lower.startsWith("usb:")) return ConnectionPathKind.USB_WIRED
         if (lower.startsWith("p2p:direct:")) return ConnectionPathKind.P2P_DIRECT
         if (lower.startsWith("p2p:relay:")) return ConnectionPathKind.P2P_RELAY
 
         val host = extractHost(trimmed).lowercase()
         parseIpv4(host)?.let { (a, b, _, _) ->
             return when {
-                // RFC 1918 private LAN + link-local + loopback
+                // Loopback 127.0.0.0/8 (adb reverse USB-C wired bridge)
+                a == 127 -> ConnectionPathKind.USB_WIRED
+                // RFC 1918 private LAN + link-local
                 a == 10 -> ConnectionPathKind.LAN_DIRECT
                 a == 172 && b in 16..31 -> ConnectionPathKind.LAN_DIRECT
                 a == 192 && b == 168 -> ConnectionPathKind.LAN_DIRECT
                 a == 169 && b == 254 -> ConnectionPathKind.LAN_DIRECT
-                a == 127 -> ConnectionPathKind.LAN_DIRECT
                 // RFC 6598 CGNAT 100.64.0.0/10 (Tailscale)
                 a == 100 && b in 64..127 -> ConnectionPathKind.TAILSCALE_DIRECT
                 else -> ConnectionPathKind.REMOTE_DIRECT
@@ -44,7 +47,7 @@ object ConnectionPathClassifier {
             val bare = host.substringBefore('%')
             return when {
                 bare.startsWith("fd7a:115c:a1e0:") -> ConnectionPathKind.TAILSCALE_DIRECT
-                bare == "::1" -> ConnectionPathKind.LAN_DIRECT
+                bare == "::1" -> ConnectionPathKind.USB_WIRED
                 bare.startsWith("fe80:") -> ConnectionPathKind.LAN_DIRECT
                 bare.startsWith("fc") || bare.startsWith("fd") -> ConnectionPathKind.LAN_DIRECT
                 else -> ConnectionPathKind.REMOTE_DIRECT

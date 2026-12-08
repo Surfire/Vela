@@ -17,10 +17,19 @@ object VelaAppPrefs {
     private const val KEY_CUSTOM_RELAY_URL = "custom_relay_url"
     private const val KEY_UPDATE_CHANNEL = "update_channel"
     private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    private const val KEY_PREFERRED_REFRESH_HZ = "preferred_refresh_hz"
+    private const val KEY_TABLET_DISPLAY_PLACEMENT = "tablet_display_placement"
+    private const val KEY_CLIENT_CURSOR_ENABLED = "client_cursor_enabled"
+    private const val KEY_VIDEO_COLOR_MODE = "video_color_mode"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
     const val DEFAULT_CUSTOM_RELAY_URL: String = ""
+    const val DEFAULT_PREFERRED_REFRESH_HZ: Int = 0
+    const val DEFAULT_TABLET_DISPLAY_PLACEMENT: String = "right"
+    const val DEFAULT_PHONE_DISPLAY_PLACEMENT: String = "corner"
+    const val DEFAULT_CLIENT_CURSOR_ENABLED: Boolean = true
+    const val DEFAULT_VIDEO_COLOR_MODE: String = "auto"
     const val UPDATE_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
 
     fun loadDisplayZoomPreset(context: Context): DisplayZoomPreset {
@@ -139,4 +148,88 @@ object VelaAppPrefs {
         val last = loadLastUpdateCheckMs(context)
         return last <= 0L || (nowMs - last) >= UPDATE_CHECK_INTERVAL_MS
     }
+
+    internal fun normalizePreferredRefreshHz(hz: Int): Int = when (hz) {
+        60, 120 -> hz
+        else -> DEFAULT_PREFERRED_REFRESH_HZ
+    }
+
+    fun resolveTargetRefreshHz(preferredRefreshHz: Int, maxPanelHz: Int): Int {
+        val panelCap = if (maxPanelHz >= 120) 120 else 60
+        return when (normalizePreferredRefreshHz(preferredRefreshHz)) {
+            60 -> 60
+            120 -> panelCap
+            else -> panelCap
+        }
+    }
+
+    internal fun getPreferredRefreshHz(prefs: SharedPreferences): Int =
+        normalizePreferredRefreshHz(prefs.getInt(KEY_PREFERRED_REFRESH_HZ, DEFAULT_PREFERRED_REFRESH_HZ))
+
+    internal fun setPreferredRefreshHz(prefs: SharedPreferences, hz: Int) {
+        prefs.edit().putInt(KEY_PREFERRED_REFRESH_HZ, normalizePreferredRefreshHz(hz)).apply()
+    }
+
+    fun getPreferredRefreshHz(context: Context): Int =
+        getPreferredRefreshHz(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setPreferredRefreshHz(context: Context, hz: Int) =
+        setPreferredRefreshHz(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), hz)
+
+    internal fun normalizeDisplayPlacement(placement: String?, defaultPlacement: String): String =
+        when (placement?.trim()?.lowercase()) {
+            "right", "left", "corner" -> placement.trim().lowercase()
+            else -> defaultPlacement
+        }
+
+    internal fun getTabletDisplayPlacement(prefs: SharedPreferences, isTablet: Boolean = true): String {
+        val fallback = if (isTablet) DEFAULT_TABLET_DISPLAY_PLACEMENT else DEFAULT_PHONE_DISPLAY_PLACEMENT
+        return normalizeDisplayPlacement(prefs.getString(KEY_TABLET_DISPLAY_PLACEMENT, null), fallback)
+    }
+
+    internal fun setTabletDisplayPlacement(prefs: SharedPreferences, placement: String) {
+        val normalized = normalizeDisplayPlacement(placement, DEFAULT_TABLET_DISPLAY_PLACEMENT)
+        prefs.edit().putString(KEY_TABLET_DISPLAY_PLACEMENT, normalized).apply()
+    }
+
+    fun getTabletDisplayPlacement(context: Context, isTablet: Boolean = true): String =
+        getTabletDisplayPlacement(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), isTablet)
+
+    fun getDisplayPlacement(context: Context, formFactor: DeviceFormFactor): String =
+        getTabletDisplayPlacement(context, isTablet = formFactor == DeviceFormFactor.TABLET)
+
+    fun setTabletDisplayPlacement(context: Context, placement: String) =
+        setTabletDisplayPlacement(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), placement)
+
+    internal fun isClientCursorEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_CLIENT_CURSOR_ENABLED, DEFAULT_CLIENT_CURSOR_ENABLED)
+
+    internal fun setClientCursorEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CLIENT_CURSOR_ENABLED, enabled).apply()
+    }
+
+    fun isClientCursorEnabled(context: Context): Boolean =
+        isClientCursorEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setClientCursorEnabled(context: Context, enabled: Boolean) =
+        setClientCursorEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun normalizeVideoColorMode(mode: String?): String =
+        when (mode?.trim()?.lowercase()) {
+            "auto", "8bit_420", "10bit_420", "444" -> mode.trim().lowercase()
+            else -> DEFAULT_VIDEO_COLOR_MODE
+        }
+
+    internal fun getVideoColorMode(prefs: SharedPreferences): String =
+        normalizeVideoColorMode(prefs.getString(KEY_VIDEO_COLOR_MODE, DEFAULT_VIDEO_COLOR_MODE))
+
+    internal fun setVideoColorMode(prefs: SharedPreferences, mode: String) {
+        prefs.edit().putString(KEY_VIDEO_COLOR_MODE, normalizeVideoColorMode(mode)).apply()
+    }
+
+    fun getVideoColorMode(context: Context): String =
+        getVideoColorMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setVideoColorMode(context: Context, mode: String) =
+        setVideoColorMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), mode)
 }

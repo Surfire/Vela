@@ -1,0 +1,96 @@
+package app.vela.android.input
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InputCoalescerTest {
+
+    @Test
+    fun pointerDeltasAreSummedWithinSingleFrame() {
+        val coalescer = InputCoalescer()
+        coalescer.enqueuePointerDelta(4.5f, -2.0f)
+        coalescer.enqueuePointerDelta(3.5f, 5.0f)
+        coalescer.enqueuePointerDelta(-1.0f, 0.5f)
+        assertTrue(coalescer.hasPending)
+
+        val drained = coalescer.drainPending()
+        assertEquals(1, drained.size)
+        val delta = drained[0] as CoalescedInputEvent.PointerDelta
+        assertEquals(7.0f, delta.dx, 0.0001f)
+        assertEquals(3.5f, delta.dy, 0.0001f)
+        assertFalse(coalescer.hasPending)
+    }
+
+    @Test
+    fun pointerMovesKeepOnlyLatestCoordinate() {
+        val coalescer = InputCoalescer()
+        coalescer.enqueuePointerMove(0.10f, 0.20f)
+        coalescer.enqueuePointerMove(0.35f, 0.45f)
+        coalescer.enqueuePointerMove(0.80f, 0.90f)
+
+        val drained = coalescer.drainPending()
+        assertEquals(1, drained.size)
+        assertEquals(CoalescedInputEvent.PointerMove(0.80f, 0.90f), drained[0])
+    }
+
+    @Test
+    fun scrollDeltasAccumulateAndPreservePhaseBoundary() {
+        val coalescer = InputCoalescer()
+        coalescer.enqueueScroll(0.5f, 0.5f, 2f, -10f, "Changed")
+        coalescer.enqueueScroll(0.52f, 0.55f, 3f, -15f, "Changed")
+        coalescer.enqueueScroll(0.52f, 0.55f, 0f, 0f, "Ended")
+
+        val drained = coalescer.drainPending()
+        assertEquals(2, drained.size)
+        assertEquals(CoalescedInputEvent.Scroll(0.52f, 0.55f, 5f, -25f, "Changed"), drained[0])
+        assertEquals(CoalescedInputEvent.Scroll(0.52f, 0.55f, 0f, 0f, "Ended"), drained[1])
+    }
+
+    @Test
+    fun immediatePreClickFlushPreservesPointerBeforeClickOrdering() {
+        val coalescer = InputCoalescer()
+        val dispatched = mutableListOf<String>()
+
+        coalescer.enqueuePointerDelta(10f, -4f)
+        coalescer.enqueuePointerDelta(6f, 2f)
+
+        // Discrete click must flush pending pointer delta immediately before emitting button down/up.
+        coalescer.flush { ev ->
+            when (ev) {
+                is CoalescedInputEvent.PointerDelta -> dispatched.add("delta:${ev.dx},${ev.dy}")
+                is CoalescedInputEvent.PointerMove -> dispatched.add("move:${ev.xNorm},${ev.yNorm}")
+                is CoalescedInputEvent.Scroll -> dispatched.add("scroll:${ev.dx},${ev.dy}")
+                is CoalescedInputEvent.Stylus -> dispatched.add("stylus:${ev.flags}")
+            }
+        }
+        dispatched.add("button:Left:down")
+        dispatched.add("button:Left:up")
+
+        assertEquals(
+            listOf("delta:16.0,-2.0", "button:Left:down", "button:Left:up"),
+            dispatched
+        )
+        assertFalse(coalescer.hasPending)
+    }
+
+    @Test
+    fun stylusCoalescesContinuousMovesWhilePreservingFlagTransitions() {
+        val coalescer = InputCoalescer()
+        val hoverFlags = StylusTiltConverter.FLAG_HOVER
+        val contactFlags = StylusTiltConverter.FLAG_CONTACT
+
+        coalescer.enqueueStylus(0.1f, 0.1f, 0f, 0.1f, 0.2f, hoverFlags)
+        coalescer.enqueueStylus(0.2f, 0.2f, 0f, 0.15f, 0.25f, hoverFlags)
+        coalescer.enqueueStylus(0.2f, 0.2f, 0.4f, 0.15f, 0.25f, contactFlags)
+        coalescer.enqueueStylus(0.3f, 0.3f, 0.8f, 0.2f, 0.3f, contactFlags)
+        coalescer.enqueueStylus(0.3f, 0.3f, 0f, 0.2f, 0.3f, 0)
+
+        val drained = coalescer.drainPending()
+        assertEquals(3, drained.size)
+        assertEquals(CoalescedInputEvent.Stylus(0.2f, 0.2f, 0f, 0.15f, 0.25f, hoverFlags), drained[0])
+        assertEquals(CoalescedInputEvent.Stylus(0.3f, 0.3f, 0.8f, 0.2f, 0.3f, contactFlags), drained[1])
+        assertEquals(CoalescedInputEvent.Stylus(0.3f, 0.3f, 0f, 0.2f, 0.3f, 0), drained[2])
+    }
+}

@@ -18,6 +18,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
  * Pure Kotlin state tracker guarding the 250ms crisp still overlay against stale frames:
@@ -188,7 +189,8 @@ class FrameSurfacePresenter(
     private val onVideoSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
     private val onPreviewBitmapReady: ((Bitmap) -> Unit)? = null,
     private val surfaceView: SurfaceView? = null,
-    private val onPreviewSnapshot: ((Bitmap) -> Unit)? = onPreviewBitmapReady
+    private val onPreviewSnapshot: ((Bitmap) -> Unit)? = onPreviewBitmapReady,
+    initialTargetRefreshHz: Float = 60f
 ) {
     companion object {
         private const val PREVIEW_SNAPSHOT_INTERVAL_MS = 15_000L
@@ -209,6 +211,8 @@ class FrameSurfacePresenter(
 
     @Volatile
     private var surface: Surface? = null
+    @Volatile
+    private var targetRefreshHz: Float = initialTargetRefreshHz.coerceIn(60f, 120f)
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
     private var configuredWidth = 0
@@ -236,6 +240,22 @@ class FrameSurfacePresenter(
     @Volatile
     private var currentFps = 0
 
+    fun setTargetRefreshHz(refreshHz: Float) {
+        val clamped = refreshHz.coerceIn(60f, 120f)
+        targetRefreshHz = clamped
+        if (released.get()) return
+        decodeHandler.post {
+            if (released.get()) return@post
+            val s = surface
+            if (s != null && s.isValid) {
+                try {
+                    s.setFrameRate(clamped, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     fun attachSurface(newSurface: Surface) {
         if (released.get()) return
         decodeHandler.post {
@@ -243,7 +263,7 @@ class FrameSurfacePresenter(
             val sameSurface = (surface === newSurface)
             surface = newSurface
             try {
-                newSurface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                newSurface.setFrameRate(targetRefreshHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             } catch (_: Throwable) {
             }
             if (!sameSurface) {
@@ -504,14 +524,15 @@ class FrameSurfacePresenter(
         val sessionId = ++codecSessionId
         return try {
             val mc = MediaCodec.createDecoderByType(mime)
+            val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(60, 120)
             val buildFormat = { includeOperatingRate: Boolean ->
                 MediaFormat.createVideoFormat(mime, width, height).apply {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, 60)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFpsInt)
                     if (includeOperatingRate) {
-                        // Use a realistic 120fps operating rate instead of Short.MAX_VALUE:
+                        // Use a realistic >=120fps operating rate instead of Short.MAX_VALUE:
                         // Qualcomm OMX rejects 32767 and falls back to power-saving clock (-1).
-                        setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(120, targetFpsInt))
                     }
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)

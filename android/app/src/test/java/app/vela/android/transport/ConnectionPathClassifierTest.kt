@@ -10,7 +10,19 @@ import java.io.ByteArrayOutputStream
 class ConnectionPathClassifierTest {
 
     @Test
-    fun classifiesLanTailscaleP2pDirectRelayAndRemoteHonestly() {
+    fun classifiesUsbWiredLanTailscaleP2pDirectRelayAndRemoteHonestly() {
+        val usbLabel = ConnectionPathClassifier.classify("usb:wired")
+        assertEquals(ConnectionPathKind.USB_WIRED, usbLabel)
+        assertEquals("USB 有线直连", usbLabel.label)
+        assertTrue(usbLabel.isDirect)
+
+        val usbLoopback = ConnectionPathClassifier.classify("127.0.0.1:47891")
+        assertEquals(ConnectionPathKind.USB_WIRED, usbLoopback)
+        assertEquals("USB 有线直连", usbLoopback.label)
+        assertTrue(usbLoopback.isDirect)
+        assertEquals(ConnectionPathKind.USB_WIRED, ConnectionPathClassifier.classify("127.0.0.1:47890"))
+        assertEquals(ConnectionPathKind.USB_WIRED, ConnectionPathClassifier.classify("[::1]:47891"))
+
         val lan = ConnectionPathClassifier.classify("192.168.1.5:47890")
         assertEquals(ConnectionPathKind.LAN_DIRECT, lan)
         assertEquals("局域网直连", lan.label)
@@ -19,7 +31,6 @@ class ConnectionPathClassifierTest {
         assertEquals(ConnectionPathKind.LAN_DIRECT, ConnectionPathClassifier.classify("10.0.0.12:47890"))
         assertEquals(ConnectionPathKind.LAN_DIRECT, ConnectionPathClassifier.classify("172.20.10.4:47890"))
         assertEquals(ConnectionPathKind.LAN_DIRECT, ConnectionPathClassifier.classify("169.254.1.9:47890"))
-        assertEquals(ConnectionPathKind.LAN_DIRECT, ConnectionPathClassifier.classify("127.0.0.1:47890"))
 
         val ts = ConnectionPathClassifier.classify("100.88.1.2:47890")
         assertEquals(ConnectionPathKind.TAILSCALE_DIRECT, ts)

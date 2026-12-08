@@ -30,6 +30,7 @@ import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -85,15 +86,20 @@ import androidx.lifecycle.lifecycleScope
 import app.vela.android.audio.VelaAudioPlayer
 import app.vela.android.clipboard.VelaClipboardBridge
 import app.vela.android.input.AppAwareShortcutPresets
+import app.vela.android.input.CoalescedInputEvent
 import app.vela.android.input.HardwareInputMapper
+import app.vela.android.input.StylusTiltConverter
 import app.vela.android.input.TouchpadGestureEngine
 import app.vela.android.input.VelaImeProxyView
 import app.vela.android.input.VelaShortcut
 import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
+import app.vela.android.input.VsyncInputDispatcher
+import app.vela.android.prefs.DeviceFormFactor
 import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
+import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.ConnectionPathClassifier
@@ -113,6 +119,7 @@ import app.vela.android.ui.VelaShortcutEditorSheetContent
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.video.FrameSurfacePresenter
+import app.vela.android.video.RemoteCursorOverlayView
 import app.vela.android.video.VideoViewportRect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -148,6 +155,18 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var videoRootContainer: FrameLayout? = null
     private var videoSurfaceView: SurfaceView? = null
     private var videoStillOverlay: ImageView? = null
+    private var videoCursorOverlay: RemoteCursorOverlayView? = null
+    private var inputDispatcher: VsyncInputDispatcher? = null
+    private var hardwareCapabilities: VelaHardwareCapabilities = VelaHardwareCapabilities(
+        maxRefreshHz = 60,
+        supportsHevc10Bit = false,
+        supportsHevc444 = false,
+        supportsStylus = true
+    )
+    @Volatile
+    private var ndkVideoActive: Boolean = false
+    @Volatile
+    private var currentVideoSurface: Surface? = null
     private var remoteVideoWidth: Int = 0
     private var remoteVideoHeight: Int = 0
     @Volatile
@@ -202,6 +221,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var directTouchMode by mutableStateOf(false)
     private var orientationLocked by mutableStateOf(false)
     private var isPortrait by mutableStateOf(true)
+    private var preferredRefreshHz by mutableIntStateOf(VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ)
+    private var displayPlacement by mutableStateOf(VelaAppPrefs.DEFAULT_PHONE_DISPLAY_PLACEMENT)
+    private var clientCursorEnabled by mutableStateOf(VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED)
+    private var videoColorMode by mutableStateOf(VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE)
 
     // Focus-Borrow confirmation notice (shown when Mac physical HID is active <1.5s)
     private var focusNotice by mutableStateOf<Triple<String, Float, Float>?>(null)
@@ -296,6 +319,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         customShortcuts = VelaShortcutPrefs.load(this)
         directTouchMode = VelaAppPrefs.loadDefaultDirectTouch(this)
         remoteAudioEnabled = VelaAppPrefs.isRemoteAudioEnabled(this)
+        hardwareCapabilities = VelaHardwareCapabilities.probe(this)
+        val initialFormFactor = currentTargetDisplaySpec().formFactor
+        preferredRefreshHz = VelaAppPrefs.getPreferredRefreshHz(this)
+        displayPlacement = VelaAppPrefs.getDisplayPlacement(this, initialFormFactor)
+        clientCursorEnabled = VelaAppPrefs.isClientCursorEnabled(this)
+        videoColorMode = VelaAppPrefs.getVideoColorMode(this)
+        applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
+        inputDispatcher = VsyncInputDispatcher { ev -> dispatchCoalescedInput(ev) }
         audioPlayer = VelaAudioPlayer(initialMuted = !remoteAudioEnabled)
         clipboardBridge = VelaClipboardBridge(
             context = this,
@@ -345,6 +376,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onResume() {
         super.onResume()
+        applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         if (pendingAutoBiometricUnlock) {
             pendingAutoBiometricUnlock = false
             scheduleAutoBiometricUnlock()
@@ -562,6 +594,109 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         currentViewportRect = rect
         applyViewportLayout(videoSurfaceView, rect)
         applyViewportLayout(videoStillOverlay, rect)
+        applyViewportLayout(videoCursorOverlay, rect)
+    }
+
+    private fun effectiveTargetRefreshHz(): Int =
+        VelaAppPrefs.resolveTargetRefreshHz(preferredRefreshHz, hardwareCapabilities.maxRefreshHz)
+
+    private fun applyPreferredWindowRefreshRate(targetHz: Int) {
+        val clampedHz = targetHz.coerceIn(60, 120)
+        try {
+            val display = VelaHardwareCapabilities.resolveDisplay(this)
+            val modeId = VelaHardwareCapabilities.findPreferredDisplayModeId(display, clampedHz)
+            val lp = window.attributes
+            var changed = false
+            if (modeId != 0 && lp.preferredDisplayModeId != modeId) {
+                lp.preferredDisplayModeId = modeId
+                changed = true
+            }
+            if (lp.preferredRefreshRate != clampedHz.toFloat()) {
+                lp.preferredRefreshRate = clampedHz.toFloat()
+                changed = true
+            }
+            if (changed) {
+                window.attributes = lp
+            }
+        } catch (_: Throwable) {
+        }
+        presenter?.setTargetRefreshHz(clampedHz.toFloat())
+        val surf = currentVideoSurface
+        if (surf != null && surf.isValid) {
+            try {
+                surf.setFrameRate(clampedHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun attachActiveVideoSurface(surface: Surface) {
+        currentVideoSurface = surface
+        val targetHz = effectiveTargetRefreshHz().toFloat()
+        try {
+            surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        } catch (_: Throwable) {
+        }
+        if (isConnected) {
+            val attachedNdk = client.attachVideoSurface(surface)
+            if (attachedNdk) {
+                ndkVideoActive = true
+                presenter?.detachSurface()
+                mainHandler.post {
+                    videoStillOverlay?.visibility = View.GONE
+                    if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && !isMacLocked) {
+                        hasFirstFrame = true
+                    }
+                }
+                client.requestKeyframe()
+                return
+            }
+        }
+        ndkVideoActive = false
+        presenter?.attachSurface(surface)
+    }
+
+    private fun detachActiveVideoSurface() {
+        currentVideoSurface = null
+        if (ndkVideoActive) {
+            ndkVideoActive = false
+            client.detachVideoSurface()
+        }
+        presenter?.detachSurface()
+    }
+
+    private fun sendCurrentClientCapabilities() {
+        val spec = currentTargetDisplaySpec()
+        val formFactorStr = when (spec.formFactor) {
+            DeviceFormFactor.TABLET -> "tablet"
+            DeviceFormFactor.FOLDABLE -> "foldable"
+            DeviceFormFactor.PHONE -> "phone"
+        }
+        client.sendClientCapabilities(
+            maxRefreshHz = effectiveTargetRefreshHz(),
+            formFactor = formFactorStr,
+            displayPlacement = displayPlacement,
+            supportsHevc10Bit = hardwareCapabilities.supportsHevc10Bit,
+            supportsHevc444 = hardwareCapabilities.supportsHevc444,
+            supportsClientCursor = clientCursorEnabled,
+            supportsStylus = hardwareCapabilities.supportsStylus
+        )
+    }
+
+    private fun dispatchCoalescedInput(ev: CoalescedInputEvent) {
+        when (ev) {
+            is CoalescedInputEvent.PointerMove -> client.sendFastPointerMove(ev.xNorm, ev.yNorm)
+            is CoalescedInputEvent.PointerDelta -> client.sendFastPointerDelta(ev.dx, ev.dy)
+            is CoalescedInputEvent.Scroll -> client.sendFastScroll(ev.xNorm, ev.yNorm, ev.dx, ev.dy, ev.phase)
+            is CoalescedInputEvent.Stylus -> client.sendFastStylus(
+                ev.xNorm,
+                ev.yNorm,
+                ev.pressure,
+                ev.tiltX,
+                ev.tiltY,
+                ev.flags
+            )
+        }
     }
 
     private fun applyViewportLayout(view: View?, rect: VideoViewportRect) {
@@ -590,7 +725,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
         currentViewportShiftY = targetShift
         val targetTy = -targetShift
-        listOfNotNull(videoSurfaceView, videoStillOverlay).forEach { v ->
+        listOfNotNull(videoSurfaceView, videoStillOverlay, videoCursorOverlay).forEach { v ->
             v.animate().cancel()
             if (animate) {
                 v.animate().translationY(targetTy).setDuration(180L).start()
@@ -1132,6 +1267,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp)
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1227,6 +1363,116 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = if (remoteAudioEnabled) VelaColors.TextPrimary else VelaColors.TextSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    // Progressive-disclosure display & input tuning (v0.3 smart defaults, live overrides)
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            // Refresh rate: 自动 (120Hz/60Hz) / 60Hz
+                            val autoHzLabel = "自动 (${hardwareCapabilities.maxRefreshHz}Hz)"
+                            MoreOptionPillRow(
+                                label = "刷新率",
+                                options = listOf(
+                                    0 to autoHzLabel,
+                                    60 to "60Hz"
+                                ),
+                                selectedKey = if (preferredRefreshHz == 60) 60 else 0,
+                                onSelect = { selectedHz ->
+                                    preferredRefreshHz = selectedHz
+                                    VelaAppPrefs.setPreferredRefreshHz(this@SessionActivity, selectedHz)
+                                    val resolvedHz = effectiveTargetRefreshHz()
+                                    applyPreferredWindowRefreshRate(resolvedHz)
+                                    if (isConnected) {
+                                        client.sendRefreshRate(resolvedHz)
+                                    }
+                                    showToast("已切换至 ${resolvedHz}Hz", 1400L)
+                                }
+                            )
+
+                            // Extended display placement: 右侧拼接 / 左侧拼接 / 独立防误入
+                            MoreOptionPillRow(
+                                label = "副屏位置",
+                                options = listOf(
+                                    "right" to "右侧拼接",
+                                    "left" to "左侧拼接",
+                                    "corner" to "独立防误入"
+                                ),
+                                selectedKey = displayPlacement,
+                                onSelect = { placement ->
+                                    displayPlacement = placement
+                                    VelaAppPrefs.setTabletDisplayPlacement(this@SessionActivity, placement)
+                                    if (isConnected) {
+                                        client.sendDisplayPlacement(placement)
+                                    }
+                                    val label = when (placement) {
+                                        "right" -> "右侧拼接"
+                                        "left" -> "左侧拼接"
+                                        else -> "独立防误入"
+                                    }
+                                    showToast("副屏位置：$label", 1400L)
+                                }
+                            )
+
+                            // Video color mode: 自动 / 10-bit / 4:4:4 / 8-bit
+                            MoreOptionPillRow(
+                                label = "色彩画质",
+                                options = listOf(
+                                    "auto" to "自动",
+                                    "10bit_420" to "10-bit",
+                                    "444" to "4:4:4",
+                                    "8bit_420" to "8-bit"
+                                ),
+                                selectedKey = videoColorMode,
+                                onSelect = { mode ->
+                                    videoColorMode = mode
+                                    VelaAppPrefs.setVideoColorMode(this@SessionActivity, mode)
+                                    if (isConnected) {
+                                        client.sendVideoQuality(mode)
+                                    }
+                                    val label = when (mode) {
+                                        "10bit_420" -> "10-bit"
+                                        "444" -> "4:4:4"
+                                        "8bit_420" -> "8-bit"
+                                        else -> "自动"
+                                    }
+                                    showToast("色彩画质：$label", 1400L)
+                                }
+                            )
+
+                            // Local 120Hz zero-latency cursor toggle
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "本地低延迟光标",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary
+                                )
+                                Switch(
+                                    checked = clientCursorEnabled,
+                                    onCheckedChange = { enabled ->
+                                        clientCursorEnabled = enabled
+                                        VelaAppPrefs.setClientCursorEnabled(this@SessionActivity, enabled)
+                                        videoCursorOverlay?.setCursorEnabled(enabled)
+                                        if (isConnected) {
+                                            sendCurrentClientCapabilities()
+                                        }
+                                        showToast(if (enabled) "已开启本地低延迟光标" else "已关闭本地低延迟光标", 1400L)
+                                    }
                                 )
                             }
                         }
@@ -1583,6 +1829,52 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
+    @Composable
+    private fun <T> MoreOptionPillRow(
+        label: String,
+        options: List<Pair<T, String>>,
+        selectedKey: T,
+        onSelect: (T) -> Unit
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = VelaColors.TextSecondary
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                options.forEach { (key, title) ->
+                    val selected = key == selectedKey
+                    Surface(
+                        color = if (selected) VelaColors.AccentBlue.copy(alpha = 0.22f) else VelaColors.OledBlack.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) VelaColors.AccentBlue.copy(alpha = 0.65f) else VelaColors.Hairline
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelect(key) }
+                    ) {
+                        Text(
+                            text = title,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun applyRoundedCorners(view: View, radiusPx: Float) {
         view.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
@@ -1615,8 +1907,18 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             visibility = View.GONE
             applyRoundedCorners(this, cornerPx)
         }
+        val cursorOverlay = RemoteCursorOverlayView(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            applyRoundedCorners(this, cornerPx)
+            setCursorEnabled(clientCursorEnabled)
+        }
         this.videoSurfaceView = surfaceView
         this.videoStillOverlay = stillOverlay
+        this.videoCursorOverlay = cursorOverlay
 
         root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             val newW = right - left
@@ -1668,40 +1970,60 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             onRequestKeyframe = { client.requestKeyframe() },
             onVideoSizeChanged = { w, h -> updateRemoteVideoSize(w, h) },
             onPreviewBitmapReady = { bmp -> savePreviewThumbnailAsync(bmp) },
-            surfaceView = surfaceView
+            surfaceView = surfaceView,
+            initialTargetRefreshHz = effectiveTargetRefreshHz().toFloat()
         )
         this.presenter = p
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) = p.attachSurface(holder.surface)
+            override fun surfaceCreated(holder: SurfaceHolder) = attachActiveVideoSurface(holder.surface)
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
-                p.attachSurface(holder.surface)
-            override fun surfaceDestroyed(holder: SurfaceHolder) = p.detachSurface()
+                attachActiveVideoSurface(holder.surface)
+            override fun surfaceDestroyed(holder: SurfaceHolder) = detachActiveVideoSurface()
         })
 
         val engine = TouchpadGestureEngine(
             isDirectMode = { directTouchMode },
             getViewportRect = { activeVideoViewport(root) },
-            onMoveDelta = { dx, dy -> client.sendPointerDelta(dx, dy) },
+            onMoveDelta = { dx, dy ->
+                val vp = activeVideoViewport(root)
+                if (vp.isValid) {
+                    videoCursorOverlay?.applyLocalDelta(dx / vp.width.toFloat(), dy / vp.height.toFloat())
+                }
+                inputDispatcher?.enqueuePointerDelta(dx, dy) ?: client.sendFastPointerDelta(dx, dy)
+            },
             onMoveAbsolute = { x, y ->
                 lastFocusYNorm = y
-                client.sendPointerMove(x, y)
+                videoCursorOverlay?.applyLocalPosition(x, y)
+                inputDispatcher?.enqueuePointerMove(x, y) ?: client.sendFastPointerMove(x, y)
             },
             onButton = { x, y, btn, down, cur ->
+                inputDispatcher?.flushNow()
                 if (!cur && down) {
                     lastFocusYNorm = y
+                    videoCursorOverlay?.applyLocalPosition(x, y)
                 }
                 client.sendPointerButton(x, y, btn, down, cur)
             },
-            onScroll = { x, y, dx, dy, ph -> client.sendScroll(x, y, dx, dy, ph) },
+            onScroll = { x, y, dx, dy, ph ->
+                inputDispatcher?.enqueueScroll(x, y, dx, dy, ph) ?: client.sendFastScroll(x, y, dx, dy, ph)
+            },
             onHapticFeedback = { root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) },
             density = ctx.resources.displayMetrics.density,
             onSwitchSpace = { direction ->
+                inputDispatcher?.flushNow()
                 client.sendSwitchSpace(direction)
                 root.performHapticFeedback(HapticFeedbackConstants.GESTURE_END)
             },
             onPinchZoom = { scaleDelta, xNorm, yNorm ->
+                inputDispatcher?.flushNow()
                 client.sendPinchZoom(scaleDelta, xNorm, yNorm)
+            },
+            onStylus = { xNorm, yNorm, pressure, tiltX, tiltY, flags, immediate ->
+                lastFocusYNorm = yNorm
+                videoCursorOverlay?.applyLocalPosition(xNorm, yNorm)
+                inputDispatcher?.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, immediate)
+                    ?: client.sendFastStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags)
             }
         )
         this.gestureEngine = engine
@@ -1711,16 +2033,25 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 if (viewport.isValid && ev.actionMasked == MotionEvent.ACTION_MOVE) {
                     val (nx, ny) = viewport.mapTouchToNormalized(ev.x, ev.y)
                     lastFocusYNorm = ny
-                    client.sendPointerMove(nx, ny)
+                    videoCursorOverlay?.applyLocalPosition(nx, ny)
+                    inputDispatcher?.enqueuePointerMove(nx, ny) ?: client.sendFastPointerMove(nx, ny)
                 }
                 true
             } else {
                 engine.onTouchEvent(ev)
             }
         }
+        root.setOnHoverListener { _, ev ->
+            if (isRemoteHardwareInputActive()) {
+                engine.onHoverEvent(ev)
+            } else {
+                false
+            }
+        }
 
         root.addView(surfaceView)
         root.addView(stillOverlay)
+        root.addView(cursorOverlay)
         root.addView(imeProxy)
         return root
     }
@@ -1758,6 +2089,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     if (mapped.isModifierOnly && action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
                         return true
                     }
+                    inputDispatcher?.flushNow()
                     client.sendKey(mapped.macKeycode, mapped.modifiers, action == KeyEvent.ACTION_DOWN)
                     return true
                 }
@@ -1767,39 +2099,79 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        val isPointer = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
-            (event.source and InputDevice.SOURCE_CLASS_POINTER) == InputDevice.SOURCE_CLASS_POINTER
         val root = videoRootContainer
-        if (isPointer && isRemoteHardwareInputActive() && root != null) {
+        if (isRemoteHardwareInputActive() && root != null) {
             val viewport = activeVideoViewport(root)
             if (viewport.isValid) {
                 root.getLocationInWindow(videoRootLocation)
                 val localX = event.x - videoRootLocation[0]
                 val localY = event.y - videoRootLocation[1]
                 val (nx, ny) = viewport.mapTouchToNormalized(localX, localY)
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                        lastFocusYNorm = ny
-                        client.sendPointerMove(nx, ny)
-                        return true
-                    }
-                    MotionEvent.ACTION_SCROLL -> {
-                        val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                        val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                        if (vScroll != 0f || hScroll != 0f) {
-                            client.sendScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
-                        }
-                        return true
-                    }
-                    MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                        val button = HardwareInputMapper.mapMouseActionButton(event.actionButton)
-                        if (button != null) {
-                            val down = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
-                            if (down) {
-                                lastFocusYNorm = ny
-                            }
-                            client.sendPointerButton(nx, ny, button, down, false)
+
+                val isStylus = event.pointerCount > 0 &&
+                    StylusTiltConverter.isStylusToolType(event.getToolType(0))
+                if (isStylus) {
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_HOVER_ENTER,
+                        MotionEvent.ACTION_HOVER_MOVE,
+                        MotionEvent.ACTION_HOVER_EXIT -> {
+                            val isHover = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT
+                            val isEraser = event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+                            val barrelMask = MotionEvent.BUTTON_STYLUS_PRIMARY or
+                                MotionEvent.BUTTON_STYLUS_SECONDARY or
+                                MotionEvent.BUTTON_SECONDARY
+                            val isBarrel = (event.buttonState and barrelMask) != 0
+                            val (tiltX, tiltY) = StylusTiltConverter.computeNormalizedTilt(
+                                tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT),
+                                orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+                            )
+                            val flags = StylusTiltConverter.buildFlags(
+                                isContact = false,
+                                isHover = isHover,
+                                isBarrelPressed = isBarrel,
+                                isEraser = isEraser
+                            )
+                            val immediate = event.actionMasked != MotionEvent.ACTION_HOVER_MOVE
+                            lastFocusYNorm = ny
+                            videoCursorOverlay?.applyLocalPosition(nx, ny)
+                            inputDispatcher?.enqueueStylus(nx, ny, 0f, tiltX, tiltY, flags, immediate)
+                                ?: client.sendFastStylus(nx, ny, 0f, tiltX, tiltY, flags)
                             return true
+                        }
+                    }
+                }
+
+                val isPointer = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                    (event.source and InputDevice.SOURCE_CLASS_POINTER) == InputDevice.SOURCE_CLASS_POINTER
+                if (isPointer) {
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                            lastFocusYNorm = ny
+                            videoCursorOverlay?.applyLocalPosition(nx, ny)
+                            inputDispatcher?.enqueuePointerMove(nx, ny) ?: client.sendFastPointerMove(nx, ny)
+                            return true
+                        }
+                        MotionEvent.ACTION_SCROLL -> {
+                            val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                            val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                            if (vScroll != 0f || hScroll != 0f) {
+                                inputDispatcher?.enqueueScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
+                                    ?: client.sendFastScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
+                            }
+                            return true
+                        }
+                        MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                            val button = HardwareInputMapper.mapMouseActionButton(event.actionButton)
+                            if (button != null) {
+                                inputDispatcher?.flushNow()
+                                val down = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                                if (down) {
+                                    lastFocusYNorm = ny
+                                    videoCursorOverlay?.applyLocalPosition(nx, ny)
+                                }
+                                client.sendPointerButton(nx, ny, button, down, false)
+                                return true
+                            }
                         }
                     }
                 }
@@ -1915,6 +2287,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             lastSentPortrait = spec.isPortrait
             isPortrait = spec.isPortrait
 
+            currentVideoSurface?.takeIf { it.isValid }?.let { surface ->
+                attachActiveVideoSurface(surface)
+            }
+
             val sent = client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
                 width = spec.pixelWidth,
@@ -1936,6 +2312,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             hasFirstFrame = false
+            if (ndkVideoActive) {
+                ndkVideoActive = false
+                client.detachVideoSurface()
+            }
+            videoCursorOverlay?.clearShapes()
             fileTransferBanner = null
             clipboardBridge?.stop()
             if (!isReconnecting) {
@@ -1950,6 +2331,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             lastError = error
+            if (ndkVideoActive) {
+                ndkVideoActive = false
+                client.detachVideoSurface()
+            }
+            videoCursorOverlay?.clearShapes()
             fileTransferBanner = null
             clipboardBridge?.stop()
             if (!isReconnecting) {
@@ -1968,6 +2354,18 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
                         updateRemoteVideoSize(w, h)
+                        applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
+                        sendCurrentClientCapabilities()
+                        if (videoColorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
+                            client.sendVideoQuality(videoColorMode)
+                        }
+                        if (ndkVideoActive && w > 0 && h > 0 && !hasFirstFrame) {
+                            mainHandler.postDelayed({
+                                if (ndkVideoActive && isConnected && !isMacLocked) {
+                                    hasFirstFrame = true
+                                }
+                            }, 120L)
+                        }
                     }
                     root.has("HostCapabilities") -> {
                         val o = root.getJSONObject("HostCapabilities")
@@ -2248,6 +2646,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 rfbFrameBitmap = null
                                 rfbError = ""
                                 showRfbUnlockUi = false
+                                if (ndkVideoActive) {
+                                    client.requestKeyframe()
+                                    hasFirstFrame = true
+                                }
                                 showToast("Mac 已解锁", 1800L)
                             }
                         }
@@ -2651,7 +3053,46 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         if (!hasFirstFrame) {
             mainHandler.post { hasFirstFrame = true }
         }
-        presenter?.submitStillFrame(gopId, frameId, width, height, payload)
+        // In NDK zero-GC mode, Kotlin onVideoFrame isn't invoked to hide stillOverlayView on motion,
+        // so never cover the live NDK SurfaceView with a static BitmapOverlay.
+        if (!ndkVideoActive) {
+            presenter?.submitStillFrame(gopId, frameId, width, height, payload)
+        }
+    }
+
+    override fun onCursorUpdate(
+        visible: Boolean,
+        hotX: Int,
+        hotY: Int,
+        width: Int,
+        height: Int,
+        xNorm: Float,
+        yNorm: Float,
+        shapeHash: Long,
+        pngBytes: ByteArray?
+    ) {
+        val decoded: Bitmap? = if (pngBytes != null && pngBytes.isNotEmpty()) {
+            try {
+                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        mainHandler.post {
+            videoCursorOverlay?.updateFromHost(
+                visible = visible,
+                hotX = hotX,
+                hotY = hotY,
+                width = width,
+                height = height,
+                xNorm = xNorm,
+                yNorm = yNorm,
+                shapeHash = shapeHash,
+                decodedBitmap = decoded
+            )
+        }
     }
 
     private fun toggleRemoteAudioMute() {
@@ -2816,6 +3257,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         super.onDestroy()
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         toastHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        inputDispatcher?.release()
+        inputDispatcher = null
+        if (ndkVideoActive) {
+            ndkVideoActive = false
+            client.detachVideoSurface()
+        }
+        videoCursorOverlay?.clearShapes()
         speechRecognizer?.destroy()
         gestureEngine?.release()
         presenter?.release()

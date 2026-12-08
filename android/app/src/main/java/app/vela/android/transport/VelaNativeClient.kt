@@ -1,6 +1,7 @@
 package app.vela.android.transport
 
 import android.content.Context
+import android.view.Surface
 import org.json.JSONObject
 
 interface VelaNativeCallback {
@@ -39,6 +40,17 @@ interface VelaNativeCallback {
         path: String,
         sizeBytes: Long,
         sha256Hex: String
+    ) {}
+    fun onCursorUpdate(
+        visible: Boolean,
+        hotX: Int,
+        hotY: Int,
+        width: Int,
+        height: Int,
+        xNorm: Float,
+        yNorm: Float,
+        shapeHash: Long,
+        pngBytes: ByteArray?
     ) {}
 }
 
@@ -112,6 +124,27 @@ class VelaNativeClient {
                 sizeBytes: Long,
                 sha256Hex: String
             ) = callback.onFileReceived(transferId, path, sizeBytes, sha256Hex)
+            override fun onCursorUpdate(
+                visible: Boolean,
+                hotX: Int,
+                hotY: Int,
+                width: Int,
+                height: Int,
+                xNorm: Float,
+                yNorm: Float,
+                shapeHash: Long,
+                pngBytes: ByteArray?
+            ) = callback.onCursorUpdate(
+                visible,
+                hotX,
+                hotY,
+                width,
+                height,
+                xNorm,
+                yNorm,
+                shapeHash,
+                pngBytes
+            )
         }
         val endpointArray = endpoints.toTypedArray()
         val h = try {
@@ -150,6 +183,81 @@ class VelaNativeClient {
             nativeSetDownloadDir(h, dirPath)
         } catch (_: UnsatisfiedLinkError) {
             false
+        }
+    }
+
+    fun attachVideoSurface(surface: Surface): Boolean {
+        val h = handle
+        if (h == 0L || !surface.isValid) return false
+        return try {
+            nativeAttachVideoSurface(h, surface)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+    }
+
+    fun detachVideoSurface() {
+        val h = handle
+        if (h == 0L) return
+        try {
+            nativeDetachVideoSurface(h)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    fun sendFastInput(
+        op: Int,
+        flags: Int,
+        aux: Int,
+        f0: Float,
+        f1: Float,
+        f2: Float,
+        f3: Float,
+        f4: Float
+    ): Boolean {
+        val h = handle
+        if (h == 0L) return false
+        return try {
+            nativeSendFastInput(h, op, flags, aux, f0, f1, f2, f3, f4)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+    }
+
+    fun sendFastPointerMove(xNorm: Float, yNorm: Float) {
+        if (!sendFastInput(FAST_INPUT_OP_POINTER_MOVE, 0, 0, xNorm, yNorm, 0f, 0f, 0f)) {
+            sendPointerMove(xNorm, yNorm)
+        }
+    }
+
+    fun sendFastPointerDelta(dx: Float, dy: Float) {
+        if (!sendFastInput(FAST_INPUT_OP_POINTER_DELTA, 0, 0, dx, dy, 0f, 0f, 0f)) {
+            sendPointerDelta(dx, dy)
+        }
+    }
+
+    fun sendFastScroll(xNorm: Float, yNorm: Float, dx: Float, dy: Float, phase: String) {
+        val phaseFlag = when (phase) {
+            "Momentum" -> 1
+            "Ended" -> 2
+            "Began" -> 3
+            else -> 0
+        }
+        if (!sendFastInput(FAST_INPUT_OP_SCROLL, phaseFlag, 0, xNorm, yNorm, dx, dy, 0f)) {
+            sendScroll(xNorm, yNorm, dx, dy, phase)
+        }
+    }
+
+    fun sendFastStylus(
+        xNorm: Float,
+        yNorm: Float,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        flags: Int
+    ) {
+        if (!sendFastInput(FAST_INPUT_OP_STYLUS, flags, 0, xNorm, yNorm, pressure, tiltX, tiltY)) {
+            sendPointerMove(xNorm, yNorm)
         }
     }
 
@@ -393,9 +501,59 @@ class VelaNativeClient {
             ).toString()
         )
 
+    fun sendClientCapabilities(
+        maxRefreshHz: Int,
+        formFactor: String,
+        displayPlacement: String,
+        supportsHevc10Bit: Boolean,
+        supportsHevc444: Boolean,
+        supportsClientCursor: Boolean,
+        supportsStylus: Boolean
+    ): Boolean {
+        val body = JSONObject().apply {
+            put("max_refresh_hz", maxRefreshHz)
+            put("form_factor", formFactor)
+            put("display_placement", displayPlacement)
+            put("supports_hevc_10bit", supportsHevc10Bit)
+            put("supports_hevc_444", supportsHevc444)
+            put("supports_client_cursor", supportsClientCursor)
+            put("supports_stylus", supportsStylus)
+        }
+        return sendControlJson(JSONObject().put("ClientCapabilities", body).toString())
+    }
+
+    fun sendDisplayPlacement(placement: String): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "DisplayPlacementControl",
+                JSONObject().put("placement", placement)
+            ).toString()
+        )
+
+    fun sendRefreshRate(targetHz: Int): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "RefreshRateControl",
+                JSONObject().put("target_hz", targetHz)
+            ).toString()
+        )
+
+    fun sendVideoQuality(colorMode: String): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "VideoQualityControl",
+                JSONObject().put("color_mode", colorMode)
+            ).toString()
+        )
+
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 
     companion object {
+        const val FAST_INPUT_OP_POINTER_MOVE = 1
+        const val FAST_INPUT_OP_POINTER_DELTA = 2
+        const val FAST_INPUT_OP_SCROLL = 3
+        const val FAST_INPUT_OP_STYLUS = 4
+
         init {
             System.loadLibrary("vela_ffi")
         }
@@ -435,6 +593,25 @@ class VelaNativeClient {
 
         @JvmStatic
         private external fun nativeSetDownloadDir(handle: Long, dirPath: String): Boolean
+
+        @JvmStatic
+        private external fun nativeAttachVideoSurface(handle: Long, surface: Surface): Boolean
+
+        @JvmStatic
+        private external fun nativeDetachVideoSurface(handle: Long)
+
+        @JvmStatic
+        private external fun nativeSendFastInput(
+            handle: Long,
+            op: Int,
+            flags: Int,
+            aux: Int,
+            f0: Float,
+            f1: Float,
+            f2: Float,
+            f3: Float,
+            f4: Float
+        ): Boolean
 
         @JvmStatic
         private external fun nativeDisconnect(handle: Long)

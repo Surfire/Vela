@@ -205,7 +205,16 @@ class TouchpadGestureEngine(
     private val onHapticFeedback: () -> Unit = {},
     private val density: Float = 1f,
     private val onSwitchSpace: (direction: Int) -> Unit = {},
-    private val onPinchZoom: (scaleDelta: Float, xNorm: Float, yNorm: Float) -> Unit = { _, _, _ -> }
+    private val onPinchZoom: (scaleDelta: Float, xNorm: Float, yNorm: Float) -> Unit = { _, _, _ -> },
+    private val onStylus: ((
+        xNorm: Float,
+        yNorm: Float,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        flags: Int,
+        immediate: Boolean
+    ) -> Unit)? = null
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val threeFingerSwipe = ThreeFingerSpaceSwipeClassifier(density)
@@ -240,6 +249,10 @@ class TouchpadGestureEngine(
     fun onTouchEvent(event: MotionEvent): Boolean {
         val viewport = getViewportRect()
         if (!viewport.isValid) return false
+
+        if (event.pointerCount > 0 && StylusTiltConverter.isStylusToolType(event.getToolType(0))) {
+            return handleStylusTouchEvent(event, viewport)
+        }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -467,6 +480,78 @@ class TouchpadGestureEngine(
             }
         }
         return false
+    }
+
+    fun onHoverEvent(event: MotionEvent): Boolean {
+        val stylusHandler = onStylus ?: return false
+        if (event.pointerCount <= 0 || !StylusTiltConverter.isStylusToolType(event.getToolType(0))) {
+            return false
+        }
+        val viewport = getViewportRect()
+        if (!viewport.isValid) return false
+        val action = event.actionMasked
+        if (action != MotionEvent.ACTION_HOVER_ENTER &&
+            action != MotionEvent.ACTION_HOVER_MOVE &&
+            action != MotionEvent.ACTION_HOVER_EXIT
+        ) {
+            return false
+        }
+        val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
+        val isHover = action != MotionEvent.ACTION_HOVER_EXIT
+        val isEraser = event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+        val isBarrel = isStylusBarrelPressed(event)
+        val (tiltX, tiltY) = StylusTiltConverter.computeNormalizedTilt(
+            tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT),
+            orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+        )
+        val flags = StylusTiltConverter.buildFlags(
+            isContact = false,
+            isHover = isHover,
+            isBarrelPressed = isBarrel,
+            isEraser = isEraser
+        )
+        val immediate = action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_EXIT
+        stylusHandler(nx, ny, 0f, tiltX, tiltY, flags, immediate)
+        return true
+    }
+
+    private fun handleStylusTouchEvent(event: MotionEvent, viewport: VideoViewportRect): Boolean {
+        val stylusHandler = onStylus ?: return false
+        val action = event.actionMasked
+        if (action != MotionEvent.ACTION_DOWN &&
+            action != MotionEvent.ACTION_MOVE &&
+            action != MotionEvent.ACTION_UP &&
+            action != MotionEvent.ACTION_CANCEL
+        ) {
+            return true
+        }
+        cancelLongPress()
+        stopMomentum()
+        val (nx, ny) = viewport.mapTouchToNormalized(event.x, event.y)
+        val isContact = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
+        val isEraser = event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER
+        val isBarrel = isStylusBarrelPressed(event)
+        val (tiltX, tiltY) = StylusTiltConverter.computeNormalizedTilt(
+            tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT),
+            orientationRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+        )
+        val pressure = StylusTiltConverter.normalizePressure(event.pressure, isContact)
+        val flags = StylusTiltConverter.buildFlags(
+            isContact = isContact,
+            isHover = false,
+            isBarrelPressed = isBarrel,
+            isEraser = isEraser
+        )
+        val immediate = action != MotionEvent.ACTION_MOVE
+        stylusHandler(nx, ny, pressure, tiltX, tiltY, flags, immediate)
+        return true
+    }
+
+    private fun isStylusBarrelPressed(event: MotionEvent): Boolean {
+        val mask = MotionEvent.BUTTON_STYLUS_PRIMARY or
+            MotionEvent.BUTTON_STYLUS_SECONDARY or
+            MotionEvent.BUTTON_SECONDARY
+        return (event.buttonState and mask) != 0
     }
 
     private fun startScrollMomentum(nx: Float, ny: Float) {
