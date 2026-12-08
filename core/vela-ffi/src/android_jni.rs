@@ -20,7 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use jni::JNIEnv;
 use jni::objects::{
-    GlobalRef, JByteArray, JClass, JMethodID, JObject, JObjectArray, JString, JValue,
+    GlobalRef, JByteArray, JClass, JMethodID, JObject, JObjectArray, JShortArray, JString, JValue,
 };
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jlongArray, jstring, jvalue};
@@ -34,6 +34,7 @@ use vela_transport::{
 };
 
 use crate::SafeRuntime;
+use crate::android_aaudio::{AaudioPcmSink, PCM16_RING_CAPACITY};
 use crate::android_ndk_codec::{
     NdkCallbacks, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
 };
@@ -1807,4 +1808,136 @@ fn emit_rfb_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, ids: RfbCallbackIds, 
             Err(_) => clear_jni_exception(&mut env),
         }
     }
+}
+
+// ============================================================================
+// Native Android AAudio Low-Latency PCM16 Sink (`app.vela.android.audio.VelaNativeAudio`)
+// ============================================================================
+
+static NEXT_AAUDIO_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static AAUDIO_HANDLES: LazyLock<RwLock<HashMap<usize, Arc<AaudioPcmSink>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn register_aaudio_handle(sink: Arc<AaudioPcmSink>) -> jlong {
+    let id = allocate_id(&NEXT_AAUDIO_HANDLE_ID);
+    AAUDIO_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, sink);
+    id as jlong
+}
+
+fn lookup_aaudio_handle(handle: jlong) -> Option<Arc<AaudioPcmSink>> {
+    if handle <= 0 {
+        return None;
+    }
+    let id = handle as usize;
+    AAUDIO_HANDLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+fn remove_aaudio_handle(handle: jlong) -> Option<Arc<AaudioPcmSink>> {
+    if handle <= 0 {
+        return None;
+    }
+    let id = handle as usize;
+    AAUDIO_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeOpen(
+    _env: JNIEnv,
+    _cls: JClass,
+    sample_rate: jint,
+    channels: jint,
+) -> jlong {
+    jni_guard(0, || {
+        let Some(sink) = AaudioPcmSink::open(sample_rate, channels) else {
+            return 0;
+        };
+        register_aaudio_handle(Arc::new(sink))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeWritePcm16(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    pcm: JShortArray,
+    count: jint,
+) -> jint {
+    jni_guard(-1, || {
+        let Some(sink) = lookup_aaudio_handle(handle) else {
+            return -1;
+        };
+        if count <= 0 || pcm.is_null() {
+            return 0;
+        }
+        let Ok(arr_len) = env.get_array_length(&pcm) else {
+            clear_jni_exception(&mut env);
+            return -1;
+        };
+        let to_copy = (count as usize)
+            .min(arr_len.max(0) as usize)
+            .min(PCM16_RING_CAPACITY);
+        if to_copy == 0 {
+            return 0;
+        }
+        // Stack fast-path covers standard 20ms stereo frames (1,920 samples) with ZERO heap allocs.
+        if to_copy <= 2048 {
+            let mut stack_buf = [0i16; 2048];
+            if env
+                .get_short_array_region(&pcm, 0, &mut stack_buf[..to_copy])
+                .is_err()
+            {
+                clear_jni_exception(&mut env);
+                return -1;
+            }
+            return sink.write_pcm16(&stack_buf[..to_copy]);
+        }
+        let mut heap_buf = vec![0i16; to_copy];
+        if env
+            .get_short_array_region(&pcm, 0, &mut heap_buf[..to_copy])
+            .is_err()
+        {
+            clear_jni_exception(&mut env);
+            return -1;
+        }
+        sink.write_pcm16(&heap_buf[..to_copy])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeSetMuted(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    muted: jboolean,
+) {
+    jni_guard((), || {
+        if let Some(sink) = lookup_aaudio_handle(handle) {
+            sink.set_muted(muted != JNI_FALSE);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_audio_VelaNativeAudio_nativeClose(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    jni_guard((), || {
+        if let Some(sink) = remove_aaudio_handle(handle) {
+            sink.close();
+            drop(sink);
+        }
+    });
 }

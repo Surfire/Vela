@@ -8,6 +8,7 @@
 //! - Per-session bounded ordered FIFO `mpsc` pumps (`control_tx`, `audio_tx`, `video_tx`,
 //!   `still_tx`, `cursor_tx`) replace per-message `rt.spawn` calls.
 
+mod android_aaudio;
 #[cfg(target_os = "android")]
 mod android_jni;
 mod android_ndk_codec;
