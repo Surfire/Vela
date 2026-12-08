@@ -54,16 +54,18 @@ impl Pcm16SpscRing {
         w.wrapping_sub(r).min(PCM16_RING_CAPACITY)
     }
 
-    /// Producer-only batch push (non-blocking). Returns the number of `i16` samples written.
-    pub(crate) fn push_slice(&self, src: &[i16]) -> usize {
-        if src.is_empty() {
+    /// Producer-only batch push (non-blocking), aligned down to whole frames of `frame_stride` samples
+    /// so stereo L/R channel phase can never drift even on malformed odd counts or partial ring space.
+    pub(crate) fn push_aligned(&self, src: &[i16], frame_stride: usize) -> usize {
+        let stride = frame_stride.max(1);
+        if src.len() < stride {
             return 0;
         }
         let w = self.write_pos.load(Ordering::Relaxed);
         let r = self.read_pos.load(Ordering::Acquire);
         let used = w.wrapping_sub(r);
         let free = PCM16_RING_CAPACITY.saturating_sub(used);
-        let to_write = src.len().min(free);
+        let to_write = (src.len().min(free) / stride) * stride;
         for (i, &sample) in src.iter().take(to_write).enumerate() {
             self.buf[w.wrapping_add(i) & PCM16_RING_MASK].store(sample, Ordering::Relaxed);
         }
@@ -72,6 +74,11 @@ impl Pcm16SpscRing {
                 .store(w.wrapping_add(to_write), Ordering::Release);
         }
         to_write
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_slice(&self, src: &[i16]) -> usize {
+        self.push_aligned(src, 1)
     }
 
     /// Real-time consumer-only batch pop (lock-free, zero allocations). Returns samples read.
@@ -137,7 +144,8 @@ impl AaudioSharedState {
         }
     }
 
-    /// Non-blocking producer write from JNI. Returns samples written, or `-1` if disconnected/stopped.
+    /// Non-blocking producer write from JNI, aligned to whole `self.channels` frames so an odd
+    /// stereo sample count can never desync L/R phase. Returns samples written, or `-1` if closed.
     pub(crate) fn write_pcm16(&self, pcm: &[i16]) -> i32 {
         if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return -1;
@@ -146,7 +154,7 @@ impl AaudioSharedState {
         if self.disconnected.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return -1;
         }
-        let written = self.ring.push_slice(pcm);
+        let written = self.ring.push_aligned(pcm, self.channels);
         written.min(i32::MAX as usize) as i32
     }
 
@@ -437,10 +445,12 @@ mod imp {
                 return None;
             }
             let syms = symbols()?;
-            let shared = Arc::new(AaudioSharedState::new(channels as usize));
 
             // Try low-latency EXCLUSIVE mode first; fall back cleanly to SHARED mode if rejected.
+            // Allocate a fresh `AaudioSharedState` per attempt so an error callback fired during a
+            // failed EXCLUSIVE open/start can NEVER poison the fallback SHARED stream's state.
             for sharing_mode in [AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_SHARING_MODE_SHARED] {
+                let shared = Arc::new(AaudioSharedState::new(channels as usize));
                 if let Some(res) =
                     Self::try_open_mode(syms, &shared, sample_rate, channels, sharing_mode)
                 {
@@ -722,5 +732,22 @@ mod tests {
         muted_out.fill(555);
         assert!(!state.render_callback_buffer(&mut muted_out));
         assert!(muted_out.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn odd_stereo_write_preserves_lr_channel_alignment() {
+        let state = AaudioSharedState::new(2);
+
+        // Malformed odd sample count (5 samples on stereo): only 4 aligned samples (2 frames) accepted
+        assert_eq!(state.write_pcm16(&[100, -100, 200, -200, 999]), 4);
+        // Single-sample stereo write is ignored cleanly (0 written)
+        assert_eq!(state.write_pcm16(&[777]), 0);
+        // Subsequent valid stereo frame lands in exact L/R phase (no channel swap!)
+        assert_eq!(state.write_pcm16(&[300, -300]), 2);
+
+        let mut out = [0i16; 6];
+        assert!(state.render_callback_buffer(&mut out));
+        assert_eq!(out, [100, -100, 200, -200, 300, -300]);
+        assert_eq!(state.ring.available_read(), 0);
     }
 }
