@@ -114,13 +114,19 @@ internal data class PendingVideoFrame(
     val payload: ByteArray
 )
 
+internal enum class EnqueueResult {
+    ENQUEUED,
+    OVERFLOW_NEEDS_KEYFRAME
+}
+
 /**
- * Bounded input queue for asynchronous MediaCodec feeding:
- * - Always prioritizes incoming keyframes (clearing stale backlog from obsolete GOPs).
- * - When backlog exceeds [maxFrames], drops the oldest stale non-keyframe first so
- *   real-time interactive clicks never pile up behind queued frames.
+ * Bounded input queue for asynchronous MediaCodec feeding with strict IPPP reference safety:
+ * - Incoming keyframes always supersede any queued backlog from obsolete GOPs cleanly.
+ * - Never silently drops a middle reference P-frame (which would corrupt the IPPP reference
+ *   chain until the next IDR); if backlog genuinely exceeds [maxFrames], clears the broken
+ *   delta queue and signals [EnqueueResult.OVERFLOW_NEEDS_KEYFRAME] so the caller requests an IDR.
  */
-internal class BoundedVideoFrameQueue(private val maxFrames: Int = 4) {
+internal class BoundedVideoFrameQueue(private val maxFrames: Int = 8) {
     private val deque = ArrayDeque<PendingVideoFrame>(maxFrames + 1)
 
     val size: Int
@@ -132,23 +138,19 @@ internal class BoundedVideoFrameQueue(private val maxFrames: Int = 4) {
         deque.clear()
     }
 
-    fun enqueue(frame: PendingVideoFrame) {
+    fun enqueue(frame: PendingVideoFrame): EnqueueResult {
         if (frame.isKeyframe) {
             // A fresh IDR supersedes any queued frames waiting for decode.
             deque.clear()
             deque.addLast(frame)
-            return
+            return EnqueueResult.ENQUEUED
         }
-        while (deque.size >= maxFrames) {
-            val nonKeyIdx = deque.indexOfFirst { !it.isKeyframe }
-            if (nonKeyIdx >= 0) {
-                deque.removeAt(nonKeyIdx)
-            } else {
-                // Only keyframes remain; keep the latest keyframe and drop this stale delta.
-                return
-            }
+        if (deque.size >= maxFrames) {
+            deque.clear()
+            return EnqueueResult.OVERFLOW_NEEDS_KEYFRAME
         }
         deque.addLast(frame)
+        return EnqueueResult.ENQUEUED
     }
 
     fun pollFirst(): PendingVideoFrame? = deque.removeFirstOrNull()
@@ -213,10 +215,13 @@ class FrameSurfacePresenter(
     private var configuredHeight = 0
     private var configuredCodecId = 0
     private var waitingForKeyframe = true
+    private var hasAcceptedFrame = false
+    private var lastAcceptedGopId = 0
+    private var lastAcceptedFrameId = 0
     private var lastReportedVideoWidth = 0
     private var lastReportedVideoHeight = 0
 
-    private val pendingFrames = BoundedVideoFrameQueue(maxFrames = 4)
+    private val pendingFrames = BoundedVideoFrameQueue(maxFrames = 8)
     private val availableInputIndices = ArrayDeque<Int>(8)
 
     private val stillGuard = StillFrameGuard()
@@ -294,7 +299,38 @@ class FrameSurfacePresenter(
             }
 
             if (waitingForKeyframe && !isKeyframe) return@post
+
+            // Strict IPPP continuity guard: never feed a delta frame across an unhealed gap or
+            // mismatched GOP into the hardware decoder — request a clean IDR instead.
+            if (!isKeyframe && hasAcceptedFrame) {
+                val expectedFrameId = lastAcceptedFrameId + 1
+                if (gopId != lastAcceptedGopId || frameId != expectedFrameId) {
+                    pendingFrames.clear()
+                    waitingForKeyframe = true
+                    hasAcceptedFrame = false
+                    onRequestKeyframe()
+                    return@post
+                }
+            }
             waitingForKeyframe = false
+
+            val enqueueResult = pendingFrames.enqueue(
+                PendingVideoFrame(
+                    ptsUs = ptsUs,
+                    isKeyframe = isKeyframe,
+                    payload = payload
+                )
+            )
+            if (enqueueResult == EnqueueResult.OVERFLOW_NEEDS_KEYFRAME) {
+                waitingForKeyframe = true
+                hasAcceptedFrame = false
+                onRequestKeyframe()
+                return@post
+            }
+
+            hasAcceptedFrame = true
+            lastAcceptedGopId = gopId
+            lastAcceptedFrameId = frameId
 
             val gen = stillGuard.onVideoFrame(gopId, frameId, configuredWidth, configuredHeight)
             currentVideoGeneration.set(gen)
@@ -318,13 +354,6 @@ class FrameSurfacePresenter(
                 }
             }
 
-            pendingFrames.enqueue(
-                PendingVideoFrame(
-                    ptsUs = ptsUs,
-                    isKeyframe = isKeyframe,
-                    payload = payload
-                )
-            )
             drainInputQueueLocked()
         }
     }
@@ -475,19 +504,26 @@ class FrameSurfacePresenter(
         val sessionId = ++codecSessionId
         return try {
             val mc = MediaCodec.createDecoderByType(mime)
-            val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
-                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-                setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
-                // Unified BT.709 Full Range SDR color metadata matching macOS VideoToolbox encoder
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            val buildFormat = { includeOperatingRate: Boolean ->
+                MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, 60)
+                    if (includeOperatingRate) {
+                        // Use a realistic 120fps operating rate instead of Short.MAX_VALUE:
+                        // Qualcomm OMX rejects 32767 and falls back to power-saving clock (-1).
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                    }
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
+                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
+                    // Unified BT.709 Full Range SDR color metadata matching macOS VideoToolbox encoder
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
                 }
             }
             mc.setCallback(
@@ -527,7 +563,11 @@ class FrameSurfacePresenter(
                 },
                 decodeHandler
             )
-            mc.configure(fmt, s, null, 0)
+            try {
+                mc.configure(buildFormat(true), s, null, 0)
+            } catch (_: Throwable) {
+                mc.configure(buildFormat(false), s, null, 0)
+            }
             mc.start()
             codec = mc
             configuredWidth = width
@@ -544,6 +584,7 @@ class FrameSurfacePresenter(
         codecSessionId += 1L
         pendingFrames.clear()
         availableInputIndices.clear()
+        hasAcceptedFrame = false
         try {
             codec?.stop()
         } catch (_: Throwable) {

@@ -31,6 +31,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public static let initialBitrateKbps: UInt32 = 20_000
     public static let minBitrateKbps: UInt32 = 2_000
     public static let maxBitrateKbps: UInt32 = 25_000
+    public static let maxKeyFrameIntervalFrames: Int = 600
+    public static let maxKeyFrameIntervalSeconds: Double = 10.0
+    public static let idlePolishDelayMs: Int = 140
     public static let autoStillOverlayEnabled = false
 
     /// Clamps requested ABR bitrate into the supported macOS encoder range (`2_000...25_000` kbps).
@@ -57,6 +60,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var frameId: UInt32 = 0
     private var forceNextKeyframe = true
     private var loggedFirstKeyframe = false
+
+    // Accessed exclusively on `captureQueue` to emit a single zero-flash HEVC polish frame
+    // shortly after motion stops, then immediately release the pixel buffer back to SCStream.
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastFramePts: CMTime = .invalid
+    private var idlePolishWorkItem: DispatchWorkItem?
 
     /// Returns the currently configured encoder target bitrate in kbps.
     public var currentBitrateKbps: UInt32 {
@@ -162,18 +171,30 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.unlock()
     }
 
-    public func updateBitrate(kbps: UInt32, fps: UInt8) {
+    @discardableResult
+    public func updateBitrate(kbps: UInt32, fps: UInt8) -> Bool {
         let clampedKbps = Self.clampBitrateKbps(kbps)
+        let clampedFps = Int(max(15, min(60, fps)))
         stateLock.lock()
+        let bitrateChanged = (clampedKbps != self.bitrateKbps)
+        let fpsChanged = (clampedFps != self.targetFps)
         self.bitrateKbps = clampedKbps
-        self.targetFps = Int(max(15, min(60, fps)))
+        self.targetFps = clampedFps
         let session = self.compressionSession
         stateLock.unlock()
 
+        guard bitrateChanged || fpsChanged else { return false }
+
         if let session {
-            let bps = Int(clampedKbps) * 1000
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+            if bitrateChanged {
+                let bps = Int(clampedKbps) * 1000
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+            }
+            if fpsChanged {
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clampedFps as CFNumber)
+            }
         }
+        return true
     }
 
     /// Applies unified ITU-R BT.709 VUI color signaling to a VideoToolbox compression session
@@ -224,8 +245,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 180 as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 3.0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Self.maxKeyFrameIntervalFrames as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: Self.maxKeyFrameIntervalSeconds as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (Int(bitrateKbps) * 1000) as CFNumber)
         Self.applyUnifiedColorProperties(to: session)
 
@@ -243,6 +264,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     private func teardownEncoder() {
+        captureQueue.async { [weak self] in
+            self?.idlePolishWorkItem?.cancel()
+            self?.idlePolishWorkItem = nil
+            self?.lastPixelBuffer = nil
+            self?.lastFramePts = .invalid
+        }
+
         stateLock.lock()
         let session = compressionSession
         compressionSession = nil
@@ -296,6 +324,39 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             sourceFrameRefcon: nil,
             infoFlagsOut: nil
         )
+
+        // Schedule a single zero-flash HEVC polish P-frame 140ms after motion settles so the
+        // final frame of a scroll/drag sharpens immediately within the identical BT.709 pipeline,
+        // then releases the pixel buffer cleanly (0 fps & 0 retained memory while idle).
+        idlePolishWorkItem?.cancel()
+        lastPixelBuffer = pixelBuffer
+        lastFramePts = pts
+        let polishWork = DispatchWorkItem { [weak self] in
+            guard let self, let buf = self.lastPixelBuffer else { return }
+            let basePts = self.lastFramePts
+            self.lastPixelBuffer = nil
+            self.idlePolishWorkItem = nil
+
+            self.stateLock.lock()
+            let activeSession = self.compressionSession
+            self.stateLock.unlock()
+            guard let activeSession else { return }
+
+            let polishPts = basePts.isValid
+                ? CMTimeAdd(basePts, CMTime(value: 1, timescale: 30))
+                : CMTime(seconds: ProcessInfo.processInfo.systemUptime, preferredTimescale: 600)
+            VTCompressionSessionEncodeFrame(
+                activeSession,
+                imageBuffer: buf,
+                presentationTimeStamp: polishPts,
+                duration: .invalid,
+                frameProperties: nil,
+                sourceFrameRefcon: nil,
+                infoFlagsOut: nil
+            )
+        }
+        idlePolishWorkItem = polishWork
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(Self.idlePolishDelayMs), execute: polishWork)
     }
 
     /// Encodes a CGImage to JPEG via ImageIO at the requested lossy quality (`0.0...1.0`).

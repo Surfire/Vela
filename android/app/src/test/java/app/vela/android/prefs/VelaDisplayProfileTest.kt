@@ -148,8 +148,14 @@ class VelaDisplayProfileTest {
         }
 
         val stdLand = VelaDisplayProfile.computeTargetVirtualDisplay(landW, landH, density, DisplayZoomPreset.STANDARD)
-        assertEquals(3072, stdLand.pixelWidth)
-        assertEquals(1920, stdLand.pixelHeight)
+        assertEquals(2560, stdLand.pixelWidth)
+        assertEquals(1600, stdLand.pixelHeight)
+
+        val comfortLand = VelaDisplayProfile.computeTargetVirtualDisplay(landW, landH, density, DisplayZoomPreset.COMFORT)
+        val compactLand = VelaDisplayProfile.computeTargetVirtualDisplay(landW, landH, density, DisplayZoomPreset.COMPACT)
+        assertTrue(comfortLand.pixelHeight < stdLand.pixelHeight && stdLand.pixelHeight < compactLand.pixelHeight)
+        assertEquals(3072, compactLand.pixelWidth)
+        assertEquals(1920, compactLand.pixelHeight)
     }
 
     @Test
@@ -168,16 +174,18 @@ class VelaDisplayProfileTest {
             assertSpecInvariants(landW, landH, it)
         }
         assertTrue(comfort.pixelHeight < standard.pixelHeight && standard.pixelHeight < compact.pixelHeight)
-        assertEquals(2240, compact.pixelHeight)
-        assertEquals(3584, compact.pixelWidth)
+        assertEquals(1856, standard.pixelHeight)
+        assertEquals(2960, standard.pixelWidth)
+        assertEquals(2224, compact.pixelHeight)
+        assertEquals(3552, compact.pixelWidth)
 
         // Portrait 13" Tablet
         val compactPort = VelaDisplayProfile.computeTargetVirtualDisplay(landH, landW, density, DisplayZoomPreset.COMPACT)
         assertEquals(DeviceFormFactor.TABLET, compactPort.formFactor)
         assertTrue(compactPort.isPortrait)
         assertSpecInvariants(landH, landW, compactPort)
-        assertEquals(2240, compactPort.pixelWidth)
-        assertEquals(3584, compactPort.pixelHeight)
+        assertEquals(2224, compactPort.pixelWidth)
+        assertEquals(3552, compactPort.pixelHeight)
     }
 
     @Test

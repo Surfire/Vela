@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
     AudioCodec, AudioFrameHeader, ControlMessage, StillFormat, StillFrameHeader, VideoCodec,
     VideoFrameHeader,
 };
-use vela_transport::{AbrController, MAX_AUDIO_FRAME_BYTES, VelaServer, VelaSession};
+use vela_transport::{AbrAction, AbrController, MAX_AUDIO_FRAME_BYTES, VelaServer, VelaSession};
 
 pub const VELA_EVENT_CLIENT_CONNECTED: u32 = 1;
 pub const VELA_EVENT_CLIENT_DISCONNECTED: u32 = 2;
@@ -46,17 +46,21 @@ impl CallbackCtx {
     }
 }
 
+#[derive(Clone)]
+struct ActiveSessionSlot {
+    session: Arc<VelaSession>,
+    video_tx: mpsc::UnboundedSender<(VideoFrameHeader, Bytes)>,
+}
+
 pub struct VelaServerHandle {
     rt: Runtime,
     server: Arc<VelaServer>,
-    active_session: Arc<Mutex<Option<Arc<VelaSession>>>>,
+    active_session: Arc<Mutex<Option<ActiveSessionSlot>>>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
     fingerprint: String,
     p2p_endpoint_id: Option<String>,
     port: u16,
-    abr: Arc<Mutex<AbrController>>,
-    cb: CallbackCtx,
 }
 
 /// Starts the Vela QUIC host server on `bind_addr` using certificates in `cert_dir`.
@@ -154,10 +158,9 @@ pub unsafe extern "C" fn vela_server_start_ex(
     let p2p_endpoint_id = server.p2p_endpoint_id();
     let port = server.local_addr().map(|a| a.port()).unwrap_or(addr.port());
     let server = Arc::new(server);
-    let active_session: Arc<Mutex<Option<Arc<VelaSession>>>> = Arc::new(Mutex::new(None));
+    let active_session: Arc<Mutex<Option<ActiveSessionSlot>>> = Arc::new(Mutex::new(None));
     let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let download_dir_notify = Arc::new(Notify::new());
-    let abr = Arc::new(Mutex::new(AbrController::new(20_000)));
     let cb = CallbackCtx {
         cb: callback,
         userdata: userdata as usize,
@@ -169,13 +172,11 @@ pub unsafe extern "C" fn vela_server_start_ex(
     let sess_slot = active_session.clone();
     let dl_dir_slot = download_dir.clone();
     let dl_notify = download_dir_notify.clone();
-    let abr_clone = abr.clone();
     rt.spawn(async move {
         while let Some(incoming) = srv_clone.accept_incoming().await {
             let sess_slot = sess_slot.clone();
             let dl_dir_slot = dl_dir_slot.clone();
             let dl_notify = dl_notify.clone();
-            let abr_clone = abr_clone.clone();
             let cb = cb;
             tokio::spawn(async move {
                 let Ok(session) = incoming.accept().await else {
@@ -183,31 +184,88 @@ pub unsafe extern "C" fn vela_server_start_ex(
                 };
                 let session = Arc::new(session);
                 let remote = session.remote_label();
+                let (video_tx, mut video_rx) =
+                    mpsc::unbounded_channel::<(VideoFrameHeader, Bytes)>();
                 {
                     let mut guard = sess_slot.lock().unwrap();
                     if let Some(prev) = guard.take() {
-                        prev.close();
+                        prev.session.close();
                     }
-                    *guard = Some(session.clone());
+                    *guard = Some(ActiveSessionSlot {
+                        session: session.clone(),
+                        video_tx,
+                    });
                 }
                 cb.emit(VELA_EVENT_CLIENT_CONNECTED, remote.as_bytes());
 
-                // Periodic RTT -> ABR loop for this session
+                // Fresh per-session ABR controller (never carries stale WAN/phone RTT across clients).
+                let session_abr = Arc::new(Mutex::new(AbrController::new(20_000)));
+                let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
+
+                // Strictly ordered per-session video sender pump so consecutive IPPP frames never
+                // invert across multi-threaded Tokio worker spawns.
+                let video_sess = session.clone();
+                let video_abr = session_abr.clone();
+                let video_last_abr = last_abr_emitted.clone();
+                let video_handle = tokio::spawn(async move {
+                    while let Some((header, data)) = video_rx.recv().await {
+                        if let Ok(stalled) = video_sess.send_video_frame(header, data).await
+                            && stalled
+                        {
+                            let rtt = video_sess.rtt();
+                            let action = video_abr.lock().unwrap().on_sample(rtt, true);
+                            let changed = {
+                                let mut prev = video_last_abr.lock().unwrap();
+                                if *prev != Some(action) {
+                                    *prev = Some(action);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if changed {
+                                let json = format!(
+                                    "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1}}}",
+                                    action.target_bitrate_kbps,
+                                    action.target_fps,
+                                    rtt.as_secs_f64() * 1000.0
+                                );
+                                cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                            }
+                            cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
+                        }
+                    }
+                });
+
+                // Periodic RTT -> ABR loop for this session (only emits when target bitrate/fps
+                // actually changes, avoiding 4Hz VideoToolbox rate-control resets).
                 let abr_sess = session.clone();
-                let abr_ctrl = abr_clone.clone();
+                let abr_ctrl = session_abr.clone();
+                let abr_last = last_abr_emitted.clone();
                 let abr_handle = tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(250));
                     loop {
                         tick.tick().await;
                         let rtt = abr_sess.rtt();
                         let action = abr_ctrl.lock().unwrap().on_sample(rtt, false);
-                        let json = format!(
-                            "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1}}}",
-                            action.target_bitrate_kbps,
-                            action.target_fps,
-                            rtt.as_secs_f64() * 1000.0
-                        );
-                        cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                        let changed = {
+                            let mut prev = abr_last.lock().unwrap();
+                            if *prev != Some(action) {
+                                *prev = Some(action);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            let json = format!(
+                                "{{\"target_bitrate_kbps\":{},\"target_fps\":{},\"rtt_ms\":{:.1}}}",
+                                action.target_bitrate_kbps,
+                                action.target_fps,
+                                rtt.as_secs_f64() * 1000.0
+                            );
+                            cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                        }
                     }
                 });
 
@@ -262,12 +320,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     }
                 }
 
+                video_handle.abort();
                 abr_handle.abort();
                 file_handle.abort();
                 let was_active = {
                     let mut guard = sess_slot.lock().unwrap();
                     if let Some(curr) = guard.as_ref() {
-                        if Arc::ptr_eq(curr, &session) {
+                        if Arc::ptr_eq(&curr.session, &session) {
                             *guard = None;
                             true
                         } else {
@@ -293,8 +352,6 @@ pub unsafe extern "C" fn vela_server_start_ex(
         fingerprint,
         p2p_endpoint_id,
         port,
-        abr,
-        cb,
     }))
 }
 
@@ -404,7 +461,13 @@ pub unsafe extern "C" fn vela_server_send_file(
     let total_bytes = meta.len();
 
     let h = unsafe { &*handle };
-    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+    let Some(sess) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.session.clone())
+    else {
         return false;
     };
 
@@ -477,7 +540,13 @@ pub unsafe extern "C" fn vela_server_send_control_json(
     let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) else {
         return false;
     };
-    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+    let Some(sess) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.session.clone())
+    else {
         return false;
     };
     h.rt.spawn(async move {
@@ -486,7 +555,7 @@ pub unsafe extern "C" fn vela_server_send_control_json(
     true
 }
 
-/// Enqueues a single encoded video frame on a unidirectional QUIC stream.
+/// Enqueues a single encoded video frame on a unidirectional QUIC stream in strict call order.
 ///
 /// # Safety
 /// `handle` must be a live server handle; `payload` must be readable for `payload_len` bytes.
@@ -510,7 +579,13 @@ pub unsafe extern "C" fn vela_server_send_video(
         return false;
     };
     let h = unsafe { &*handle };
-    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+    let Some(video_tx) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.video_tx.clone())
+    else {
         return false;
     };
     let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, payload_len) });
@@ -523,18 +598,7 @@ pub unsafe extern "C" fn vela_server_send_video(
         codec,
         flags,
     };
-    let abr = h.abr.clone();
-    let cb = h.cb;
-    h.rt.spawn(async move {
-        if let Ok(stalled) = sess.send_video_frame(header, data).await
-            && stalled
-        {
-            let rtt = sess.rtt();
-            let _ = abr.lock().unwrap().on_sample(rtt, true);
-            cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
-        }
-    });
-    true
+    video_tx.send((header, data)).is_ok()
 }
 
 /// Enqueues a crisp still-sharpness frame on a unidirectional QUIC stream.
@@ -559,7 +623,13 @@ pub unsafe extern "C" fn vela_server_send_still(
         return false;
     };
     let h = unsafe { &*handle };
-    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+    let Some(sess) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.session.clone())
+    else {
         return false;
     };
     let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, payload_len) });
@@ -598,7 +668,13 @@ pub unsafe extern "C" fn vela_server_send_audio_frame(
         return false;
     };
     let h = unsafe { &*handle };
-    let Some(sess) = h.active_session.lock().unwrap().clone() else {
+    let Some(sess) = h
+        .active_session
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.session.clone())
+    else {
         return false;
     };
     let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, len) });
@@ -625,8 +701,8 @@ pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
         return;
     }
     let h = unsafe { Box::from_raw(handle) };
-    if let Some(sess) = h.active_session.lock().unwrap().take() {
-        sess.close();
+    if let Some(slot) = h.active_session.lock().unwrap().take() {
+        slot.session.close();
     }
     h.server.close();
     drop(h);

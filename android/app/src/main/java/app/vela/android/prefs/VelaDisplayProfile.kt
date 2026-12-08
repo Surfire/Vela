@@ -69,9 +69,9 @@ object VelaDisplayProfile {
                 DisplayZoomPreset.COMPACT -> 960
             }
             DeviceFormFactor.TABLET -> when (preset) {
-                DisplayZoomPreset.COMFORT -> 820
-                DisplayZoomPreset.STANDARD -> 960
-                DisplayZoomPreset.COMPACT -> 1120
+                DisplayZoomPreset.COMFORT -> 680
+                DisplayZoomPreset.STANDARD -> 800
+                DisplayZoomPreset.COMPACT -> 960
             }
         }
 
@@ -90,7 +90,18 @@ object VelaDisplayProfile {
         val longContainer = maxOf(safeW, safeH).toDouble()
         val aspectRatio = longContainer / shortContainer
 
-        val baseShortPx = targetShortLogicalPt(formFactor, preset) * DEFAULT_SCALE.toDouble()
+        // On tablets, STANDARD targets exact 1:1 physical panel pixels (e.g. 2560x1600 @2x on
+        // 11" tablets) to eliminate fractional HWC downscale blur and save ~31% encode/decode load.
+        val baseShortPx = if (formFactor == DeviceFormFactor.TABLET) {
+            val nativeShortPx = shortContainer.coerceIn(1200.0, 2160.0)
+            when (preset) {
+                DisplayZoomPreset.COMFORT -> (nativeShortPx * 0.85).coerceIn(1024.0, 1800.0)
+                DisplayZoomPreset.STANDARD -> nativeShortPx
+                DisplayZoomPreset.COMPACT -> (nativeShortPx * 1.20).coerceIn(1440.0, 2240.0)
+            }
+        } else {
+            targetShortLogicalPt(formFactor, preset) * DEFAULT_SCALE.toDouble()
+        }
         var shortPx = baseShortPx
         var longPx = baseShortPx * aspectRatio
 

@@ -9,6 +9,7 @@ pub mod abr;
 pub mod p2p;
 pub mod tls;
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -32,9 +33,12 @@ pub use p2p::VELA_P2P_ALPN;
 pub use tls::{HostIdentity, format_fingerprint_hex, parse_fingerprint_hex, sha256_fingerprint};
 
 /// Max time a reference video frame stream may remain queued before triggering a new GOP IDR.
-pub const REF_FRAME_STALL_MS: u64 = 120;
+pub const REF_FRAME_STALL_MS: u64 = 200;
 /// Max time a disposable non-reference video frame may remain queued before being reset.
 pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
+/// Max out-of-order video frames buffered within a GOP to heal minor Wi-Fi stream reordering
+/// without ever feeding out-of-order IPPP frames to the hardware decoder.
+pub const MAX_VIDEO_REORDER_FRAMES: usize = 4;
 /// Max bytes accepted for a single video/still stream payload (16 MiB safety bound).
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Max bytes accepted for a single audio packet payload (64 KiB safety bound).
@@ -334,6 +338,7 @@ fn build_transport_config() -> Arc<TransportConfig> {
     cfg.initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
     cfg.min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
     cfg.mtu_discovery_config(None);
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(20)) {
         cfg.max_idle_timeout(Some(timeout));
@@ -763,15 +768,108 @@ struct InFlightStream {
     abort_handle: tokio::task::AbortHandle,
 }
 
+#[derive(Default)]
+struct SendVideoState {
+    active_gop: u32,
+    stall_notified_gop: u32,
+    in_flight: Vec<InFlightStream>,
+}
+
+/// Small bounded GOP-aware reorder buffer that heals minor Wi-Fi/QUIC uni-stream reordering
+/// (e.g. a small P-frame arriving 0.5ms ahead of a larger preceding frame) so IPPP decoders
+/// always receive frames in strict monotonic `(gop_id, frame_id)` order.
+#[derive(Default)]
+struct VideoReorderBuffer {
+    latest_gop: u32,
+    next_expected_frame: Option<u32>,
+    buffered: BTreeMap<(u32, u32), (VideoFrameHeader, Bytes)>,
+}
+
+impl VideoReorderBuffer {
+    fn pop_ready(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
+        let expected = self.next_expected_frame?;
+        let ready = self.buffered.remove(&(self.latest_gop, expected))?;
+        self.next_expected_frame = Some(expected.wrapping_add(1));
+        Some(ready)
+    }
+
+    fn should_accept_header(&self, header: &VideoFrameHeader) -> bool {
+        if header.is_keyframe() && header.gop_id >= self.latest_gop {
+            return true;
+        }
+        if header.gop_id < self.latest_gop {
+            return false;
+        }
+        if header.gop_id == self.latest_gop
+            && let Some(expected) = self.next_expected_frame
+            && header.frame_id < expected
+        {
+            return false;
+        }
+        true
+    }
+
+    fn push(
+        &mut self,
+        header: VideoFrameHeader,
+        payload: Bytes,
+    ) -> Option<(VideoFrameHeader, Bytes)> {
+        if header.is_keyframe() && header.gop_id >= self.latest_gop {
+            // Keep any delta frames from this exact new GOP that arrived slightly ahead of the IDR,
+            // and drop everything from obsolete older GOPs.
+            let new_gop = header.gop_id;
+            let key_fid = header.frame_id;
+            self.buffered
+                .retain(|&(g, f), _| g == new_gop && f > key_fid);
+            self.latest_gop = new_gop;
+            self.next_expected_frame = Some(key_fid.wrapping_add(1));
+            return Some((header, payload));
+        }
+
+        if header.gop_id < self.latest_gop {
+            return None;
+        }
+
+        if header.gop_id == self.latest_gop {
+            match self.next_expected_frame {
+                None => {
+                    self.next_expected_frame = Some(header.frame_id.wrapping_add(1));
+                    return Some((header, payload));
+                }
+                Some(expected) if header.frame_id == expected => {
+                    self.next_expected_frame = Some(expected.wrapping_add(1));
+                    return Some((header, payload));
+                }
+                Some(expected) if header.frame_id < expected => {
+                    return None;
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Either an out-of-order P-frame in the current GOP or a delta from a newer GOP that beat
+        // its IDR by a fraction of a millisecond. Buffer briefly up to MAX_VIDEO_REORDER_FRAMES.
+        self.buffered
+            .insert((header.gop_id, header.frame_id), (header, payload));
+        if self.buffered.len() > MAX_VIDEO_REORDER_FRAMES
+            && let Some(((gop, fid), item)) = self.buffered.pop_first()
+        {
+            self.latest_gop = gop;
+            self.next_expected_frame = Some(fid.wrapping_add(1));
+            return Some(item);
+        }
+        None
+    }
+}
+
 /// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
 /// unified transparently across direct `quinn` QUIC and `iroh` P2P connections).
 pub struct VelaSession {
     conn: QuicConn,
     ctrl_send: Mutex<QuicSendStream>,
     ctrl_recv: Mutex<QuicRecvStream>,
-    in_flight_video: Mutex<Vec<InFlightStream>>,
-    active_send_gop: Mutex<u32>,
-    latest_recv_gop: Mutex<u32>,
+    send_video_state: Mutex<SendVideoState>,
+    recv_video_order: Mutex<VideoReorderBuffer>,
 }
 
 impl VelaSession {
@@ -780,9 +878,8 @@ impl VelaSession {
             conn,
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ctrl_recv),
-            in_flight_video: Mutex::new(Vec::new()),
-            active_send_gop: Mutex::new(0),
-            latest_recv_gop: Mutex::new(0),
+            send_video_state: Mutex::new(SendVideoState::default()),
+            recv_video_order: Mutex::new(VideoReorderBuffer::default()),
         }
     }
 
@@ -831,33 +928,33 @@ impl VelaSession {
     }
 
     /// Sends one encoded video frame on its own QUIC unidirectional stream with GOP-epoch fencing.
-    /// Returns `true` if a reference frame was detected as stalled (>120ms) and the caller
-    /// should trigger a fresh IDR keyframe on the encoder.
+    /// Opens the QUIC uni-stream in call order before spawning the async payload write so stream IDs
+    /// never invert across Tokio workers, and fires at most one stall/IDR signal per GOP so a brief
+    /// Wi-Fi hiccup cannot trigger cascading bitrate crashes.
     pub async fn send_video_frame(
         &self,
         header: VideoFrameHeader,
         payload: Bytes,
     ) -> Result<bool, TransportError> {
         let mut needs_idr = false;
+        let now = Instant::now();
         {
-            let mut active_gop = self.active_send_gop.lock().await;
-            let mut in_flight = self.in_flight_video.lock().await;
-            let now = Instant::now();
-
-            if header.is_keyframe() && header.gop_id > *active_gop {
-                *active_gop = header.gop_id;
+            let mut state = self.send_video_state.lock().await;
+            if header.is_keyframe() && header.gop_id > state.active_gop {
+                state.active_gop = header.gop_id;
                 // Abort any obsolete streams from older GOPs so they never block bandwidth.
-                for item in in_flight.iter() {
+                for item in &state.in_flight {
                     if item.gop_id < header.gop_id {
                         item.abort_handle.abort();
                     }
                 }
-                in_flight.retain(|item| item.gop_id >= header.gop_id);
+                state.in_flight.retain(|item| item.gop_id >= header.gop_id);
             } else {
                 // Prune finished or stalled streams with strict GOP reference discipline:
-                // disposable frames are cancelled after 80ms; stalled reference frames (>120ms)
-                // request a new IDR instead of breaking the IPPP chain mid-GOP.
-                in_flight.retain(|item| {
+                // disposable frames are cancelled after 80ms; stalled reference frames (>200ms)
+                // request at most ONE new IDR per GOP instead of cascading bitrate drops.
+                let mut saw_ref_stall = false;
+                state.in_flight.retain(|item| {
                     if item.abort_handle.is_finished() {
                         return false;
                     }
@@ -867,10 +964,14 @@ impl VelaSession {
                         return false;
                     }
                     if !item.is_disposable && age_ms > REF_FRAME_STALL_MS {
-                        needs_idr = true;
+                        saw_ref_stall = true;
                     }
                     true
                 });
+                if saw_ref_stall && state.stall_notified_gop < state.active_gop {
+                    state.stall_notified_gop = state.active_gop;
+                    needs_idr = true;
+                }
             }
         }
 
@@ -878,22 +979,22 @@ impl VelaSession {
         header.encode(&mut head);
         let head = head.freeze();
 
-        let conn = self.conn.clone();
+        // Open the QUIC unidirectional stream sequentially before spawning payload write
+        // so consecutive IPPP frames receive monotonic QUIC stream IDs on the wire.
+        let mut uni = self.conn.open_uni().await?;
         let handle = tokio::spawn(async move {
-            if let Ok(mut uni) = conn.open_uni().await {
-                if uni.write_all(&head).await.is_ok() && uni.write_all(&payload).await.is_ok() {
-                    uni.finish();
-                } else {
-                    uni.reset(1);
-                }
+            if uni.write_all(&head).await.is_ok() && uni.write_all(&payload).await.is_ok() {
+                uni.finish();
+            } else {
+                uni.reset(1);
             }
         });
 
-        let mut in_flight = self.in_flight_video.lock().await;
-        in_flight.push(InFlightStream {
+        let mut state = self.send_video_state.lock().await;
+        state.in_flight.push(InFlightStream {
             gop_id: header.gop_id,
             is_disposable: header.is_disposable(),
-            started_at: Instant::now(),
+            started_at: now,
             abort_handle: handle.abort_handle(),
         });
         Ok(needs_idr)
@@ -1151,8 +1252,14 @@ impl VelaSession {
     }
 
     /// Receives the next valid media frame (VideoFrame, StillFrame, or AudioFrame), silently
-    /// dropping obsolete video frames from superseded GOPs.
+    /// dropping obsolete video frames from superseded GOPs and healing minor Wi-Fi reordering
+    /// within a GOP so IPPP hardware decoders always see strictly ordered frames.
     pub async fn recv_media(&self) -> Result<ReceivedMedia, TransportError> {
+        // Fast path: drain any already-buffered consecutive video frame immediately.
+        if let Some((header, payload)) = self.recv_video_order.lock().await.pop_ready() {
+            return Ok(ReceivedMedia::Video { header, payload });
+        }
+
         loop {
             let mut uni = self.conn.accept_uni().await?;
             let mut kind_byte = [0u8; 1];
@@ -1172,12 +1279,10 @@ impl VelaSession {
                         continue;
                     };
 
-                    // GOP epoch fence: drop frames belonging to an already-superseded GOP.
+                    // GOP epoch & monotonic frame fence: drop frames already superseded before reading body.
                     {
-                        let mut latest = self.latest_recv_gop.lock().await;
-                        if header.is_keyframe() && header.gop_id >= *latest {
-                            *latest = header.gop_id;
-                        } else if header.gop_id < *latest {
+                        let order = self.recv_video_order.lock().await;
+                        if !order.should_accept_header(&header) {
                             uni.stop(0);
                             continue;
                         }
@@ -1186,10 +1291,17 @@ impl VelaSession {
                     let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
                         continue;
                     };
-                    return Ok(ReceivedMedia::Video {
-                        header,
-                        payload: Bytes::from(body),
-                    });
+                    let ready = self
+                        .recv_video_order
+                        .lock()
+                        .await
+                        .push(header, Bytes::from(body));
+                    if let Some((ready_hdr, ready_payload)) = ready {
+                        return Ok(ReceivedMedia::Video {
+                            header: ready_hdr,
+                            payload: ready_payload,
+                        });
+                    }
                 }
                 UniStreamKind::StillFrame => {
                     let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
@@ -1826,5 +1938,67 @@ mod tests {
         assert!(matches!(pong, ControlMessage::Pong { ts_us: 1, .. }));
         client.close();
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn video_reorder_buffer_heals_out_of_order_p_frames_and_new_gop_races() {
+        let make_hdr = |gop_id: u32, frame_id: u32, key: bool| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: frame_id as u64 * 16_666,
+            width: 2560,
+            height: 1600,
+            codec: VideoCodec::Hevc,
+            flags: if key { VIDEO_FLAG_KEYFRAME } else { 0 },
+        };
+
+        let mut buf = VideoReorderBuffer::default();
+        // Receive IDR gop=1 frame=1
+        let f1 = buf
+            .push(make_hdr(1, 1, true), Bytes::from_static(b"idr1"))
+            .expect("idr immediate");
+        assert_eq!(f1.0.frame_id, 1);
+
+        // Frame 3 arrives slightly before Frame 2 over Wi-Fi: must wait cleanly
+        assert!(
+            buf.push(make_hdr(1, 3, false), Bytes::from_static(b"p3"))
+                .is_none()
+        );
+        // Frame 2 arrives: delivered immediately, then pop_ready yields Frame 3 in strict order
+        let f2 = buf
+            .push(make_hdr(1, 2, false), Bytes::from_static(b"p2"))
+            .expect("frame 2 immediate");
+        assert_eq!(f2.0.frame_id, 2);
+        let f3 = buf.pop_ready().expect("frame 3 released in order");
+        assert_eq!(f3.0.frame_id, 3);
+        assert!(buf.pop_ready().is_none());
+
+        // New GOP race: P-frame (gop=2, frame=11) arrives before IDR (gop=2, frame=10)
+        assert!(
+            buf.push(make_hdr(2, 11, false), Bytes::from_static(b"g2p11"))
+                .is_none()
+        );
+        let f10 = buf
+            .push(make_hdr(2, 10, true), Bytes::from_static(b"g2idr10"))
+            .expect("gop 2 idr immediate");
+        assert_eq!((f10.0.gop_id, f10.0.frame_id), (2, 10));
+        let f11 = buf
+            .pop_ready()
+            .expect("gop 2 p11 preserved and delivered right after idr");
+        assert_eq!((f11.0.gop_id, f11.0.frame_id), (2, 11));
+
+        // Obsolete GOP 1 frame is rejected outright
+        assert!(!buf.should_accept_header(&make_hdr(1, 99, false)));
+
+        // Genuine gap exceeding MAX_VIDEO_REORDER_FRAMES drains without deadlocking
+        for fid in 13..=(13 + MAX_VIDEO_REORDER_FRAMES as u32) {
+            let res = buf.push(make_hdr(2, fid, false), Bytes::from_static(b"gap"));
+            if fid < 13 + MAX_VIDEO_REORDER_FRAMES as u32 {
+                assert!(res.is_none());
+            } else {
+                let drained = res.expect("overflow must drain lowest frame");
+                assert_eq!(drained.0.frame_id, 13);
+            }
+        }
     }
 }

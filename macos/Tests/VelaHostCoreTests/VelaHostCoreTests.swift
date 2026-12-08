@@ -915,6 +915,8 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.initialBitrateKbps, 20_000)
         XCTAssertEqual(CapturePipeline.minBitrateKbps, 2_000)
         XCTAssertEqual(CapturePipeline.maxBitrateKbps, 25_000)
+        XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 600)
+        XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 10.0)
         XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled)
 
         // Verify bitrate clamping floor (2_000) and ceiling (25_000)
@@ -930,11 +932,13 @@ final class VelaHostCoreTests: XCTestCase {
             onStill: { _, _, _, _, _, _ in }
         ))
         XCTAssertEqual(pipeline.currentBitrateKbps, 20_000)
-        pipeline.updateBitrate(kbps: 24_000, fps: 60)
+        XCTAssertFalse(pipeline.updateBitrate(kbps: 20_000, fps: 60), "Unchanged bitrate/fps must be a no-op to avoid VideoToolbox QP pumping")
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 24_000, fps: 60))
         XCTAssertEqual(pipeline.currentBitrateKbps, 24_000)
-        pipeline.updateBitrate(kbps: 50_000, fps: 60)
+        XCTAssertFalse(pipeline.updateBitrate(kbps: 24_000, fps: 60))
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 50_000, fps: 60))
         XCTAssertEqual(pipeline.currentBitrateKbps, 25_000)
-        pipeline.updateBitrate(kbps: 100, fps: 30)
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 100, fps: 30))
         XCTAssertEqual(pipeline.currentBitrateKbps, 2_000)
 
         // Verify VTCompressionSession accepts unified ITU-R BT.709 VUI color properties with noErr
