@@ -1,12 +1,82 @@
-//! Windows.Graphics.Capture (WGC) + D3D11 GPU VideoProcessor NV12 + Media Foundation
+//! Windows.Graphics.Capture (WGC) + D3D11 GPU VideoProcessor NV12/P010 + Media Foundation
 //! hardware H.264/HEVC capture pipeline (supporting both Async HW MFTs such as NVENC/AMF/QSV
-//! and synchronous MFT fallback) outputting low-latency BT.709 Full-Range Annex-B frames.
+//! and synchronous MFT fallback) outputting low-latency BT.709 Full-Range Annex-B frames,
+//! 250ms idle lossless 4:4:4 PNG still overlays, and GDI fallback for `WinSta0\Winlogon`.
+
+#[path = "still_frame.rs"]
+pub mod still_frame;
+
+pub use still_frame::{EncodedStillFrame, StillFrameDebouncer, encode_bgra_to_png};
 
 use anyhow::Result;
 use bytes::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use vela_protocol::{VIDEO_FLAG_KEYFRAME, VideoCodec, VideoFrameHeader};
+use vela_protocol::{
+    VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT, VideoCodec, VideoFrameHeader,
+};
+
+/// Requested video color depth & chroma subsampling mode (wire-compatible with macOS Vela).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoColorMode {
+    #[default]
+    Auto,
+    Sdr8Bit420,
+    Hdr10Bit420,
+    Chroma444,
+}
+
+impl VideoColorMode {
+    /// Parses the wire `VideoQualityControl.color_mode` string into a [`VideoColorMode`].
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "10bit_420" | "10bit" | "hdr10" | "p010" => Self::Hdr10Bit420,
+            "444" | "chroma444" | "4:4:4" => Self::Chroma444,
+            _ => Self::Sdr8Bit420,
+        }
+    }
+
+    /// Returns the canonical wire representation matching macOS `VelaVideoColorMode`.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sdr8Bit420 => "8bit_420",
+            Self::Hdr10Bit420 => "10bit_420",
+            Self::Chroma444 => "444",
+        }
+    }
+}
+
+/// Optional extended capture parameters (color profile & exact Windows display device targeting)
+/// kept separate from [`CaptureConfig`] for backwards-compatible struct initialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureExtras {
+    pub color_mode: VideoColorMode,
+    /// Exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to bind WGC directly instead of
+    /// guessing by primary/virtual preference. Falls back cleanly if the device is absent.
+    pub target_device_name: Option<String>,
+}
+
+/// Returns `true` when 10-bit `P010` HEVC Main10 encoding should be attempted.
+pub fn wants_p010_hevc(codec: VideoCodec, color_mode: VideoColorMode) -> bool {
+    codec == VideoCodec::Hevc && color_mode == VideoColorMode::Hdr10Bit420
+}
+
+/// Tags v0.3 color-depth / chroma flags (`VIDEO_FLAG_TEN_BIT`, `VIDEO_FLAG_CHROMA_444`) on a
+/// [`VideoFrameHeader`] without disturbing keyframe/disposable bits.
+pub fn apply_video_color_flags(
+    header: &mut VideoFrameHeader,
+    is_ten_bit: bool,
+    is_chroma_444: bool,
+) {
+    if is_ten_bit {
+        header.flags |= VIDEO_FLAG_TEN_BIT;
+    }
+    if is_chroma_444 {
+        header.flags |= VIDEO_FLAG_CHROMA_444;
+    }
+}
 
 /// Video capture & encoder configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,25 +386,64 @@ pub fn probe_gpu_encoder_pipeline(
     }
 }
 
+/// Captures the thread's active desktop via GDI (`GetDC(None)` + `BitBlt(SRCCOPY | CAPTUREBLT)` +
+/// top-down 32bpp `GetDIBits`) as `(width, height, bgra_bytes)` with opaque alpha (`255`).
+///
+/// Intended as a Winlogon / Secure Desktop fallback when WGC is unavailable (e.g. Windows lock
+/// screen under the `SYSTEM` service after switching the thread desktop to `WinSta0\Winlogon`).
+pub fn capture_gdi_desktop_bgra() -> Result<(u16, u16, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        windows_impl::capture_gdi_desktop_bgra_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("GDI desktop capture is only available on Windows")
+    }
+}
+
+/// Captures the thread's active desktop via GDI and encodes a lossless crisp PNG [`EncodedStillFrame`]
+/// (`<= 2560` long edge, `<= 6 MiB` payload guard) for smooth 5–10 FPS Winlogon lock-screen streaming.
+pub fn capture_gdi_still_frame(gop_id: u32, frame_id: u32) -> Result<EncodedStillFrame> {
+    let (w, h, bgra) = capture_gdi_desktop_bgra()?;
+    still_frame::build_still_frame_png(
+        gop_id,
+        frame_id,
+        &bgra,
+        u32::from(w),
+        u32::from(h),
+        usize::from(w) * 4,
+        still_frame::STILL_MAX_LONG_EDGE,
+    )
+}
+
 /// Native WGC + D3D11 VideoProcessor + Media Foundation capture session wrapper.
 pub struct CapturePipeline {
     #[cfg(windows)]
     inner: windows_impl::WgcMfPipeline,
     #[cfg(not(windows))]
     _config: CaptureConfig,
+    #[cfg(not(windows))]
+    _extras: CaptureExtras,
 }
 
 impl CapturePipeline {
     /// Initializes WGC for the selected display and opens a Media Foundation H.264/HEVC encoder.
     pub fn start(config: CaptureConfig) -> Result<Self> {
+        Self::start_with_extras(config, CaptureExtras::default())
+    }
+
+    /// Initializes WGC with explicit [`CaptureExtras`] (10-bit P010 color mode and/or exact
+    /// Windows display device targeting such as `r"\\.\DISPLAY2"`).
+    pub fn start_with_extras(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
         #[cfg(windows)]
         {
-            let inner = windows_impl::WgcMfPipeline::start(config)?;
+            let inner = windows_impl::WgcMfPipeline::start(config, extras)?;
             Ok(Self { inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = config;
+            let _ = (&config, &extras);
             anyhow::bail!("WGC + Media Foundation capture is only supported on Windows 10/11")
         }
     }
@@ -383,6 +492,18 @@ impl CapturePipeline {
         }
     }
 
+    pub fn is_ten_bit(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.is_ten_bit
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self._extras;
+            false
+        }
+    }
+
     pub fn set_hide_cursor(&mut self, hide: bool) {
         #[cfg(windows)]
         {
@@ -422,6 +543,25 @@ impl CapturePipeline {
         }
     }
 
+    /// Performs a single on-demand GPU-to-CPU BGRA staging copy of the last captured WGC frame
+    /// and encodes it as a crisp lossless PNG [`EncodedStillFrame`] (`<= 2560` long edge,
+    /// `<= 6 MiB` guard). Must only be invoked after `>= 250ms` of visual stillness.
+    pub fn capture_still_frame(
+        &mut self,
+        gop_id: u32,
+        frame_id: u32,
+    ) -> Result<Option<EncodedStillFrame>> {
+        #[cfg(windows)]
+        {
+            self.inner.capture_still_frame(gop_id, frame_id)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras, gop_id, frame_id);
+            Ok(None)
+        }
+    }
+
     /// Legacy convenience wrapper kept for direct tests.
     pub fn try_capture_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
         self.poll_encoded_frame(false)
@@ -435,10 +575,23 @@ pub fn spawn_capture_loop(
     control: Arc<CaptureControl>,
     tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_capture_loop_with_still(config, CaptureExtras::default(), control, tx, None)
+}
+
+/// Spawns a dedicated background capture+encode OS thread supporting [`CaptureExtras`] (10-bit
+/// P010 HEVC & device-targeted monitor capture) and optional 250ms idle lossless PNG still-frame
+/// emission on `still_tx` with zero GPU readback during active motion.
+pub fn spawn_capture_loop_with_still(
+    config: CaptureConfig,
+    extras: CaptureExtras,
+    control: Arc<CaptureControl>,
+    video_tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+    still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("vela-win-capture".to_string())
         .spawn(move || {
-            let mut pipeline = match CapturePipeline::start(config.clone()) {
+            let mut pipeline = match CapturePipeline::start_with_extras(config.clone(), extras) {
                 Ok(p) => p,
                 Err(err) => {
                     tracing::error!("[vela-win-capture] failed to start capture pipeline: {err:#}");
@@ -447,12 +600,14 @@ pub fn spawn_capture_loop(
             };
             let (ew, eh) = pipeline.active_dimensions();
             tracing::info!(
-                "[vela-win-capture] started {}x{} codec={:?} hw={} gpu_zero_copy={} target_fps={}",
+                "[vela-win-capture] started {}x{} codec={:?} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
                 ew,
                 eh,
                 pipeline.active_codec(),
+                pipeline.is_ten_bit(),
                 pipeline.is_hardware_encoder(),
                 pipeline.is_gpu_zero_copy(),
+                still_tx.is_some(),
                 control.target_fps()
             );
 
@@ -460,10 +615,12 @@ pub fn spawn_capture_loop(
             let mut last_hide_cursor = config.hide_cursor;
             let mut last_bitrate_kbps = config.bitrate_kbps;
             let mut sent_frames: u64 = 0;
+            let mut sent_stills: u64 = 0;
             let mut stats_window_start = std::time::Instant::now();
             let mut stats_frames: u64 = 0;
+            let mut still_debouncer = StillFrameDebouncer::new();
 
-            while !control.is_stopped() && !tx.is_closed() {
+            while !control.is_stopped() && !video_tx.is_closed() {
                 let tick_start = std::time::Instant::now();
                 let target_fps = control.target_fps();
                 let frame_budget = std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
@@ -490,22 +647,55 @@ pub fn spawn_capture_loop(
                         if force_kf && frame.header.is_keyframe() {
                             last_kf_gen = cur_kf_gen;
                         }
+                        still_debouncer.on_motion_frame(
+                            frame.header.gop_id,
+                            frame.header.frame_id,
+                            std::time::Instant::now(),
+                        );
                         sent_frames += 1;
                         stats_frames += 1;
                         if sent_frames == 1 {
                             tracing::info!(
-                                "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} bytes={}",
+                                "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} bytes={}",
                                 frame.header.gop_id,
                                 frame.header.frame_id,
                                 frame.header.is_keyframe(),
+                                frame.header.is_ten_bit(),
                                 frame.payload.len()
                             );
                         }
-                        if tx.blocking_send(frame).is_err() {
+                        if video_tx.blocking_send(frame).is_err() {
                             break;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if let Some(stx) = still_tx.as_ref()
+                            && !stx.is_closed()
+                            && let Some((gop_id, frame_id)) =
+                                still_debouncer.should_emit_still(std::time::Instant::now())
+                        {
+                            match pipeline.capture_still_frame(gop_id, frame_id) {
+                                Ok(Some(still)) => {
+                                    sent_stills += 1;
+                                    tracing::debug!(
+                                        "[vela-win-capture] emitted 250ms still PNG: gop={} id={} {}x{} bytes={}",
+                                        still.header.gop_id,
+                                        still.header.frame_id,
+                                        still.header.width,
+                                        still.header.height,
+                                        still.payload.len()
+                                    );
+                                    let _ = stx.try_send(still);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "[vela-win-capture] still PNG skipped: {err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     Err(err) => {
                         tracing::warn!("[vela-win-capture] frame error: {err:#}");
                         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -516,11 +706,12 @@ pub fn spawn_capture_loop(
                     if stats_frames > 0 {
                         let secs = stats_window_start.elapsed().as_secs_f64();
                         tracing::debug!(
-                            "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={})",
+                            "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
                             stats_frames as f64 / secs,
                             target_fps,
                             last_bitrate_kbps,
-                            sent_frames
+                            sent_frames,
+                            sent_stills
                         );
                     }
                     stats_window_start = std::time::Instant::now();
@@ -535,7 +726,9 @@ pub fn spawn_capture_loop(
                 }
             }
 
-            tracing::info!("[vela-win-capture] stopped cleanly after {sent_frames} frames");
+            tracing::info!(
+                "[vela-win-capture] stopped cleanly after {sent_frames} frames ({sent_stills} stills)"
+            );
         })
         .expect("spawn vela-win-capture thread")
 }
@@ -543,8 +736,9 @@ pub fn spawn_capture_loop(
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        CaptureBackendStatus, CaptureConfig, EncodedVideoFrame, bgra_to_nv12_bt709_full,
-        compute_encode_dimensions, make_video_header,
+        CaptureBackendStatus, CaptureConfig, CaptureExtras, EncodedStillFrame, EncodedVideoFrame,
+        apply_video_color_flags, bgra_to_nv12_bt709_full, compute_encode_dimensions,
+        make_video_header, still_frame, wants_p010_hevc,
     };
     use crate::display::target_hmonitor;
     use anyhow::{Context, Result, anyhow};
@@ -553,12 +747,13 @@ mod windows_impl {
     use std::time::{Duration, Instant};
     use vela_protocol::VideoCodec;
     use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+        GraphicsCaptureSession,
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::{HMODULE, RECT};
+    use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
     };
@@ -579,9 +774,15 @@ mod windows_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
-        DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+        EnumDisplayMonitors, GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, HBITMAP, HDC,
+        HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    };
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -590,17 +791,19 @@ mod windows_impl {
         METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-        MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-        MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_VIDEO_TRANSFER_FUNCTION,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
         MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
         MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
         MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+        MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+        eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -610,10 +813,200 @@ mod windows_impl {
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::{GUID, Interface};
+    use windows_core::BOOL;
 
     fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
         (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// Resolves an exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to its `HMONITOR`
+    /// via `EnumDisplayMonitors` + `GetMonitorInfoW`, falling back cleanly to `target_hmonitor`.
+    fn resolve_target_hmonitor(
+        prefer_virtual: bool,
+        target_device_name: Option<&str>,
+    ) -> Option<HMONITOR> {
+        if let Some(target) = target_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            struct Lookup<'a> {
+                target: &'a str,
+                found: Option<HMONITOR>,
+            }
+            unsafe extern "system" fn cb(
+                hmon: HMONITOR,
+                _hdc: HDC,
+                _rect: *mut RECT,
+                lparam: LPARAM,
+            ) -> BOOL {
+                let state = unsafe { &mut *(lparam.0 as *mut Lookup<'_>) };
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if unsafe {
+                    GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool()
+                } {
+                    let dev = utf16_z_to_string(&info.szDevice);
+                    if dev.eq_ignore_ascii_case(state.target) {
+                        state.found = Some(hmon);
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+
+            let mut lookup = Lookup {
+                target,
+                found: None,
+            };
+            let ptr = (&raw mut lookup) as isize;
+            let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
+            if let Some(hmon) = lookup.found {
+                return Some(hmon);
+            }
+            tracing::warn!(
+                "[vela-win-capture] target device '{}' not found; falling back to default monitor selection",
+                target
+            );
+        }
+        target_hmonitor(prefer_virtual)
+    }
+
+    /// Captures the thread's active desktop (including `WinSta0\Winlogon` when switched by the
+    /// SYSTEM service) via GDI `BitBlt(SRCCOPY | CAPTUREBLT)` + top-down 32bpp `GetDIBits`.
+    pub fn capture_gdi_desktop_bgra_win32() -> Result<(u16, u16, Vec<u8>)> {
+        struct ScreenDcGuard(HDC);
+        impl Drop for ScreenDcGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = ReleaseDC(None, self.0);
+                }
+            }
+        }
+        struct MemDcGuard(HDC);
+        impl Drop for MemDcGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+        struct BitmapGuard(HBITMAP);
+        impl Drop for BitmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(self.0.0));
+                }
+            }
+        }
+        struct SelectGuard {
+            dc: HDC,
+            old: HGDIOBJ,
+        }
+        impl Drop for SelectGuard {
+            fn drop(&mut self) {
+                if !self.old.is_invalid() {
+                    unsafe {
+                        let _ = SelectObject(self.dc, self.old);
+                    }
+                }
+            }
+        }
+
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            anyhow::bail!("GetDC(None) failed on active desktop");
+        }
+        let _screen_guard = ScreenDcGuard(screen_dc);
+
+        let raw_w = unsafe { GetDeviceCaps(Some(screen_dc), DESKTOPHORZRES) };
+        let raw_h = unsafe { GetDeviceCaps(Some(screen_dc), DESKTOPVERTRES) };
+        let w = if raw_w > 0 {
+            raw_w
+        } else {
+            unsafe { GetSystemMetrics(SM_CXSCREEN) }
+        };
+        let h = if raw_h > 0 {
+            raw_h
+        } else {
+            unsafe { GetSystemMetrics(SM_CYSCREEN) }
+        };
+        if w <= 0 || h <= 0 {
+            anyhow::bail!("invalid GDI desktop dimensions: {w}x{h}");
+        }
+        let width_u16 = u16::try_from(w).context("GDI desktop width exceeds u16::MAX")?;
+        let height_u16 = u16::try_from(h).context("GDI desktop height exceeds u16::MAX")?;
+
+        let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if mem_dc.is_invalid() {
+            anyhow::bail!("CreateCompatibleDC failed");
+        }
+        let _mem_guard = MemDcGuard(mem_dc);
+
+        let hbm = unsafe { CreateCompatibleBitmap(screen_dc, w, h) };
+        if hbm.is_invalid() {
+            anyhow::bail!("CreateCompatibleBitmap({w}x{h}) failed");
+        }
+        let _bm_guard = BitmapGuard(hbm);
+
+        let old_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(hbm.0)) };
+        let _sel_guard = SelectGuard {
+            dc: mem_dc,
+            old: old_obj,
+        };
+
+        unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen_dc),
+                0,
+                0,
+                SRCCOPY | CAPTUREBLT,
+            )
+        }
+        .context("GDI BitBlt(SRCCOPY | CAPTUREBLT) failed")?;
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // Negative height requests top-down BGRA scanlines.
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+
+        let total_bytes = usize::from(width_u16)
+            .checked_mul(usize::from(height_u16))
+            .and_then(|px| px.checked_mul(4))
+            .context("GDI BGRA buffer size overflow")?;
+        let mut bgra = vec![0u8; total_bytes];
+        let lines = unsafe {
+            GetDIBits(
+                mem_dc,
+                hbm,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines <= 0 {
+            anyhow::bail!("GetDIBits returned {lines} scanlines for {w}x{h} desktop");
+        }
+
+        // GDI 32bpp BI_RGB leaves the alpha channel undefined (often 0); force opaque alpha so
+        // downstream RGBA PNG decoding on Android never produces a transparent overlay.
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok((width_u16, height_u16, bgra))
     }
 
     fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
@@ -676,20 +1069,21 @@ mod windows_impl {
         Ok((d, c, false))
     }
 
-    struct GpuNv12Converter {
+    struct GpuYuvConverter {
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
-        nv12_tex: ID3D11Texture2D,
+        output_tex: ID3D11Texture2D,
         output_view: ID3D11VideoProcessorOutputView,
+        is_p010: bool,
         src_w: u32,
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
     }
 
-    impl GpuNv12Converter {
+    impl GpuYuvConverter {
         fn create(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
@@ -697,6 +1091,7 @@ mod windows_impl {
             src_h: u32,
             dst_w: u32,
             dst_h: u32,
+            is_p010: bool,
         ) -> Result<Self> {
             let video_device: ID3D11VideoDevice = device.cast()?;
             let video_context: ID3D11VideoContext = context.cast()?;
@@ -713,12 +1108,17 @@ mod windows_impl {
             let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }?;
             let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }?;
 
+            let out_fmt = if is_p010 {
+                DXGI_FORMAT_P010
+            } else {
+                DXGI_FORMAT_NV12
+            };
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: dst_w,
                 Height: dst_h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: out_fmt,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -728,9 +1128,10 @@ mod windows_impl {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut nv12_tex_opt: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut nv12_tex_opt)) }?;
-            let nv12_tex = nv12_tex_opt.ok_or_else(|| anyhow!("NV12 texture creation failed"))?;
+            let mut out_tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt)) }?;
+            let output_tex =
+                out_tex_opt.ok_or_else(|| anyhow!("YUV output texture creation failed"))?;
 
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -741,7 +1142,7 @@ mod windows_impl {
             let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
             unsafe {
                 video_device.CreateVideoProcessorOutputView(
-                    &nv12_tex,
+                    &output_tex,
                     &enumerator,
                     &out_view_desc,
                     Some(&mut out_view_opt),
@@ -750,7 +1151,7 @@ mod windows_impl {
             let output_view =
                 out_view_opt.ok_or_else(|| anyhow!("VideoProcessorOutputView creation failed"))?;
 
-            // Configure BT.709 Full-Range RGB -> BT.709 Full-Range NV12 on the GPU.
+            // Configure BT.709 Full-Range RGB -> BT.709 Full-Range NV12/P010 on the GPU.
             if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
                 unsafe {
                     vc1.VideoProcessorSetStreamColorSpace1(
@@ -800,8 +1201,9 @@ mod windows_impl {
                 video_context,
                 enumerator,
                 processor,
-                nv12_tex,
+                output_tex,
                 output_view,
+                is_p010,
                 src_w,
                 src_h,
                 dst_w,
@@ -859,7 +1261,7 @@ mod windows_impl {
                 let _ = ManuallyDrop::take(&mut streams[0].pInputSurfaceRight);
             }
             blt_res?;
-            Ok(&self.nv12_tex)
+            Ok(&self.output_tex)
         }
     }
 
@@ -953,6 +1355,7 @@ mod windows_impl {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn configure_mft(
         mft: &IMFTransform,
         dxgi_manager: Option<&IMFDXGIDeviceManager>,
@@ -961,6 +1364,7 @@ mod windows_impl {
         fps: u32,
         bitrate_bps: u32,
         codec: VideoCodec,
+        use_p010: bool,
     ) -> Result<(bool, bool)> {
         let mut is_async = false;
         if let Ok(attrs) = unsafe { mft.GetAttributes() } {
@@ -985,6 +1389,11 @@ mod windows_impl {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
         };
+        let in_subtype = if use_p010 {
+            MFVideoFormat_P010
+        } else {
+            MFVideoFormat_NV12
+        };
         unsafe {
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out_type.SetGUID(&MF_MT_SUBTYPE, &out_subtype)?;
@@ -994,19 +1403,33 @@ mod windows_impl {
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
             out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            out_type.SetUINT32(
+                &MF_MT_VIDEO_TRANSFER_FUNCTION,
+                MFVideoTransFunc_709.0 as u32,
+            )?;
             out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
+            if use_p010 && codec == VideoCodec::Hevc {
+                out_type.SetUINT32(
+                    &MF_MT_MPEG2_PROFILE,
+                    eAVEncH265VProfile_Main_420_10.0 as u32,
+                )?;
+            }
             mft.SetOutputType(0, &out_type, 0)?;
         }
 
         let in_type: IMFMediaType = unsafe { MFCreateMediaType() }?;
         unsafe {
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &in_subtype)?;
             in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
             in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
             in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            in_type.SetUINT32(
+                &MF_MT_VIDEO_TRANSFER_FUNCTION,
+                MFVideoTransFunc_709.0 as u32,
+            )?;
             in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
             mft.SetInputType(0, &in_type, 0)?;
         }
@@ -1095,8 +1518,8 @@ mod windows_impl {
                 }
             };
 
-            let gpu_conv = GpuNv12Converter::create(&device, &context, w, h, w, h)
-                .context("GpuNv12Converter::create failed")?;
+            let gpu_conv = GpuYuvConverter::create(&device, &context, w, h, w, h, false)
+                .context("GpuYuvConverter::create failed")?;
 
             // Create synthetic BGRA8 GPU texture filled with a gradient pattern.
             let mut bgra_init = vec![0u8; (w * h * 4) as usize];
@@ -1142,6 +1565,7 @@ mod windows_impl {
                 fps_u32,
                 bitrate_bps,
                 prefer_codec,
+                false,
             )?;
             let ev_gen = if is_async {
                 Some(mft.cast::<IMFMediaEventGenerator>()?)
@@ -1327,10 +1751,13 @@ mod windows_impl {
         is_async_mft: bool,
         pub is_hw_encoder: bool,
         pub dxgi_zero_copy: bool,
-        gpu_conv: Option<GpuNv12Converter>,
-        staging_nv12: Option<ID3D11Texture2D>,
+        pub is_ten_bit: bool,
+        gpu_conv: Option<GpuYuvConverter>,
+        staging_yuv: Option<ID3D11Texture2D>,
         staging_bgra: Option<ID3D11Texture2D>,
-        nv12_buf: Vec<u8>,
+        still_staging_bgra: Option<ID3D11Texture2D>,
+        last_capture_frame: Option<Direct3D11CaptureFrame>,
+        yuv_buf: Vec<u8>,
         has_valid_frame: bool,
         pub enc_width: u16,
         pub enc_height: u16,
@@ -1344,7 +1771,7 @@ mod windows_impl {
     }
 
     impl WgcMfPipeline {
-        pub fn start(config: CaptureConfig) -> Result<Self> {
+        pub fn start(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
             let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
 
             if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
@@ -1353,8 +1780,11 @@ mod windows_impl {
                 }
                 anyhow::bail!("Windows.Graphics.Capture is not supported on this host");
             }
-            let hmonitor = target_hmonitor(config.prefer_virtual_display)
-                .ok_or_else(|| anyhow!("no active monitor found for WGC capture"))?;
+            let hmonitor = resolve_target_hmonitor(
+                config.prefer_virtual_display,
+                extras.target_device_name.as_deref(),
+            )
+            .ok_or_else(|| anyhow!("no active monitor found for WGC capture"))?;
 
             let (device, context, _hw_d3d) = create_d3d11_device()?;
             let dxgi_device: IDXGIDevice = device.cast()?;
@@ -1373,10 +1803,12 @@ mod windows_impl {
             let (enc_width, enc_height) =
                 compute_encode_dimensions(mon_w, mon_h, config.width, config.height);
 
+            // Pool size 4 ensures holding 1 latest frame reference for 250ms idle PNG still
+            // readback still leaves 3 free buffers for 120fps WGC motion capture.
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
+                4,
                 item_size,
             )?;
             let session = frame_pool.CreateCaptureSession(&item)?;
@@ -1399,21 +1831,87 @@ mod windows_impl {
                 }
             };
 
-            let gpu_conv = GpuNv12Converter::create(
-                &device,
-                &context,
-                u32::from(mon_w),
-                u32::from(mon_h),
-                u32::from(enc_width),
-                u32::from(enc_height),
-            )
-            .ok();
-
             let fps = u32::from(config.fps.clamp(15, 120));
             let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
 
-            // Try preferred codec first; if configure fails (e.g. missing HEVC HW MFT), fall back to H.264.
-            let (mft, active_codec, is_hw_encoder, is_async_mft, dxgi_zero_copy) = {
+            // Attempt 10-bit P010 HEVC Main10 when explicitly requested; fall back seamlessly to
+            // BT.709 8-bit NV12 if either D3D11 VideoProcessor P010 or the HW MFT rejects it.
+            let mut ten_bit_setup = None;
+            if wants_p010_hevc(config.codec, extras.color_mode) {
+                match GpuYuvConverter::create(
+                    &device,
+                    &context,
+                    u32::from(mon_w),
+                    u32::from(mon_h),
+                    u32::from(enc_width),
+                    u32::from(enc_height),
+                    true,
+                ) {
+                    Ok(p010_conv) => match find_video_encoder_mft(VideoCodec::Hevc) {
+                        Ok((mft_try, hw_try)) => match configure_mft(
+                            &mft_try,
+                            dxgi_manager.as_ref(),
+                            u32::from(enc_width),
+                            u32::from(enc_height),
+                            fps,
+                            bitrate_bps,
+                            VideoCodec::Hevc,
+                            true,
+                        ) {
+                            Ok((is_async, zc)) => {
+                                ten_bit_setup = Some((
+                                    Some(p010_conv),
+                                    mft_try,
+                                    VideoCodec::Hevc,
+                                    hw_try,
+                                    is_async,
+                                    zc,
+                                    true,
+                                ));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[vela-win-capture] 10-bit P010 HEVC MFT rejected ({err:#}); falling back to 8-bit BT.709 NV12"
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                "[vela-win-capture] HEVC MFT unavailable for 10-bit P010 ({err:#}); falling back to 8-bit BT.709 NV12"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            "[vela-win-capture] D3D11 VideoProcessor P010 unavailable ({err:#}); falling back to 8-bit BT.709 NV12"
+                        );
+                    }
+                }
+            }
+
+            let (
+                gpu_conv,
+                mft,
+                active_codec,
+                is_hw_encoder,
+                is_async_mft,
+                dxgi_zero_copy,
+                is_ten_bit,
+            ) = if let Some(s) = ten_bit_setup {
+                s
+            } else {
+                let gpu_conv = GpuYuvConverter::create(
+                    &device,
+                    &context,
+                    u32::from(mon_w),
+                    u32::from(mon_h),
+                    u32::from(enc_width),
+                    u32::from(enc_height),
+                    false,
+                )
+                .ok();
+
+                // Try preferred codec first; if configure fails (e.g. missing HEVC HW MFT), fall back to H.264.
                 let mut attempt_codecs = vec![config.codec];
                 if config.codec != VideoCodec::H264 {
                     attempt_codecs.push(VideoCodec::H264);
@@ -1436,6 +1934,7 @@ mod windows_impl {
                                 fps,
                                 bitrate_bps,
                                 codec_try,
+                                false,
                             ) {
                                 Ok((is_async, zc)) => {
                                     selected = Some((mft_try, codec_try, hw_try, is_async, zc));
@@ -1452,7 +1951,9 @@ mod windows_impl {
                     }
                 }
                 match selected {
-                    Some(s) => s,
+                    Some((mft_s, codec_s, hw_s, async_s, zc_s)) => {
+                        (gpu_conv, mft_s, codec_s, hw_s, async_s, zc_s, false)
+                    }
                     None => {
                         return Err(last_err
                             .unwrap_or_else(|| anyhow!("no usable Media Foundation encoder MFT")));
@@ -1480,10 +1981,13 @@ mod windows_impl {
                 is_async_mft,
                 is_hw_encoder,
                 dxgi_zero_copy: dxgi_zero_copy && gpu_conv.is_some(),
+                is_ten_bit,
                 gpu_conv,
-                staging_nv12: None,
+                staging_yuv: None,
                 staging_bgra: None,
-                nv12_buf: Vec::new(),
+                still_staging_bgra: None,
+                last_capture_frame: None,
+                yuv_buf: Vec::new(),
                 has_valid_frame: false,
                 enc_width,
                 enc_height,
@@ -1539,24 +2043,29 @@ mod windows_impl {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut desc) };
                     if (desc.Width != conv.src_w || desc.Height != conv.src_h)
-                        && let Ok(rebuilt) = GpuNv12Converter::create(
+                        && let Ok(rebuilt) = GpuYuvConverter::create(
                             &self.device,
                             &self.context,
                             desc.Width,
                             desc.Height,
                             conv.dst_w,
                             conv.dst_h,
+                            conv.is_p010,
                         )
                     {
                         *conv = rebuilt;
                     }
-                    let nv12_tex = conv.convert(&src_tex)?.clone();
+                    let yuv_tex = conv.convert(&src_tex)?.clone();
+                    let is_p010 = conv.is_p010;
                     if !self.dxgi_zero_copy {
-                        self.readback_nv12_texture(&nv12_tex)?;
+                        self.readback_yuv_texture(&yuv_tex, is_p010)?;
                     }
                 } else {
                     self.readback_bgra_cpu_nv12(&src_tex)?;
                 }
+                // Retain only the single latest WGC frame reference (zero GPU copy / zero readback
+                // during motion) so 250ms idle stillness can copy it ONCE to staging for crisp PNG.
+                self.last_capture_frame = Some(frame);
                 self.has_valid_frame = true;
                 true
             } else {
@@ -1587,7 +2096,7 @@ mod windows_impl {
                 return Ok(None);
             }
 
-            let header = make_video_header(
+            let mut header = make_video_header(
                 &mut self.gop_id,
                 &mut self.frame_id,
                 pts_us,
@@ -1596,7 +2105,78 @@ mod windows_impl {
                 self.codec,
                 &payload,
             );
+            apply_video_color_flags(&mut header, self.is_ten_bit, false);
             Ok(Some(EncodedVideoFrame { header, payload }))
+        }
+
+        /// Copies the last captured GPU BGRA texture ONCE to a lazily-allocated `D3D11_USAGE_STAGING`
+        /// texture and encodes a crisp lossless PNG [`EncodedStillFrame`].
+        pub fn capture_still_frame(
+            &mut self,
+            gop_id: u32,
+            frame_id: u32,
+        ) -> Result<Option<EncodedStillFrame>> {
+            let Some(frame) = self.last_capture_frame.as_ref() else {
+                return Ok(None);
+            };
+            let surface = frame.Surface()?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+            let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            let needs_recreate = match &self.still_staging_bgra {
+                None => true,
+                Some(tex) => {
+                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { tex.GetDesc(&mut cur) };
+                    cur.Width != desc.Width
+                        || cur.Height != desc.Height
+                        || cur.Format != desc.Format
+                }
+            };
+            if needs_recreate {
+                let mut sdesc = desc;
+                sdesc.Usage = D3D11_USAGE_STAGING;
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sdesc.MiscFlags = 0;
+                let mut tex: Option<ID3D11Texture2D> = None;
+                unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                self.still_staging_bgra = tex;
+            }
+            let staging = self
+                .still_staging_bgra
+                .as_ref()
+                .ok_or_else(|| anyhow!("still BGRA staging texture missing"))?
+                .clone();
+
+            unsafe { self.context.CopyResource(&staging, &src_tex) };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            }?;
+            let row_pitch = mapped.RowPitch as usize;
+            let total = row_pitch.saturating_mul(desc.Height as usize);
+            let target_cap = u32::from(self.enc_width.max(self.enc_height))
+                .min(still_frame::STILL_MAX_LONG_EDGE);
+            let encoded = {
+                let bgra_slice =
+                    unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
+                still_frame::build_still_frame_png(
+                    gop_id,
+                    frame_id,
+                    bgra_slice,
+                    desc.Width,
+                    desc.Height,
+                    row_pitch,
+                    target_cap,
+                )
+            };
+            unsafe { self.context.Unmap(&staging, 0) };
+            encoded.map(Some)
         }
 
         fn build_input_sample(&self, pts_us: u64) -> Result<IMFSample> {
@@ -1606,12 +2186,16 @@ mod windows_impl {
                 && let Some(conv) = &self.gpu_conv
             {
                 let buf = unsafe {
-                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &conv.nv12_tex, 0, false)
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &conv.output_tex, 0, false)
                 }?;
-                // Set current length explicitly for NV12 DXGI buffer (width * height * 3 / 2).
-                let nv12_len = u32::from(self.enc_width) * u32::from(self.enc_height) * 3 / 2;
+                // NV12 uses 1.5 bytes/px (`w*h*3/2`); P010 uses 3.0 bytes/px (`w*h*3`).
+                let yuv_len = if conv.is_p010 {
+                    u32::from(self.enc_width) * u32::from(self.enc_height) * 3
+                } else {
+                    u32::from(self.enc_width) * u32::from(self.enc_height) * 3 / 2
+                };
                 unsafe {
-                    let _ = buf.SetCurrentLength(nv12_len);
+                    let _ = buf.SetCurrentLength(yuv_len);
                     sample.AddBuffer(&buf)?;
                     sample.SetSampleTime((pts_us * 10) as i64)?;
                     sample.SetSampleDuration(duration_100ns)?;
@@ -1619,16 +2203,16 @@ mod windows_impl {
                 return Ok(sample);
             }
 
-            if self.nv12_buf.is_empty() {
-                anyhow::bail!("NV12 staging buffer is empty");
+            if self.yuv_buf.is_empty() {
+                anyhow::bail!("YUV staging buffer is empty");
             }
-            let buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }?;
+            let buf = unsafe { MFCreateMemoryBuffer(self.yuv_buf.len() as u32) }?;
             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
             unsafe {
                 buf.Lock(&mut dst_ptr, None, None)?;
-                std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), dst_ptr, self.nv12_buf.len());
+                std::ptr::copy_nonoverlapping(self.yuv_buf.as_ptr(), dst_ptr, self.yuv_buf.len());
                 buf.Unlock()?;
-                buf.SetCurrentLength(self.nv12_buf.len() as u32)?;
+                buf.SetCurrentLength(self.yuv_buf.len() as u32)?;
                 sample.AddBuffer(&buf)?;
                 sample.SetSampleTime((pts_us * 10) as i64)?;
                 sample.SetSampleDuration(duration_100ns)?;
@@ -1741,15 +2325,17 @@ mod windows_impl {
             Ok(Some(payload))
         }
 
-        fn readback_nv12_texture(&mut self, nv12_tex: &ID3D11Texture2D) -> Result<()> {
+        fn readback_yuv_texture(&mut self, yuv_tex: &ID3D11Texture2D, is_p010: bool) -> Result<()> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { nv12_tex.GetDesc(&mut desc) };
-            let needs_recreate = match &self.staging_nv12 {
+            unsafe { yuv_tex.GetDesc(&mut desc) };
+            let needs_recreate = match &self.staging_yuv {
                 None => true,
                 Some(tex) => {
                     let mut cur = D3D11_TEXTURE2D_DESC::default();
                     unsafe { tex.GetDesc(&mut cur) };
-                    cur.Width != desc.Width || cur.Height != desc.Height
+                    cur.Width != desc.Width
+                        || cur.Height != desc.Height
+                        || cur.Format != desc.Format
                 }
             };
             if needs_recreate {
@@ -1760,14 +2346,14 @@ mod windows_impl {
                 sdesc.MiscFlags = 0;
                 let mut tex: Option<ID3D11Texture2D> = None;
                 unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
-                self.staging_nv12 = tex;
+                self.staging_yuv = tex;
             }
             let staging = self
-                .staging_nv12
+                .staging_yuv
                 .as_ref()
-                .ok_or_else(|| anyhow!("NV12 staging texture missing"))?
+                .ok_or_else(|| anyhow!("YUV staging texture missing"))?
                 .clone();
-            unsafe { self.context.CopyResource(&staging, nv12_tex) };
+            unsafe { self.context.CopyResource(&staging, yuv_tex) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
@@ -1776,15 +2362,16 @@ mod windows_impl {
             }?;
             let w = self.enc_width as usize;
             let h = self.enc_height as usize;
+            let row_bytes = if is_p010 { w * 2 } else { w };
             let pitch = mapped.RowPitch as usize;
             let uv_rows = h / 2;
-            self.nv12_buf.resize(w * h + w * uv_rows, 0);
+            self.yuv_buf.resize(row_bytes * (h + uv_rows), 0);
             let src_total = pitch.saturating_mul(h + uv_rows);
             let src = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), src_total) };
             for row in 0..(h + uv_rows) {
                 let s0 = row * pitch;
-                let d0 = row * w;
-                self.nv12_buf[d0..d0 + w].copy_from_slice(&src[s0..s0 + w]);
+                let d0 = row * row_bytes;
+                self.yuv_buf[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
             }
             unsafe { self.context.Unmap(&staging, 0) };
             Ok(())
@@ -1832,7 +2419,7 @@ mod windows_impl {
                 (desc.Width as usize).min(self.enc_width as usize),
                 (desc.Height as usize).min(self.enc_height as usize),
                 row_pitch,
-                &mut self.nv12_buf,
+                &mut self.yuv_buf,
             );
             unsafe { self.context.Unmap(&staging, 0) };
             Ok(())
@@ -1841,6 +2428,7 @@ mod windows_impl {
 
     impl Drop for WgcMfPipeline {
         fn drop(&mut self) {
+            self.last_capture_frame = None;
             let _ = self.frame_pool.Close();
             unsafe {
                 let _ = MFShutdown();
@@ -1948,5 +2536,80 @@ mod tests {
         assert_eq!(ctrl.keyframe_generation(), g0 + 1);
         ctrl.set_target_fps(240);
         assert_eq!(ctrl.target_fps(), 120);
+    }
+
+    #[test]
+    fn video_color_mode_parses_wire_strings_and_gates_p010_hevc() {
+        assert_eq!(VideoColorMode::from_wire("auto"), VideoColorMode::Auto);
+        assert_eq!(VideoColorMode::from_wire(""), VideoColorMode::Auto);
+        assert_eq!(
+            VideoColorMode::from_wire("10bit_420"),
+            VideoColorMode::Hdr10Bit420
+        );
+        assert_eq!(
+            VideoColorMode::from_wire(" 10BIT "),
+            VideoColorMode::Hdr10Bit420
+        );
+        assert_eq!(VideoColorMode::from_wire("444"), VideoColorMode::Chroma444);
+        assert_eq!(
+            VideoColorMode::from_wire("8bit_420"),
+            VideoColorMode::Sdr8Bit420
+        );
+        assert_eq!(VideoColorMode::Hdr10Bit420.as_wire(), "10bit_420");
+        assert_eq!(VideoColorMode::Auto.as_wire(), "auto");
+
+        assert!(wants_p010_hevc(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420
+        ));
+        assert!(!wants_p010_hevc(
+            VideoCodec::H264,
+            VideoColorMode::Hdr10Bit420
+        ));
+        assert!(!wants_p010_hevc(VideoCodec::Hevc, VideoColorMode::Auto));
+        assert!(!wants_p010_hevc(
+            VideoCodec::Hevc,
+            VideoColorMode::Sdr8Bit420
+        ));
+    }
+
+    #[test]
+    fn apply_video_color_flags_preserves_keyframe_bit_and_sets_ten_bit() {
+        let mut gop = 0;
+        let mut frame = 0;
+        let mut hdr = make_video_header(
+            &mut gop,
+            &mut frame,
+            1000,
+            2560,
+            1440,
+            VideoCodec::Hevc,
+            b"\x00\x00\x00\x01\x26\x01idr",
+        );
+        assert!(hdr.is_keyframe());
+        assert!(!hdr.is_ten_bit());
+
+        apply_video_color_flags(&mut hdr, true, false);
+        assert!(hdr.is_keyframe());
+        assert!(hdr.is_ten_bit());
+        assert!(!hdr.is_chroma_444());
+
+        apply_video_color_flags(&mut hdr, false, true);
+        assert!(hdr.is_keyframe());
+        assert!(hdr.is_ten_bit());
+        assert!(hdr.is_chroma_444());
+    }
+
+    #[test]
+    fn capture_extras_defaults_and_non_windows_gdi_returns_clean_error() {
+        let extras = CaptureExtras::default();
+        assert_eq!(extras.color_mode, VideoColorMode::Auto);
+        assert_eq!(extras.target_device_name, None);
+
+        #[cfg(not(windows))]
+        {
+            assert!(capture_gdi_desktop_bgra().is_err());
+            assert!(capture_gdi_still_frame(1, 1).is_err());
+        }
     }
 }
