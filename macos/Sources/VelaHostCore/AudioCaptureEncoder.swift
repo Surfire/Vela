@@ -27,11 +27,15 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
     public static let targetChannels: UInt8 = 2
     public static let framesPerPacket: Int = 960 // 20 ms at 48 kHz
     public static let targetBitrateBps: UInt32 = 96_000
+    /// Silence gap / clock discontinuity threshold (40ms) triggering PTS re-anchor & ring reset.
+    public static let silenceGapResetThresholdUs: UInt64 = 40_000
 
     /// Sentinel OSStatus returned from the AudioConverter input callback when the current
     /// 960-frame chunk has already been handed off and no more samples are queued yet
     /// (prevents AudioConverter from interpreting 0 packets as end-of-stream flush).
     private static let statusNoMoreDataNow: OSStatus = 0x5645_4C41 // 'VELA'
+    private static let floatsPerPacket: Int = framesPerPacket * Int(targetChannels) // 1920 floats
+    private static let packetDurationUs: UInt64 = 20_000
 
     private let lock = NSLock()
     private let onEncoded: EncodedAudioHandler
@@ -40,7 +44,17 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
     private var converter: AudioConverterRef?
     private var maxOutputPacketSize: Int = 4096
     private var activeCodec: VelaAudioCodec = .pcm16
-    private var pendingInterleaved: [Float] = []
+
+    // Reusable ring buffer and scratch buffers (eliminates per-20ms heap allocations).
+    private var ringBuffer: [Float]
+    private var ringReadIndex: Int = 0
+    private var ringCount: Int = 0
+    private var packetScratch: [Float]
+    private var opusOutputScratch: [UInt8]
+    private var interleavedScratch: [Float] = []
+    private var ablScratch: UnsafeMutableRawPointer?
+    private var ablScratchCapacity: Int = 0
+
     private var pendingBasePtsUs: UInt64?
     private var nextSeq: UInt32 = 0
 
@@ -52,20 +66,30 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
     public init(preferOpus: Bool = true, onEncoded: @escaping EncodedAudioHandler) {
         self.preferOpus = preferOpus
         self.onEncoded = onEncoded
-        self.pendingInterleaved.reserveCapacity(Self.framesPerPacket * Int(Self.targetChannels) * 4)
+        self.ringBuffer = [Float](repeating: 0, count: Self.floatsPerPacket * 8)
+        self.packetScratch = [Float](repeating: 0, count: Self.floatsPerPacket)
+        self.opusOutputScratch = [UInt8](repeating: 0, count: 4096)
+        self.interleavedScratch.reserveCapacity(Self.floatsPerPacket * 4)
         configureConverterLocked()
+        if opusOutputScratch.count < max(1024, maxOutputPacketSize) {
+            opusOutputScratch = [UInt8](repeating: 0, count: max(1024, maxOutputPacketSize))
+        }
     }
 
     deinit {
         if let conv = converter {
             AudioConverterDispose(conv)
         }
+        if let abl = ablScratch {
+            abl.deallocate()
+        }
     }
 
     /// Resets accumulated PCM frames and AudioConverter state cleanly (e.g. on capture restart).
     public func reset() {
         lock.withLock {
-            pendingInterleaved.removeAll(keepingCapacity: true)
+            ringReadIndex = 0
+            ringCount = 0
             pendingBasePtsUs = nil
             if let conv = converter {
                 AudioConverterReset(conv)
@@ -74,7 +98,7 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
     }
 
     /// Consumes a `CMSampleBuffer` from `ScreenCaptureKit` (`SCStreamOutputType.audio`),
-    /// handling both interleaved and non-interleaved Float32 / Int16 PCM cleanly.
+    /// handling both interleaved and non-interleaved Float32 / Int16 PCM cleanly with reusable buffers.
     public func process(sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferIsValid(sampleBuffer),
               CMSampleBufferDataIsReady(sampleBuffer),
@@ -90,7 +114,7 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsSec = CMTimeGetSeconds(pts)
-        let ptsUs: UInt64 = (ptsSec.isFinite && ptsSec > 0) ? UInt64(ptsSec * 1_000_000.0) : 0
+        let ptsUs: UInt64 = (ptsSec.isFinite && ptsSec > 0) ? UInt64((ptsSec * 1_000_000.0).rounded()) : 0
 
         // Query exact AudioBufferList size needed (non-interleaved stereo requires 2 AudioBuffers).
         var bufferListSizeNeeded = 0
@@ -108,174 +132,270 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
               bufferListSizeNeeded >= MemoryLayout<AudioBufferList>.size
         else { return }
 
-        let rawABL = UnsafeMutableRawPointer.allocate(
-            byteCount: bufferListSizeNeeded,
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { rawABL.deallocate() }
-        let ablPtr = rawABL.assumingMemoryBound(to: AudioBufferList.self)
-
-        var retainedBlockBuffer: CMBlockBuffer?
-        let fillStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: ablPtr,
-            bufferListSize: bufferListSizeNeeded,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
-            blockBufferOut: &retainedBlockBuffer
-        )
-        guard fillStatus == noErr else { return }
-        _ = retainedBlockBuffer // Keep CMBlockBuffer alive until copy finishes.
-
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        guard !buffers.isEmpty else { return }
-
-        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
-        let channelCount = max(1, Int(asbd.mChannelsPerFrame))
-
-        var interleaved = [Float]()
-        interleaved.reserveCapacity(numSamples * 2)
-
-        if isFloat && asbd.mBitsPerChannel == 32 {
-            if isNonInterleaved {
-                let leftBuf = buffers[0]
-                guard let leftRaw = leftBuf.mData else { return }
-                let leftCount = min(numSamples, Int(leftBuf.mDataByteSize) / MemoryLayout<Float>.size)
-                let leftPtr = leftRaw.assumingMemoryBound(to: Float.self)
-
-                if buffers.count >= 2, let rightRaw = buffers[1].mData {
-                    let rightCount = min(leftCount, Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size)
-                    let rightPtr = rightRaw.assumingMemoryBound(to: Float.self)
-                    for i in 0..<rightCount {
-                        interleaved.append(leftPtr[i])
-                        interleaved.append(rightPtr[i])
-                    }
-                } else {
-                    // Mono non-interleaved -> duplicate to stereo
-                    for i in 0..<leftCount {
-                        let s = leftPtr[i]
-                        interleaved.append(s)
-                        interleaved.append(s)
-                    }
-                }
-            } else {
-                let buf = buffers[0]
-                guard let raw = buf.mData else { return }
-                let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
-                let frameCount = min(numSamples, totalFloats / channelCount)
-                let ptr = raw.assumingMemoryBound(to: Float.self)
-                if channelCount == 2 {
-                    interleaved.append(contentsOf: UnsafeBufferPointer(start: ptr, count: frameCount * 2))
-                } else if channelCount == 1 {
-                    for i in 0..<frameCount {
-                        let s = ptr[i]
-                        interleaved.append(s)
-                        interleaved.append(s)
-                    }
-                } else {
-                    for i in 0..<frameCount {
-                        let base = i * channelCount
-                        interleaved.append(ptr[base])
-                        interleaved.append(ptr[base + 1])
-                    }
-                }
-            }
-        } else if !isFloat && asbd.mBitsPerChannel == 16 {
-            let scale: Float = 1.0 / 32768.0
-            if isNonInterleaved {
-                let leftBuf = buffers[0]
-                guard let leftRaw = leftBuf.mData else { return }
-                let leftCount = min(numSamples, Int(leftBuf.mDataByteSize) / MemoryLayout<Int16>.size)
-                let leftPtr = leftRaw.assumingMemoryBound(to: Int16.self)
-
-                if buffers.count >= 2, let rightRaw = buffers[1].mData {
-                    let rightCount = min(leftCount, Int(buffers[1].mDataByteSize) / MemoryLayout<Int16>.size)
-                    let rightPtr = rightRaw.assumingMemoryBound(to: Int16.self)
-                    for i in 0..<rightCount {
-                        interleaved.append(Float(leftPtr[i]) * scale)
-                        interleaved.append(Float(rightPtr[i]) * scale)
-                    }
-                } else {
-                    for i in 0..<leftCount {
-                        let s = Float(leftPtr[i]) * scale
-                        interleaved.append(s)
-                        interleaved.append(s)
-                    }
-                }
-            } else {
-                let buf = buffers[0]
-                guard let raw = buf.mData else { return }
-                let totalInt16 = Int(buf.mDataByteSize) / MemoryLayout<Int16>.size
-                let frameCount = min(numSamples, totalInt16 / channelCount)
-                let ptr = raw.assumingMemoryBound(to: Int16.self)
-                if channelCount == 1 {
-                    for i in 0..<frameCount {
-                        let s = Float(ptr[i]) * scale
-                        interleaved.append(s)
-                        interleaved.append(s)
-                    }
-                } else {
-                    for i in 0..<frameCount {
-                        let base = i * channelCount
-                        interleaved.append(Float(ptr[base]) * scale)
-                        interleaved.append(Float(ptr[base + 1]) * scale)
-                    }
-                }
-            }
-        } else {
-            return
-        }
-
-        if !interleaved.isEmpty {
-            processInterleavedFloat32(samples: interleaved, ptsUs: ptsUs)
-        }
-    }
-
-    /// Feeds interleaved 48kHz stereo Float32 samples (`[L0, R0, L1, R1, ...]`), accumulating
-    /// exact 960-frame (20ms) packets and invoking `onEncoded` for every produced packet.
-    public func processInterleavedFloat32(samples: [Float], ptsUs: UInt64) {
-        let usableFloats = (samples.count / 2) * 2
-        guard usableFloats > 0 else { return }
-
         var emitted: [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] = []
 
         lock.withLock {
-            if pendingInterleaved.isEmpty {
-                pendingBasePtsUs = ptsUs
+            if ablScratchCapacity < bufferListSizeNeeded {
+                ablScratch?.deallocate()
+                let newCap = max(bufferListSizeNeeded, 256)
+                ablScratch = UnsafeMutableRawPointer.allocate(
+                    byteCount: newCap,
+                    alignment: MemoryLayout<AudioBufferList>.alignment
+                )
+                ablScratchCapacity = newCap
             }
-            if usableFloats == samples.count {
-                pendingInterleaved.append(contentsOf: samples)
-            } else {
-                pendingInterleaved.append(contentsOf: samples[..<usableFloats])
+            guard let rawABL = ablScratch else { return }
+            let ablPtr = rawABL.assumingMemoryBound(to: AudioBufferList.self)
+
+            var retainedBlockBuffer: CMBlockBuffer?
+            let fillStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sampleBuffer,
+                bufferListSizeNeededOut: nil,
+                bufferListOut: ablPtr,
+                bufferListSize: bufferListSizeNeeded,
+                blockBufferAllocator: kCFAllocatorDefault,
+                blockBufferMemoryAllocator: kCFAllocatorDefault,
+                flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
+                blockBufferOut: &retainedBlockBuffer
+            )
+            guard fillStatus == noErr else { return }
+            _ = retainedBlockBuffer // Keep CMBlockBuffer alive until copy finishes.
+
+            let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+            guard !buffers.isEmpty else { return }
+
+            let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+            let channelCount = max(1, Int(asbd.mChannelsPerFrame))
+
+            interleavedScratch.removeAll(keepingCapacity: true)
+            if interleavedScratch.capacity < numSamples * 2 {
+                interleavedScratch.reserveCapacity(numSamples * 2)
             }
 
-            let floatsPerPacket = Self.framesPerPacket * Int(Self.targetChannels) // 1920 floats
-            let packetDurationUs: UInt64 = 20_000
+            if isFloat && asbd.mBitsPerChannel == 32 {
+                if isNonInterleaved {
+                    let leftBuf = buffers[0]
+                    guard let leftRaw = leftBuf.mData else { return }
+                    let leftCount = min(numSamples, Int(leftBuf.mDataByteSize) / MemoryLayout<Float>.size)
+                    let leftPtr = leftRaw.assumingMemoryBound(to: Float.self)
 
-            while pendingInterleaved.count >= floatsPerPacket {
-                let chunk = Array(pendingInterleaved[0..<floatsPerPacket])
-                pendingInterleaved.removeFirst(floatsPerPacket)
-
-                let packetPts = pendingBasePtsUs ?? ptsUs
-                pendingBasePtsUs = packetPts &+ packetDurationUs
-
-                if let encoded = encodePacketLocked(interleavedChunk: chunk) {
-                    nextSeq &+= 1
-                    emitted.append((nextSeq, packetPts, encoded.codec.rawValue, encoded.data))
+                    if buffers.count >= 2, let rightRaw = buffers[1].mData {
+                        let rightCount = min(leftCount, Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size)
+                        let rightPtr = rightRaw.assumingMemoryBound(to: Float.self)
+                        for i in 0..<rightCount {
+                            interleavedScratch.append(leftPtr[i])
+                            interleavedScratch.append(rightPtr[i])
+                        }
+                    } else {
+                        for i in 0..<leftCount {
+                            let s = leftPtr[i]
+                            interleavedScratch.append(s)
+                            interleavedScratch.append(s)
+                        }
+                    }
+                } else {
+                    let buf = buffers[0]
+                    guard let raw = buf.mData else { return }
+                    let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+                    let frameCount = min(numSamples, totalFloats / channelCount)
+                    let ptr = raw.assumingMemoryBound(to: Float.self)
+                    if channelCount == 2 {
+                        interleavedScratch.append(contentsOf: UnsafeBufferPointer(start: ptr, count: frameCount * 2))
+                    } else if channelCount == 1 {
+                        for i in 0..<frameCount {
+                            let s = ptr[i]
+                            interleavedScratch.append(s)
+                            interleavedScratch.append(s)
+                        }
+                    } else {
+                        for i in 0..<frameCount {
+                            let base = i * channelCount
+                            interleavedScratch.append(ptr[base])
+                            interleavedScratch.append(ptr[base + 1])
+                        }
+                    }
                 }
+            } else if !isFloat && asbd.mBitsPerChannel == 16 {
+                let scale: Float = 1.0 / 32768.0
+                if isNonInterleaved {
+                    let leftBuf = buffers[0]
+                    guard let leftRaw = leftBuf.mData else { return }
+                    let leftCount = min(numSamples, Int(leftBuf.mDataByteSize) / MemoryLayout<Int16>.size)
+                    let leftPtr = leftRaw.assumingMemoryBound(to: Int16.self)
+
+                    if buffers.count >= 2, let rightRaw = buffers[1].mData {
+                        let rightCount = min(leftCount, Int(buffers[1].mDataByteSize) / MemoryLayout<Int16>.size)
+                        let rightPtr = rightRaw.assumingMemoryBound(to: Int16.self)
+                        for i in 0..<rightCount {
+                            interleavedScratch.append(Float(leftPtr[i]) * scale)
+                            interleavedScratch.append(Float(rightPtr[i]) * scale)
+                        }
+                    } else {
+                        for i in 0..<leftCount {
+                            let s = Float(leftPtr[i]) * scale
+                            interleavedScratch.append(s)
+                            interleavedScratch.append(s)
+                        }
+                    }
+                } else {
+                    let buf = buffers[0]
+                    guard let raw = buf.mData else { return }
+                    let totalInt16 = Int(buf.mDataByteSize) / MemoryLayout<Int16>.size
+                    let frameCount = min(numSamples, totalInt16 / channelCount)
+                    let ptr = raw.assumingMemoryBound(to: Int16.self)
+                    if channelCount == 1 {
+                        for i in 0..<frameCount {
+                            let s = Float(ptr[i]) * scale
+                            interleavedScratch.append(s)
+                            interleavedScratch.append(s)
+                        }
+                    } else {
+                        for i in 0..<frameCount {
+                            let base = i * channelCount
+                            interleavedScratch.append(Float(ptr[base]) * scale)
+                            interleavedScratch.append(Float(ptr[base + 1]) * scale)
+                        }
+                    }
+                }
+            } else {
+                return
             }
 
-            if pendingInterleaved.isEmpty {
-                pendingBasePtsUs = nil
+            let count = (interleavedScratch.count / 2) * 2
+            guard count > 0 else { return }
+            interleavedScratch.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                emitted = ingestInterleavedLocked(ptr: base, floatCount: count, ptsUs: ptsUs)
             }
         }
 
         for pkt in emitted {
             onEncoded(pkt.seq, pkt.ptsUs, Self.targetSampleRate, Self.targetChannels, pkt.codec, pkt.data)
         }
+    }
+
+    /// Feeds interleaved 48kHz stereo Float32 samples (`[L0, R0, L1, R1, ...]`), anchoring packet PTS
+    /// to the incoming sample clock (resetting on >40ms silence gaps) and emitting exact 960-frame (20ms) packets.
+    public func processInterleavedFloat32(samples: [Float], ptsUs: UInt64) {
+        let usableFloats = (samples.count / 2) * 2
+        guard usableFloats > 0 else { return }
+
+        let emitted: [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] = lock.withLock {
+            samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return [] }
+                return ingestInterleavedLocked(ptr: base, floatCount: usableFloats, ptsUs: ptsUs)
+            }
+        }
+
+        for pkt in emitted {
+            onEncoded(pkt.seq, pkt.ptsUs, Self.targetSampleRate, Self.targetChannels, pkt.codec, pkt.data)
+        }
+    }
+
+    private func ensureRingCapacityLocked(additional: Int) {
+        let needed = ringCount + additional
+        guard needed > ringBuffer.count else { return }
+        var newCap = max(ringBuffer.count * 2, needed)
+        newCap = max(newCap, Self.floatsPerPacket * 8)
+        var grown = [Float](repeating: 0, count: newCap)
+        if ringCount > 0 {
+            let firstSpan = min(ringCount, ringBuffer.count - ringReadIndex)
+            for i in 0..<firstSpan {
+                grown[i] = ringBuffer[ringReadIndex + i]
+            }
+            let secondSpan = ringCount - firstSpan
+            for i in 0..<secondSpan {
+                grown[firstSpan + i] = ringBuffer[i]
+            }
+        }
+        ringBuffer = grown
+        ringReadIndex = 0
+    }
+
+    private func appendToRingLocked(ptr: UnsafePointer<Float>, count: Int) {
+        ensureRingCapacityLocked(additional: count)
+        let cap = ringBuffer.count
+        let writeIndex = (ringReadIndex + ringCount) % cap
+        let firstSpan = min(count, cap - writeIndex)
+        for i in 0..<firstSpan {
+            ringBuffer[writeIndex + i] = ptr[i]
+        }
+        let secondSpan = count - firstSpan
+        for i in 0..<secondSpan {
+            ringBuffer[i] = ptr[firstSpan + i]
+        }
+        ringCount += count
+    }
+
+    private func popPacketIntoScratchLocked() {
+        let cap = ringBuffer.count
+        let count = Self.floatsPerPacket
+        let firstSpan = min(count, cap - ringReadIndex)
+        for i in 0..<firstSpan {
+            packetScratch[i] = ringBuffer[ringReadIndex + i]
+        }
+        let secondSpan = count - firstSpan
+        for i in 0..<secondSpan {
+            packetScratch[firstSpan + i] = ringBuffer[i]
+        }
+        ringReadIndex = (ringReadIndex + count) % cap
+        ringCount -= count
+        if ringCount == 0 {
+            ringReadIndex = 0
+        }
+    }
+
+    private func ingestInterleavedLocked(
+        ptr: UnsafePointer<Float>,
+        floatCount: Int,
+        ptsUs: UInt64
+    ) -> [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] {
+        let bufferedFrames = UInt64(ringCount / Int(Self.targetChannels))
+        let bufferedDurationUs = (bufferedFrames * 1_000_000) / UInt64(Self.targetSampleRate)
+
+        if let basePts = pendingBasePtsUs {
+            let expectedIncomingPtsUs = basePts &+ bufferedDurationUs
+            let gapUs = ptsUs >= expectedIncomingPtsUs
+                ? (ptsUs - expectedIncomingPtsUs)
+                : (expectedIncomingPtsUs - ptsUs)
+            if gapUs > Self.silenceGapResetThresholdUs {
+                // >40ms silence gap or clock discontinuity: discard stale buffered remainder,
+                // reset AudioConverter state, and re-anchor cleanly to the incoming sample clock.
+                ringReadIndex = 0
+                ringCount = 0
+                if let conv = converter {
+                    AudioConverterReset(conv)
+                }
+                pendingBasePtsUs = ptsUs
+            } else {
+                // Continuous stream: smoothly anchor base PTS to the live sample clock so rounding never drifts.
+                pendingBasePtsUs = ptsUs >= bufferedDurationUs ? (ptsUs - bufferedDurationUs) : ptsUs
+            }
+        } else {
+            pendingBasePtsUs = ptsUs
+        }
+
+        appendToRingLocked(ptr: ptr, count: floatCount)
+
+        var emitted: [(seq: UInt32, ptsUs: UInt64, codec: UInt8, data: Data)] = []
+        while ringCount >= Self.floatsPerPacket {
+            popPacketIntoScratchLocked()
+
+            let packetPts = pendingBasePtsUs ?? ptsUs
+            pendingBasePtsUs = packetPts &+ Self.packetDurationUs
+
+            if let encoded = encodePacketScratchLocked() {
+                nextSeq &+= 1
+                emitted.append((nextSeq, packetPts, encoded.codec.rawValue, encoded.data))
+            }
+        }
+
+        if ringCount == 0 {
+            // Keep pendingBasePtsUs anchored to next expected sample timestamp so a silence gap
+            // on the subsequent buffer is still detected accurately even when ring emptied on exact boundary.
+        }
+        return emitted
     }
 
     // MARK: - Private AudioToolbox Opus / PCM16 Encoder
@@ -344,13 +464,16 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
         self.activeCodec = .opus
     }
 
-    private func encodePacketLocked(interleavedChunk: [Float]) -> (codec: VelaAudioCodec, data: Data)? {
+    private func encodePacketScratchLocked() -> (codec: VelaAudioCodec, data: Data)? {
         if activeCodec == .opus, let conv = converter {
-            var outputBytes = [UInt8](repeating: 0, count: max(1024, maxOutputPacketSize))
+            let requiredOut = max(1024, maxOutputPacketSize)
+            if opusOutputScratch.count < requiredOut {
+                opusOutputScratch = [UInt8](repeating: 0, count: requiredOut)
+            }
             var ioOutputPackets: UInt32 = 1
             var outPacketDesc = AudioStreamPacketDescription()
 
-            let encodeStatus: OSStatus = interleavedChunk.withUnsafeBytes { inputRawBuf in
+            let encodeStatus: OSStatus = packetScratch.withUnsafeBytes { inputRawBuf in
                 guard let inputBase = inputRawBuf.baseAddress else { return -1 }
                 var ctx = OpusInputContext(
                     data: UnsafeMutableRawPointer(mutating: inputBase),
@@ -360,7 +483,7 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
                     consumed: false
                 )
 
-                return outputBytes.withUnsafeMutableBytes { outRawBuf in
+                return opusOutputScratch.withUnsafeMutableBytes { outRawBuf in
                     var outABL = AudioBufferList(
                         mNumberBuffers: 1,
                         mBuffers: AudioBuffer(
@@ -382,8 +505,8 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
 
             if encodeStatus == noErr || encodeStatus == Self.statusNoMoreDataNow {
                 let producedLen = Int(outPacketDesc.mDataByteSize)
-                if ioOutputPackets > 0 && producedLen > 0 && producedLen <= outputBytes.count {
-                    return (.opus, Data(outputBytes[0..<producedLen]))
+                if ioOutputPackets > 0 && producedLen > 0 && producedLen <= opusOutputScratch.count {
+                    return (.opus, Data(opusOutputScratch[0..<producedLen]))
                 }
                 // Initial Opus lookahead buffering may consume 1 chunk before emitting the first packet.
                 if encodeStatus == Self.statusNoMoreDataNow {
@@ -398,7 +521,7 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
             self.activeCodec = .pcm16
         }
 
-        return (.pcm16, Self.encodePCM16LittleEndian(interleavedChunk))
+        return (.pcm16, Self.encodePCM16LittleEndian(packetScratch))
     }
 
     /// Converts interleaved Float32 samples `[-1.0, 1.0]` into packed little-endian Int16 PCM bytes.

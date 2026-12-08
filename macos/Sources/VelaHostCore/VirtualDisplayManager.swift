@@ -101,6 +101,24 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return (alignedLong, alignedShort, UInt8(s))
     }
 
+    /// Computes aspect-accurate physical panel dimensions in millimeters from client logical geometry and scale
+    /// (~110 pt/in @2x Retina, ~96 pt/in @1x) instead of a hardcoded square 155x155mm panel.
+    public static func computeSizeInMillimeters(
+        logicalLong: UInt32,
+        logicalShort: UInt32,
+        scale: UInt8,
+        portrait: Bool
+    ) -> CGSize {
+        let logW = portrait ? logicalShort : logicalLong
+        let logH = portrait ? logicalLong : logicalShort
+        let nominalLogicalDpi: Double = (scale >= 2) ? 110.0 : 96.0
+        let mmPerPt = 25.4 / nominalLogicalDpi
+        return CGSize(
+            width: max(50.0, Double(logW) * mmPerPt),
+            height: max(50.0, Double(logH) * mmPerPt)
+        )
+    }
+
     /// Ensures the virtual display exists and is configured to the requested orientation, aspect ratio,
     /// refresh rate (`60` or `120` Hz), and placement (`corner`, `right`, `left`).
     /// Returns `(displayID, pixelWidth, pixelHeight, scale)`.
@@ -240,7 +258,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 logicalLong: logicalLong,
                 logicalShort: logicalShort,
                 scale: currentScale,
-                refreshRate: Double(currentRefreshHz)
+                refreshRate: 120.0
             )
             if ok {
                 _ = existing.applyPlacement(currentPlacement.rawValue)

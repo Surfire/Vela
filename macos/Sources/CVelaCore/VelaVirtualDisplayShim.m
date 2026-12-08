@@ -86,11 +86,19 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
     uint32_t requestedMax = logicalLong * s;
     uint32_t maxPixels = (requestedMax > 3840) ? requestedMax : 3840;
 
+    uint32_t initLogW = startPortrait ? logicalShort : logicalLong;
+    uint32_t initLogH = startPortrait ? logicalLong : logicalShort;
+    double nominalLogicalDpi = (s >= 2) ? 110.0 : 96.0;
+    double mmPerPt = 25.4 / nominalLogicalDpi;
+
     id desc = [[descCls alloc] init];
     [desc setValue:name forKey:@"name"];
     [desc setValue:@(maxPixels) forKey:@"maxPixelsWide"];
     [desc setValue:@(maxPixels) forKey:@"maxPixelsHigh"];
-    CGSize sizeMM = CGSizeMake(155.0, 155.0);
+    CGSize sizeMM = CGSizeMake(
+        fmax(50.0, (double)initLogW * mmPerPt),
+        fmax(50.0, (double)initLogH * mmPerPt)
+    );
     [desc setValue:[NSValue valueWithSize:sizeMM] forKey:@"sizeInMillimeters"];
     [desc setValue:@(0x5645) forKey:@"vendorID"];  // "VE"
     [desc setValue:@(0x4C41) forKey:@"productID"]; // "LA"
@@ -113,9 +121,6 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
     self.virtualDisplay = display;
     NSNumber *did = [display valueForKey:@"displayID"];
     self.displayID = (CGDirectDisplayID)[did unsignedIntValue];
-
-    uint32_t initLogW = startPortrait ? logicalShort : logicalLong;
-    uint32_t initLogH = startPortrait ? logicalLong : logicalShort;
 
     id settings = [[setCls alloc] init];
     [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
@@ -237,7 +242,12 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
     CGDisplayModeRef best = exactHzMatch ? exactHzMatch : (exactMatch ? exactMatch : logicalFallback);
     BOOL ok = NO;
     if (best) {
-        CGError err = CGDisplaySetDisplayMode(self.displayID, best, NULL);
+        CGDisplayConfigRef cfg = NULL;
+        CGError err = CGBeginDisplayConfiguration(&cfg);
+        if (err == kCGErrorSuccess && cfg != NULL) {
+            CGConfigureDisplayWithDisplayMode(cfg, self.displayID, best, NULL);
+            err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        }
         if (err == kCGErrorSuccess) {
             self.hasDisplayModeOverride = YES;
             size_t bw = CGDisplayModeGetWidth(best);
@@ -289,14 +299,11 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
     }
 
     // 2. Fallback: update CGVirtualDisplaySettings in-place on the SAME displayID.
-    //    Release any prior app-scoped CGDisplaySetDisplayMode override first so WindowServer
-    //    accepts the updated virtual display mode list cleanly instead of freezing on the old mode.
+    //    Never invoke process-wide CGRestorePermanentDisplayConfiguration(), which would wipe out
+    //    user display overrides on physical monitors.
     Class setCls = NSClassFromString(@"CGVirtualDisplaySettings");
     if (!setCls) return NO;
-    if (self.hasDisplayModeOverride) {
-        CGRestorePermanentDisplayConfiguration();
-        self.hasDisplayModeOverride = NO;
-    }
+    self.hasDisplayModeOverride = NO;
     id settings = [[setCls alloc] init];
     [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
     [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
@@ -350,13 +357,9 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
 }
 
 - (void)teardown {
-    if (self.displayID != kCGNullDirectDisplay || self.hasDisplayModeOverride) {
-        // Always release session-scoped display configuration (including applyPlacement
-        // and CGDisplaySetDisplayMode overrides) BEFORE dropping virtualDisplay so WindowServer
-        // immediately unregisters the virtual monitor without leaving ghost displays behind.
-        CGRestorePermanentDisplayConfiguration();
-        self.hasDisplayModeOverride = NO;
-    }
+    // Release ONLY our CGVirtualDisplay instance (never call process-wide
+    // CGRestorePermanentDisplayConfiguration(), which resets physical monitor settings).
+    self.hasDisplayModeOverride = NO;
     self.virtualDisplay = nil;
     self.displayID = kCGNullDirectDisplay;
 }

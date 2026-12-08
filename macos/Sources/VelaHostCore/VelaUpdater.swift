@@ -223,11 +223,7 @@ public struct VelaUpdateError: LocalizedError, Sendable {
 
 private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func allows(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased(), !host.isEmpty,
-              url.user == nil, url.password == nil else {
-            return false
-        }
-        return url.scheme?.lowercased() == "https"
+        VelaUpdater.isAllowedMetadataURL(url)
     }
 
     func urlSession(
@@ -244,13 +240,48 @@ private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unch
 // MARK: - Updater Core
 
 public final class VelaUpdater: Sendable {
-    public static let defaultVersion = "0.3.0-rc.1"
+    public static let defaultVersion = "0.3.0"
     public static let defaultBuild = "3"
     public static let manifestAssetName = "vela-update-macos.json"
+    public static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+    ]
+    public static let allowedMetadataHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "api.github.com",
+    ]
     public static let stableFeedURL = URL(string: "https://github.com/Surfire/Vela/releases/latest/download/vela-update-macos.json")!
     public static let releasesAPIURL = URL(string: "https://api.github.com/repos/Surfire/Vela/releases?per_page=10")!
     public static let repositoryURL = URL(string: "https://github.com/Surfire/Vela")!
     public static let licenseURL = URL(string: "https://github.com/Surfire/Vela/blob/main/LICENSE")!
+
+    /// Validates that a release download URL uses HTTPS without embedded credentials and targets
+    /// the strict GitHub release allowlist (`github.com` or `objects.githubusercontent.com`).
+    public static func isAllowedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return allowedDownloadHosts.contains(host)
+    }
+
+    /// Validates that a metadata/API request URL uses HTTPS without credentials and targets
+    /// `github.com`, `objects.githubusercontent.com`, or `api.github.com`.
+    public static func isAllowedMetadataURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return allowedMetadataHosts.contains(host)
+    }
 
     private static let manifestByteLimit = 256 * 1024
     private static let releasesByteLimit = 1024 * 1024
@@ -366,8 +397,7 @@ public final class VelaUpdater: Sendable {
 
             guard let asset = entry.assets.first(where: { $0.name == manifestAssetName }),
                   let url = URL(string: asset.browser_download_url),
-                  url.scheme?.lowercased() == "https",
-                  let host = url.host, !host.isEmpty else {
+                  isAllowedDownloadURL(url) else {
                 continue
             }
 
@@ -397,9 +427,8 @@ public final class VelaUpdater: Sendable {
                 candidateBuild: manifest.build
               ),
               manifest.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
-              manifest.url.scheme?.lowercased() == "https",
-              let host = manifest.url.host, !host.isEmpty else {
-            throw VelaUpdateError("更新清单格式无效或缺少有效 SHA-256 校验。")
+              isAllowedDownloadURL(manifest.url) else {
+            throw VelaUpdateError("更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。")
         }
 
         if channel == .stable && candidateSemVer.isPrerelease {
@@ -484,6 +513,9 @@ public final class VelaUpdater: Sendable {
         }
         let (requirement, expectedBundleId) = try runningSigningIdentity()
 
+        guard Self.isAllowedDownloadURL(release.url) else {
+            throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
+        }
         let archiveURL = try await downloadToTemporaryFile(release.url)
         defer { try? FileManager.default.removeItem(at: archiveURL) }
 
@@ -610,27 +642,54 @@ public final class VelaUpdater: Sendable {
 
     // MARK: - Private Helpers
 
+    /// Streams metadata/API payloads incrementally via `URLSession.bytes(for:)` with a strict
+    /// byte ceiling so oversized responses abort immediately without writing unbounded temp files.
     private func downloadBytes(
         _ url: URL,
         limit: Int,
         headers: [String: String] = [:]
     ) async throws -> Data {
-        let tempFile = try await downloadToTemporaryFile(url, headers: headers)
-        defer { try? FileManager.default.removeItem(at: tempFile) }
-        let handle = try FileHandle(forReadingFrom: tempFile)
-        defer { try? handle.close() }
-        guard let bytes = try handle.read(upToCount: limit + 1), bytes.count <= limit else {
+        guard Self.isAllowedMetadataURL(url) else {
+            throw VelaUpdateError("更新元数据地址不在允许的 GitHub 域名白名单内。")
+        }
+        var request = URLRequest(url: url)
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse,
+              let finalURL = http.url,
+              Self.isAllowedMetadataURL(finalURL) else {
+            throw VelaUpdateError("无法验证更新服务器响应。")
+        }
+        guard http.statusCode == 200 else {
+            if http.statusCode == 404 {
+                throw VelaUpdateError("暂未发布对应渠道的更新清单。")
+            }
+            throw VelaUpdateError("更新服务器返回状态码 \(http.statusCode)。")
+        }
+        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(limit) {
             throw VelaUpdateError("更新元数据体积超出限制。")
         }
-        return bytes
+
+        var buffer = Data()
+        let initialCap = http.expectedContentLength > 0 ? min(limit, Int(http.expectedContentLength)) : min(limit, 16 * 1024)
+        buffer.reserveCapacity(initialCap)
+        for try await byte in asyncBytes {
+            if buffer.count >= limit {
+                throw VelaUpdateError("更新元数据体积超出限制。")
+            }
+            buffer.append(byte)
+        }
+        return buffer
     }
 
     private func downloadToTemporaryFile(
         _ url: URL,
         headers: [String: String] = [:]
     ) async throws -> URL {
-        guard transport.allows(url) else {
-            throw VelaUpdateError("更新地址必须使用 HTTPS。")
+        guard Self.isAllowedDownloadURL(url) else {
+            throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
         }
         var request = URLRequest(url: url)
         for (field, value) in headers {
@@ -639,7 +698,7 @@ public final class VelaUpdater: Sendable {
         let (fileURL, response) = try await session.download(for: request)
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
-              transport.allows(finalURL) else {
+              Self.isAllowedDownloadURL(finalURL) else {
             try? FileManager.default.removeItem(at: fileURL)
             throw VelaUpdateError("无法验证更新服务器响应。")
         }
@@ -679,6 +738,17 @@ public final class VelaUpdater: Sendable {
         return dict
     }
 
+    /// Verifies that an extracted `.app`'s Info.plist matches BOTH `release.version`
+    /// (`CFBundleShortVersionString`) and `release.build` (`CFBundleVersion`).
+    public static func verifyBundlePlist(_ plist: [String: Any]?, matches release: VelaReleaseManifest) throws {
+        guard plist?["CFBundleShortVersionString"] as? String == release.version else {
+            throw VelaUpdateError("下载的应用版本号与清单不一致。")
+        }
+        guard plist?["CFBundleVersion"] as? String == release.build else {
+            throw VelaUpdateError("下载的应用构建号（CFBundleVersion）与清单不一致。")
+        }
+    }
+
     private static func verifySignedBundle(
         at url: URL,
         requirement: SecRequirement,
@@ -697,9 +767,7 @@ public final class VelaUpdater: Sendable {
             throw VelaUpdateError("下载的应用 Bundle Identifier 不匹配。")
         }
         let plist = info[kSecCodeInfoPList as String] as? [String: Any]
-        guard plist?["CFBundleShortVersionString"] as? String == release.version else {
-            throw VelaUpdateError("下载的应用版本号与清单不一致。")
-        }
+        try verifyBundlePlist(plist, matches: release)
     }
 
     private static func extractZipArchive(_ archive: URL, into directory: URL) throws {
@@ -930,9 +998,9 @@ public final class VelaUpdateStore: ObservableObject {
 
     /// Preview helper for deterministic UI snapshot rendering without touching UserDefaults or network.
     public static func previewInstance(
-        version: String = "0.1.0-rc.1",
+        version: String = VelaUpdater.defaultVersion,
         availableRelease: VelaReleaseManifest? = nil,
-        statusMessage: String? = "已是最新版本 v0.1.0-rc.1"
+        statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion)"
     ) -> VelaUpdateStore {
         let suite = UserDefaults(suiteName: "app.vela.preview.\(UUID().uuidString)") ?? .standard
         let store = VelaUpdateStore(defaults: suite, currentVersion: version)

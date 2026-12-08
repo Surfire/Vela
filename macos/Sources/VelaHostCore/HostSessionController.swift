@@ -53,6 +53,7 @@ public final class HostSessionController: @unchecked Sendable {
         "com.apple.ScreenSaver.Engine",
     ]
 
+    private let serverHandleLock = NSLock()
     private var serverHandle: OpaquePointer?
     public let displayManager = VirtualDisplayManager()
     public let inputEngine = InputAndAXEngine()
@@ -69,8 +70,12 @@ public final class HostSessionController: @unchecked Sendable {
     private var clientSupportsHevc444: Bool = false
     private var clientSupportsCursor: Bool = false
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
+    private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
+    private let fastControlQueue = DispatchQueue(label: "app.vela.host.ctrl.fast", qos: .userInteractive)
     private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
     private let fileQueue = DispatchQueue(label: "app.vela.host.files", qos: .utility)
+    private let displayBoundsLock = NSLock()
+    private var cachedDisplayBounds: CGRect = .zero
     private var appActivationObserver: NSObjectProtocol?
     private var appLaunchObserver: NSObjectProtocol?
     private var screenLockedObserver: NSObjectProtocol?
@@ -87,6 +92,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var lastRemoteInputUptime: TimeInterval = 0
     private var knownWindowIds: Set<UInt32> = []
     private var knownWindowIdsSeeded: Bool = false
+    private var recentAutoFollowPids: Set<pid_t> = []
     private var autoFollowWorkItem: DispatchWorkItem?
     private let unlockAssertionLock = NSLock()
     private var unlockDisplayAssertionID: IOPMAssertionID = 0
@@ -182,10 +188,44 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     deinit {
-        releaseUnlockDisplayAwakeAssertion()
-        autoFollowWorkItem?.cancel()
-        removeAppActivationObserver()
-        removeScreenLockObservers()
+        if serverHandleLock.withLock({ serverHandle != nil }) {
+            stop()
+        } else {
+            releaseUnlockDisplayAwakeAssertion()
+            autoFollowWorkItem?.cancel()
+            removeAppActivationObserver()
+            removeScreenLockObservers()
+        }
+    }
+
+    private func currentServerHandle() -> OpaquePointer? {
+        serverHandleLock.withLock { serverHandle }
+    }
+
+    private func updateCachedDisplayBounds(_ bounds: CGRect? = nil) {
+        let resolved = bounds ?? displayManager.currentBounds
+        displayBoundsLock.withLock {
+            cachedDisplayBounds = resolved
+        }
+    }
+
+    private func snapshotDisplayBounds() -> CGRect {
+        let snap = displayBoundsLock.withLock { cachedDisplayBounds }
+        if snap.width > 1 && snap.height > 1 {
+            return snap
+        }
+        let fresh = displayManager.currentBounds
+        displayBoundsLock.withLock {
+            cachedDisplayBounds = fresh
+        }
+        return fresh
+    }
+
+    /// Computes host Ping->Pong processing latency in microseconds from monotonic uptime timestamps.
+    public static func computePingProcessingUs(arrivedNs: UInt64, respondedNs: UInt64) -> UInt32 {
+        guard respondedNs >= arrivedNs else { return 1 }
+        let elapsedUs = (respondedNs - arrivedNs) / 1_000
+        return UInt32(min(UInt64(UInt32.max), max(1, elapsedUs)))
     }
 
     public func start(
@@ -206,7 +246,10 @@ public final class HostSessionController: @unchecked Sendable {
             callback: hostEventTrampoline,
             userdata: selfPtr
         ) else { return nil }
-        self.serverHandle = handle
+        serverHandleLock.withLock {
+            self.serverHandle = handle
+        }
+        updateCachedDisplayBounds()
         _ = p2pBridge.setFileDownloadDir(handle: handle, directory: VelaP2PBridge.defaultDownloadDirectoryURL.path)
         _ = p2pBridge.p2pEndpointId(handle: handle)
         installAppActivationObserver()
@@ -243,7 +286,7 @@ public final class HostSessionController: @unchecked Sendable {
 
                 self.workQueue.async { [weak self] in
                     guard let self else { return }
-                    guard self.isClientConnected, self.serverHandle != nil else {
+                    guard self.isClientConnected, self.currentServerHandle() != nil else {
                         completion(.failure(NSError(
                             domain: "VelaFileTransfer",
                             code: 2,
@@ -284,6 +327,7 @@ public final class HostSessionController: @unchecked Sendable {
         _ = capturePipeline?.enqueueStop()
         inputEngine.returnAllPulledWindows()
         displayManager.teardownNow()
+        updateCachedDisplayBounds()
     }
 
     public func stop() {
@@ -306,13 +350,70 @@ public final class HostSessionController: @unchecked Sendable {
         }
         inputEngine.returnAllPulledWindows()
         displayManager.teardownNow()
-        if let h = serverHandle {
-            vela_server_stop(h)
+        updateCachedDisplayBounds()
+        let handleToStop: OpaquePointer? = serverHandleLock.withLock {
+            let h = serverHandle
             serverHandle = nil
+            return h
+        }
+        if let h = handleToStop {
+            vela_server_stop(h)
         }
     }
 
     fileprivate func handleFfiEvent(kind: UInt32, data: Data) {
+        let arrivedNs = DispatchTime.now().uptimeNanoseconds
+
+        // Hot-path isolation: decouple high-rate FastInput, IDR requests, ABR updates, and Ping
+        // completely from `workQueue` (which runs 80-240ms synchronous AX IPC and display setup).
+        switch kind {
+        case VelaV03FFILoader.eventFastInput:
+            inputFastQueue.async { [weak self] in
+                self?.handleFastInputEvent(data)
+            }
+            return
+
+        case UInt32(VELA_EVENT_REQUEST_KEYFRAME):
+            capturePipeline?.requestKeyframe()
+            return
+
+        case UInt32(VELA_EVENT_ABR_UPDATE):
+            fastControlQueue.async { [weak self] in
+                guard let self else { return }
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
+                   let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
+                    self.capturePipeline?.updateBitrate(kbps: kbps, fps: fps)
+                }
+            }
+            return
+
+        case UInt32(VELA_EVENT_CONTROL_JSON):
+            guard let msg = ProtocolCodec.decodeControl(data) else { return }
+            if case let .ping(tsUs) = msg {
+                fastControlQueue.async { [weak self] in
+                    guard let self else { return }
+                    let currentKbps = self.capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
+                    let currentFps = UInt8(clamping: self.capturePipeline?.currentTargetFps ?? Int(self.displayManager.refreshHz))
+                    let procUs = Self.computePingProcessingUs(
+                        arrivedNs: arrivedNs,
+                        respondedNs: DispatchTime.now().uptimeNanoseconds
+                    )
+                    if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: procUs, fps: currentFps, bitrateKbps: currentKbps) {
+                        self.sendControl(pong)
+                    }
+                }
+                return
+            }
+            workQueue.async { [weak self] in
+                self?.handleControl(msg)
+            }
+            return
+
+        default:
+            break
+        }
+
         workQueue.async { [weak self] in
             guard let self else { return }
             switch kind {
@@ -329,6 +430,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientSupportsHevc10Bit = false
                 self.clientSupportsHevc444 = false
                 self.clientSupportsCursor = false
+                self.recentAutoFollowPids.removeAll()
                 self.cursorTracker.stop()
                 self.capturePipeline?.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps
                 self.capturePipeline?.setAudioEnabled(true)
@@ -346,6 +448,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.lastRemoteInputUptime = 0
                 self.knownWindowIds.removeAll()
                 self.knownWindowIdsSeeded = false
+                self.recentAutoFollowPids.removeAll()
                 self.releaseUnlockDisplayAwakeAssertion()
                 self.incomingFiles.removeAll()
                 self.outgoingFiles.removeAll()
@@ -363,6 +466,7 @@ public final class HostSessionController: @unchecked Sendable {
                         print("[vela-host] Client cleanly disconnected: \(remote) (tearing down virtual display immediately)")
                     }
                     self.displayManager.teardownNow()
+                    self.updateCachedDisplayBounds()
                 } else {
                     if shouldAutoReturn {
                         print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return windows in 15s & teardown display in 20s unless reconnected)")
@@ -378,28 +482,12 @@ public final class HostSessionController: @unchecked Sendable {
                     }
                     self.displayManager.scheduleLazyTeardown(afterSeconds: 20) { [weak self] in
                         self?.inputEngine.returnAllPulledWindows()
+                        self?.updateCachedDisplayBounds()
                     }
                 }
 
-            case UInt32(VELA_EVENT_REQUEST_KEYFRAME):
-                self.capturePipeline?.requestKeyframe()
-
-            case UInt32(VELA_EVENT_ABR_UPDATE):
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let kbps = (obj["target_bitrate_kbps"] as? NSNumber)?.uint32Value,
-                   let fps = (obj["target_fps"] as? NSNumber)?.uint8Value {
-                    self.capturePipeline?.updateBitrate(kbps: kbps, fps: fps)
-                }
-
-            case UInt32(VELA_EVENT_CONTROL_JSON):
-                guard let msg = ProtocolCodec.decodeControl(data) else { return }
-                self.handleControl(msg)
-
             case UInt32(VELA_EVENT_FILE_RECEIVED):
                 self.handleFileReceivedEvent(data)
-
-            case VelaV03FFILoader.eventFastInput:
-                self.handleFastInputEvent(data)
 
             default:
                 break
@@ -409,25 +497,26 @@ public final class HostSessionController: @unchecked Sendable {
 
     private func handleFastInputEvent(_ data: Data) {
         guard let pkt = FastInputPacket.decode(data) else { return }
-        let bounds = displayManager.currentBounds
+        let bounds = snapshotDisplayBounds()
         switch pkt.op {
         case .pointerMove:
             inputEngine.movePointerAbsolute(xNorm: Double(pkt.f0), yNorm: Double(pkt.f1), displayBounds: bounds)
+            cursorTracker.notifyPointerMoved()
         case .pointerDelta:
             inputEngine.movePointerDelta(dx: Double(pkt.f0), dy: Double(pkt.f1), displayBounds: bounds)
+            cursorTracker.notifyPointerMoved()
         case .scroll:
+            let phase = VelaScrollPhase.fromFastInputFlag(pkt.flags)
             inputEngine.handleScroll(
                 xNorm: Double(pkt.f0),
                 yNorm: Double(pkt.f1),
                 dx: Double(pkt.f2),
                 dy: Double(pkt.f3),
+                phase: phase,
                 displayBounds: bounds
             )
         case .stylus:
             let isContact = (pkt.flags & VelaStylusFlags.down) != 0
-            if isContact {
-                baselineKnownWindowsIfRemoteWasIdle()
-            }
             inputEngine.handleStylus(
                 xNorm: Double(pkt.f0),
                 yNorm: Double(pkt.f1),
@@ -437,8 +526,13 @@ public final class HostSessionController: @unchecked Sendable {
                 flags: pkt.flags,
                 displayBounds: bounds
             )
+            cursorTracker.notifyPointerMoved()
             if isContact {
-                lastRemoteInputUptime = ProcessInfo.processInfo.systemUptime
+                workQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.baselineKnownWindowsIfRemoteWasIdle()
+                    self.lastRemoteInputUptime = ProcessInfo.processInfo.systemUptime
+                }
             }
         }
     }
@@ -467,11 +561,11 @@ public final class HostSessionController: @unchecked Sendable {
         if isClientConnected && clientSupportsCursor && !Self.isScreenLocked() {
             cursorTracker.start(
                 displayBoundsProvider: { [weak self] in
-                    self?.displayManager.currentBounds ?? CGDisplayBounds(CGMainDisplayID())
+                    self?.snapshotDisplayBounds() ?? CGDisplayBounds(CGMainDisplayID())
                 },
                 onUpdate: { [weak self] update in
                     guard let self else { return }
-                    _ = VelaV03FFILoader.sendCursorUpdate(handle: self.serverHandle, update: update)
+                    _ = VelaV03FFILoader.sendCursorUpdate(handle: self.currentServerHandle(), update: update)
                 }
             )
         } else {
@@ -486,7 +580,7 @@ public final class HostSessionController: @unchecked Sendable {
         let hideCursor = clientSupportsCursor
         let maxKbps: UInt32 = (fps > 60) ? CapturePipeline.maxHighRefreshBitrateKbps : CapturePipeline.maxBitrateKbps
         capturePipeline?.dynamicMaxBitrateKbps = maxKbps
-        _ = VelaV03FFILoader.setTargetFpsCap(handle: serverHandle, maxFps: UInt8(clamping: fps), maxBitrateKbps: maxKbps)
+        _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: fps), maxBitrateKbps: maxKbps)
         syncCursorTrackerState()
         guard let startTask = capturePipeline?.enqueueStart(
             displayID: target.displayID,
@@ -524,6 +618,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.lastRemoteInputUptime = 0
             self.knownWindowIds.removeAll()
             self.knownWindowIdsSeeded = false
+            self.recentAutoFollowPids.removeAll()
 
             // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
             // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
@@ -569,6 +664,7 @@ public final class HostSessionController: @unchecked Sendable {
                 target = (mainID, UInt16(b.width), UInt16(b.height), 1)
                 print("[vela-host] Warning: CGVirtualDisplay unavailable; falling back to main display \(mainID)")
             }
+            updateCachedDisplayBounds()
 
             if let ack = ProtocolCodec.helloAck(
                 hostName: Host.current().localizedName ?? "Mac",
@@ -615,6 +711,7 @@ public final class HostSessionController: @unchecked Sendable {
                 placement: displayPlacement
             ) else { return }
             let bounds = displayManager.currentBounds
+            updateCachedDisplayBounds(bounds)
             inputEngine.refitPulledWindows(to: bounds)
             if let changed = ProtocolCodec.displayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori) {
                 sendControl(changed)
@@ -624,13 +721,15 @@ public final class HostSessionController: @unchecked Sendable {
             startActiveCaptureStream()
 
         case let .pointerMove(x, y):
-            inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds)
+            inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
+            cursorTracker.notifyPointerMoved()
 
         case let .pointerDelta(dx, dy):
-            inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
+            inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: snapshotDisplayBounds())
+            cursorTracker.notifyPointerMoved()
 
         case let .pointerButton(x, y, btn, down, useCur):
-            let bounds = displayManager.currentBounds
+            let bounds = snapshotDisplayBounds()
             if down {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
@@ -638,9 +737,14 @@ public final class HostSessionController: @unchecked Sendable {
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
                 displayBounds: bounds, forceBorrow: false
             )
-            if !ok, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
-                sendControl(notice)
-            } else if ok {
+            if !ok {
+                if down, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
+                    sendControl(notice)
+                } else if !down && btn == .left {
+                    // Suppress recordRemoteInput & scheduleEditableFocusProbe on mouse-up when mouse-down was rejected.
+                    lastLeftDownPoint = nil
+                }
+            } else {
                 recordRemoteInput(scheduleAutoFollow: !down)
                 if btn == .left {
                     let pt = useCur
@@ -666,7 +770,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .confirmFocusBorrow(x, y, btn):
-            let bounds = displayManager.currentBounds
+            let bounds = snapshotDisplayBounds()
             baselineKnownWindowsIfRemoteWasIdle()
             _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
             _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
@@ -676,15 +780,16 @@ public final class HostSessionController: @unchecked Sendable {
                 scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
             }
 
-        case let .scroll(x, y, dx, dy, _):
-            inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
+        case let .scroll(x, y, dx, dy, phase):
+            inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, phase: phase, displayBounds: snapshotDisplayBounds())
 
         case let .key(code, mods, down):
             if down {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
-            inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down)
-            recordRemoteInput(scheduleAutoFollow: true)
+            if inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down) {
+                recordRemoteInput(scheduleAutoFollow: true)
+            }
 
         case let .textCommit(text, bracketed):
             baselineKnownWindowsIfRemoteWasIdle()
@@ -764,7 +869,7 @@ public final class HostSessionController: @unchecked Sendable {
         case let .fileOffer(transferId, filename, sizeBytes, sha256Hex):
             let safeName = ProtocolCodec.sanitizeFilename(filename)
             let downloadDir = p2pBridge.downloadDirectory
-            let dirReady = p2pBridge.setFileDownloadDir(handle: serverHandle, directory: downloadDir)
+            let dirReady = p2pBridge.setFileDownloadDir(handle: currentServerHandle(), directory: downloadDir)
             guard dirReady, sizeBytes > 0 else {
                 let reason = dirReady ? "empty_file" : "download_dir_unavailable"
                 if let reject = ProtocolCodec.fileResponse(transferId: transferId, accepted: false, reason: reason) {
@@ -780,7 +885,7 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .fileResponse(transferId, accepted, reason):
             if accepted {
-                if let url = outgoingFiles[transferId], let handle = serverHandle {
+                if let url = outgoingFiles[transferId], let handle = currentServerHandle() {
                     let started = p2pBridge.sendFile(handle: handle, transferId: transferId, filePath: url.path)
                     if started {
                         print("[vela-file] Peer accepted FileOffer #\(transferId); streaming \(url.lastPathComponent)")
@@ -843,9 +948,10 @@ public final class HostSessionController: @unchecked Sendable {
 
             _ = displayManager.setRefreshHz(newHz)
             _ = displayManager.setPlacement(newPlacement)
+            updateCachedDisplayBounds()
             let maxKbps: UInt32 = (newHz > 60) ? CapturePipeline.maxHighRefreshBitrateKbps : CapturePipeline.maxBitrateKbps
             capturePipeline?.dynamicMaxBitrateKbps = maxKbps
-            _ = VelaV03FFILoader.setTargetFpsCap(handle: serverHandle, maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
+            _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
             syncCursorTrackerState()
 
             let newColor = resolvedVideoColorMode()
@@ -857,6 +963,7 @@ public final class HostSessionController: @unchecked Sendable {
             let newPlacement = VelaDisplayPlacement(wireValue: placementWire)
             displayPlacement = newPlacement
             _ = displayManager.setPlacement(newPlacement)
+            updateCachedDisplayBounds()
             print("[vela-host] DisplayPlacementControl updated -> \(newPlacement.wireValue)")
 
         case let .refreshRateControl(targetHz):
@@ -866,7 +973,7 @@ public final class HostSessionController: @unchecked Sendable {
             _ = displayManager.setRefreshHz(newHz)
             let maxKbps: UInt32 = (newHz > 60) ? CapturePipeline.maxHighRefreshBitrateKbps : CapturePipeline.maxBitrateKbps
             capturePipeline?.dynamicMaxBitrateKbps = maxKbps
-            _ = VelaV03FFILoader.setTargetFpsCap(handle: serverHandle, maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
+            _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
             print("[vela-host] RefreshRateControl updated -> \(newHz)Hz")
             if changed && activeStreamTarget != nil {
                 startActiveCaptureStream()
@@ -884,7 +991,7 @@ public final class HostSessionController: @unchecked Sendable {
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
             let currentFps = UInt8(clamping: capturePipeline?.currentTargetFps ?? Int(targetRefreshHz))
-            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 0, fps: currentFps, bitrateKbps: currentKbps) {
+            if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 1, fps: currentFps, bitrateKbps: currentKbps) {
                 sendControl(pong)
             }
 
@@ -930,7 +1037,11 @@ public final class HostSessionController: @unchecked Sendable {
                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let bundleId = app.bundleIdentifier ?? ""
             let appName = app.localizedName ?? ""
+            let activatedPid = app.processIdentifier
             self.workQueue.async {
+                if activatedPid > 0 {
+                    self.recentAutoFollowPids.insert(activatedPid)
+                }
                 if !bundleId.isEmpty || !appName.isEmpty {
                     self.emitActiveAppChanged(bundleId: bundleId, appName: appName)
                 }
@@ -941,9 +1052,13 @@ public final class HostSessionController: @unchecked Sendable {
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: nil,
             queue: nil
-        ) { [weak self] _ in
+        ) { [weak self] note in
             guard let self else { return }
+            let launchedPid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier ?? 0
             self.workQueue.async {
+                if launchedPid > 0 {
+                    self.recentAutoFollowPids.insert(launchedPid)
+                }
                 self.scheduleAutoFollowCheck(delay: 0.32)
             }
         }
@@ -1003,15 +1118,17 @@ public final class HostSessionController: @unchecked Sendable {
 
     /// Pure-Swift auto-follow filter obeying macOS single-seat HID safety:
     /// selects newly opened normal windows (`>= 200x120`) on non-virtual displays ONLY when
-    /// Vela's virtual display is active, remote Android input occurred within 4.0s, and local
-    /// physical Mac HID has been idle for >= 1.5s.
+    /// Vela's virtual display is active, remote Android input occurred within 4.0s, local
+    /// physical Mac HID has been idle for >= 1.5s, and (when `allowedPids` is provided) the
+    /// window belongs to the active or just-launched PID.
     public static func selectAutoFollowWindowIds(
         candidates: [AutoFollowWindowCandidate],
         knownWindowIds: Set<UInt32>,
         isVirtualDisplayActive: Bool,
         remoteInputAgeSec: TimeInterval,
         localPhysicalHidIdleSec: TimeInterval,
-        hostPid: pid_t = ProcessInfo.processInfo.processIdentifier
+        hostPid: pid_t = ProcessInfo.processInfo.processIdentifier,
+        allowedPids: Set<pid_t>? = nil
     ) -> [UInt32] {
         guard isVirtualDisplayActive else { return [] }
         guard remoteInputAgeSec.isFinite,
@@ -1030,6 +1147,9 @@ public final class HostSessionController: @unchecked Sendable {
             guard w.windowId != 0, seen.insert(w.windowId).inserted else { continue }
             guard !knownWindowIds.contains(w.windowId) else { continue }
             guard !w.isOnVirtualDisplay else { continue }
+            if let allowedPids, !allowedPids.contains(w.pid) {
+                continue
+            }
             guard !isExcludedAutoFollowWindow(
                 pid: w.pid,
                 hostPid: hostPid,
@@ -1049,10 +1169,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     /// Kernel-anchored physical Mac HID idle duration in seconds (`.hidSystemState`).
     public static func localPhysicalHidIdleSeconds() -> TimeInterval {
-        let kbIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
-        let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
-        let mouseClickIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
-        return min(kbIdle, min(mouseMoveIdle, mouseClickIdle))
+        InputAndAXEngine.localPhysicalHidIdleSeconds()
     }
 
     private static func captureOnScreenWindowCandidates(virtualBounds: CGRect) -> [AutoFollowWindowCandidate] {
@@ -1157,12 +1274,19 @@ public final class HostSessionController: @unchecked Sendable {
         let remoteAge: TimeInterval = lastRemoteInputUptime > 0 ? max(0, now - lastRemoteInputUptime) : .infinity
         let hidIdle = Self.localPhysicalHidIdleSeconds()
 
+        var allowedPids = recentAutoFollowPids
+        if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier, frontPid > 0 {
+            allowedPids.insert(frontPid)
+        }
+        recentAutoFollowPids.removeAll()
+
         let toPull = Self.selectAutoFollowWindowIds(
             candidates: candidates,
             knownWindowIds: knownWindowIds,
             isVirtualDisplayActive: virtualActive,
             remoteInputAgeSec: remoteAge,
-            localPhysicalHidIdleSec: hidIdle
+            localPhysicalHidIdleSec: hidIdle,
+            allowedPids: allowedPids
         )
 
         // Record normal-sized and already-virtual windows as known so windows created during
@@ -1376,6 +1500,7 @@ public final class HostSessionController: @unchecked Sendable {
                             self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, existing.codec)
                         }
                     }
+                    self.updateCachedDisplayBounds()
                     guard self.activeStreamTarget != nil else { return }
                     self.startActiveCaptureStream()
                     self.seedKnownWindowsSnapshot()
@@ -1388,6 +1513,7 @@ public final class HostSessionController: @unchecked Sendable {
                         guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
                         if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
                             let repairedBounds = self.displayManager.currentBounds
+                            self.updateCachedDisplayBounds(repairedBounds)
                             print("[vela-host] Post-unlock HiDPI guard repaired display \(check.displayID) to logical=\(Int(repairedBounds.width))x\(Int(repairedBounds.height)) pix=\(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
                             self.inputEngine.refitPulledWindows(to: repairedBounds)
                             if let t = self.activeStreamTarget {
@@ -1452,7 +1578,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func emitHostCapabilities() {
-        let endpointId = p2pBridge.p2pEndpointId(handle: serverHandle)
+        let endpointId = p2pBridge.p2pEndpointId(handle: currentServerHandle())
         if let caps = ProtocolCodec.hostCapabilities(
             hostOs: "macos",
             audioSupported: true,
@@ -1574,7 +1700,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendControl(_ data: Data) {
-        guard let h = serverHandle else { return }
+        guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             _ = vela_server_send_control_json(h, base, data.count)
@@ -1582,7 +1708,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendVideo(gopId: UInt32, frameId: UInt32, ptsUs: UInt64, width: UInt16, height: UInt16, codec: VelaVideoCodec, flags: UInt8, data: Data) {
-        guard let h = serverHandle else { return }
+        guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             _ = vela_server_send_video(h, gopId, frameId, ptsUs, width, height, codec.wireId, flags, base, data.count)
@@ -1590,7 +1716,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendStill(gopId: UInt32, frameId: UInt32, width: UInt16, height: UInt16, format: UInt8, data: Data) {
-        guard let h = serverHandle else { return }
+        guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             _ = vela_server_send_still(h, gopId, frameId, width, height, format, base, data.count)
@@ -1598,7 +1724,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendAudioFrame(seq: UInt32, ptsUs: UInt64, sampleRate: UInt32, channels: UInt8, codec: UInt8, data: Data) {
-        guard let h = serverHandle else { return }
+        guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             _ = vela_server_send_audio_frame(h, seq, ptsUs, sampleRate, channels, codec, base, data.count)

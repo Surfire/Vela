@@ -127,10 +127,41 @@ struct VelaHostMain {
             return advertiser
         }
 
-        signal(SIGINT) { _ in
+        // Install clean DispatchSource signal handlers for SIGINT and SIGTERM so Ctrl+C / launchd stop
+        // tears down the virtual display, returns pulled windows, and stops Rust QUIC cleanly.
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        final class ShutdownOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var triggered = false
+            func tryBegin() -> Bool {
+                lock.withLock {
+                    guard !triggered else { return false }
+                    triggered = true
+                    return true
+                }
+            }
+        }
+        let shutdownQueue = DispatchQueue(label: "app.vela.host.shutdown", qos: .userInitiated)
+        let shutdownOnce = ShutdownOnce()
+        let performCleanShutdown: @Sendable () -> Void = {
+            guard shutdownOnce.tryBegin() else { return }
+            DispatchQueue.main.async {
+                cliBonjour.stop()
+            }
+            controller.stop()
             exit(0)
         }
-        withExtendedLifetime(cliBonjour) {
+
+        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: shutdownQueue)
+        sigintSource.setEventHandler(handler: performCleanShutdown)
+        sigintSource.resume()
+
+        let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: shutdownQueue)
+        sigtermSource.setEventHandler(handler: performCleanShutdown)
+        sigtermSource.resume()
+
+        withExtendedLifetime((cliBonjour, sigintSource, sigtermSource)) {
             RunLoop.main.run()
         }
     }
