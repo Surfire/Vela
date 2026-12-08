@@ -1,11 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
-use std::sync::{Arc, Mutex, Once};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Once, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rcgen::generate_simple_self_signed;
+use rcgen::{CertificateParams, KeyPair, PKCS_ED25519, generate_simple_self_signed};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::TransportError;
@@ -18,6 +24,55 @@ pub fn install_crypto_provider() {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// Owner-only file permission hook (`0o600` on Unix; clean extension point for Windows DACLs).
+pub(crate) fn restrict_owner_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Writes sensitive key or auth-store material with owner-only permissions (`0o600` on Unix).
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        restrict_owner_only(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)?;
+        restrict_owner_only(path)?;
+    }
+    Ok(())
+}
+
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    write_private_file(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    restrict_owner_only(path)?;
+    Ok(())
 }
 
 pub struct HostIdentity {
@@ -56,22 +111,124 @@ impl HostIdentity {
         }
         let id = Self::generate_ephemeral()?;
         fs::write(&cert_path, &id.cert_der)?;
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&key_path)?;
-            f.write_all(&id.key_der)?;
-        }
-        #[cfg(not(unix))]
-        fs::write(&key_path, &id.key_der)?;
+        write_private_file(&key_path, &id.key_der)?;
         Ok(id)
     }
+}
+
+/// Persistent or ephemeral Ed25519 TLS 1.3 client identity presented during mTLS handshakes.
+#[derive(Clone)]
+pub struct ClientIdentity {
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+    pub fingerprint: [u8; 32],
+}
+
+impl ClientIdentity {
+    pub fn generate_ephemeral() -> Result<Self, TransportError> {
+        let key_pair = KeyPair::generate_for(&PKCS_ED25519)
+            .map_err(|e| TransportError::Tls(format!("Ed25519 keygen failed: {e}")))?;
+        let params = CertificateParams::new(vec!["vela-client.local".to_string()])
+            .map_err(|e| TransportError::Tls(format!("client cert params failed: {e}")))?;
+        let cert = params
+            .self_signed(&key_pair)
+            .map_err(|e| TransportError::Tls(format!("client cert sign failed: {e}")))?;
+        let cert_der = cert.der().to_vec();
+        let key_der = key_pair.serialize_der();
+        let fingerprint = sha256_fingerprint(&cert_der);
+        Ok(Self {
+            cert_der,
+            key_der,
+            fingerprint,
+        })
+    }
+
+    pub fn load_or_generate(dir: &Path) -> Result<Self, TransportError> {
+        fs::create_dir_all(dir)?;
+        let cert_path = dir.join("client_cert.der");
+        let key_path = dir.join("client_key.der");
+        if cert_path.exists() && key_path.exists() {
+            let cert_der = fs::read(&cert_path)?;
+            let key_der = fs::read(&key_path)?;
+            if !cert_der.is_empty() && !key_der.is_empty() {
+                let fingerprint = sha256_fingerprint(&cert_der);
+                return Ok(Self {
+                    cert_der,
+                    key_der,
+                    fingerprint,
+                });
+            }
+        }
+        let id = Self::generate_ephemeral()?;
+        fs::write(&cert_path, &id.cert_der)?;
+        write_private_file(&key_path, &id.key_der)?;
+        Ok(id)
+    }
+
+    pub fn fingerprint_hex(&self) -> String {
+        format_fingerprint_hex(&self.fingerprint)
+    }
+}
+
+#[derive(Default)]
+struct ClientIdentityState {
+    dir: Option<PathBuf>,
+    cached: Option<Arc<ClientIdentity>>,
+}
+
+static CLIENT_IDENTITY_STATE: LazyLock<RwLock<ClientIdentityState>> =
+    LazyLock::new(|| RwLock::new(ClientIdentityState::default()));
+
+/// Configures the directory where client Ed25519 TLS (`client_cert.der`/`client_key.der`)
+/// and P2P (`p2p_secret.key`) identities are persisted.
+/// Passing `None` switches back to a process-scoped ephemeral Ed25519 identity.
+pub fn set_client_identity_dir(
+    dir: Option<PathBuf>,
+) -> Result<Arc<ClientIdentity>, TransportError> {
+    let loaded = match &dir {
+        Some(path) => Arc::new(ClientIdentity::load_or_generate(path)?),
+        None => Arc::new(ClientIdentity::generate_ephemeral()?),
+    };
+    let mut state = CLIENT_IDENTITY_STATE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    state.dir = dir;
+    state.cached = Some(loaded.clone());
+    Ok(loaded)
+}
+
+/// Returns the currently configured client identity directory, if any.
+pub fn client_identity_dir() -> Option<PathBuf> {
+    CLIENT_IDENTITY_STATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .dir
+        .clone()
+}
+
+/// Returns the active client Ed25519 identity, loading from `client_identity_dir` if set
+/// or auto-generating a process-scoped ephemeral Ed25519 identity otherwise.
+pub fn default_client_identity() -> Result<Arc<ClientIdentity>, TransportError> {
+    {
+        let state = CLIENT_IDENTITY_STATE
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = &state.cached {
+            return Ok(id.clone());
+        }
+    }
+    let mut state = CLIENT_IDENTITY_STATE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = &state.cached {
+        return Ok(id.clone());
+    }
+    let id = match &state.dir {
+        Some(dir) => Arc::new(ClientIdentity::load_or_generate(dir)?),
+        None => Arc::new(ClientIdentity::generate_ephemeral()?),
+    };
+    state.cached = Some(id.clone());
+    Ok(id)
 }
 
 pub fn sha256_fingerprint(der: &[u8]) -> [u8; 32] {
@@ -104,12 +261,334 @@ pub fn parse_fingerprint_hex(hex: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// Generates a 128-bit (32 lowercase hex chars) cryptographically random pairing token.
+pub fn generate_pairing_token() -> Result<String, TransportError> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| TransportError::Tls(format!("OS CSPRNG failed: {e}")))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorizedClientRecord {
+    /// Cryptographic peer identifier (`"tls:<64hex>"` for mTLS client cert SHA-256 or
+    /// `"p2p:<endpoint_id>"` for `iroh` P2P Ed25519 peer).
+    pub peer_id: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub enrolled_at_unix: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AuthorizedClientsFile {
+    version: u32,
+    clients: Vec<AuthorizedClientRecord>,
+}
+
+/// Host-side persistent authorized peer store backed by `<cert_dir>/authorized_clients.json`
+/// (`0o600` on Unix + owner-only ACL hook).
+#[derive(Debug)]
+pub struct AuthorizedClientsStore {
+    path: Option<PathBuf>,
+    records: BTreeMap<String, AuthorizedClientRecord>,
+}
+
+impl AuthorizedClientsStore {
+    pub const FILENAME: &'static str = "authorized_clients.json";
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            records: BTreeMap::new(),
+        }
+    }
+
+    pub fn load_or_create(cert_dir: &Path) -> Result<Self, TransportError> {
+        fs::create_dir_all(cert_dir)?;
+        let path = cert_dir.join(Self::FILENAME);
+        let mut records = BTreeMap::new();
+        if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            if !raw.trim().is_empty()
+                && let Ok(parsed) = serde_json::from_str::<AuthorizedClientsFile>(&raw)
+            {
+                for rec in parsed.clients {
+                    records.insert(rec.peer_id.clone(), rec);
+                }
+            }
+            let _ = restrict_owner_only(&path);
+        } else {
+            let empty = AuthorizedClientsFile {
+                version: 1,
+                clients: Vec::new(),
+            };
+            let json = serde_json::to_vec_pretty(&empty)
+                .map_err(|e| TransportError::Tls(format!("serialize auth store failed: {e}")))?;
+            write_private_file_atomic(&path, &json)?;
+        }
+        Ok(Self {
+            path: Some(path),
+            records,
+        })
+    }
+
+    pub fn is_authorized(&self, peer_id: &str) -> bool {
+        self.records.contains_key(peer_id)
+    }
+
+    pub fn enroll(
+        &mut self,
+        peer_id: String,
+        client_id: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<(), TransportError> {
+        let rec = AuthorizedClientRecord {
+            peer_id: peer_id.clone(),
+            client_id,
+            client_name,
+            enrolled_at_unix: now_unix_secs(),
+        };
+        self.records.insert(peer_id, rec);
+        self.persist()
+    }
+
+    pub fn revoke(&mut self, peer_id: &str) -> Result<bool, TransportError> {
+        let removed = self.records.remove(peer_id).is_some();
+        if removed {
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list(&self) -> Vec<AuthorizedClientRecord> {
+        self.records.values().cloned().collect()
+    }
+
+    fn persist(&self) -> Result<(), TransportError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let payload = AuthorizedClientsFile {
+            version: 1,
+            clients: self.records.values().cloned().collect(),
+        };
+        let json = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| TransportError::Tls(format!("serialize auth store failed: {e}")))?;
+        write_private_file_atomic(path, &json)?;
+        Ok(())
+    }
+}
+
+struct HostAuthInner {
+    enforced: bool,
+    pairing_token: String,
+    store: AuthorizedClientsStore,
+}
+
+/// Thread-safe host authentication & enrollment coordinator shared by `VelaServer` and incoming
+/// handshakes.
+pub struct HostAuthManager {
+    inner: Mutex<HostAuthInner>,
+}
+
+impl HostAuthManager {
+    pub fn new(cert_dir: Option<&Path>, enforced_by_default: bool) -> Result<Self, TransportError> {
+        let store = match cert_dir {
+            Some(dir) => AuthorizedClientsStore::load_or_create(dir)?,
+            None => AuthorizedClientsStore::in_memory(),
+        };
+        let pairing_token = generate_pairing_token()?;
+        Ok(Self {
+            inner: Mutex::new(HostAuthInner {
+                enforced: enforced_by_default,
+                pairing_token,
+                store,
+            }),
+        })
+    }
+
+    pub fn is_enforced(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enforced
+    }
+
+    pub fn set_enforced(&self, enforced: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enforced = enforced;
+    }
+
+    pub fn pairing_token(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pairing_token
+            .clone()
+    }
+
+    pub fn rotate_pairing_token(&self) -> Result<String, TransportError> {
+        let next = generate_pairing_token()?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pairing_token = next.clone();
+        Ok(next)
+    }
+
+    pub fn is_authorized(&self, peer_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .is_authorized(peer_id)
+    }
+
+    pub fn enroll_peer(
+        &self,
+        peer_id: String,
+        client_id: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<(), TransportError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .enroll(peer_id, client_id, client_name)
+    }
+
+    pub fn verify_token_and_enroll(
+        &self,
+        peer_id: &str,
+        candidate_token: &str,
+        client_id: Option<String>,
+        client_name: Option<String>,
+    ) -> Result<bool, TransportError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !constant_time_eq_str(&guard.pairing_token, candidate_token.trim()) {
+            return Ok(false);
+        }
+        guard
+            .store
+            .enroll(peer_id.to_string(), client_id, client_name)?;
+        Ok(true)
+    }
+
+    pub fn authorized_peers(&self) -> Vec<AuthorizedClientRecord> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .list()
+    }
+}
+
+/// Custom `rustls` client certificate verifier for Vela mTLS 1.3:
+/// accepts any self-signed client certificate whose TLS 1.3 handshake signature cryptographically
+/// verifies against its public key, so `VelaServer` can extract the verified `peer_client_fp`
+/// from `quinn::Connection::peer_identity()` and enforce authorization against
+/// `AuthorizedClientsStore` + `Hello.pairing_token`.
+#[derive(Debug)]
+struct VelaClientCertVerifier {
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ClientCertVerifier for VelaClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        if end_entity.as_ref().is_empty() {
+            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// Extracts the SHA-256 fingerprint `[u8; 32]` of the cryptographically verified TLS 1.3 client
+/// certificate from an accepted `quinn::Connection`.
+pub fn extract_peer_client_fingerprint(conn: &quinn::Connection) -> Option<[u8; 32]> {
+    let identity = conn.peer_identity()?;
+    let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    let end_entity = certs.first()?;
+    if end_entity.as_ref().is_empty() {
+        return None;
+    }
+    Some(sha256_fingerprint(end_entity.as_ref()))
+}
+
 pub fn build_server_config(identity: &HostIdentity) -> Result<quinn::ServerConfig, TransportError> {
     let cert = CertificateDer::from(identity.cert_der.clone());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
+    #[allow(deprecated)]
+    let supported = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    let client_verifier = Arc::new(VelaClientCertVerifier { supported });
 
     let mut crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+        .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![cert], key)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     crypto.alpn_protocols = vec![b"vela/1".to_vec()];
@@ -145,7 +624,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
                 format_fingerprint_hex(&actual)
             )));
         }
-        *self.observed_fp.lock().unwrap() = Some(actual);
+        *self.observed_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(actual);
         Ok(ServerCertVerified::assertion())
     }
 
@@ -174,8 +653,10 @@ impl ServerCertVerifier for PinnedCertVerifier {
 
 pub type ObservedFingerprint = Arc<Mutex<Option<[u8; 32]>>>;
 
-pub fn build_client_config(
+/// Builds a QUIC client config with explicit Ed25519 mTLS client identity and optional server pinning.
+pub fn build_client_config_with_identity(
     pinned: Option<[u8; 32]>,
+    client_identity: &ClientIdentity,
 ) -> Result<(quinn::ClientConfig, ObservedFingerprint), TransportError> {
     let observed = Arc::new(Mutex::new(None));
     #[allow(deprecated)]
@@ -186,13 +667,103 @@ pub fn build_client_config(
         supported,
     });
 
+    let client_cert = CertificateDer::from(client_identity.cert_der.clone());
+    let client_key =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_identity.key_der.clone()));
     let mut crypto = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_client_auth_cert(vec![client_cert], client_key)
+        .map_err(|e| TransportError::Tls(format!("client auth cert config failed: {e}")))?;
     crypto.alpn_protocols = vec![b"vela/1".to_vec()];
 
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .map_err(|e| TransportError::Tls(e.to_string()))?;
     Ok((quinn::ClientConfig::new(Arc::new(quic_cfg)), observed))
+}
+
+/// Builds a QUIC client config using the configured persistent (or ephemeral) Ed25519 client identity.
+pub fn build_client_config(
+    pinned: Option<[u8; 32]>,
+) -> Result<(quinn::ClientConfig, ObservedFingerprint), TransportError> {
+    let identity = default_client_identity()?;
+    build_client_config_with_identity(pinned, &identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn client_identity_persists_ed25519_with_0600_and_auth_store_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela_tls_identity_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let id1 = ClientIdentity::load_or_generate(&dir).unwrap();
+        let id2 = ClientIdentity::load_or_generate(&dir).unwrap();
+        assert_eq!(id1.fingerprint, id2.fingerprint);
+        assert_eq!(id1.fingerprint_hex().len(), 64);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(dir.join("client_key.der"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
+
+        let auth = HostAuthManager::new(Some(&dir), true).unwrap();
+        assert!(auth.is_enforced());
+        let tok1 = auth.pairing_token();
+        assert_eq!(tok1.len(), 32);
+
+        let peer_id = format!("tls:{}", id1.fingerprint_hex());
+        assert!(!auth.is_authorized(&peer_id));
+        assert!(
+            !auth
+                .verify_token_and_enroll(&peer_id, "wrong", None, None)
+                .unwrap()
+        );
+        assert!(!auth.is_authorized(&peer_id));
+
+        assert!(
+            auth.verify_token_and_enroll(
+                &peer_id,
+                &tok1,
+                Some("pixel-9".into()),
+                Some("Pixel".into())
+            )
+            .unwrap()
+        );
+        assert!(auth.is_authorized(&peer_id));
+
+        let tok2 = auth.rotate_pairing_token().unwrap();
+        assert_ne!(tok1, tok2);
+
+        // Reload store from disk and confirm enrollment & 0o600 permission persisted
+        let reloaded = AuthorizedClientsStore::load_or_create(&dir).unwrap();
+        assert!(reloaded.is_authorized(&peer_id));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let store_mode = fs::metadata(dir.join(AuthorizedClientsStore::FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(store_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

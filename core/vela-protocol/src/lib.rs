@@ -20,6 +20,8 @@ pub enum UniStreamKind {
     AudioFrame = 0x03,
     FastInput = 0x05,
     CursorUpdate = 0x06,
+    BinaryAsset = 0x07,
+    ClientAudioFrame = 0x08,
 }
 
 impl TryFrom<u8> for UniStreamKind {
@@ -32,6 +34,8 @@ impl TryFrom<u8> for UniStreamKind {
             0x03 => Ok(Self::AudioFrame),
             0x05 => Ok(Self::FastInput),
             0x06 => Ok(Self::CursorUpdate),
+            0x07 => Ok(Self::BinaryAsset),
+            0x08 => Ok(Self::ClientAudioFrame),
             _ => Err(ProtocolError::UnknownStreamKind(v)),
         }
     }
@@ -47,8 +51,14 @@ pub enum ProtocolError {
     UnknownCodec(u8),
     #[error("unknown still format id: {0}")]
     UnknownStillFormat(u8),
+    #[error("unknown asset kind: {0}")]
+    UnknownAssetKind(u8),
     #[error("unknown fast input op: {0}")]
     UnknownFastInputOp(u8),
+    #[error("unknown datagram kind: 0x{0:02x}")]
+    UnknownDatagramKind(u8),
+    #[error("invalid datagram payload: {0}")]
+    InvalidDatagram(&'static str),
     #[error("control message too large: {0} bytes")]
     MessageTooLarge(usize),
     #[error("postcard error: {0}")]
@@ -150,9 +160,9 @@ impl VideoFrameHeader {
         (self.flags & VIDEO_FLAG_CHROMA_444) != 0
     }
 
-    pub fn encode(&self, dst: &mut BytesMut) {
-        dst.reserve(1 + Self::WIRE_LEN);
-        dst.put_u8(UniStreamKind::VideoFrame as u8);
+    /// Encodes the 22-byte header body WITHOUT the leading `UniStreamKind::VideoFrame` byte.
+    pub fn encode_body(&self, dst: &mut BytesMut) {
+        dst.reserve(Self::WIRE_LEN);
         dst.put_u32(self.gop_id);
         dst.put_u32(self.frame_id);
         dst.put_u64(self.pts_us);
@@ -160,6 +170,12 @@ impl VideoFrameHeader {
         dst.put_u16(self.height);
         dst.put_u8(self.codec as u8);
         dst.put_u8(self.flags);
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::VideoFrame as u8);
+        self.encode_body(dst);
     }
 
     /// Decodes from a buffer positioned immediately AFTER the 1-byte `UniStreamKind`.
@@ -202,14 +218,20 @@ pub struct StillFrameHeader {
 impl StillFrameHeader {
     pub const WIRE_LEN: usize = 13;
 
-    pub fn encode(&self, dst: &mut BytesMut) {
-        dst.reserve(1 + Self::WIRE_LEN);
-        dst.put_u8(UniStreamKind::StillFrame as u8);
+    /// Encodes the 13-byte header body WITHOUT the leading `UniStreamKind::StillFrame` byte.
+    pub fn encode_body(&self, dst: &mut BytesMut) {
+        dst.reserve(Self::WIRE_LEN);
         dst.put_u32(self.gop_id);
         dst.put_u32(self.frame_id);
         dst.put_u16(self.width);
         dst.put_u16(self.height);
         dst.put_u8(self.format as u8);
+    }
+
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::StillFrame as u8);
+        self.encode_body(dst);
     }
 
     pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
@@ -234,7 +256,8 @@ impl StillFrameHeader {
     }
 }
 
-/// Fixed 18-byte header (after 1-byte `UniStreamKind::AudioFrame = 0x03`) for live audio packets.
+/// Fixed 18-byte header (after 1-byte `UniStreamKind::AudioFrame = 0x03` or
+/// `UniStreamKind::ClientAudioFrame = 0x08`) for bidirectional live audio packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFrameHeader {
     pub seq: u32,
@@ -247,14 +270,28 @@ pub struct AudioFrameHeader {
 impl AudioFrameHeader {
     pub const WIRE_LEN: usize = 18;
 
-    pub fn encode(&self, dst: &mut BytesMut) {
-        dst.reserve(1 + Self::WIRE_LEN);
-        dst.put_u8(UniStreamKind::AudioFrame as u8);
+    /// Encodes the 18-byte header body WITHOUT the leading `UniStreamKind` discriminator byte.
+    pub fn encode_body(&self, dst: &mut BytesMut) {
+        dst.reserve(Self::WIRE_LEN);
         dst.put_u32(self.seq);
         dst.put_u64(self.pts_us);
         dst.put_u32(self.sample_rate);
         dst.put_u8(self.channels);
         dst.put_u8(self.codec as u8);
+    }
+
+    /// Encodes Host -> Client live audio (`UniStreamKind::AudioFrame = 0x03` + 18-byte body).
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::AudioFrame as u8);
+        self.encode_body(dst);
+    }
+
+    /// Encodes Client -> Host virtual-microphone audio (`UniStreamKind::ClientAudioFrame = 0x08` + 18-byte body).
+    pub fn encode_client_audio(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::ClientAudioFrame as u8);
+        self.encode_body(dst);
     }
 
     /// Decodes from a buffer positioned immediately AFTER the 1-byte `UniStreamKind`.
@@ -276,6 +313,78 @@ impl AudioFrameHeader {
             sample_rate,
             channels,
             codec,
+        })
+    }
+}
+
+/// Binary asset kind carried on low-priority `UniStreamKind::BinaryAsset = 0x07` uni-streams.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssetKind {
+    AppIcon = 1,
+    WindowThumbnail = 2,
+    ClipboardImage = 3,
+}
+
+impl TryFrom<u8> for AssetKind {
+    type Error = ProtocolError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            1 => Ok(Self::AppIcon),
+            2 => Ok(Self::WindowThumbnail),
+            3 => Ok(Self::ClipboardImage),
+            _ => Err(ProtocolError::UnknownAssetKind(v)),
+        }
+    }
+}
+
+/// Fixed 15-byte big-endian header (after 1-byte `UniStreamKind::BinaryAsset = 0x07`) for
+/// offloaded binary payloads (app icons, window thumbnails, clipboard images).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetFrameHeader {
+    pub asset_kind: AssetKind,
+    pub asset_id: u64,
+    pub flags: u16,
+    pub payload_len: u32,
+}
+
+impl AssetFrameHeader {
+    pub const WIRE_LEN: usize = 15;
+
+    /// Encodes the 15-byte header body WITHOUT the leading `UniStreamKind::BinaryAsset` byte.
+    pub fn encode_body(&self, dst: &mut BytesMut) {
+        dst.reserve(Self::WIRE_LEN);
+        dst.put_u8(self.asset_kind as u8);
+        dst.put_u64(self.asset_id);
+        dst.put_u16(self.flags);
+        dst.put_u32(self.payload_len);
+    }
+
+    /// Encodes `UniStreamKind::BinaryAsset = 0x07` + 15-byte body.
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + Self::WIRE_LEN);
+        dst.put_u8(UniStreamKind::BinaryAsset as u8);
+        self.encode_body(dst);
+    }
+
+    /// Decodes from a buffer positioned immediately AFTER the 1-byte `UniStreamKind::BinaryAsset`.
+    pub fn decode_body(mut src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        let asset_kind = AssetKind::try_from(src.get_u8())?;
+        let asset_id = src.get_u64();
+        let flags = src.get_u16();
+        let payload_len = src.get_u32();
+        Ok(Self {
+            asset_kind,
+            asset_id,
+            flags,
+            payload_len,
         })
     }
 }
@@ -450,6 +559,106 @@ impl CursorUpdateHeader {
     }
 }
 
+/// First byte discriminator on QUIC unreliable datagrams (`RFC 9221`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramKind {
+    FastInput = 0x15,
+    CursorPosition = 0x16,
+}
+
+impl TryFrom<u8> for DatagramKind {
+    type Error = ProtocolError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0x15 => Ok(Self::FastInput),
+            0x16 => Ok(Self::CursorPosition),
+            _ => Err(ProtocolError::UnknownDatagramKind(v)),
+        }
+    }
+}
+
+/// Sequence-numbered 29-byte QUIC unreliable datagram carrying a coalesced high-rate
+/// `FastInputPacket` (pointer move/delta or continuous stylus motion).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastInputDatagram {
+    pub seq: u32,
+    pub packet: FastInputPacket,
+}
+
+impl FastInputDatagram {
+    pub const WIRE_LEN: usize = 1 + 4 + FastInputPacket::WIRE_LEN;
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) {
+        dst[0] = DatagramKind::FastInput as u8;
+        dst[1..5].copy_from_slice(&self.seq.to_be_bytes());
+        let mut pkt_buf = [0u8; FastInputPacket::WIRE_LEN];
+        self.packet.encode(&mut pkt_buf);
+        dst[5..Self::WIRE_LEN].copy_from_slice(&pkt_buf);
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::FastInput {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let seq = u32::from_be_bytes([src[1], src[2], src[3], src[4]]);
+        let pkt_bytes: &[u8; FastInputPacket::WIRE_LEN] = src[5..Self::WIRE_LEN]
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidDatagram("fast input length mismatch"))?;
+        let packet = FastInputPacket::decode(pkt_bytes)?;
+        Ok(Self { seq, packet })
+    }
+}
+
+/// Sequence-numbered 35-byte QUIC unreliable datagram carrying a position-only cursor update
+/// (`img_len == 0`). Cursor PNG shape changes MUST stay on the reliable `0x06` uni-stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorPositionDatagram {
+    pub seq: u32,
+    pub header: CursorUpdateHeader,
+}
+
+impl CursorPositionDatagram {
+    pub const WIRE_LEN: usize = 1 + 4 + CursorUpdateHeader::WIRE_LEN;
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) {
+        dst[0] = DatagramKind::CursorPosition as u8;
+        dst[1..5].copy_from_slice(&self.seq.to_be_bytes());
+        let mut hdr = self.header;
+        hdr.img_len = 0;
+        let mut buf = BytesMut::with_capacity(CursorUpdateHeader::WIRE_LEN);
+        hdr.encode(&mut buf);
+        dst[5..Self::WIRE_LEN].copy_from_slice(&buf);
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::CursorPosition {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let seq = u32::from_be_bytes([src[1], src[2], src[3], src[4]]);
+        let header = CursorUpdateHeader::decode_body(&src[5..Self::WIRE_LEN])?;
+        if header.img_len != 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "cursor position datagram cannot carry PNG image bytes",
+            ));
+        }
+        Ok(Self { seq, header })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Orientation {
     Portrait,
@@ -558,6 +767,12 @@ pub enum ControlMessage {
         scale: u8,
         orientation: Orientation,
         prefer_codec: VideoCodec,
+        /// Optional one-time/host pairing token to enroll this client's cryptographic identity.
+        #[serde(default)]
+        pairing_token: Option<String>,
+        /// Optional stable human/app client identifier recorded in the host's authorized store.
+        #[serde(default)]
+        client_id: Option<String>,
     },
     HelloAck {
         protocol_version: u16,
@@ -579,6 +794,12 @@ pub enum ControlMessage {
         height: u16,
         scale: u8,
         orientation: Orientation,
+        /// Optional negotiated color primaries (e.g. "bt709", "display_p3", "bt2020").
+        #[serde(default)]
+        color_primaries: Option<String>,
+        /// Optional negotiated transfer function (e.g. "srgb", "bt709", "pq", "hlg").
+        #[serde(default)]
+        color_transfer: Option<String>,
     },
     Input(InputEvent),
     /// Host notifies Android when Mac physical HID is active (<1.5s) and an action needs focus.
@@ -708,7 +929,7 @@ pub enum ControlMessage {
         error: String,
     },
     // --- v0.3 trailing variants (MUST stay appended at tail for v0.1/v0.2 postcard compatibility) ---
-    /// Client -> Host: advertised display refresh, form factor, codec, cursor, and stylus capabilities.
+    /// Client -> Host: advertised display refresh, form factor, codec, cursor, stylus, mic, and HDR capabilities.
     ClientCapabilities {
         max_refresh_hz: u16,
         form_factor: String,
@@ -717,6 +938,15 @@ pub enum ControlMessage {
         supports_hevc_444: bool,
         supports_client_cursor: bool,
         supports_stylus: bool,
+        /// Whether this client supports streaming microphone audio (`0x08`) back to the host.
+        #[serde(default)]
+        supports_client_mic: bool,
+        /// Preferred/supported color primaries (e.g. "bt709", "display_p3", "bt2020").
+        #[serde(default)]
+        color_primaries: Option<String>,
+        /// Preferred/supported transfer function (e.g. "srgb", "bt709", "pq", "hlg").
+        #[serde(default)]
+        color_transfer: Option<String>,
     },
     /// Client -> Host: request virtual display placement relative to Mac main display.
     DisplayPlacementControl {
@@ -729,6 +959,12 @@ pub enum ControlMessage {
     /// Client -> Host: request video color/chroma quality mode (e.g. "sdr_420", "10bit_420", "444").
     VideoQualityControl {
         color_mode: String,
+    },
+    // --- v0.5 trailing variants (MUST stay appended at tail for v0.1..v0.3 postcard compatibility) ---
+    /// Bidirectional: toggle Client -> Host virtual microphone streaming (`UniStreamKind::ClientAudioFrame = 0x08`).
+    AudioMicControl {
+        #[serde(default)]
+        mic_enabled: bool,
     },
 }
 
@@ -811,6 +1047,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Portrait,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             },
             ControlMessage::SetOrientation {
                 orientation: Orientation::Landscape,
@@ -1148,6 +1386,9 @@ mod tests {
                     supports_hevc_444: false,
                     supports_client_cursor: true,
                     supports_stylus: true,
+                    supports_client_mic: true,
+                    color_primaries: Some("display_p3".into()),
+                    color_transfer: Some("pq".into()),
                 },
             ),
             (
@@ -1163,6 +1404,7 @@ mod tests {
                     color_mode: "10bit_420".into(),
                 },
             ),
+            (37u8, ControlMessage::AudioMicControl { mic_enabled: true }),
         ];
         for (expected_discriminant, m) in msgs {
             let wire = encode_control(&m).unwrap();
@@ -1172,5 +1414,185 @@ mod tests {
             let parsed = decode_control(&wire[4..]).unwrap();
             assert_eq!(parsed, m);
         }
+    }
+
+    #[test]
+    fn hello_pairing_token_and_client_id_roundtrip() {
+        let msg = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "Pixel 9".into(),
+            width: 1280,
+            height: 2856,
+            scale: 2,
+            orientation: Orientation::Portrait,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: Some("pair-tok-1234".into()),
+            client_id: Some("pixel9-main".into()),
+        };
+        let wire = encode_control(&msg).unwrap();
+        assert_eq!(decode_control(&wire[4..]).unwrap(), msg);
+    }
+
+    #[test]
+    fn datagram_fast_input_and_cursor_position_roundtrip() {
+        let fast_dg = FastInputDatagram {
+            seq: 42,
+            packet: FastInputPacket {
+                op: FastInputOp::PointerDelta as u8,
+                flags: 0,
+                aux: 0,
+                f0: 5.5,
+                f1: -3.25,
+                f2: 0.0,
+                f3: 0.0,
+                f4: 0.0,
+            },
+        };
+        let mut fast_wire = [0u8; FastInputDatagram::WIRE_LEN];
+        fast_dg.encode(&mut fast_wire);
+        assert_eq!(fast_wire.len(), 29);
+        assert_eq!(fast_wire[0], DatagramKind::FastInput as u8);
+        assert_eq!(FastInputDatagram::decode(&fast_wire).unwrap(), fast_dg);
+
+        let cur_dg = CursorPositionDatagram {
+            seq: 99,
+            header: CursorUpdateHeader {
+                visible: true,
+                hot_x: 4,
+                hot_y: 8,
+                width: 24,
+                height: 24,
+                x_norm: 0.35,
+                y_norm: 0.65,
+                shape_hash: 0x1234_5678,
+                img_len: 0,
+            },
+        };
+        let mut cur_wire = [0u8; CursorPositionDatagram::WIRE_LEN];
+        cur_dg.encode(&mut cur_wire);
+        assert_eq!(cur_wire.len(), 35);
+        assert_eq!(cur_wire[0], DatagramKind::CursorPosition as u8);
+        assert_eq!(CursorPositionDatagram::decode(&cur_wire).unwrap(), cur_dg);
+
+        // Corrupt has_image + img_len in CursorPositionDatagram must be rejected
+        cur_wire[6] = 1; // has_image
+        cur_wire[31..35].copy_from_slice(&16u32.to_be_bytes());
+        assert!(matches!(
+            CursorPositionDatagram::decode(&cur_wire),
+            Err(ProtocolError::InvalidDatagram(_))
+        ));
+    }
+
+    #[test]
+    fn binary_asset_and_client_audio_headers_roundtrip_and_errors() {
+        assert_eq!(
+            UniStreamKind::try_from(0x07).unwrap(),
+            UniStreamKind::BinaryAsset
+        );
+        assert_eq!(
+            UniStreamKind::try_from(0x08).unwrap(),
+            UniStreamKind::ClientAudioFrame
+        );
+
+        for kind in [
+            AssetKind::AppIcon,
+            AssetKind::WindowThumbnail,
+            AssetKind::ClipboardImage,
+        ] {
+            let hdr = AssetFrameHeader {
+                asset_kind: kind,
+                asset_id: 0x0123_4567_89AB_CDEF,
+                flags: 0x0003,
+                payload_len: 12_345,
+            };
+            let mut buf = BytesMut::new();
+            hdr.encode(&mut buf);
+            assert_eq!(buf.len(), 1 + AssetFrameHeader::WIRE_LEN);
+            assert_eq!(buf[0], 0x07);
+            let decoded = AssetFrameHeader::decode_body(&buf[1..]).unwrap();
+            assert_eq!(decoded, hdr);
+        }
+
+        assert!(matches!(
+            AssetFrameHeader::decode_body(&[0u8; 14]),
+            Err(ProtocolError::TruncatedHeader {
+                expected: 15,
+                actual: 14
+            })
+        ));
+        let mut bad_kind = [0u8; AssetFrameHeader::WIRE_LEN];
+        bad_kind[0] = 99;
+        assert!(matches!(
+            AssetFrameHeader::decode_body(&bad_kind),
+            Err(ProtocolError::UnknownAssetKind(99))
+        ));
+
+        let mic_hdr = AudioFrameHeader {
+            seq: 77,
+            pts_us: 123_456_789,
+            sample_rate: 48_000,
+            channels: 1,
+            codec: AudioCodec::Opus,
+        };
+        let mut mic_buf = BytesMut::new();
+        mic_hdr.encode_client_audio(&mut mic_buf);
+        assert_eq!(mic_buf.len(), 1 + AudioFrameHeader::WIRE_LEN);
+        assert_eq!(mic_buf[0], 0x08);
+        assert_eq!(
+            AudioFrameHeader::decode_body(&mic_buf[1..]).unwrap(),
+            mic_hdr
+        );
+    }
+
+    #[test]
+    fn adversarial_malformed_inputs_never_panic_in_vela_protocol() {
+        // Deterministic PRNG (xorshift64*) exercising every wire decoder with 2,500 corrupted,
+        // truncated, oversized, and random payloads. Zero panics allowed!
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let mut buf = Vec::with_capacity(256);
+        for i in 0..2_500usize {
+            let len = (next_u64() as usize) % 256;
+            buf.clear();
+            for _ in 0..len {
+                buf.push((next_u64() & 0xFF) as u8);
+            }
+            if i % 5 == 0 && !buf.is_empty() {
+                buf[0] = (i % 40) as u8;
+            }
+            let _ = UniStreamKind::try_from(buf.first().copied().unwrap_or(0));
+            let _ = DatagramKind::try_from(buf.first().copied().unwrap_or(0));
+            let _ = VideoCodec::try_from(buf.first().copied().unwrap_or(0));
+            let _ = AudioCodec::try_from(buf.first().copied().unwrap_or(0));
+            let _ = StillFormat::try_from(buf.first().copied().unwrap_or(0));
+            let _ = AssetKind::try_from(buf.first().copied().unwrap_or(0));
+            let _ = FastInputOp::try_from(buf.first().copied().unwrap_or(0));
+            let _ = VideoFrameHeader::decode_body(&buf);
+            let _ = StillFrameHeader::decode_body(&buf);
+            let _ = AudioFrameHeader::decode_body(&buf);
+            let _ = AssetFrameHeader::decode_body(&buf);
+            let _ = FileStreamHeader::decode_body(&buf);
+            let _ = CursorUpdateHeader::decode_body(&buf);
+            let _ = FastInputDatagram::decode(&buf);
+            let _ = CursorPositionDatagram::decode(&buf);
+            let _ = decode_control(&buf);
+            if buf.len() >= FastInputPacket::WIRE_LEN {
+                let arr: [u8; FastInputPacket::WIRE_LEN] =
+                    buf[..FastInputPacket::WIRE_LEN].try_into().unwrap();
+                let _ = FastInputPacket::decode(&arr);
+            }
+        }
+        // Oversized control payload must be rejected cleanly before postcard deserialization
+        let oversized = vec![0u8; MAX_CONTROL_MSG_BYTES + 1];
+        assert!(matches!(
+            decode_control(&oversized),
+            Err(ProtocolError::MessageTooLarge(_))
+        ));
     }
 }

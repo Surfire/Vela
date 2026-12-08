@@ -4,15 +4,108 @@
 //! Dynamically loaded via `dlopen` / `dlsym` (zero extra Rust crate dependencies) so incoming
 //! QUIC video payloads copy straight into native `AMediaCodec_getInputBuffer` memory and render
 //! directly to `ANativeWindow` without ever allocating a JVM `byte[]` or triggering ART GC.
+//!
+//! v0.5 upgrades:
+//! - Dedicated native feeder thread (`vela-ndk-feeder`) with bounded latest-IDR queue so Tokio
+//!   media workers and Android UI surface callbacks NEVER block on `dequeueInputBuffer` or HAL `configure`.
+//! - Disposable-frame gap skipping (zero IDR storm when a disposable frame is dropped on wire or queue).
+//! - Lock-free `NdkTelemetry` atomics (`decoded_frames`, `latest_gop_id`, `latest_frame_id`,
+//!   `first_frame_rendered`, `active_width`, `active_height`, `fallback_triggered`).
+//! - Honors negotiated `target_fps`, `is_ten_bit` (HEVC Main10), `color_range` (full/limited/auto),
+//!   `color_standard`, and `color_transfer` in `AMediaFormat`.
+//! - Resets `consecutive_faults = 0` ONLY after the drain thread produces a real decoded output buffer.
 
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 use vela_protocol::{VideoCodec, VideoFrameHeader};
 
 /// Minimum input buffer size requested from `AMediaCodec` (2 MiB) so large complex desktop IDRs
 /// never exceed the codec's default input buffer capacity and trigger keyframe loops.
 pub(crate) const MIN_NDK_MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Configuration fingerprint for an active `AMediaCodec` instance; any change (including switching
-/// between 8-bit 4:2:0, 10-bit Main10, and 4:4:4 profiles) triggers a clean codec reconfigure.
+/// Maximum pending encoded frames buffered in the native feeder queue before evicting stale/disposable frames.
+pub(crate) const MAX_FEEDER_QUEUE_FRAMES: usize = 8;
+
+/// Android `MediaFormat` / `AMediaFormat` color-range constants.
+pub(crate) const COLOR_RANGE_AUTO: i32 = 0;
+pub(crate) const COLOR_RANGE_FULL: i32 = 1;
+pub(crate) const COLOR_RANGE_LIMITED: i32 = 2;
+
+/// Android `MediaFormat` / `AMediaFormat` color-standard constants.
+pub(crate) const COLOR_STANDARD_BT709: i32 = 1;
+pub(crate) const COLOR_STANDARD_BT601_PAL: i32 = 2;
+pub(crate) const COLOR_STANDARD_BT601_NTSC: i32 = 4;
+pub(crate) const COLOR_STANDARD_BT2020: i32 = 6;
+
+/// Android `MediaFormat` / `AMediaFormat` color-transfer constants.
+pub(crate) const COLOR_TRANSFER_LINEAR: i32 = 1;
+pub(crate) const COLOR_TRANSFER_SDR_VIDEO: i32 = 3;
+pub(crate) const COLOR_TRANSFER_ST2084: i32 = 6;
+pub(crate) const COLOR_TRANSFER_HLG: i32 = 7;
+
+/// Android `MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10`.
+pub(crate) const HEVC_PROFILE_MAIN10: i32 = 2;
+
+/// Negotiated decoder tuning parameters applied to `AMediaFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NdkVideoConfig {
+    pub target_fps: u8,
+    pub color_range: i32,
+    pub color_standard: i32,
+    pub color_transfer: i32,
+}
+
+impl Default for NdkVideoConfig {
+    fn default() -> Self {
+        Self {
+            target_fps: 60,
+            color_range: COLOR_RANGE_FULL,
+            color_standard: COLOR_STANDARD_BT709,
+            color_transfer: COLOR_TRANSFER_SDR_VIDEO,
+        }
+    }
+}
+
+impl NdkVideoConfig {
+    pub(crate) fn sanitized(
+        target_fps: u8,
+        color_range: i32,
+        color_standard: i32,
+        color_transfer: i32,
+    ) -> Self {
+        let fps = target_fps.clamp(30, 120);
+        let range = match color_range {
+            COLOR_RANGE_AUTO | COLOR_RANGE_FULL | COLOR_RANGE_LIMITED => color_range,
+            _ => COLOR_RANGE_FULL,
+        };
+        let standard = match color_standard {
+            COLOR_STANDARD_BT709
+            | COLOR_STANDARD_BT601_PAL
+            | COLOR_STANDARD_BT601_NTSC
+            | COLOR_STANDARD_BT2020 => color_standard,
+            _ => COLOR_STANDARD_BT709,
+        };
+        let transfer = match color_transfer {
+            COLOR_TRANSFER_LINEAR
+            | COLOR_TRANSFER_SDR_VIDEO
+            | COLOR_TRANSFER_ST2084
+            | COLOR_TRANSFER_HLG => color_transfer,
+            _ => COLOR_TRANSFER_SDR_VIDEO,
+        };
+        Self {
+            target_fps: fps,
+            color_range: range,
+            color_standard: standard,
+            color_transfer: transfer,
+        }
+    }
+}
+
+/// Configuration fingerprint for an active `AMediaCodec` instance; any change (resolution, codec,
+/// 10-bit/4:4:4 profile, negotiated FPS, or color metadata) triggers a clean codec reconfigure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DecoderConfigKey {
     pub codec: VideoCodec,
@@ -20,16 +113,69 @@ pub(crate) struct DecoderConfigKey {
     pub height: u16,
     pub is_ten_bit: bool,
     pub is_chroma_444: bool,
+    pub target_fps: u8,
+    pub color_range: i32,
+    pub color_standard: i32,
+    pub color_transfer: i32,
 }
 
 impl DecoderConfigKey {
+    #[cfg(test)]
     pub(crate) fn from_header(header: VideoFrameHeader) -> Self {
+        Self::from_header_and_config(header, NdkVideoConfig::default())
+    }
+
+    pub(crate) fn from_header_and_config(header: VideoFrameHeader, cfg: NdkVideoConfig) -> Self {
         Self {
             codec: header.codec,
             width: header.width,
             height: header.height,
             is_ten_bit: header.is_ten_bit(),
             is_chroma_444: header.is_chroma_444(),
+            target_fps: cfg.target_fps.clamp(30, 120),
+            color_range: cfg.color_range,
+            color_standard: cfg.color_standard,
+            color_transfer: cfg.color_transfer,
+        }
+    }
+}
+
+/// Pure resolved `AMediaFormat` parameters derived from `DecoderConfigKey` (cross-platform testable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NdkFormatSpec {
+    pub width: i32,
+    pub height: i32,
+    pub max_input_size: i32,
+    pub frame_rate: i32,
+    pub operating_rate: i32,
+    pub hevc_profile: Option<i32>,
+    pub color_range: Option<i32>,
+    pub color_standard: i32,
+    pub color_transfer: i32,
+}
+
+impl NdkFormatSpec {
+    pub(crate) fn from_key(cfg: DecoderConfigKey) -> Self {
+        let fps = cfg.target_fps.clamp(30, 120) as i32;
+        let hevc_profile = if cfg.is_ten_bit && cfg.codec == VideoCodec::Hevc {
+            Some(HEVC_PROFILE_MAIN10)
+        } else {
+            None
+        };
+        let color_range = match cfg.color_range {
+            COLOR_RANGE_FULL | COLOR_RANGE_LIMITED => Some(cfg.color_range),
+            _ => None, // AUTO -> let HAL follow Annex-B SPS VUI video_full_range_flag
+        };
+        Self {
+            width: cfg.width as i32,
+            height: cfg.height as i32,
+            max_input_size: compute_max_input_size(cfg.width, cfg.height),
+            frame_rate: fps,
+            operating_rate: fps,
+            hevc_profile,
+            color_range,
+            color_standard: cfg.color_standard,
+            color_transfer: cfg.color_transfer,
         }
     }
 }
@@ -41,18 +187,266 @@ pub(crate) fn compute_max_input_size(width: u16, height: u16) -> i32 {
     pixels.max(MIN_NDK_MAX_INPUT_BYTES).min(i32::MAX as usize) as i32
 }
 
+/// Lock-free atomic telemetry exposed to Android (`liveFps`, `hasFirstFrame`, `BitmapOverlay`
+/// 250ms idle trigger, and `PixelCopy` thumbnails) while NDK zero-GC decoding is active.
+#[derive(Default)]
+pub(crate) struct NdkTelemetry {
+    pub decoded_frames: AtomicU64,
+    pub latest_gop_id: AtomicU32,
+    pub latest_frame_id: AtomicU32,
+    pub first_frame_rendered: AtomicBool,
+    pub active_width: AtomicU32,
+    pub active_height: AtomicU32,
+    pub fallback_triggered: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NdkTelemetrySnapshot {
+    pub decoded_frames: u64,
+    pub latest_gop_id: u32,
+    pub latest_frame_id: u32,
+    pub first_frame_rendered: bool,
+    pub active_width: u32,
+    pub active_height: u32,
+    pub fallback_triggered: bool,
+}
+
+impl NdkTelemetry {
+    pub(crate) fn reset_for_attach(&self) {
+        self.decoded_frames.store(0, Ordering::Release);
+        self.latest_gop_id.store(0, Ordering::Release);
+        self.latest_frame_id.store(0, Ordering::Release);
+        self.first_frame_rendered.store(false, Ordering::Release);
+        self.active_width.store(0, Ordering::Release);
+        self.active_height.store(0, Ordering::Release);
+        self.fallback_triggered.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn record_submitted(&self, header: VideoFrameHeader) {
+        self.latest_gop_id.store(header.gop_id, Ordering::Release);
+        self.latest_frame_id
+            .store(header.frame_id, Ordering::Release);
+        self.active_width
+            .store(header.width as u32, Ordering::Release);
+        self.active_height
+            .store(header.height as u32, Ordering::Release);
+    }
+
+    /// Records a real decoded output buffer released to SurfaceFlinger; returns `true` on the
+    /// very first rendered frame transition (`false -> true`).
+    pub(crate) fn record_output_rendered(&self) -> bool {
+        self.decoded_frames.fetch_add(1, Ordering::AcqRel);
+        !self.first_frame_rendered.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn snapshot(&self) -> NdkTelemetrySnapshot {
+        NdkTelemetrySnapshot {
+            decoded_frames: self.decoded_frames.load(Ordering::Acquire),
+            latest_gop_id: self.latest_gop_id.load(Ordering::Acquire),
+            latest_frame_id: self.latest_frame_id.load(Ordering::Acquire),
+            first_frame_rendered: self.first_frame_rendered.load(Ordering::Acquire),
+            active_width: self.active_width.load(Ordering::Acquire),
+            active_height: self.active_height.load(Ordering::Acquire),
+            fallback_triggered: self.fallback_triggered.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Tracks hardware drain faults and ONLY resets `consecutive_faults = 0` AFTER a real decoded
+/// output buffer has been produced by the drain loop (never merely upon `queueInputBuffer`).
+#[derive(Debug, Default)]
+pub(crate) struct FaultTracker {
+    consecutive_faults: u8,
+}
+
+impl FaultTracker {
+    pub(crate) fn on_output_produced(&mut self) {
+        self.consecutive_faults = 0;
+    }
+
+    /// Records a fatal codec/drain fault. Returns `true` when threshold (`>= 2`) is reached
+    /// and the decoder must fall back to Java `MediaCodec`.
+    pub(crate) fn on_fault(&mut self) -> bool {
+        self.consecutive_faults = self.consecutive_faults.saturating_add(1);
+        self.consecutive_faults >= 2
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> u8 {
+        self.consecutive_faults
+    }
+}
+
+/// Checks whether a frame sequence transition `(prev_gop, prev_fid) -> header` is continuous,
+/// allowing any confirmed disposable frame IDs in `(prev_fid + 1 .. header.frame_id)` to be
+/// skipped cleanly without triggering an IDR storm.
+pub(crate) fn is_frame_continuous_with_disposable_skips(
+    last_submitted: Option<(u32, u32)>,
+    header: VideoFrameHeader,
+    skipped_disposable: &mut BTreeSet<(u32, u32)>,
+) -> bool {
+    let Some((prev_gop, prev_fid)) = last_submitted else {
+        return false;
+    };
+    if header.gop_id != prev_gop {
+        return false;
+    }
+    let delta = header.frame_id.wrapping_sub(prev_fid);
+    if delta == 0 || delta > 64 {
+        return false;
+    }
+    if delta == 1 {
+        return true;
+    }
+    // Every skipped frame strictly between prev_fid and header.frame_id must be a confirmed disposable drop.
+    for step in 1..delta {
+        let missing = prev_fid.wrapping_add(step);
+        if !skipped_disposable.contains(&(prev_gop, missing)) {
+            return false;
+        }
+    }
+    for step in 1..delta {
+        let missing = prev_fid.wrapping_add(step);
+        skipped_disposable.remove(&(prev_gop, missing));
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueuePushOutcome {
+    Enqueued,
+    DroppedDisposable,
+    DroppedNeedsKeyframe,
+    Closed,
+}
+
+/// Bounded latest-IDR queue decoupling Tokio QUIC media workers from blocking `AMediaCodec` HAL calls.
+pub(crate) struct FeederQueue {
+    frames: VecDeque<(VideoFrameHeader, Bytes)>,
+    skipped_disposable: BTreeSet<(u32, u32)>,
+    config: NdkVideoConfig,
+    closed: bool,
+    last_keyframe_req: Option<Instant>,
+}
+
+impl FeederQueue {
+    pub(crate) fn new(config: NdkVideoConfig) -> Self {
+        Self {
+            frames: VecDeque::with_capacity(MAX_FEEDER_QUEUE_FRAMES),
+            skipped_disposable: BTreeSet::new(),
+            config,
+            closed: false,
+            last_keyframe_req: None,
+        }
+    }
+
+    pub(crate) fn set_config(&mut self, config: NdkVideoConfig) {
+        self.config = config;
+    }
+
+    pub(crate) fn config(&self) -> NdkVideoConfig {
+        self.config
+    }
+
+    pub(crate) fn record_skipped_disposable(&mut self, gop_id: u32, frame_id: u32) {
+        if self.skipped_disposable.len() > 128 {
+            self.skipped_disposable.pop_first();
+        }
+        self.skipped_disposable.insert((gop_id, frame_id));
+    }
+
+    pub(crate) fn drain_skipped_disposable_into(&mut self, dst: &mut BTreeSet<(u32, u32)>) {
+        while let Some(id) = self.skipped_disposable.pop_first() {
+            dst.insert(id);
+        }
+    }
+
+    pub(crate) fn push_frame(
+        &mut self,
+        header: VideoFrameHeader,
+        payload: Bytes,
+    ) -> QueuePushOutcome {
+        if self.closed {
+            return QueuePushOutcome::Closed;
+        }
+        if header.is_keyframe() {
+            // Latest-IDR semantics: flush obsolete older-GOP / stale backlog so fresh IDR renders immediately.
+            self.frames
+                .retain(|(h, _)| h.gop_id == header.gop_id && h.frame_id > header.frame_id);
+            while self.frames.len() >= MAX_FEEDER_QUEUE_FRAMES {
+                self.frames.pop_back();
+            }
+            self.frames.push_front((header, payload));
+            return QueuePushOutcome::Enqueued;
+        }
+
+        if self.frames.len() >= MAX_FEEDER_QUEUE_FRAMES {
+            if header.is_disposable() {
+                self.record_skipped_disposable(header.gop_id, header.frame_id);
+                return QueuePushOutcome::DroppedDisposable;
+            }
+            // Prefer evicting an already-queued disposable frame over dropping a reference P-frame.
+            if let Some(pos) = self.frames.iter().position(|(h, _)| h.is_disposable())
+                && let Some((evicted, _)) = self.frames.remove(pos)
+            {
+                self.record_skipped_disposable(evicted.gop_id, evicted.frame_id);
+                self.frames.push_back((header, payload));
+                return QueuePushOutcome::Enqueued;
+            }
+            return QueuePushOutcome::DroppedNeedsKeyframe;
+        }
+
+        self.frames.push_back((header, payload));
+        QueuePushOutcome::Enqueued
+    }
+
+    pub(crate) fn pop_next(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
+        self.frames.pop_front()
+    }
+
+    pub(crate) fn should_request_keyframe_now(&mut self, now: Instant) -> bool {
+        let should = match self.last_keyframe_req {
+            None => true,
+            Some(prev) => now.duration_since(prev) >= Duration::from_millis(250),
+        };
+        if should {
+            self.last_keyframe_req = Some(now);
+        }
+        should
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+        self.frames.clear();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+}
+
 #[cfg(target_os = "android")]
 mod imp {
+    use std::collections::BTreeSet;
     use std::ffi::{c_char, c_int, c_long, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
+    use bytes::Bytes;
     use vela_protocol::{VideoCodec, VideoFrameHeader};
 
-    use super::{DecoderConfigKey, compute_max_input_size};
+    use super::{
+        DecoderConfigKey, FaultTracker, FeederQueue, NdkFormatSpec, NdkTelemetry, NdkVideoConfig,
+        QueuePushOutcome, is_frame_continuous_with_disposable_skips,
+    };
 
     const RTLD_NOW: c_int = 2;
     const CLOCK_MONOTONIC: c_int = 1;
@@ -103,6 +497,7 @@ mod imp {
             tv_sec: 0,
             tv_nsec: 0,
         };
+        #[allow(clippy::unnecessary_cast)]
         if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } == 0 {
             (ts.tv_sec as i64)
                 .saturating_mul(1_000_000_000)
@@ -183,6 +578,7 @@ mod imp {
     }
 
     static NDK_SYMBOLS: OnceLock<Option<NdkSymbols>> = OnceLock::new();
+    static NDK_DECODER_PROBED: OnceLock<bool> = OnceLock::new();
 
     unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
         let ptr = unsafe { dlsym(handle, name.as_ptr().cast::<c_char>()) };
@@ -244,18 +640,39 @@ mod imp {
                 })
                 .as_ref()
         }
+
+        fn has_hardware_decoder(&self) -> bool {
+            *NDK_DECODER_PROBED.get_or_init(|| unsafe {
+                let probe = (self.codec_create_decoder_by_type)(c"video/hevc".as_ptr());
+                if !probe.is_null() {
+                    let _ = (self.codec_delete)(probe);
+                    return true;
+                }
+                let probe_avc = (self.codec_create_decoder_by_type)(c"video/avc".as_ptr());
+                if !probe_avc.is_null() {
+                    let _ = (self.codec_delete)(probe_avc);
+                    return true;
+                }
+                false
+            })
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SubmitOutcome {
-        /// Frame was copied directly into `AMediaCodec` input buffer and queued.
+        /// Frame was enqueued to the dedicated native feeder thread (non-blocking).
         Submitted,
-        /// Decoder dropped an out-of-continuity P-frame or awaits an IDR; caller should request a keyframe.
+        /// Queue dropped a reference frame or decoder awaits an IDR; caller should request a keyframe.
         NeedsKeyframe,
-        /// Decoder dropped a frame while already waiting for a recently requested IDR (throttled).
+        /// Disposable frame or throttled frame dropped while awaiting IDR.
         DroppedAwaitingKeyframe,
-        /// NDK codec configuration/runtime failed on this device; caller should detach and fall back to Kotlin.
+        /// NDK codec permanently faulted; caller should detach and fall back to Kotlin MediaCodec.
         FallbackToJava,
+    }
+
+    pub struct NdkCallbacks {
+        pub on_needs_keyframe: Arc<dyn Fn() + Send + Sync>,
+        pub on_first_frame: Arc<dyn Fn(u32, u32) + Send + Sync>,
     }
 
     struct ActiveCodec {
@@ -263,6 +680,7 @@ mod imp {
         config: DecoderConfigKey,
         drain_stop: Arc<AtomicBool>,
         drain_faulted: Arc<AtomicBool>,
+        output_produced: Arc<AtomicBool>,
         drain_thread: Option<JoinHandle<()>>,
     }
 
@@ -279,77 +697,29 @@ mod imp {
         }
     }
 
-    /// Hardware `AMediaCodec` video decoder rendering directly to an Android `ANativeWindow`.
-    pub struct NdkVideoDecoder {
+    struct FeederWorker {
         syms: &'static NdkSymbols,
         window: *mut ANativeWindow,
+        telemetry: Arc<NdkTelemetry>,
+        callbacks: NdkCallbacks,
         active: Option<ActiveCodec>,
         last_submitted: Option<(u32, u32)>,
+        skipped_disposable: BTreeSet<(u32, u32)>,
         awaiting_keyframe: bool,
         last_keyframe_req: Option<Instant>,
-        consecutive_faults: u8,
+        faults: FaultTracker,
     }
 
-    // Safety: `NdkVideoDecoder` is only accessed through a `Mutex` on the JNI handle; the drain
-    // thread only calls dequeue/releaseOutputBuffer and is joined before stop/delete/release.
-    unsafe impl Send for NdkVideoDecoder {}
-
-    impl NdkVideoDecoder {
-        /// Acquires an `ANativeWindow` from a Java `android.view.Surface` and verifies NDK availability.
-        /// Returns `None` if `libmediandk.so` / `libandroid.so` cannot be loaded or the surface is invalid.
-        ///
-        /// # Safety
-        /// `jni_env` and `surface` must be valid JNI pointers for the current JNI call.
-        pub unsafe fn attach(jni_env: *mut c_void, surface: *mut c_void) -> Option<Self> {
-            if jni_env.is_null() || surface.is_null() {
-                return None;
-            }
-            let syms = NdkSymbols::get()?;
-
-            // Verify at least one hardware decoder type can be instantiated before claiming ownership.
-            let probe = unsafe { (syms.codec_create_decoder_by_type)(c"video/hevc".as_ptr()) };
-            if !probe.is_null() {
-                unsafe {
-                    let _ = (syms.codec_delete)(probe);
-                }
-            } else {
-                let probe_avc =
-                    unsafe { (syms.codec_create_decoder_by_type)(c"video/avc".as_ptr()) };
-                if probe_avc.is_null() {
-                    return None;
-                }
-                unsafe {
-                    let _ = (syms.codec_delete)(probe_avc);
-                }
-            }
-
-            let window = unsafe { (syms.window_from_surface)(jni_env, surface) };
-            if window.is_null() {
-                return None;
-            }
-
-            Some(Self {
-                syms,
-                window,
-                active: None,
-                last_submitted: None,
-                awaiting_keyframe: true,
-                last_keyframe_req: None,
-                consecutive_faults: 0,
-            })
-        }
-
-        fn request_keyframe_throttled(&mut self) -> SubmitOutcome {
+    impl FeederWorker {
+        fn request_keyframe_throttled(&mut self) {
             let now = Instant::now();
-            let should_send = match self.last_keyframe_req {
+            let should = match self.last_keyframe_req {
                 None => true,
                 Some(prev) => now.duration_since(prev) >= Duration::from_millis(250),
             };
-            if should_send {
+            if should {
                 self.last_keyframe_req = Some(now);
-                SubmitOutcome::NeedsKeyframe
-            } else {
-                SubmitOutcome::DroppedAwaitingKeyframe
+                (self.callbacks.on_needs_keyframe)();
             }
         }
 
@@ -368,8 +738,10 @@ mod imp {
                 return false;
             }
 
-            let configured = self.try_configure(codec, mime.as_ptr(), cfg, true)
-                || self.try_configure(codec, mime.as_ptr(), cfg, false);
+            let spec = NdkFormatSpec::from_key(cfg);
+            let configured = self.try_configure(codec, mime.as_ptr(), spec, true, true)
+                || self.try_configure(codec, mime.as_ptr(), spec, true, false)
+                || self.try_configure(codec, mime.as_ptr(), spec, false, false);
 
             if !configured {
                 unsafe {
@@ -387,8 +759,12 @@ mod imp {
 
             let drain_stop = Arc::new(AtomicBool::new(false));
             let drain_faulted = Arc::new(AtomicBool::new(false));
+            let output_produced = Arc::new(AtomicBool::new(false));
             let stop_flag = drain_stop.clone();
             let fault_flag = drain_faulted.clone();
+            let produced_flag = output_produced.clone();
+            let drain_telemetry = self.telemetry.clone();
+            let on_first_frame = self.callbacks.on_first_frame.clone();
             let syms = self.syms;
             let codec_addr = codec as usize;
 
@@ -402,7 +778,7 @@ mod imp {
                             (syms.codec_dequeue_output_buffer)(codec_ptr, &mut info, 4_000)
                         };
                         if idx >= 0 {
-                            let _ = unsafe {
+                            let release_status = unsafe {
                                 if let Some(release_at) = syms.codec_release_output_buffer_at_time {
                                     // Present immediately on Android's CLOCK_MONOTONIC domain so
                                     // SurfaceFlinger never stalls waiting for a cross-host macOS PTS.
@@ -415,6 +791,14 @@ mod imp {
                                     )
                                 }
                             };
+                            if release_status == AMEDIA_OK {
+                                produced_flag.store(true, Ordering::Release);
+                                let was_first = drain_telemetry.record_output_rendered();
+                                if was_first {
+                                    let snap = drain_telemetry.snapshot();
+                                    on_first_frame(snap.active_width, snap.active_height);
+                                }
+                            }
                         } else if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER
                             || idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
                             || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
@@ -441,9 +825,11 @@ mod imp {
                 config: cfg,
                 drain_stop,
                 drain_faulted,
+                output_produced,
                 drain_thread,
             });
             self.last_submitted = None;
+            self.skipped_disposable.clear();
             true
         }
 
@@ -451,19 +837,19 @@ mod imp {
             &self,
             codec: *mut AMediaCodec,
             mime: *const c_char,
-            cfg: DecoderConfigKey,
+            spec: NdkFormatSpec,
             include_operating_rate: bool,
+            include_profile: bool,
         ) -> bool {
             let fmt = unsafe { (self.syms.format_new)() };
             if fmt.is_null() {
                 return false;
             }
-            let max_input_size = compute_max_input_size(cfg.width, cfg.height);
             unsafe {
                 (self.syms.format_set_string)(fmt, c"mime".as_ptr(), mime);
-                (self.syms.format_set_int32)(fmt, c"width".as_ptr(), cfg.width as i32);
-                (self.syms.format_set_int32)(fmt, c"height".as_ptr(), cfg.height as i32);
-                (self.syms.format_set_int32)(fmt, c"max-input-size".as_ptr(), max_input_size);
+                (self.syms.format_set_int32)(fmt, c"width".as_ptr(), spec.width);
+                (self.syms.format_set_int32)(fmt, c"height".as_ptr(), spec.height);
+                (self.syms.format_set_int32)(fmt, c"max-input-size".as_ptr(), spec.max_input_size);
                 (self.syms.format_set_int32)(fmt, c"low-latency".as_ptr(), 1);
                 // Qualcomm OMX / MediaTek vendor low-latency keys required on Android 12/HarmonyOS
                 // where OMX.qcom ignores standard Codec2 "low-latency" and buffers 3-5 frames.
@@ -477,14 +863,23 @@ mod imp {
                     c"vendor.rtc-ext-dec-low-latency.enable".as_ptr(),
                     1,
                 );
-                (self.syms.format_set_int32)(fmt, c"frame-rate".as_ptr(), 120);
+                (self.syms.format_set_int32)(fmt, c"frame-rate".as_ptr(), spec.frame_rate);
                 if include_operating_rate {
-                    (self.syms.format_set_int32)(fmt, c"operating-rate".as_ptr(), 120);
+                    (self.syms.format_set_int32)(
+                        fmt,
+                        c"operating-rate".as_ptr(),
+                        spec.operating_rate,
+                    );
+                }
+                if include_profile && let Some(profile) = spec.hevc_profile {
+                    (self.syms.format_set_int32)(fmt, c"profile".as_ptr(), profile);
                 }
                 (self.syms.format_set_int32)(fmt, c"priority".as_ptr(), 0);
-                (self.syms.format_set_int32)(fmt, c"color-range".as_ptr(), 1);
-                (self.syms.format_set_int32)(fmt, c"color-standard".as_ptr(), 1);
-                (self.syms.format_set_int32)(fmt, c"color-transfer".as_ptr(), 3);
+                if let Some(range) = spec.color_range {
+                    (self.syms.format_set_int32)(fmt, c"color-range".as_ptr(), range);
+                }
+                (self.syms.format_set_int32)(fmt, c"color-standard".as_ptr(), spec.color_standard);
+                (self.syms.format_set_int32)(fmt, c"color-transfer".as_ptr(), spec.color_transfer);
             }
 
             let status =
@@ -495,31 +890,39 @@ mod imp {
             status == AMEDIA_OK
         }
 
-        /// Submits one Annex-B video frame directly from QUIC payload memory into `AMediaCodec`.
-        /// Enforces strict IPPP `(gop_id, frame_id)` continuity so corrupted P-frames are never fed.
-        pub fn submit_frame(&mut self, header: VideoFrameHeader, payload: &[u8]) -> SubmitOutcome {
+        /// Returns `false` if the decoder permanently faulted and must fall back to Java MediaCodec.
+        fn feed_one(
+            &mut self,
+            header: VideoFrameHeader,
+            payload: &[u8],
+            video_cfg: NdkVideoConfig,
+        ) -> bool {
             if payload.is_empty() || header.width == 0 || header.height == 0 {
-                return SubmitOutcome::DroppedAwaitingKeyframe;
+                return true;
             }
 
-            // Detect fatal drain-thread exit so we never keep feeding a dead hardware codec.
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|act| act.drain_faulted.load(Ordering::Acquire))
-            {
-                if let Some(dead) = self.active.take() {
-                    dead.shutdown(self.syms);
+            // Only reset consecutive fault counter AFTER the drain thread produced a real output buffer!
+            if let Some(act) = self.active.as_ref() {
+                if act.output_produced.load(Ordering::Acquire) {
+                    self.faults.on_output_produced();
                 }
-                self.last_submitted = None;
-                self.awaiting_keyframe = true;
-                self.consecutive_faults = self.consecutive_faults.saturating_add(1);
-                if self.consecutive_faults >= 2 {
-                    return SubmitOutcome::FallbackToJava;
+                if act.drain_faulted.load(Ordering::Acquire) {
+                    if let Some(dead) = self.active.take() {
+                        dead.shutdown(self.syms);
+                    }
+                    self.last_submitted = None;
+                    self.skipped_disposable.clear();
+                    self.awaiting_keyframe = true;
+                    if self.faults.on_fault() {
+                        self.telemetry
+                            .fallback_triggered
+                            .store(true, Ordering::Release);
+                        return false;
+                    }
                 }
             }
 
-            let target_cfg = DecoderConfigKey::from_header(header);
+            let target_cfg = DecoderConfigKey::from_header_and_config(header, video_cfg);
             let needs_reconfig = self
                 .active
                 .as_ref()
@@ -528,40 +931,56 @@ mod imp {
             if needs_reconfig {
                 if !header.is_keyframe() {
                     self.awaiting_keyframe = true;
-                    return self.request_keyframe_throttled();
+                    self.request_keyframe_throttled();
+                    return true;
                 }
                 if !self.configure_codec(target_cfg) {
-                    return SubmitOutcome::FallbackToJava;
+                    self.telemetry
+                        .fallback_triggered
+                        .store(true, Ordering::Release);
+                    return false;
                 }
                 self.awaiting_keyframe = false;
             } else if header.is_keyframe() {
                 self.awaiting_keyframe = false;
+                self.skipped_disposable.clear();
             } else {
                 if self.awaiting_keyframe {
-                    return self.request_keyframe_throttled();
+                    self.request_keyframe_throttled();
+                    return true;
                 }
-                let continuous = matches!(
+                let continuous = is_frame_continuous_with_disposable_skips(
                     self.last_submitted,
-                    Some((prev_gop, prev_fid))
-                        if header.gop_id == prev_gop && header.frame_id == prev_fid.wrapping_add(1)
+                    header,
+                    &mut self.skipped_disposable,
                 );
                 if !continuous {
                     self.awaiting_keyframe = true;
-                    return self.request_keyframe_throttled();
+                    self.request_keyframe_throttled();
+                    return true;
                 }
             }
 
             let Some(active) = self.active.as_ref() else {
-                return SubmitOutcome::FallbackToJava;
+                self.telemetry
+                    .fallback_triggered
+                    .store(true, Ordering::Release);
+                return false;
             };
 
             let in_idx = unsafe { (self.syms.codec_dequeue_input_buffer)(active.codec, 8_000) };
             if in_idx < 0 {
+                if header.is_disposable() {
+                    // Dropping a disposable frame on input backpressure NEVER breaks reference chain!
+                    self.skipped_disposable
+                        .insert((header.gop_id, header.frame_id));
+                    return true;
+                }
                 if !header.is_keyframe() {
                     self.awaiting_keyframe = true;
-                    return self.request_keyframe_throttled();
+                    self.request_keyframe_throttled();
                 }
-                return SubmitOutcome::DroppedAwaitingKeyframe;
+                return true;
             }
 
             let mut cap: usize = 0;
@@ -580,7 +999,8 @@ mod imp {
                     );
                 }
                 self.awaiting_keyframe = true;
-                return self.request_keyframe_throttled();
+                self.request_keyframe_throttled();
+                return true;
             }
 
             unsafe {
@@ -602,18 +1022,22 @@ mod imp {
                 )
             };
             if status != AMEDIA_OK {
+                if header.is_disposable() {
+                    self.skipped_disposable
+                        .insert((header.gop_id, header.frame_id));
+                    return true;
+                }
                 self.awaiting_keyframe = true;
-                return self.request_keyframe_throttled();
+                self.request_keyframe_throttled();
+                return true;
             }
 
             self.last_submitted = Some((header.gop_id, header.frame_id));
-            self.consecutive_faults = 0;
-            SubmitOutcome::Submitted
+            self.telemetry.record_submitted(header);
+            true
         }
-    }
 
-    impl Drop for NdkVideoDecoder {
-        fn drop(&mut self) {
+        fn shutdown(mut self) {
             if let Some(prev) = self.active.take() {
                 prev.shutdown(self.syms);
             }
@@ -625,18 +1049,175 @@ mod imp {
             }
         }
     }
+
+    /// Non-blocking handle to the dedicated native `AMediaCodec` feeder/drain pipeline.
+    pub struct NdkVideoDecoder {
+        queue: Arc<(Mutex<FeederQueue>, Condvar)>,
+        telemetry: Arc<NdkTelemetry>,
+    }
+
+    impl NdkVideoDecoder {
+        /// Acquires an `ANativeWindow` from a Java `android.view.Surface` and spawns the dedicated
+        /// native `vela-ndk-feeder` thread without blocking the calling UI thread on HAL configure.
+        ///
+        /// # Safety
+        /// `jni_env` and `surface` must be valid JNI pointers for the current JNI call.
+        pub unsafe fn attach(
+            jni_env: *mut c_void,
+            surface: *mut c_void,
+            initial_config: NdkVideoConfig,
+            telemetry: Arc<NdkTelemetry>,
+            callbacks: NdkCallbacks,
+        ) -> Option<Self> {
+            if jni_env.is_null() || surface.is_null() {
+                return None;
+            }
+            let syms = NdkSymbols::get()?;
+            if !syms.has_hardware_decoder() {
+                return None;
+            }
+
+            let window = unsafe { (syms.window_from_surface)(jni_env, surface) };
+            if window.is_null() {
+                return None;
+            }
+
+            telemetry.reset_for_attach();
+            let queue = Arc::new((Mutex::new(FeederQueue::new(initial_config)), Condvar::new()));
+            let worker_queue = queue.clone();
+            let worker_telemetry = telemetry.clone();
+            let window_addr = window as usize;
+
+            let spawned = std::thread::Builder::new()
+                .name("vela-ndk-feeder".into())
+                .spawn(move || {
+                    let mut worker = FeederWorker {
+                        syms,
+                        window: window_addr as *mut ANativeWindow,
+                        telemetry: worker_telemetry,
+                        callbacks,
+                        active: None,
+                        last_submitted: None,
+                        skipped_disposable: BTreeSet::new(),
+                        awaiting_keyframe: true,
+                        last_keyframe_req: None,
+                        faults: FaultTracker::default(),
+                    };
+
+                    let (lock, cvar) = &*worker_queue;
+                    loop {
+                        let (item, cfg) = {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                guard.drain_skipped_disposable_into(&mut worker.skipped_disposable);
+                                if guard.is_closed() {
+                                    break (None, guard.config());
+                                }
+                                if let Some(next) = guard.pop_next() {
+                                    break (Some(next), guard.config());
+                                }
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+
+                        let Some((header, payload)) = item else {
+                            break;
+                        };
+                        if !worker.feed_one(header, &payload, cfg) {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.close();
+                            break;
+                        }
+                    }
+
+                    worker.shutdown();
+                });
+
+            if spawned.is_err() {
+                unsafe {
+                    (syms.window_release)(window);
+                }
+                return None;
+            }
+
+            Some(Self { queue, telemetry })
+        }
+
+        pub fn set_config(&self, cfg: NdkVideoConfig) {
+            let (lock, _) = &*self.queue;
+            lock.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_config(cfg);
+        }
+
+        pub fn record_skipped_disposable(&self, ids: &[(u32, u32)]) {
+            if ids.is_empty() {
+                return;
+            }
+            let (lock, _) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for &(gop_id, frame_id) in ids {
+                q.record_skipped_disposable(gop_id, frame_id);
+            }
+        }
+
+        /// Enqueues one Annex-B video frame to the dedicated feeder thread without blocking Tokio.
+        pub fn submit_frame(&self, header: VideoFrameHeader, payload: Bytes) -> SubmitOutcome {
+            if self.telemetry.fallback_triggered.load(Ordering::Acquire) {
+                return SubmitOutcome::FallbackToJava;
+            }
+            if payload.is_empty() || header.width == 0 || header.height == 0 {
+                return SubmitOutcome::DroppedAwaitingKeyframe;
+            }
+
+            let (lock, cvar) = &*self.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let res = q.push_frame(header, payload);
+            match res {
+                QueuePushOutcome::Enqueued => {
+                    cvar.notify_one();
+                    SubmitOutcome::Submitted
+                }
+                QueuePushOutcome::DroppedDisposable => SubmitOutcome::DroppedAwaitingKeyframe,
+                QueuePushOutcome::DroppedNeedsKeyframe => {
+                    if q.should_request_keyframe_now(Instant::now()) {
+                        SubmitOutcome::NeedsKeyframe
+                    } else {
+                        SubmitOutcome::DroppedAwaitingKeyframe
+                    }
+                }
+                QueuePushOutcome::Closed => SubmitOutcome::FallbackToJava,
+            }
+        }
+
+        /// Signals asynchronous shutdown of the feeder & drain threads and `ANativeWindow` release
+        /// without ever blocking Android's UI thread.
+        pub fn request_shutdown(&self) {
+            let (lock, cvar) = &*self.queue;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).close();
+            cvar.notify_all();
+        }
+    }
+
+    impl Drop for NdkVideoDecoder {
+        fn drop(&mut self) {
+            self.request_shutdown();
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
-pub use imp::{NdkVideoDecoder, SubmitOutcome};
+pub use imp::{NdkCallbacks, NdkVideoDecoder, SubmitOutcome};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vela_protocol::{VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT};
+    use vela_protocol::{
+        VIDEO_FLAG_CHROMA_444, VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_TEN_BIT,
+    };
 
     #[test]
-    fn decoder_config_key_tracks_ten_bit_and_chroma_444_flags() {
+    fn decoder_config_key_tracks_ten_bit_chroma_444_fps_and_color_metadata() {
         let base = VideoFrameHeader {
             gop_id: 1,
             frame_id: 1,
@@ -672,6 +1253,38 @@ mod tests {
         assert_ne!(k_base, k_444);
         assert_ne!(k_10, k_444);
         assert_ne!(k_10, k_both);
+
+        // Format spec honors negotiated 60Hz (not hardcoded 120), 10-bit HEVC Main10 profile,
+        // and explicit limited vs full color range + BT.2020/PQ metadata.
+        let cfg_60_limited = NdkVideoConfig::sanitized(
+            60,
+            COLOR_RANGE_LIMITED,
+            COLOR_STANDARD_BT2020,
+            COLOR_TRANSFER_ST2084,
+        );
+        let spec_10 = NdkFormatSpec::from_key(DecoderConfigKey::from_header_and_config(
+            ten_bit,
+            cfg_60_limited,
+        ));
+        assert_eq!(spec_10.frame_rate, 60);
+        assert_eq!(spec_10.operating_rate, 60);
+        assert_eq!(spec_10.hevc_profile, Some(HEVC_PROFILE_MAIN10));
+        assert_eq!(spec_10.color_range, Some(COLOR_RANGE_LIMITED));
+        assert_eq!(spec_10.color_standard, COLOR_STANDARD_BT2020);
+        assert_eq!(spec_10.color_transfer, COLOR_TRANSFER_ST2084);
+
+        let cfg_auto_120 = NdkVideoConfig::sanitized(
+            120,
+            COLOR_RANGE_AUTO,
+            COLOR_STANDARD_BT709,
+            COLOR_TRANSFER_SDR_VIDEO,
+        );
+        let spec_8 =
+            NdkFormatSpec::from_key(DecoderConfigKey::from_header_and_config(base, cfg_auto_120));
+        assert_eq!(spec_8.frame_rate, 120);
+        assert_eq!(spec_8.operating_rate, 120);
+        assert_eq!(spec_8.hevc_profile, None);
+        assert_eq!(spec_8.color_range, None);
     }
 
     #[test]
@@ -679,5 +1292,107 @@ mod tests {
         assert_eq!(compute_max_input_size(1280, 720), 2 * 1024 * 1024);
         assert_eq!(compute_max_input_size(2560, 1600), 2560 * 1600);
         assert_eq!(compute_max_input_size(3840, 2160), 3840 * 2160);
+    }
+
+    #[test]
+    fn feeder_queue_evicts_stale_gop_on_idr_and_skips_disposable_without_idr_storm() {
+        let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: frame_id as u64 * 8_333,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+
+        let mut q = FeederQueue::new(NdkVideoConfig::default());
+        for fid in 1..=MAX_FEEDER_QUEUE_FRAMES as u32 {
+            let flags = if fid == 2 { VIDEO_FLAG_DISPOSABLE } else { 0 };
+            assert_eq!(
+                q.push_frame(make(1, fid, flags), Bytes::from_static(b"f")),
+                QueuePushOutcome::Enqueued
+            );
+        }
+        assert_eq!(q.len(), MAX_FEEDER_QUEUE_FRAMES);
+
+        // Pushing a disposable frame when full drops cleanly without IDR request
+        assert_eq!(
+            q.push_frame(make(1, 9, VIDEO_FLAG_DISPOSABLE), Bytes::from_static(b"d")),
+            QueuePushOutcome::DroppedDisposable
+        );
+
+        // Pushing a reference frame when full evicts queued disposable frame #2 instead of failing!
+        assert_eq!(
+            q.push_frame(make(1, 10, 0), Bytes::from_static(b"ref")),
+            QueuePushOutcome::Enqueued
+        );
+        let mut skipped = BTreeSet::new();
+        q.drain_skipped_disposable_into(&mut skipped);
+        assert!(skipped.contains(&(1, 2)));
+        assert!(skipped.contains(&(1, 9)));
+
+        // Continuity check accepts frame 3 right after frame 1 when frame 2 was confirmed disposable
+        assert!(is_frame_continuous_with_disposable_skips(
+            Some((1, 1)),
+            make(1, 3, 0),
+            &mut skipped
+        ));
+        // But missing unconfirmed reference frame 4 MUST fail continuity check
+        assert!(!is_frame_continuous_with_disposable_skips(
+            Some((1, 3)),
+            make(1, 5, 0),
+            &mut skipped
+        ));
+
+        // Fresh IDR from GOP 2 flushes obsolete GOP 1 frames immediately
+        assert_eq!(
+            q.push_frame(make(2, 11, VIDEO_FLAG_KEYFRAME), Bytes::from_static(b"idr")),
+            QueuePushOutcome::Enqueued
+        );
+        assert_eq!(q.len(), 1);
+        let (first, _) = q.pop_next().unwrap();
+        assert_eq!((first.gop_id, first.frame_id), (2, 11));
+    }
+
+    #[test]
+    fn fault_tracker_resets_only_after_real_decoded_output_and_telemetry_tracks_first_frame() {
+        let mut faults = FaultTracker::default();
+        assert!(!faults.on_fault());
+        assert_eq!(faults.count(), 1);
+        // Without a real decoded output buffer, the second fault triggers Java fallback!
+        assert!(faults.on_fault());
+        assert_eq!(faults.count(), 2);
+
+        // After drain produces a real decoded frame, consecutive faults reset cleanly to 0
+        faults.on_output_produced();
+        assert_eq!(faults.count(), 0);
+        assert!(!faults.on_fault());
+
+        let tel = NdkTelemetry::default();
+        tel.record_submitted(VideoFrameHeader {
+            gop_id: 4,
+            frame_id: 99,
+            pts_us: 0,
+            width: 2800,
+            height: 1752,
+            codec: VideoCodec::Hevc,
+            flags: VIDEO_FLAG_KEYFRAME,
+        });
+        assert!(!tel.snapshot().first_frame_rendered);
+        assert!(tel.record_output_rendered());
+        assert!(!tel.record_output_rendered());
+        let snap = tel.snapshot();
+        assert!(snap.first_frame_rendered);
+        assert_eq!(snap.decoded_frames, 2);
+        assert_eq!(
+            (
+                snap.latest_gop_id,
+                snap.latest_frame_id,
+                snap.active_width,
+                snap.active_height
+            ),
+            (4, 99, 2800, 1752)
+        );
     }
 }

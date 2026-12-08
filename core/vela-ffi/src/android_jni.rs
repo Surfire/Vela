@@ -1,35 +1,256 @@
-//! Android JNI exports for `app.vela.android.transport.VelaNativeClient`.
+//! Android JNI exports for `app.vela.android.transport.VelaNativeClient` and `VelaRfbClient`.
+//!
+//! Safety & performance guarantees (v0.5):
+//! - Sequential non-zero `jlong` handle IDs backed by thread-safe `LazyLock<RwLock<HashMap>>`
+//!   tables (`Arc`-cloned under short read locks) — zero raw-pointer UAF, double-free, or UI hangs.
+//! - Every `extern "system"` boundary is wrapped in `std::panic::catch_unwind` and every lock uses
+//!   poison-safe recovery.
+//! - JNI `JMethodID`s are cached once at session connect (zero per-frame method lookups), and every
+//!   JNI emission checks & clears pending Java exceptions (`exception_check` -> `exception_clear`).
+//! - Bounded ordered FIFO `control_tx` and `fast_input_tx` pumps replace per-message `rt.spawn`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use jni::JNIEnv;
-use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong};
-use tokio::runtime::Runtime;
+use jni::objects::{
+    GlobalRef, JByteArray, JClass, JMethodID, JObject, JObjectArray, JString, JValue,
+};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jlongArray, jstring, jvalue};
 use tokio::sync::{Notify, mpsc};
-use vela_protocol::{ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket};
-use vela_transport::{ReceivedMedia, VelaSession, connect_race_with_p2p};
+use vela_protocol::{
+    AudioCodec, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket,
+};
+use vela_transport::{
+    MAX_AUDIO_FRAME_BYTES, MAX_INCOMING_FILE_BYTES, ReceivedMedia, VelaSession,
+    connect_race_with_p2p,
+};
 
-use crate::android_ndk_codec::{NdkVideoDecoder, SubmitOutcome};
+use crate::SafeRuntime;
+use crate::android_ndk_codec::{
+    NdkCallbacks, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
+};
+
+fn jni_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
+
+fn clear_jni_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn resolve_method_id(env: &mut JNIEnv, cls: &JClass, name: &str, sig: &str) -> Option<JMethodID> {
+    match env.get_method_id(cls, name, sig) {
+        Ok(mid) => Some(mid),
+        Err(_) => {
+            clear_jni_exception(env);
+            None
+        }
+    }
+}
+
+fn call_void_cached(
+    env: &mut JNIEnv,
+    cb: &GlobalRef,
+    method_id: Option<JMethodID>,
+    fallback_name: &str,
+    fallback_sig: &str,
+    args: &[JValue],
+) {
+    let res = if let Some(mid) = method_id {
+        let raw_args: Vec<jvalue> = args.iter().map(|v| v.as_jni()).collect();
+        unsafe {
+            env.call_method_unchecked(
+                cb.as_obj(),
+                mid,
+                ReturnType::Primitive(Primitive::Void),
+                &raw_args,
+            )
+        }
+    } else {
+        env.call_method(cb.as_obj(), fallback_name, fallback_sig, args)
+    };
+    if res.is_err() {
+        clear_jni_exception(env);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NativeCallbackIds {
+    on_connected: Option<JMethodID>,
+    on_disconnected: Option<JMethodID>,
+    on_error: Option<JMethodID>,
+    on_control_json: Option<JMethodID>,
+    on_video_frame: Option<JMethodID>,
+    on_still_frame: Option<JMethodID>,
+    on_audio_frame: Option<JMethodID>,
+    on_file_received: Option<JMethodID>,
+    on_cursor_update: Option<JMethodID>,
+    /// Optional additive v0.5 callback (`onNdkFirstFrame(II)V`), skipped cleanly if absent.
+    on_ndk_first_frame: Option<JMethodID>,
+}
+
+impl NativeCallbackIds {
+    fn resolve(env: &mut JNIEnv, callback_obj: &JObject) -> Self {
+        let Ok(cls) = env.get_object_class(callback_obj) else {
+            clear_jni_exception(env);
+            return Self {
+                on_connected: None,
+                on_disconnected: None,
+                on_error: None,
+                on_control_json: None,
+                on_video_frame: None,
+                on_still_frame: None,
+                on_audio_frame: None,
+                on_file_received: None,
+                on_cursor_update: None,
+                on_ndk_first_frame: None,
+            };
+        };
+        Self {
+            on_connected: resolve_method_id(
+                env,
+                &cls,
+                "onConnected",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+            ),
+            on_disconnected: resolve_method_id(
+                env,
+                &cls,
+                "onDisconnected",
+                "(Ljava/lang/String;)V",
+            ),
+            on_error: resolve_method_id(env, &cls, "onError", "(Ljava/lang/String;)V"),
+            on_control_json: resolve_method_id(env, &cls, "onControlJson", "(Ljava/lang/String;)V"),
+            on_video_frame: resolve_method_id(env, &cls, "onVideoFrame", "(IIJIIII[B)V"),
+            on_still_frame: resolve_method_id(env, &cls, "onStillFrame", "(IIIII[B)V"),
+            on_audio_frame: resolve_method_id(env, &cls, "onAudioFrame", "(IJIII[B)V"),
+            on_file_received: resolve_method_id(
+                env,
+                &cls,
+                "onFileReceived",
+                "(JLjava/lang/String;JLjava/lang/String;)V",
+            ),
+            on_cursor_update: resolve_method_id(env, &cls, "onCursorUpdate", "(ZIIIIFFJ[B)V"),
+            on_ndk_first_frame: resolve_method_id(env, &cls, "onNdkFirstFrame", "(II)V"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RfbCallbackIds {
+    on_connected: Option<JMethodID>,
+    on_frame: Option<JMethodID>,
+    on_error: Option<JMethodID>,
+    on_disconnected: Option<JMethodID>,
+}
+
+impl RfbCallbackIds {
+    fn resolve(env: &mut JNIEnv, callback_obj: &JObject) -> Self {
+        let Ok(cls) = env.get_object_class(callback_obj) else {
+            clear_jni_exception(env);
+            return Self {
+                on_connected: None,
+                on_frame: None,
+                on_error: None,
+                on_disconnected: None,
+            };
+        };
+        Self {
+            on_connected: resolve_method_id(env, &cls, "onRfbConnected", "(IILjava/lang/String;)V"),
+            on_frame: resolve_method_id(env, &cls, "onRfbFrame", "(II[B)V"),
+            on_error: resolve_method_id(env, &cls, "onRfbError", "(Ljava/lang/String;)V"),
+            on_disconnected: resolve_method_id(
+                env,
+                &cls,
+                "onRfbDisconnected",
+                "(Ljava/lang/String;)V",
+            ),
+        }
+    }
+}
 
 struct AndroidClientHandle {
-    rt: Runtime,
+    rt: SafeRuntime,
     session: Arc<VelaSession>,
-    fast_input_tx: mpsc::UnboundedSender<FastInputPacket>,
+    control_tx: mpsc::Sender<ControlMessage>,
+    fast_input_tx: mpsc::Sender<FastInputPacket>,
+    client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     ndk_decoder: Arc<Mutex<Option<NdkVideoDecoder>>>,
+    ndk_config: Arc<Mutex<NdkVideoConfig>>,
+    ndk_telemetry: Arc<NdkTelemetry>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
+    authorized_file_transfers: Arc<Mutex<Option<HashMap<u64, u64>>>>,
     cb_ref: GlobalRef,
+    cb_ids: NativeCallbackIds,
+}
+
+static NEXT_CLIENT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static CLIENT_HANDLES: LazyLock<RwLock<HashMap<usize, Arc<AndroidClientHandle>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn allocate_id(counter: &AtomicUsize) -> usize {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn register_client_handle(h: Arc<AndroidClientHandle>) -> jlong {
+    let id = allocate_id(&NEXT_CLIENT_HANDLE_ID);
+    CLIENT_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, h);
+    id as jlong
+}
+
+fn lookup_client_handle(handle: jlong) -> Option<Arc<AndroidClientHandle>> {
+    if handle <= 0 {
+        return None;
+    }
+    let id = handle as usize;
+    CLIENT_HANDLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+fn remove_client_handle(handle: jlong) -> Option<Arc<AndroidClientHandle>> {
+    if handle <= 0 {
+        return None;
+    }
+    let id = handle as usize;
+    CLIENT_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
 }
 
 fn read_jstring_opt(env: &mut JNIEnv, jstr: &JString) -> String {
     if jstr.is_null() {
         return String::new();
     }
-    env.get_string(jstr).map(|s| s.into()).unwrap_or_default()
+    match env.get_string(jstr) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            clear_jni_exception(env);
+            String::new()
+        }
+    }
 }
 
 fn connect_impl(
@@ -41,10 +262,16 @@ fn connect_impl(
     custom_relay_url: Option<JString>,
     callback_obj: JObject,
 ) -> jlong {
+    if callback_obj.is_null() {
+        return 0;
+    }
     let Ok(vm) = env.get_java_vm() else {
+        clear_jni_exception(&mut env);
         return 0;
     };
+    let cb_ids = NativeCallbackIds::resolve(&mut env, &callback_obj);
     let Ok(cb_ref) = env.new_global_ref(callback_obj) else {
+        clear_jni_exception(&mut env);
         return 0;
     };
 
@@ -60,18 +287,21 @@ fn connect_impl(
 
     let mut candidates = Vec::new();
     if !endpoints_arr.is_null() {
-        let len = env.get_array_length(&endpoints_arr).unwrap_or(0);
+        let len = env.get_array_length(&endpoints_arr).unwrap_or_else(|_| {
+            clear_jni_exception(&mut env);
+            0
+        });
         for i in 0..len {
-            if let Ok(obj) = env.get_object_array_element(&endpoints_arr, i)
-                && !obj.is_null()
-            {
-                let jstr = JString::from(obj);
-                if let Ok(s) = env.get_string(&jstr) {
-                    let s: String = s.into();
+            match env.get_object_array_element(&endpoints_arr, i) {
+                Ok(obj) if !obj.is_null() => {
+                    let jstr = JString::from(obj);
+                    let s = read_jstring_opt(&mut env, &jstr);
                     if let Ok(addr) = s.parse::<SocketAddr>() {
                         candidates.push(addr);
                     }
                 }
+                Ok(_) => {}
+                Err(_) => clear_jni_exception(&mut env),
             }
         }
     }
@@ -109,19 +339,54 @@ fn connect_impl(
     let (session, connected_label, observed_fp) = match connect_res {
         Ok(ok) => ok,
         Err(e) => {
-            emit_error(&vm, &cb_ref, &e.to_string());
+            emit_error(&vm, &cb_ref, cb_ids, &e.to_string());
+            rt.shutdown_background();
             return 0;
         }
     };
 
     let session = Arc::new(session);
-    let (fast_input_tx, mut fast_input_rx) = mpsc::unbounded_channel::<FastInputPacket>();
+    let authorized_file_transfers: Arc<Mutex<Option<HashMap<u64, u64>>>> =
+        Arc::new(Mutex::new(None));
+    let file_auth_map = authorized_file_transfers.clone();
+    session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
+        let mut guard = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            None => true,
+            Some(allowed) => {
+                if let Some(&max_bytes) = allowed.get(&xfer_id)
+                    && size_bytes <= max_bytes
+                {
+                    allowed.remove(&xfer_id);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    });
+
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
+    let (fast_input_tx, mut fast_input_rx) = mpsc::channel::<FastInputPacket>(256);
+    let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
     let ndk_decoder: Arc<Mutex<Option<NdkVideoDecoder>>> = Arc::new(Mutex::new(None));
+    let ndk_config: Arc<Mutex<NdkVideoConfig>> = Arc::new(Mutex::new(NdkVideoConfig::default()));
+    let ndk_telemetry = Arc::new(NdkTelemetry::default());
     let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let download_dir_notify = Arc::new(Notify::new());
-    emit_connected(&vm, &cb_ref, &connected_label, &observed_fp);
+    emit_connected(&vm, &cb_ref, cb_ids, &connected_label, &observed_fp);
 
-    // Strictly ordered persistent 0x05 FastInput sender pump (zero JSON, zero reordering)
+    // Strictly ordered bounded FIFO control sender pump (zero per-message `rt.spawn`)
+    let ctrl_send_sess = session.clone();
+    rt.spawn(async move {
+        while let Some(msg) = control_rx.recv().await {
+            if ctrl_send_sess.send_control(&msg).await.is_err() && ctrl_send_sess.is_closed() {
+                break;
+            }
+        }
+    });
+
+    // Strictly ordered persistent 0x05 / datagram FastInput sender pump
     let fast_sess = session.clone();
     rt.spawn(async move {
         while let Some(pkt) = fast_input_rx.recv().await {
@@ -131,10 +396,26 @@ fn connect_impl(
         }
     });
 
+    // Strictly ordered Client -> Host virtual-microphone Opus audio pump (`0x08`)
+    let mic_sess = session.clone();
+    rt.spawn(async move {
+        while let Some((hdr, payload)) = client_audio_rx.recv().await {
+            if mic_sess
+                .send_client_audio_frame(hdr, payload)
+                .await
+                .is_err()
+                && mic_sess.is_closed()
+            {
+                break;
+            }
+        }
+    });
+
     // Spawn control receive loop
     let ctrl_sess = session.clone();
     let Ok(ctrl_vm) = env.get_java_vm() else {
         session.close();
+        rt.shutdown_background();
         return 0;
     };
     let ctrl_cb = cb_ref.clone();
@@ -144,24 +425,27 @@ fn connect_impl(
                 Ok(ControlMessage::Disconnect) => break,
                 Ok(msg) => {
                     if let Ok(json) = serde_json::to_string(&msg) {
-                        emit_control(&ctrl_vm, &ctrl_cb, &json);
+                        emit_control(&ctrl_vm, &ctrl_cb, cb_ids, &json);
                     }
                 }
                 Err(e) => {
-                    emit_disconnected(&ctrl_vm, &ctrl_cb, &e.to_string());
+                    emit_disconnected(&ctrl_vm, &ctrl_cb, cb_ids, &e.to_string());
                     return;
                 }
             }
         }
-        emit_disconnected(&ctrl_vm, &ctrl_cb, "closed");
+        emit_disconnected(&ctrl_vm, &ctrl_cb, cb_ids, "closed");
     });
 
     // Spawn media receive loop (Video Stream-per-Frame + Still WebP overlays + Audio frames)
-    // When `NdkVideoDecoder` is attached, video frames bypass JNI completely (ZERO byte[] / GC).
+    // When `NdkVideoDecoder` is attached, video frames enqueue non-blockingly to `vela-ndk-feeder`
+    // (ZERO byte[] / GC and ZERO Tokio blocking on `dequeueInputBuffer` or HAL `configure`).
     let media_sess = session.clone();
     let media_ndk = ndk_decoder.clone();
+    let media_ctrl_tx = control_tx.clone();
     let Ok(media_vm) = env.get_java_vm() else {
         session.close();
+        rt.shutdown_background();
         return 0;
     };
     let media_cb = cb_ref.clone();
@@ -169,12 +453,18 @@ fn connect_impl(
         loop {
             match media_sess.recv_media().await {
                 Ok(ReceivedMedia::Video { header, payload }) => {
+                    let skipped = media_sess.take_skipped_disposable_frames();
                     let outcome = {
-                        let mut guard = media_ndk.lock().unwrap();
-                        if let Some(dec) = guard.as_mut() {
-                            let res = dec.submit_frame(header, &payload);
-                            if res == SubmitOutcome::FallbackToJava {
-                                *guard = None;
+                        let mut guard = media_ndk.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(dec) = guard.as_ref() {
+                            if !skipped.is_empty() {
+                                dec.record_skipped_disposable(&skipped);
+                            }
+                            let res = dec.submit_frame(header, payload.clone());
+                            if res == SubmitOutcome::FallbackToJava
+                                && let Some(old) = guard.take()
+                            {
+                                old.request_shutdown();
                             }
                             Some(res)
                         } else {
@@ -185,36 +475,35 @@ fn connect_impl(
                         Some(SubmitOutcome::Submitted)
                         | Some(SubmitOutcome::DroppedAwaitingKeyframe) => {}
                         Some(SubmitOutcome::NeedsKeyframe) => {
-                            let _ = media_sess
-                                .send_control(&ControlMessage::RequestKeyframe)
-                                .await;
+                            let _ = media_ctrl_tx.try_send(ControlMessage::RequestKeyframe);
                         }
                         Some(SubmitOutcome::FallbackToJava) | None => {
-                            emit_video(&media_vm, &media_cb, header, &payload);
+                            emit_video(&media_vm, &media_cb, cb_ids, header, &payload);
                         }
                     }
                 }
                 Ok(ReceivedMedia::Still { header, payload }) => {
-                    emit_still(&media_vm, &media_cb, header, &payload);
+                    emit_still(&media_vm, &media_cb, cb_ids, header, &payload);
                 }
                 Ok(ReceivedMedia::Audio { header, payload }) => {
-                    emit_audio(&media_vm, &media_cb, header, &payload);
+                    emit_audio(&media_vm, &media_cb, cb_ids, header, &payload);
                 }
                 Err(_) => break,
             }
         }
     });
 
-    // Spawn client-rendered cursor update receive loop (`0x06` persistent uni-stream)
+    // Spawn client-rendered cursor update receive loop (`0x06` uni-stream + QUIC datagrams)
     let cursor_sess = session.clone();
     let Ok(cursor_vm) = env.get_java_vm() else {
         session.close();
+        rt.shutdown_background();
         return 0;
     };
     let cursor_cb = cb_ref.clone();
     rt.spawn(async move {
         while let Ok((hdr, png)) = cursor_sess.recv_cursor_update().await {
-            emit_cursor_update(&cursor_vm, &cursor_cb, hdr, &png);
+            emit_cursor_update(&cursor_vm, &cursor_cb, cb_ids, hdr, &png);
         }
     });
 
@@ -222,6 +511,7 @@ fn connect_impl(
     let file_sess = session.clone();
     let Ok(file_vm) = env.get_java_vm() else {
         session.close();
+        rt.shutdown_background();
         return 0;
     };
     let file_cb = cb_ref.clone();
@@ -229,7 +519,7 @@ fn connect_impl(
     let dl_notify = download_dir_notify.clone();
     rt.spawn(async move {
         loop {
-            let maybe_dir = dl_slot.lock().unwrap().clone();
+            let maybe_dir = dl_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some(dir) = maybe_dir else {
                 dl_notify.notified().await;
                 continue;
@@ -240,6 +530,7 @@ fn connect_impl(
                     emit_file_received(
                         &file_vm,
                         &file_cb,
+                        cb_ids,
                         transfer_id,
                         &path_str,
                         size_bytes,
@@ -255,44 +546,121 @@ fn connect_impl(
         }
     });
 
-    Box::into_raw(Box::new(AndroidClientHandle {
-        rt,
+    register_client_handle(Arc::new(AndroidClientHandle {
+        rt: SafeRuntime::new(rt),
         session,
+        control_tx,
         fast_input_tx,
+        client_audio_tx,
         ndk_decoder,
+        ndk_config,
+        ndk_telemetry,
         download_dir,
         download_dir_notify,
+        authorized_file_transfers,
         cb_ref,
-    })) as jlong
+        cb_ids,
+    }))
 }
 
 static ANDROID_CTX_INITIALIZED: OnceLock<GlobalRef> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeInitContext(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _cls: JClass,
     app_context: JObject,
 ) {
-    if app_context.is_null() || ANDROID_CTX_INITIALIZED.get().is_some() {
-        return;
-    }
-    let Ok(vm) = env.get_java_vm() else {
-        return;
-    };
-    let Ok(global_ctx) = env.new_global_ref(app_context) else {
-        return;
-    };
-    if ANDROID_CTX_INITIALIZED.set(global_ctx).is_ok()
-        && let Some(stored) = ANDROID_CTX_INITIALIZED.get()
-    {
-        unsafe {
-            vela_transport::p2p::install_android_jni_context(
-                vm.get_java_vm_pointer().cast(),
-                stored.as_raw().cast(),
-            );
+    jni_guard((), || {
+        if app_context.is_null() {
+            return;
         }
-    }
+
+        // Auto-configure persistent Ed25519 client identity under `<filesDir>/vela_identity`
+        // if caller hasn't already configured an explicit identity directory.
+        if vela_transport::client_identity_dir().is_none()
+            && let Ok(files_dir_val) =
+                env.call_method(&app_context, "getFilesDir", "()Ljava/io/File;", &[])
+            && let Ok(files_dir_obj) = files_dir_val.l()
+            && !files_dir_obj.is_null()
+            && let Ok(path_val) = env.call_method(
+                &files_dir_obj,
+                "getAbsolutePath",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            && let Ok(path_obj) = path_val.l()
+            && !path_obj.is_null()
+        {
+            let jstr = JString::from(path_obj);
+            let base = read_jstring_opt(&mut env, &jstr);
+            if !base.is_empty() {
+                let id_dir = PathBuf::from(base).join("identity");
+                let _ = vela_transport::set_client_identity_dir(Some(id_dir));
+            }
+        }
+        clear_jni_exception(&mut env);
+
+        if ANDROID_CTX_INITIALIZED.get().is_some() {
+            return;
+        }
+        let Ok(vm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
+            return;
+        };
+        let Ok(global_ctx) = env.new_global_ref(app_context) else {
+            clear_jni_exception(&mut env);
+            return;
+        };
+        if ANDROID_CTX_INITIALIZED.set(global_ctx).is_ok()
+            && let Some(stored) = ANDROID_CTX_INITIALIZED.get()
+        {
+            unsafe {
+                vela_transport::p2p::install_android_jni_context(
+                    vm.get_java_vm_pointer().cast(),
+                    stored.as_raw().cast(),
+                );
+            }
+        }
+    });
+}
+
+/// Configures the persistent directory for client Ed25519 TLS & P2P identities on Android.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSetIdentityDir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    dir_path: JString,
+) {
+    jni_guard((), || {
+        let path_str = read_jstring_opt(&mut env, &dir_path);
+        let dir = if path_str.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str.trim()))
+        };
+        let _ = vela_transport::set_client_identity_dir(dir);
+    });
+}
+
+/// Returns the active client Ed25519 TLS certificate SHA-256 hex fingerprint (64 hex chars).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetClientFingerprint(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    jni_guard(std::ptr::null_mut(), || {
+        let Ok(id) = vela_transport::default_client_identity() else {
+            return std::ptr::null_mut();
+        };
+        match env.new_string(id.fingerprint_hex()) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -303,15 +671,17 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
     pinned_fp: JString,
     callback_obj: JObject,
 ) -> jlong {
-    connect_impl(
-        env,
-        endpoints_arr,
-        pinned_fp,
-        None,
-        false,
-        None,
-        callback_obj,
-    )
+    jni_guard(0, || {
+        connect_impl(
+            env,
+            endpoints_arr,
+            pinned_fp,
+            None,
+            false,
+            None,
+            callback_obj,
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -325,15 +695,159 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeCo
     custom_relay_url: JString,
     callback_obj: JObject,
 ) -> jlong {
-    connect_impl(
-        env,
-        endpoints_arr,
-        pinned_fp,
-        Some(p2p_endpoint_id),
-        p2p_enabled != JNI_FALSE,
-        Some(custom_relay_url),
-        callback_obj,
-    )
+    jni_guard(0, || {
+        connect_impl(
+            env,
+            endpoints_arr,
+            pinned_fp,
+            Some(p2p_endpoint_id),
+            p2p_enabled != JNI_FALSE,
+            Some(custom_relay_url),
+            callback_obj,
+        )
+    })
+}
+
+/// Triggers QUIC socket rebind / `iroh` network-change probing on Android Wi-Fi <-> 5G roaming.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeRebindNetwork(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let Some(rt_handle) = h.rt.handle() else {
+            return JNI_FALSE;
+        };
+        let sess = h.session.clone();
+        rt_handle.spawn(async move {
+            let _ = sess.rebind_network().await;
+        });
+        JNI_TRUE
+    })
+}
+
+/// Returns the live connection path label (`"ip:port"`, `"p2p:direct:<short>"`, `"p2p:relay:<short>"`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetCurrentPathLabel(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    jni_guard(std::ptr::null_mut(), || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return std::ptr::null_mut();
+        };
+        let label = h.session.remote_label();
+        match env.new_string(label) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Returns a 7-element `LongArray` atomic snapshot of NDK zero-GC decoder telemetry:
+/// `[decoded_frames, latest_gop_id, latest_frame_id, first_frame_rendered (0/1),
+///   active_width, active_height, fallback_triggered (0/1)]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeGetNdkTelemetry(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jlongArray {
+    jni_guard(std::ptr::null_mut(), || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return std::ptr::null_mut();
+        };
+        let snap = h.ndk_telemetry.snapshot();
+        let vals: [jlong; 7] = [
+            snap.decoded_frames as jlong,
+            snap.latest_gop_id as jlong,
+            snap.latest_frame_id as jlong,
+            jlong::from(snap.first_frame_rendered),
+            snap.active_width as jlong,
+            snap.active_height as jlong,
+            jlong::from(snap.fallback_triggered),
+        ];
+        let Ok(arr) = env.new_long_array(7) else {
+            clear_jni_exception(&mut env);
+            return std::ptr::null_mut();
+        };
+        if env.set_long_array_region(&arr, 0, &vals).is_err() {
+            clear_jni_exception(&mut env);
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
+    })
+}
+
+/// Updates negotiated NDK decoder FPS and color space parameters (`color_range`: 0=auto, 1=full,
+/// 2=limited; `color_standard`: 1=BT.709, 6=BT.2020; `color_transfer`: 3=SDR, 6=ST2084, 7=HLG).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSetNdkVideoConfig(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    target_fps: jint,
+    color_range: jint,
+    color_standard: jint,
+    color_transfer: jint,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let cfg = NdkVideoConfig::sanitized(
+            target_fps.clamp(30, 120) as u8,
+            color_range,
+            color_standard,
+            color_transfer,
+        );
+        *h.ndk_config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+        if let Some(dec) = h
+            .ndk_decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            dec.set_config(cfg);
+        }
+        JNI_TRUE
+    })
+}
+
+/// Authorizes an incoming file transfer (`transfer_id`, `max_size_bytes <= 512 MiB`) before
+/// `accept_file_stream` writes any bytes to disk.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAuthorizeFileTransfer(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    transfer_id: jlong,
+    max_size_bytes: jlong,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if max_size_bytes < 0 || (max_size_bytes as u64) > MAX_INCOMING_FILE_BYTES {
+            return JNI_FALSE;
+        }
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let mut guard = h
+            .authorized_file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(transfer_id as u64, max_size_bytes as u64);
+        JNI_TRUE
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -343,17 +857,18 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
     handle: jlong,
     dir_path: JString,
 ) -> jboolean {
-    if handle == 0 {
-        return JNI_FALSE;
-    }
-    let path_str = read_jstring_opt(&mut env, &dir_path);
-    if path_str.is_empty() {
-        return JNI_FALSE;
-    }
-    let h = unsafe { &*(handle as *const AndroidClientHandle) };
-    *h.download_dir.lock().unwrap() = Some(PathBuf::from(path_str));
-    h.download_dir_notify.notify_waiters();
-    JNI_TRUE
+    jni_guard(JNI_FALSE, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let path_str = read_jstring_opt(&mut env, &dir_path);
+        if path_str.is_empty() {
+            return JNI_FALSE;
+        }
+        *h.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(path_str));
+        h.download_dir_notify.notify_waiters();
+        JNI_TRUE
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -364,104 +879,166 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
     transfer_id: jlong,
     file_path: JString,
 ) -> jboolean {
-    if handle == 0 {
-        return JNI_FALSE;
-    }
-    let path_str = read_jstring_opt(&mut env, &file_path);
-    if path_str.is_empty() {
-        return JNI_FALSE;
-    }
-    let path = PathBuf::from(path_str);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return JNI_FALSE;
-    };
-    if !meta.is_file() {
-        return JNI_FALSE;
-    }
-    let total_bytes = meta.len();
-    let xfer_id = transfer_id as u64;
-
-    let h = unsafe { &*(handle as *const AndroidClientHandle) };
-    let Ok(vm) = env.get_java_vm() else {
-        return JNI_FALSE;
-    };
-    let local_cb = h.cb_ref.clone();
-    let sess = h.session.clone();
-    h.rt.spawn(async move {
-        let start_msg = ControlMessage::FileProgress {
-            transfer_id: xfer_id,
-            bytes_done: 0,
-            total_bytes,
-            done: false,
-            error: String::new(),
+    jni_guard(JNI_FALSE, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
         };
-        let _ = sess.send_control(&start_msg).await;
+        let Some(rt_handle) = h.rt.handle() else {
+            return JNI_FALSE;
+        };
+        let path_str = read_jstring_opt(&mut env, &file_path);
+        if path_str.is_empty() {
+            return JNI_FALSE;
+        }
+        let path = PathBuf::from(path_str);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return JNI_FALSE;
+        };
+        if !meta.is_file() {
+            return JNI_FALSE;
+        }
+        let total_bytes = meta.len();
+        let xfer_id = transfer_id as u64;
 
-        let final_msg = match sess.send_file_stream(xfer_id, &path).await {
-            Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
-                transfer_id: xfer_id,
-                bytes_done: sent_bytes,
-                total_bytes: sent_bytes,
-                done: true,
-                error: String::new(),
-            },
-            Err(e) => ControlMessage::FileProgress {
+        let Ok(vm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let local_cb = h.cb_ref.clone();
+        let cb_ids = h.cb_ids;
+        let sess = h.session.clone();
+        let control_tx = h.control_tx.clone();
+        rt_handle.spawn(async move {
+            let start_msg = ControlMessage::FileProgress {
                 transfer_id: xfer_id,
                 bytes_done: 0,
                 total_bytes,
-                done: true,
-                error: e.to_string(),
-            },
-        };
-        let _ = sess.send_control(&final_msg).await;
-        if let Ok(json) = serde_json::to_string(&final_msg) {
-            emit_control(&vm, &local_cb, &json);
-        }
-    });
-    JNI_TRUE
+                done: false,
+                error: String::new(),
+            };
+            let _ = control_tx.send(start_msg).await;
+
+            let final_msg = match sess.send_file_stream(xfer_id, &path).await {
+                Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
+                    transfer_id: xfer_id,
+                    bytes_done: sent_bytes,
+                    total_bytes: sent_bytes,
+                    done: true,
+                    error: String::new(),
+                },
+                Err(e) => ControlMessage::FileProgress {
+                    transfer_id: xfer_id,
+                    bytes_done: 0,
+                    total_bytes,
+                    done: true,
+                    error: e.to_string(),
+                },
+            };
+            let _ = control_tx.send(final_msg.clone()).await;
+            if let Ok(json) = serde_json::to_string(&final_msg) {
+                emit_control(&vm, &local_cb, cb_ids, &json);
+            }
+        });
+        JNI_TRUE
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSendControlJson(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     json_bytes: JByteArray,
 ) -> jboolean {
-    if handle == 0 {
-        return JNI_FALSE;
-    }
-    let Ok(raw) = env.convert_byte_array(json_bytes) else {
-        return JNI_FALSE;
-    };
-    let Ok(msg) = serde_json::from_slice::<ControlMessage>(&raw) else {
-        return JNI_FALSE;
-    };
-    let h = unsafe { &*(handle as *const AndroidClientHandle) };
-    let sess = h.session.clone();
-    h.rt.spawn(async move {
-        let _ = sess.send_control(&msg).await;
-    });
-    JNI_TRUE
+    jni_guard(JNI_FALSE, || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let Ok(raw) = env.convert_byte_array(json_bytes) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let Ok(msg) = serde_json::from_slice::<ControlMessage>(&raw) else {
+            return JNI_FALSE;
+        };
+
+        // Keep negotiated target_fps synchronized with RefreshRateControl automatically.
+        if let ControlMessage::RefreshRateControl { target_hz } = &msg {
+            let mut cfg = h.ndk_config.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.target_fps = (*target_hz).clamp(30, 120) as u8;
+            let updated = *cfg;
+            drop(cfg);
+            if let Some(dec) = h
+                .ndk_decoder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                dec.set_config(updated);
+            }
+        }
+
+        if h.control_tx.try_send(msg).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAttachVideoSurface(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     surface: JObject,
 ) -> jboolean {
-    if handle == 0 || surface.is_null() {
-        return JNI_FALSE;
-    }
-    let h = unsafe { &*(handle as *const AndroidClientHandle) };
-    let decoder = unsafe { NdkVideoDecoder::attach(env.get_raw().cast(), surface.as_raw().cast()) };
-    let Some(dec) = decoder else {
-        return JNI_FALSE;
-    };
-    *h.ndk_decoder.lock().unwrap() = Some(dec);
-    JNI_TRUE
+    jni_guard(JNI_FALSE, || {
+        if surface.is_null() {
+            return JNI_FALSE;
+        }
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let Ok(vm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let initial_cfg = *h.ndk_config.lock().unwrap_or_else(|e| e.into_inner());
+        let kf_tx = h.control_tx.clone();
+        let cb_ref = h.cb_ref.clone();
+        let cb_ids = h.cb_ids;
+        let callbacks = NdkCallbacks {
+            on_needs_keyframe: Arc::new(move || {
+                let _ = kf_tx.try_send(ControlMessage::RequestKeyframe);
+            }),
+            on_first_frame: Arc::new(move |w, h_px| {
+                emit_ndk_first_frame(&vm, &cb_ref, cb_ids, w, h_px);
+            }),
+        };
+
+        let decoder = unsafe {
+            NdkVideoDecoder::attach(
+                env.get_raw().cast(),
+                surface.as_raw().cast(),
+                initial_cfg,
+                h.ndk_telemetry.clone(),
+                callbacks,
+            )
+        };
+        let Some(dec) = decoder else {
+            return JNI_FALSE;
+        };
+        let prev = h
+            .ndk_decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(dec);
+        if let Some(old) = prev {
+            old.request_shutdown();
+        }
+        JNI_TRUE
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -470,11 +1047,19 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDe
     _cls: JClass,
     handle: jlong,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let h = unsafe { &*(handle as *const AndroidClientHandle) };
-    *h.ndk_decoder.lock().unwrap() = None;
+    jni_guard((), || {
+        let Some(h) = lookup_client_handle(handle) else {
+            return;
+        };
+        let prev = h
+            .ndk_decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old) = prev {
+            old.request_shutdown();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -492,25 +1077,123 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
     f3: jfloat,
     f4: jfloat,
 ) -> jboolean {
-    if handle == 0 || !(0..=255).contains(&op) || FastInputOp::try_from(op as u8).is_err() {
-        return JNI_FALSE;
-    }
-    let h = unsafe { &*(handle as *const AndroidClientHandle) };
-    let pkt = FastInputPacket {
-        op: op as u8,
-        flags: (flags & 0xFF) as u8,
-        aux: (aux & 0xFFFF) as u16,
-        f0,
-        f1,
-        f2,
-        f3,
-        f4,
-    };
-    if h.fast_input_tx.send(pkt).is_ok() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    jni_guard(JNI_FALSE, || {
+        if !(0..=255).contains(&op) || FastInputOp::try_from(op as u8).is_err() {
+            return JNI_FALSE;
+        }
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let pkt = FastInputPacket {
+            op: op as u8,
+            flags: (flags & 0xFF) as u8,
+            aux: (aux & 0xFFFF) as u16,
+            f0,
+            f1,
+            f2,
+            f3,
+            f4,
+        };
+        if h.fast_input_tx.try_send(pkt).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSendClientAudio(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    seq: jint,
+    pts_us: jlong,
+    sample_rate: jint,
+    channels: jint,
+    payload: JByteArray,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if payload.is_null() || sample_rate <= 0 || !(1..=8).contains(&channels) {
+            return JNI_FALSE;
+        }
+        let Some(h) = lookup_client_handle(handle) else {
+            return JNI_FALSE;
+        };
+        let Ok(bytes) = env.convert_byte_array(&payload) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_AUDIO_FRAME_BYTES {
+            return JNI_FALSE;
+        }
+        let hdr = AudioFrameHeader {
+            seq: seq as u32,
+            pts_us: pts_us.max(0) as u64,
+            sample_rate: sample_rate as u32,
+            channels: channels as u8,
+            codec: AudioCodec::Opus,
+        };
+        if h.client_audio_tx
+            .try_send((hdr, Bytes::from(bytes)))
+            .is_ok()
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeVerifyManifestEd25519(
+    mut env: JNIEnv,
+    _cls: JClass,
+    public_key: JByteArray,
+    message: JByteArray,
+    signature: JByteArray,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if public_key.is_null() || message.is_null() || signature.is_null() {
+            return JNI_FALSE;
+        }
+        let Ok(pk) = env.convert_byte_array(&public_key) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let Ok(msg) = env.convert_byte_array(&message) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        let Ok(sig) = env.convert_byte_array(&signature) else {
+            clear_jni_exception(&mut env);
+            return JNI_FALSE;
+        };
+        if crate::verify_ed25519_flexible(&pk, &msg, &sig) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSanitizeFilename(
+    mut env: JNIEnv,
+    _cls: JClass,
+    raw_name: JString,
+) -> jstring {
+    jni_guard(std::ptr::null_mut(), || {
+        let raw = read_jstring_opt(&mut env, &raw_name);
+        let clean = vela_domain::sanitize_filename(&raw);
+        match env.new_string(clean) {
+            Ok(s) => s.into_raw(),
+            Err(_) => {
+                clear_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -519,63 +1202,114 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDi
     _cls: JClass,
     handle: jlong,
 ) {
-    if handle == 0 {
+    jni_guard((), || {
+        let Some(h) = remove_client_handle(handle) else {
+            return;
+        };
+        if let Some(dec) = h
+            .ndk_decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            dec.request_shutdown();
+        }
+        h.session.close();
+        h.rt.shutdown();
+        drop(h);
+    });
+}
+
+fn emit_connected(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, addr: &str, fp: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match (env.new_string(addr), env.new_string(fp)) {
+            (Ok(ja), Ok(jfp)) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_connected,
+                    "onConnected",
+                    "(Ljava/lang/String;Ljava/lang/String;)V",
+                    &[JValue::Object(&ja), JValue::Object(&jfp)],
+                );
+            }
+            _ => clear_jni_exception(&mut env),
+        }
+    }
+}
+
+fn emit_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, reason: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.new_string(reason) {
+            Ok(jr) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_disconnected,
+                    "onDisconnected",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jr)],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
+    }
+}
+
+fn emit_error(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, err: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.new_string(err) {
+            Ok(je) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_error,
+                    "onError",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&je)],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
+    }
+}
+
+fn emit_control(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, json: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.new_string(json) {
+            Ok(jj) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_control_json,
+                    "onControlJson",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jj)],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
+    }
+}
+
+fn emit_ndk_first_frame(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: NativeCallbackIds,
+    width: u32,
+    height: u32,
+) {
+    let Some(mid) = ids.on_ndk_first_frame else {
         return;
-    }
-    let h = unsafe { Box::from_raw(handle as *mut AndroidClientHandle) };
-    *h.ndk_decoder.lock().unwrap() = None;
-    h.session.close();
-    drop(h);
-}
-
-fn emit_connected(vm: &jni::JavaVM, cb: &GlobalRef, addr: &str, fp: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let (Ok(ja), Ok(jfp)) = (env.new_string(addr), env.new_string(fp))
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onConnected",
-            "(Ljava/lang/String;Ljava/lang/String;)V",
-            &[JValue::Object(&ja), JValue::Object(&jfp)],
-        );
-    }
-}
-
-fn emit_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, reason: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(jr) = env.new_string(reason)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onDisconnected",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&jr)],
-        );
-    }
-}
-
-fn emit_error(vm: &jni::JavaVM, cb: &GlobalRef, err: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(je) = env.new_string(err)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onError",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&je)],
-        );
-    }
-}
-
-fn emit_control(vm: &jni::JavaVM, cb: &GlobalRef, json: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(jj) = env.new_string(json)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onControlJson",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&jj)],
+    };
+    if let Ok(mut env) = vm.attach_current_thread() {
+        call_void_cached(
+            &mut env,
+            cb,
+            Some(mid),
+            "onNdkFirstFrame",
+            "(II)V",
+            &[JValue::Int(width as i32), JValue::Int(height as i32)],
         );
     }
 }
@@ -583,79 +1317,94 @@ fn emit_control(vm: &jni::JavaVM, cb: &GlobalRef, json: &str) {
 fn emit_video(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
+    ids: NativeCallbackIds,
     h: vela_protocol::VideoFrameHeader,
     payload: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(arr) = env.byte_array_from_slice(payload)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onVideoFrame",
-            "(IIJIIII[B)V",
-            &[
-                JValue::Int(h.gop_id as i32),
-                JValue::Int(h.frame_id as i32),
-                JValue::Long(h.pts_us as i64),
-                JValue::Int(h.width as i32),
-                JValue::Int(h.height as i32),
-                JValue::Int(h.codec as i32),
-                JValue::Int(h.flags as i32),
-                JValue::Object(&arr),
-            ],
-        );
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.byte_array_from_slice(payload) {
+            Ok(arr) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_video_frame,
+                    "onVideoFrame",
+                    "(IIJIIII[B)V",
+                    &[
+                        JValue::Int(h.gop_id as i32),
+                        JValue::Int(h.frame_id as i32),
+                        JValue::Long(h.pts_us as i64),
+                        JValue::Int(h.width as i32),
+                        JValue::Int(h.height as i32),
+                        JValue::Int(h.codec as i32),
+                        JValue::Int(h.flags as i32),
+                        JValue::Object(&arr),
+                    ],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
     }
 }
 
 fn emit_still(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
+    ids: NativeCallbackIds,
     h: vela_protocol::StillFrameHeader,
     payload: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(arr) = env.byte_array_from_slice(payload)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onStillFrame",
-            "(IIIII[B)V",
-            &[
-                JValue::Int(h.gop_id as i32),
-                JValue::Int(h.frame_id as i32),
-                JValue::Int(h.width as i32),
-                JValue::Int(h.height as i32),
-                JValue::Int(h.format as i32),
-                JValue::Object(&arr),
-            ],
-        );
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.byte_array_from_slice(payload) {
+            Ok(arr) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_still_frame,
+                    "onStillFrame",
+                    "(IIIII[B)V",
+                    &[
+                        JValue::Int(h.gop_id as i32),
+                        JValue::Int(h.frame_id as i32),
+                        JValue::Int(h.width as i32),
+                        JValue::Int(h.height as i32),
+                        JValue::Int(h.format as i32),
+                        JValue::Object(&arr),
+                    ],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
     }
 }
 
 fn emit_audio(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
+    ids: NativeCallbackIds,
     h: vela_protocol::AudioFrameHeader,
     payload: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(arr) = env.byte_array_from_slice(payload)
-    {
-        let res = env.call_method(
-            cb.as_obj(),
-            "onAudioFrame",
-            "(IJIII[B)V",
-            &[
-                JValue::Int(h.seq as i32),
-                JValue::Long(h.pts_us as i64),
-                JValue::Int(h.sample_rate as i32),
-                JValue::Int(h.channels as i32),
-                JValue::Int(h.codec as i32),
-                JValue::Object(&arr),
-            ],
-        );
-        if res.is_err() && env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.byte_array_from_slice(payload) {
+            Ok(arr) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_audio_frame,
+                    "onAudioFrame",
+                    "(IJIII[B)V",
+                    &[
+                        JValue::Int(h.seq as i32),
+                        JValue::Long(h.pts_us as i64),
+                        JValue::Int(h.sample_rate as i32),
+                        JValue::Int(h.channels as i32),
+                        JValue::Int(h.codec as i32),
+                        JValue::Object(&arr),
+                    ],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
         }
     }
 }
@@ -663,43 +1412,57 @@ fn emit_audio(
 fn emit_file_received(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
+    ids: NativeCallbackIds,
     transfer_id: u64,
     path: &str,
     size_bytes: u64,
     sha256_hex: &str,
 ) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let (Ok(jpath), Ok(jsha)) = (env.new_string(path), env.new_string(sha256_hex))
-    {
-        let res = env.call_method(
-            cb.as_obj(),
-            "onFileReceived",
-            "(JLjava/lang/String;JLjava/lang/String;)V",
-            &[
-                JValue::Long(transfer_id as i64),
-                JValue::Object(&jpath),
-                JValue::Long(size_bytes as i64),
-                JValue::Object(&jsha),
-            ],
-        );
-        if res.is_err() && env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match (env.new_string(path), env.new_string(sha256_hex)) {
+            (Ok(jpath), Ok(jsha)) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_file_received,
+                    "onFileReceived",
+                    "(JLjava/lang/String;JLjava/lang/String;)V",
+                    &[
+                        JValue::Long(transfer_id as i64),
+                        JValue::Object(&jpath),
+                        JValue::Long(size_bytes as i64),
+                        JValue::Object(&jsha),
+                    ],
+                );
+            }
+            _ => clear_jni_exception(&mut env),
         }
     }
 }
 
-fn emit_cursor_update(vm: &jni::JavaVM, cb: &GlobalRef, hdr: CursorUpdateHeader, png: &[u8]) {
+fn emit_cursor_update(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: NativeCallbackIds,
+    hdr: CursorUpdateHeader,
+    png: &[u8],
+) {
     if let Ok(mut env) = vm.attach_current_thread() {
         let png_obj = if png.is_empty() {
             JObject::null()
         } else {
             match env.byte_array_from_slice(png) {
                 Ok(arr) => JObject::from(arr),
-                Err(_) => return,
+                Err(_) => {
+                    clear_jni_exception(&mut env);
+                    return;
+                }
             }
         };
-        let res = env.call_method(
-            cb.as_obj(),
+        call_void_cached(
+            &mut env,
+            cb,
+            ids.on_cursor_update,
             "onCursorUpdate",
             "(ZIIIIFFJ[B)V",
             &[
@@ -714,17 +1477,50 @@ fn emit_cursor_update(vm: &jni::JavaVM, cb: &GlobalRef, hdr: CursorUpdateHeader,
                 JValue::Object(&png_obj),
             ],
         );
-        if res.is_err() && env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
     }
 }
 
 // MARK: - Apple RFB 3.8/3.889 Lock-Screen Unlock & Screen Sharing Fallback JNI
 
 struct AndroidRfbHandle {
-    _rt: Runtime,
+    _rt: SafeRuntime,
     client: vela_rfb::RfbClientHandle,
+}
+
+static NEXT_RFB_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static RFB_HANDLES: LazyLock<RwLock<HashMap<usize, Arc<AndroidRfbHandle>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn register_rfb_handle(h: Arc<AndroidRfbHandle>) -> jlong {
+    let id = allocate_id(&NEXT_RFB_HANDLE_ID);
+    RFB_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, h);
+    id as jlong
+}
+
+fn lookup_rfb_handle(handle: jlong) -> Option<Arc<AndroidRfbHandle>> {
+    if handle <= 0 {
+        return None;
+    }
+    let id = handle as usize;
+    RFB_HANDLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+fn remove_rfb_handle(handle: jlong) -> Option<Arc<AndroidRfbHandle>> {
+    if handle <= 0 {
+        return None;
+    }
+    let id = handle as usize;
+    RFB_HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
 }
 
 #[unsafe(no_mangle)]
@@ -737,86 +1533,102 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbCo
     auto_type_unlock: jboolean,
     callback_obj: JObject,
 ) -> jlong {
-    let Ok(vm) = env.get_java_vm() else {
-        return 0;
-    };
-    let Ok(cb_ref) = env.new_global_ref(callback_obj) else {
-        return 0;
-    };
+    jni_guard(0, || {
+        if callback_obj.is_null() {
+            return 0;
+        }
+        let Ok(vm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
+            return 0;
+        };
+        let cb_ids = RfbCallbackIds::resolve(&mut env, &callback_obj);
+        let Ok(cb_ref) = env.new_global_ref(callback_obj) else {
+            clear_jni_exception(&mut env);
+            return 0;
+        };
 
-    let user_str: String = env
-        .get_string(&username)
-        .map(|s| s.into())
-        .unwrap_or_default();
-    let pass_str: String = env
-        .get_string(&password)
-        .map(|s| s.into())
-        .unwrap_or_default();
+        let user_str = read_jstring_opt(&mut env, &username);
+        let pass_str = read_jstring_opt(&mut env, &password);
 
-    let len = env.get_array_length(&endpoints_arr).unwrap_or(0);
-    let mut candidates = Vec::new();
-    for i in 0..len {
-        if let Ok(obj) = env.get_object_array_element(&endpoints_arr, i) {
-            let jstr = JString::from(obj);
-            if let Ok(s) = env.get_string(&jstr) {
-                let s: String = s.into();
-                if let Ok(addr) = s.parse::<SocketAddr>() {
-                    candidates.push(addr);
+        let mut candidates = Vec::new();
+        if !endpoints_arr.is_null() {
+            let len = env.get_array_length(&endpoints_arr).unwrap_or_else(|_| {
+                clear_jni_exception(&mut env);
+                0
+            });
+            for i in 0..len {
+                match env.get_object_array_element(&endpoints_arr, i) {
+                    Ok(obj) if !obj.is_null() => {
+                        let jstr = JString::from(obj);
+                        let s = read_jstring_opt(&mut env, &jstr);
+                        if let Ok(addr) = s.parse::<SocketAddr>() {
+                            candidates.push(addr);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => clear_jni_exception(&mut env),
                 }
             }
         }
-    }
 
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .thread_name("vela-android-rfb")
-        .build()
-    else {
-        return 0;
-    };
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("vela-android-rfb")
+            .build()
+        else {
+            return 0;
+        };
 
-    let cb_vm = match env.get_java_vm() {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
-    let cb_clone = cb_ref.clone();
-    let auto_unlock = auto_type_unlock != JNI_FALSE;
+        let Ok(cb_vm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
+            rt.shutdown_background();
+            return 0;
+        };
+        let cb_clone = cb_ref.clone();
+        let auto_unlock = auto_type_unlock != JNI_FALSE;
 
-    let res = rt.block_on(async move {
-        vela_rfb::connect_and_run(
-            candidates,
-            user_str,
-            pass_str,
-            auto_unlock,
-            Duration::from_secs(6),
-            move |ev| match ev {
-                vela_rfb::RfbEvent::Connected {
-                    width,
-                    height,
-                    server_name,
-                } => emit_rfb_connected(&cb_vm, &cb_clone, width, height, &server_name),
-                vela_rfb::RfbEvent::Frame {
-                    width,
-                    height,
-                    rgba,
-                } => emit_rfb_frame(&cb_vm, &cb_clone, width, height, &rgba),
-                vela_rfb::RfbEvent::Error(msg) => emit_rfb_error(&cb_vm, &cb_clone, &msg),
-                vela_rfb::RfbEvent::Disconnected(msg) => {
-                    emit_rfb_disconnected(&cb_vm, &cb_clone, &msg)
-                }
-            },
-        )
-        .await
-    });
+        let res = rt.block_on(async move {
+            vela_rfb::connect_and_run(
+                candidates,
+                user_str,
+                pass_str,
+                auto_unlock,
+                Duration::from_secs(6),
+                move |ev| match ev {
+                    vela_rfb::RfbEvent::Connected {
+                        width,
+                        height,
+                        server_name,
+                    } => emit_rfb_connected(&cb_vm, &cb_clone, cb_ids, width, height, &server_name),
+                    vela_rfb::RfbEvent::Frame {
+                        width,
+                        height,
+                        rgba,
+                    } => emit_rfb_frame(&cb_vm, &cb_clone, cb_ids, width, height, &rgba),
+                    vela_rfb::RfbEvent::Error(msg) => {
+                        emit_rfb_error(&cb_vm, &cb_clone, cb_ids, &msg)
+                    }
+                    vela_rfb::RfbEvent::Disconnected(msg) => {
+                        emit_rfb_disconnected(&cb_vm, &cb_clone, cb_ids, &msg)
+                    }
+                },
+            )
+            .await
+        });
 
-    match res {
-        Ok(client) => Box::into_raw(Box::new(AndroidRfbHandle { _rt: rt, client })) as jlong,
-        Err(e) => {
-            emit_rfb_error(&vm, &cb_ref, &e.to_string());
-            0
+        match res {
+            Ok(client) => register_rfb_handle(Arc::new(AndroidRfbHandle {
+                _rt: SafeRuntime::new(rt),
+                client,
+            })),
+            Err(e) => {
+                emit_rfb_error(&vm, &cb_ref, cb_ids, &e.to_string());
+                rt.shutdown_background();
+                0
+            }
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -826,18 +1638,16 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbTy
     handle: jlong,
     password: JString,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let pass_str: String = env
-        .get_string(&password)
-        .map(|s| s.into())
-        .unwrap_or_default();
-    if pass_str.is_empty() {
-        return;
-    }
-    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
-    h.client.type_unlock_password(pass_str);
+    jni_guard((), || {
+        let Some(h) = lookup_rfb_handle(handle) else {
+            return;
+        };
+        let pass_str = read_jstring_opt(&mut env, &password);
+        if pass_str.is_empty() {
+            return;
+        }
+        h.client.type_unlock_password(pass_str);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -849,12 +1659,13 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSe
     y_norm: jni::sys::jfloat,
     button_mask: jni::sys::jint,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
-    h.client
-        .send_pointer(x_norm, y_norm, (button_mask & 0xFF) as u8);
+    jni_guard((), || {
+        let Some(h) = lookup_rfb_handle(handle) else {
+            return;
+        };
+        h.client
+            .send_pointer(x_norm, y_norm, (button_mask & 0xFF) as u8);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -865,11 +1676,12 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSe
     keysym: jni::sys::jint,
     down: jboolean,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
-    h.client.send_key(keysym as u32, down != JNI_FALSE);
+    jni_guard((), || {
+        let Some(h) = lookup_rfb_handle(handle) else {
+            return;
+        };
+        h.client.send_key(keysym as u32, down != JNI_FALSE);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -879,11 +1691,12 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbSe
     handle: jlong,
     paused: jboolean,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let h = unsafe { &*(handle as *const AndroidRfbHandle) };
-    h.client.set_paused(paused != JNI_FALSE);
+    jni_guard((), || {
+        let Some(h) = lookup_rfb_handle(handle) else {
+            return;
+        };
+        h.client.set_paused(paused != JNI_FALSE);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -892,70 +1705,106 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbDi
     _cls: JClass,
     handle: jlong,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let h = unsafe { Box::from_raw(handle as *mut AndroidRfbHandle) };
-    h.client.close();
-    drop(h);
+    jni_guard((), || {
+        let Some(h) = remove_rfb_handle(handle) else {
+            return;
+        };
+        h.client.close();
+        h._rt.shutdown();
+        drop(h);
+    });
 }
 
-fn emit_rfb_connected(vm: &jni::JavaVM, cb: &GlobalRef, width: u16, height: u16, name: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(jn) = env.new_string(name)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onRfbConnected",
-            "(IILjava/lang/String;)V",
-            &[
-                JValue::Int(width as i32),
-                JValue::Int(height as i32),
-                JValue::Object(&jn),
-            ],
-        );
-    }
-}
-
-fn emit_rfb_frame(vm: &jni::JavaVM, cb: &GlobalRef, width: u16, height: u16, rgba: &[u8]) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(arr) = env.byte_array_from_slice(rgba)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onRfbFrame",
-            "(II[B)V",
-            &[
-                JValue::Int(width as i32),
-                JValue::Int(height as i32),
-                JValue::Object(&arr),
-            ],
-        );
+fn emit_rfb_connected(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: RfbCallbackIds,
+    width: u16,
+    height: u16,
+    name: &str,
+) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.new_string(name) {
+            Ok(jn) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_connected,
+                    "onRfbConnected",
+                    "(IILjava/lang/String;)V",
+                    &[
+                        JValue::Int(width as i32),
+                        JValue::Int(height as i32),
+                        JValue::Object(&jn),
+                    ],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
     }
 }
 
-fn emit_rfb_error(vm: &jni::JavaVM, cb: &GlobalRef, msg: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(jm) = env.new_string(msg)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onRfbError",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&jm)],
-        );
+fn emit_rfb_frame(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: RfbCallbackIds,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.byte_array_from_slice(rgba) {
+            Ok(arr) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_frame,
+                    "onRfbFrame",
+                    "(II[B)V",
+                    &[
+                        JValue::Int(width as i32),
+                        JValue::Int(height as i32),
+                        JValue::Object(&arr),
+                    ],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
     }
 }
 
-fn emit_rfb_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, reason: &str) {
-    if let Ok(mut env) = vm.attach_current_thread()
-        && let Ok(jr) = env.new_string(reason)
-    {
-        let _ = env.call_method(
-            cb.as_obj(),
-            "onRfbDisconnected",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&jr)],
-        );
+fn emit_rfb_error(vm: &jni::JavaVM, cb: &GlobalRef, ids: RfbCallbackIds, msg: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.new_string(msg) {
+            Ok(jm) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_error,
+                    "onRfbError",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jm)],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
+    }
+}
+
+fn emit_rfb_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, ids: RfbCallbackIds, reason: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        match env.new_string(reason) {
+            Ok(jr) => {
+                call_void_cached(
+                    &mut env,
+                    cb,
+                    ids.on_disconnected,
+                    "onRfbDisconnected",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jr)],
+                );
+            }
+            Err(_) => clear_jni_exception(&mut env),
+        }
     }
 }

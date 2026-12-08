@@ -1,0 +1,180 @@
+{
+  "schema_version": "0.5.0",
+  "description": "Canonical cross-platform JSON & Postcard golden test vectors for Vela ControlMessage variants (shared across Rust, Swift, Kotlin, and Windows).",
+  "vectors": [
+    {
+      "name": "hello_legacy_without_optional_auth_fields",
+      "legacy_json": "{\"Hello\":{\"protocol_version\":1,\"client_name\":\"Pixel 9\",\"width\":1280,\"height\":2856,\"scale\":2,\"orientation\":\"Portrait\",\"prefer_codec\":\"Hevc\"}}",
+      "canonical_json": "{\"Hello\":{\"protocol_version\":1,\"client_name\":\"Pixel 9\",\"width\":1280,\"height\":2856,\"scale\":2,\"orientation\":\"Portrait\",\"prefer_codec\":\"Hevc\",\"pairing_token\":null,\"client_id\":null}}",
+      "expected_discriminant": 0
+    },
+    {
+      "name": "hello_with_pairing_token_and_client_id",
+      "canonical_json": "{\"Hello\":{\"protocol_version\":1,\"client_name\":\"Pixel 9 Pro\",\"width\":1280,\"height\":2856,\"scale\":2,\"orientation\":\"Portrait\",\"prefer_codec\":\"Hevc\",\"pairing_token\":\"vela-pair-9f3a\",\"client_id\":\"android-pixel9\"}}",
+      "expected_discriminant": 0
+    },
+    {
+      "name": "hello_ack",
+      "canonical_json": "{\"HelloAck\":{\"protocol_version\":1,\"host_name\":\"MacBook Pro\",\"display_width\":2800,\"display_height\":1752,\"scale\":2,\"orientation\":\"Landscape\",\"active_codec\":\"Hevc\"}}",
+      "expected_discriminant": 1
+    },
+    {
+      "name": "set_orientation",
+      "canonical_json": "{\"SetOrientation\":{\"orientation\":\"Landscape\",\"width\":2800,\"height\":1260,\"scale\":2}}",
+      "expected_discriminant": 2
+    },
+    {
+      "name": "display_changed_legacy_without_color_space",
+      "legacy_json": "{\"DisplayChanged\":{\"width\":2800,\"height\":1752,\"scale\":2,\"orientation\":\"Landscape\"}}",
+      "canonical_json": "{\"DisplayChanged\":{\"width\":2800,\"height\":1752,\"scale\":2,\"orientation\":\"Landscape\",\"color_primaries\":null,\"color_transfer\":null}}",
+      "expected_discriminant": 3
+    },
+    {
+      "name": "display_changed_with_hdr_p3",
+      "canonical_json": "{\"DisplayChanged\":{\"width\":2800,\"height\":1752,\"scale\":2,\"orientation\":\"Landscape\",\"color_primaries\":\"display_p3\",\"color_transfer\":\"pq\"}}",
+      "expected_discriminant": 3
+    },
+    {
+      "name": "input_text_commit_unicode_bracketed_paste",
+      "canonical_json": "{\"Input\":{\"TextCommit\":{\"text\":\"你好 Vela 🚀\\ngit status\",\"bracketed_paste_if_multiline\":true}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_pointer_button",
+      "canonical_json": "{\"Input\":{\"PointerButton\":{\"x_norm\":0.5,\"y_norm\":0.25,\"button\":\"Left\",\"down\":true,\"use_current_pos\":false}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "focus_required_notice",
+      "canonical_json": "{\"FocusRequiredNotice\":{\"reason\":\"Mac keyboard active\",\"x_norm\":0.4,\"y_norm\":0.6}}",
+      "expected_discriminant": 5
+    },
+    {
+      "name": "active_app_changed",
+      "canonical_json": "{\"ActiveAppChanged\":{\"bundle_id\":\"com.apple.Terminal\",\"app_name\":\"Terminal\",\"is_terminal\":true}}",
+      "expected_discriminant": 6
+    },
+    {
+      "name": "request_keyframe",
+      "canonical_json": "\"RequestKeyframe\"",
+      "expected_discriminant": 7
+    },
+    {
+      "name": "window_list_request",
+      "canonical_json": "\"WindowListRequest\"",
+      "expected_discriminant": 8
+    },
+    {
+      "name": "window_list_response",
+      "canonical_json": "{\"WindowListResponse\":{\"windows\":[{\"window_id\":42,\"pid\":1337,\"app_name\":\"Terminal\",\"bundle_id\":\"com.apple.Terminal\",\"title\":\"zsh\",\"display_index\":1,\"is_on_virtual_display\":true}]}}",
+      "expected_discriminant": 9
+    },
+    {
+      "name": "ax_inspect_response",
+      "canonical_json": "{\"AxInspectResponse\":{\"role\":\"AXButton\",\"title\":\"Run\",\"text\":\"Run tests\",\"actions\":[\"AXPress\"]}}",
+      "expected_discriminant": 13
+    },
+    {
+      "name": "clipboard_push",
+      "canonical_json": "{\"ClipboardPush\":{\"text\":\"cargo test --workspace\"}}",
+      "expected_discriminant": 14
+    },
+    {
+      "name": "ping",
+      "canonical_json": "{\"Ping\":{\"ts_us\":1700000000123456}}",
+      "expected_discriminant": 15
+    },
+    {
+      "name": "pong",
+      "canonical_json": "{\"Pong\":{\"ts_us\":1700000000123456,\"rtt_us\":2400,\"fps\":120,\"bitrate_kbps\":38000}}",
+      "expected_discriminant": 16
+    },
+    {
+      "name": "disconnect",
+      "canonical_json": "\"Disconnect\"",
+      "expected_discriminant": 17
+    },
+    {
+      "name": "screen_lock_state",
+      "canonical_json": "{\"ScreenLockState\":{\"locked\":true,\"screen_sharing_available\":true,\"suggested_username\":\"alice\"}}",
+      "expected_discriminant": 24
+    },
+    {
+      "name": "host_capabilities",
+      "canonical_json": "{\"HostCapabilities\":{\"host_os\":\"macos\",\"audio_supported\":true,\"p2p_endpoint_id\":\"node-xyz\",\"file_transfer_supported\":true}}",
+      "expected_discriminant": 25
+    },
+    {
+      "name": "switch_space",
+      "canonical_json": "{\"SwitchSpace\":{\"direction\":-1}}",
+      "expected_discriminant": 26
+    },
+    {
+      "name": "pinch_zoom",
+      "canonical_json": "{\"PinchZoom\":{\"scale_delta\":0.25,\"x_norm\":0.5,\"y_norm\":0.5}}",
+      "expected_discriminant": 27
+    },
+    {
+      "name": "audio_control",
+      "canonical_json": "{\"AudioControl\":{\"enabled\":true}}",
+      "expected_discriminant": 28
+    },
+    {
+      "name": "clipboard_image",
+      "canonical_json": "{\"ClipboardImage\":{\"mime\":\"image/png\",\"data_base64\":\"iVBORw0KGgo=\",\"content_hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}",
+      "expected_discriminant": 29
+    },
+    {
+      "name": "file_offer",
+      "canonical_json": "{\"FileOffer\":{\"transfer_id\":9001,\"filename\":\"report.pdf\",\"size_bytes\":1048576,\"sha256_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
+      "expected_discriminant": 30
+    },
+    {
+      "name": "file_response",
+      "canonical_json": "{\"FileResponse\":{\"transfer_id\":9001,\"accepted\":true,\"reason\":\"\"}}",
+      "expected_discriminant": 31
+    },
+    {
+      "name": "file_progress",
+      "canonical_json": "{\"FileProgress\":{\"transfer_id\":9001,\"bytes_done\":524288,\"total_bytes\":1048576,\"done\":false,\"error\":\"\"}}",
+      "expected_discriminant": 32
+    },
+    {
+      "name": "client_capabilities_legacy_v03",
+      "legacy_json": "{\"ClientCapabilities\":{\"max_refresh_hz\":120,\"form_factor\":\"tablet\",\"display_placement\":\"right\",\"supports_hevc_10bit\":true,\"supports_hevc_444\":false,\"supports_client_cursor\":true,\"supports_stylus\":true}}",
+      "canonical_json": "{\"ClientCapabilities\":{\"max_refresh_hz\":120,\"form_factor\":\"tablet\",\"display_placement\":\"right\",\"supports_hevc_10bit\":true,\"supports_hevc_444\":false,\"supports_client_cursor\":true,\"supports_stylus\":true,\"supports_client_mic\":false,\"color_primaries\":null,\"color_transfer\":null}}",
+      "expected_discriminant": 33
+    },
+    {
+      "name": "client_capabilities_v05_hdr_and_mic",
+      "canonical_json": "{\"ClientCapabilities\":{\"max_refresh_hz\":120,\"form_factor\":\"tablet\",\"display_placement\":\"right\",\"supports_hevc_10bit\":true,\"supports_hevc_444\":true,\"supports_client_cursor\":true,\"supports_stylus\":true,\"supports_client_mic\":true,\"color_primaries\":\"display_p3\",\"color_transfer\":\"pq\"}}",
+      "expected_discriminant": 33
+    },
+    {
+      "name": "display_placement_control",
+      "canonical_json": "{\"DisplayPlacementControl\":{\"placement\":\"left\"}}",
+      "expected_discriminant": 34
+    },
+    {
+      "name": "refresh_rate_control",
+      "canonical_json": "{\"RefreshRateControl\":{\"target_hz\":120}}",
+      "expected_discriminant": 35
+    },
+    {
+      "name": "video_quality_control",
+      "canonical_json": "{\"VideoQualityControl\":{\"color_mode\":\"10bit_420\"}}",
+      "expected_discriminant": 36
+    },
+    {
+      "name": "audio_mic_control_default_false",
+      "legacy_json": "{\"AudioMicControl\":{}}",
+      "canonical_json": "{\"AudioMicControl\":{\"mic_enabled\":false}}",
+      "expected_discriminant": 37
+    },
+    {
+      "name": "audio_mic_control_enabled",
+      "canonical_json": "{\"AudioMicControl\":{\"mic_enabled\":true}}",
+      "expected_discriminant": 37
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "vela-domain",
     "vela-protocol",
     "vela-transport",
     "vela-rfb",
@@ -25,3 +26,9 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util"] }
 tracing = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+panic = "unwind"

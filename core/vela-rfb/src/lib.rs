@@ -20,11 +20,21 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_RFB_PORT: u16 = 5900;
 const MAX_OUTPUT_DIMENSION: usize = 1280;
 const MAX_FB_DIMENSION: usize = 8192;
 const MAX_RECT_BYTES: usize = 64 * 1024 * 1024;
+const DRAIN_CHUNK_BYTES: usize = 4096;
+
+/// Connection policy options for `connect_and_run_with_options`.
+/// Security Type 1 (unauthenticated RFB None) is rejected by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RfbConnectOptions {
+    /// Explicit opt-in for unauthenticated RFB Security Type 1 (local unit tests only).
+    pub allow_insecure_none_auth: bool,
+}
 
 #[derive(Debug, Error)]
 pub enum RfbError {
@@ -72,7 +82,7 @@ enum RfbCommand {
         button_mask: u8,
     },
     TypeUnlockPassword {
-        password: String,
+        password: Zeroizing<String>,
     },
     RequestUpdate {
         incremental: bool,
@@ -107,6 +117,7 @@ impl RfbClientHandle {
     }
 
     pub fn type_unlock_password(&self, password: String) {
+        let password = Zeroizing::new(password);
         if !self.closed.load(Ordering::Relaxed) && !password.is_empty() {
             let _ = self
                 .cmd_tx
@@ -164,26 +175,39 @@ pub fn build_apple_dh_response(
         return Err(RfbError::InvalidDhParams(key_len));
     }
 
+    let one = BigUint::from(1u8);
+    let two = BigUint::from(2u8);
+    let g = BigUint::from(generator);
+    let p = BigUint::from_bytes_be(prime_be);
+    let s_pub = BigUint::from_bytes_be(server_pub_be);
+
+    // Reject degenerate / small-subgroup DH parameters BEFORE calling `modpow` (prevents panic on p == 0
+    // and trivial shared secrets on g < 2, g >= p, s_pub <= 1, or s_pub >= p - 1).
+    if p <= two || g < two || g >= p {
+        return Err(RfbError::InvalidDhParams(key_len));
+    }
+    let p_minus_one = &p - &one;
+    if s_pub <= one || s_pub >= p_minus_one {
+        return Err(RfbError::InvalidDhParams(key_len));
+    }
+
     let mut rng = rand::thread_rng();
-    let mut priv_bytes = vec![0u8; key_len];
+    let mut priv_bytes = Zeroizing::new(vec![0u8; key_len]);
     rng.fill_bytes(&mut priv_bytes);
     // Keep private exponent strictly positive and below prime modulus
     priv_bytes[0] &= 0x7F;
     priv_bytes[key_len - 1] |= 0x01;
 
-    let g = BigUint::from(generator);
-    let p = BigUint::from_bytes_be(prime_be);
-    let s_pub = BigUint::from_bytes_be(server_pub_be);
     let priv_k = BigUint::from_bytes_be(&priv_bytes);
-
     let client_pub = pad_biguint_be(&g.modpow(&priv_k, &p), key_len);
-    let mut shared_secret = pad_biguint_be(&s_pub.modpow(&priv_k, &p), key_len);
-    let mut aes_key: [u8; 16] = Md5::digest(&shared_secret).into();
+    let shared_secret = Zeroizing::new(pad_biguint_be(&s_pub.modpow(&priv_k, &p), key_len));
+    let aes_key: Zeroizing<[u8; 16]> = Zeroizing::new(Md5::digest(shared_secret.as_slice()).into());
 
     // Apple ARD credential block: 64B NUL-terminated username + 64B NUL-terminated password
     // with random padding after each NUL terminator, encrypted with AES-128-ECB (8 x 16B blocks).
-    let mut creds = [0u8; 128];
-    rng.fill_bytes(&mut creds);
+    // Wrapped in `Zeroizing` so plaintext credentials are scrubbed on all exit paths.
+    let mut creds = Zeroizing::new([0u8; 128]);
+    rng.fill_bytes(creds.as_mut());
 
     let u_bytes = username.as_bytes();
     let u_len = u_bytes.len().min(63);
@@ -195,16 +219,12 @@ pub fn build_apple_dh_response(
     creds[64..64 + p_len].copy_from_slice(&p_bytes[..p_len]);
     creds[64 + p_len] = 0;
 
-    let cipher = Aes128::new(GenericArray::from_slice(&aes_key));
+    let cipher = Aes128::new(GenericArray::from_slice(aes_key.as_slice()));
     for chunk in creds.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
 
-    // Zero sensitive intermediates immediately
-    priv_bytes.fill(0);
-    shared_secret.fill(0);
-    aes_key.fill(0);
-
+    // Copy ciphertext out before `creds`, `aes_key`, `shared_secret`, and `priv_bytes` zeroize on drop.
     Ok((creds.to_vec(), client_pub))
 }
 
@@ -256,6 +276,7 @@ pub async fn connect_tcp_race(
 
 /// Connects to macOS Screen Sharing (RFB 3.8 / 3.889), authenticates via Apple DH (Type 30),
 /// spawns the live framebuffer reader + input writer loop, and optionally runs 1-tap password unlock.
+/// Security Type 1 (None) is rejected by default.
 pub async fn connect_and_run<F>(
     candidates: Vec<SocketAddr>,
     username: String,
@@ -267,6 +288,33 @@ pub async fn connect_and_run<F>(
 where
     F: Fn(RfbEvent) + Send + Sync + 'static,
 {
+    connect_and_run_with_options(
+        candidates,
+        username,
+        password,
+        auto_type_unlock,
+        timeout,
+        RfbConnectOptions::default(),
+        on_event,
+    )
+    .await
+}
+
+/// Connects to an RFB 3.8 / 3.889 server with explicit security policy options.
+pub async fn connect_and_run_with_options<F>(
+    candidates: Vec<SocketAddr>,
+    username: String,
+    password: String,
+    auto_type_unlock: bool,
+    timeout: Duration,
+    options: RfbConnectOptions,
+    on_event: F,
+) -> Result<RfbClientHandle, RfbError>
+where
+    F: Fn(RfbEvent) + Send + Sync + 'static,
+{
+    // Wrap password immediately so early errors, auth failures, or cancellations zeroize it on drop.
+    let password = Zeroizing::new(password);
     let (mut stream, _addr) = connect_tcp_race(&candidates, timeout).await?;
 
     // 1. Version handshake (negotiate RFB 003.008 so macOS screensharingd speaks standard RFC 6143 + Type 30)
@@ -279,7 +327,7 @@ where
     }
     stream.write_all(b"RFB 003.008\n").await?;
 
-    // 2. Security type negotiation
+    // 2. Security type negotiation (reject Security Type 1 / None unless explicitly opted in)
     let num_types = stream.read_u8().await?;
     if num_types == 0 {
         let reason_len = stream.read_u32().await? as usize;
@@ -293,7 +341,7 @@ where
 
     let chosen = if sec_types.contains(&30) {
         30u8
-    } else if sec_types.contains(&1) {
+    } else if options.allow_insecure_none_auth && sec_types.contains(&1) {
         1u8
     } else {
         return Err(RfbError::UnsupportedSecurity(sec_types));
@@ -313,7 +361,7 @@ where
         stream.read_exact(&mut server_pub).await?;
 
         let (encrypted_creds, client_pub) =
-            build_apple_dh_response(generator, &prime, &server_pub, &username, &password)?;
+            build_apple_dh_response(generator, &prime, &server_pub, &username, password.as_str())?;
         stream.write_all(&encrypted_creds).await?;
         stream.write_all(&client_pub).await?;
     }
@@ -340,16 +388,26 @@ where
     stream.write_all(&[1u8]).await?;
     let init_w = stream.read_u16().await?;
     let init_h = stream.read_u16().await?;
+    if init_w == 0
+        || init_h == 0
+        || (init_w as usize) > MAX_FB_DIMENSION
+        || (init_h as usize) > MAX_FB_DIMENSION
+    {
+        return Err(RfbError::Decode(format!(
+            "invalid ServerInit framebuffer dimensions: {init_w}x{init_h}"
+        )));
+    }
     let mut _srv_pf = [0u8; 16];
     stream.read_exact(&mut _srv_pf).await?;
     let name_len = stream.read_u32().await? as usize;
-    let mut name_buf = vec![0u8; name_len.min(512)];
-    if name_len > 0 {
+    let keep_len = name_len.min(512);
+    let mut name_buf = vec![0u8; keep_len];
+    if keep_len > 0 {
         stream.read_exact(&mut name_buf).await?;
-        if name_len > name_buf.len() {
-            let mut discard = vec![0u8; name_len - name_buf.len()];
-            stream.read_exact(&mut discard).await?;
-        }
+    }
+    if name_len > keep_len {
+        // Drain excess desktop name bytes in bounded 4 KiB chunks (never allocate `name_len` bytes).
+        drain_bytes(&mut stream, name_len - keep_len).await?;
     }
     let server_name = String::from_utf8_lossy(&name_buf).into_owned();
 
@@ -438,7 +496,7 @@ where
                         break;
                     }
                 }
-                RfbCommand::TypeUnlockPassword { mut password } => {
+                RfbCommand::TypeUnlockPassword { password } => {
                     // 1. Wait up to 1800ms for a meaningful non-black lock-screen frame (ignoring
                     //    solid-black display-waking frames), then settle 250ms before sending input.
                     //    Even a pure-black wallpaper will never stall past the 1800ms cap.
@@ -453,9 +511,7 @@ where
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if writer_closed.load(Ordering::Relaxed) {
-                        unsafe {
-                            password.as_bytes_mut().fill(0);
-                        }
+                        // `password` is `Zeroizing<String>` and scrubs automatically on drop.
                         break;
                     }
 
@@ -538,10 +594,8 @@ where
                             tokio::time::sleep(Duration::from_millis(32)).await;
                         }
                     }
-                    // Zero password bytes in memory
-                    unsafe {
-                        password.as_bytes_mut().fill(0);
-                    }
+                    // Drop `Zeroizing<String>` immediately after typing to scrub RAM before final Return.
+                    drop(password);
                     tokio::time::sleep(Duration::from_millis(180)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, true).await;
                     tokio::time::sleep(Duration::from_millis(12)).await;
@@ -696,25 +750,36 @@ where
                         match enc {
                             -223 => {
                                 // DesktopSize pseudo-encoding
-                                if rw > 0
-                                    && rh > 0
-                                    && rw <= MAX_FB_DIMENSION
-                                    && rh <= MAX_FB_DIMENSION
+                                if rw == 0
+                                    || rh == 0
+                                    || rw > MAX_FB_DIMENSION
+                                    || rh > MAX_FB_DIMENSION
                                 {
-                                    fb_w = rw;
-                                    fb_h = rh;
-                                    fb.resize(fb_w * fb_h * 4, 0);
-                                    fb_dims.store(
-                                        ((fb_w as u32) << 16) | (fb_h as u32),
-                                        Ordering::Relaxed,
-                                    );
-                                    let _ = reader_cmd_tx
-                                        .send(RfbCommand::RequestUpdate { incremental: false });
+                                    fatal =
+                                        Some(format!("invalid DesktopSize dimensions: {rw}x{rh}"));
+                                    break;
                                 }
+                                fb_w = rw;
+                                fb_h = rh;
+                                fb.resize(fb_w * fb_h * 4, 0);
+                                fb_dims.store(
+                                    ((fb_w as u32) << 16) | (fb_h as u32),
+                                    Ordering::Relaxed,
+                                );
+                                let _ = reader_cmd_tx
+                                    .send(RfbCommand::RequestUpdate { incremental: false });
                             }
                             0 => {
                                 // Raw 32bpp RGBA
-                                let need = rw.saturating_mul(rh).saturating_mul(4);
+                                if !rect_in_bounds(rx, ry, rw, rh, fb_w, fb_h) {
+                                    fatal = Some("Raw rect out of framebuffer bounds".into());
+                                    break;
+                                }
+                                let Some(need) = rw.checked_mul(rh).and_then(|p| p.checked_mul(4))
+                                else {
+                                    fatal = Some("Raw rect size overflow".into());
+                                    break;
+                                };
                                 if need > MAX_RECT_BYTES {
                                     fatal = Some("Raw rect exceeds cap".into());
                                     break;
@@ -743,6 +808,12 @@ where
                                         break;
                                     }
                                 };
+                                if !rect_in_bounds(rx, ry, rw, rh, fb_w, fb_h)
+                                    || !rect_in_bounds(src_x, src_y, rw, rh, fb_w, fb_h)
+                                {
+                                    fatal = Some("CopyRect out of framebuffer bounds".into());
+                                    break;
+                                }
                                 copy_rect(&mut fb, fb_w, fb_h, src_x, src_y, rx, ry, rw, rh);
                                 had_pixels = true;
                             }
@@ -755,6 +826,20 @@ where
                                         break;
                                     }
                                 };
+                                if !rect_in_bounds(rx, ry, rw, rh, fb_w, fb_h) {
+                                    fatal = Some("Zlib rect out of framebuffer bounds".into());
+                                    break;
+                                }
+                                let Some(expected) =
+                                    rw.checked_mul(rh).and_then(|p| p.checked_mul(4))
+                                else {
+                                    fatal = Some("Zlib rect size overflow".into());
+                                    break;
+                                };
+                                if expected > MAX_RECT_BYTES {
+                                    fatal = Some("Zlib decoded rect exceeds cap".into());
+                                    break;
+                                }
                                 if zlen > MAX_RECT_BYTES {
                                     fatal = Some("Zlib rect exceeds cap".into());
                                     break;
@@ -764,7 +849,6 @@ where
                                     fatal = Some(e.to_string());
                                     break;
                                 }
-                                let expected = rw.saturating_mul(rh).saturating_mul(4);
                                 match inflate_rect(&mut zlib, &zbuf, expected) {
                                     Ok(raw) => {
                                         blit_rgba(&mut fb, fb_w, fb_h, rx, ry, rw, rh, &raw);
@@ -822,8 +906,7 @@ where
                     let Ok(n) = reader.read_u16().await else {
                         break;
                     };
-                    let mut skip = vec![0u8; (n as usize) * 6];
-                    if reader.read_exact(&mut skip).await.is_err() {
+                    if drain_bytes(&mut reader, (n as usize) * 6).await.is_err() {
                         break;
                     }
                 }
@@ -831,7 +914,8 @@ where
                     // Bell
                 }
                 3 => {
-                    // ServerCutText
+                    // ServerCutText: drain full declared length in bounded 4 KiB chunks so the
+                    // RFB stream never desyncs and never performs unbounded allocations.
                     let mut pad = [0u8; 3];
                     if reader.read_exact(&mut pad).await.is_err() {
                         break;
@@ -839,8 +923,7 @@ where
                     let Ok(len) = reader.read_u32().await else {
                         break;
                     };
-                    let mut skip = vec![0u8; (len as usize).min(1024 * 1024)];
-                    if reader.read_exact(&mut skip).await.is_err() {
+                    if drain_bytes(&mut reader, len as usize).await.is_err() {
                         break;
                     }
                 }
@@ -852,6 +935,24 @@ where
     });
 
     Ok(handle)
+}
+
+fn rect_in_bounds(rx: usize, ry: usize, rw: usize, rh: usize, fb_w: usize, fb_h: usize) -> bool {
+    rx.checked_add(rw).is_some_and(|x_end| x_end <= fb_w)
+        && ry.checked_add(rh).is_some_and(|y_end| y_end <= fb_h)
+}
+
+async fn drain_bytes<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> std::io::Result<()> {
+    let mut discard = [0u8; DRAIN_CHUNK_BYTES];
+    while remaining > 0 {
+        let step = remaining.min(DRAIN_CHUNK_BYTES);
+        reader.read_exact(&mut discard[..step]).await?;
+        remaining -= step;
+    }
+    Ok(())
 }
 
 async fn send_fb_update_request<W: AsyncWriteExt + Unpin>(
@@ -929,12 +1030,32 @@ fn blit_rgba(
 ) {
     let copy_w = rw.min(fb_w.saturating_sub(rx));
     let copy_h = rh.min(fb_h.saturating_sub(ry));
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let Some(fb_required) = fb_w.checked_mul(fb_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if fb.len() < fb_required {
+        return;
+    }
     for row in 0..copy_h {
-        let src_off = row * rw * 4;
-        let dst_off = ((ry + row) * fb_w + rx) * 4;
+        let Some(src_off) = row.checked_mul(rw).and_then(|n| n.checked_mul(4)) else {
+            break;
+        };
+        let Some(dst_off) = (ry + row)
+            .checked_mul(fb_w)
+            .and_then(|n| n.checked_add(rx))
+            .and_then(|n| n.checked_mul(4))
+        else {
+            break;
+        };
         for col in 0..copy_w {
             let s = src_off + col * 4;
             let d = dst_off + col * 4;
+            if s + 3 >= raw.len() || d + 3 >= fb.len() {
+                return;
+            }
             fb[d] = raw[s];
             fb[d + 1] = raw[s + 1];
             fb[d + 2] = raw[s + 2];
@@ -961,7 +1082,19 @@ fn copy_rect(
     let copy_h = rh
         .min(fb_h.saturating_sub(src_y))
         .min(fb_h.saturating_sub(dst_y));
-    let mut tmp = vec![0u8; copy_w * copy_h * 4];
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let Some(fb_required) = fb_w.checked_mul(fb_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if fb.len() < fb_required {
+        return;
+    }
+    let Some(tmp_len) = copy_w.checked_mul(copy_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    let mut tmp = vec![0u8; tmp_len];
     for row in 0..copy_h {
         let s = ((src_y + row) * fb_w + src_x) * 4;
         let t = row * copy_w * 4;
@@ -1437,12 +1570,15 @@ mod tests {
             }
         });
 
-        let handle = connect_and_run(
+        let handle = connect_and_run_with_options(
             vec![addr],
             "bob".into(),
             "x".into(),
             true,
             Duration::from_secs(3),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
             |_| {},
         )
         .await
@@ -1465,5 +1601,446 @@ mod tests {
             first_key.saturating_duration_since(lit_sent)
         );
         handle.close();
+    }
+
+    #[tokio::test]
+    async fn security_type_none_is_rejected_by_default() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            let _ = s.read_exact(&mut cver).await;
+            // Offer ONLY Security Type 1 (None)
+            let _ = s.write_all(&[1, 1]).await;
+        });
+
+        let err = connect_and_run(
+            vec![addr],
+            "bob".into(),
+            "secret".into(),
+            false,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("Security Type 1 (None) MUST be rejected by default");
+        assert!(
+            matches!(err, RfbError::UnsupportedSecurity(ref types) if types == &[1]),
+            "expected UnsupportedSecurity([1]), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn apple_dh_rejects_degenerate_params_without_panicking() {
+        let key_len = 128usize;
+        let mut valid_prime = vec![0xCDu8; key_len];
+        valid_prime[0] = 0xEF;
+        valid_prime[key_len - 1] = 0xFD;
+        let p = BigUint::from_bytes_be(&valid_prime);
+        let valid_pub = pad_biguint_be(
+            &BigUint::from(5u16).modpow(&BigUint::from(7u16), &p),
+            key_len,
+        );
+
+        // p == 0 (previously panicked in BigUint::modpow!)
+        let zero_prime = vec![0u8; key_len];
+        assert!(matches!(
+            build_apple_dh_response(5, &zero_prime, &valid_pub, "u", "p"),
+            Err(RfbError::InvalidDhParams(128))
+        ));
+
+        // p == 1 and p == 2
+        for small_p in [1u8, 2u8] {
+            let mut prime = vec![0u8; key_len];
+            prime[key_len - 1] = small_p;
+            assert!(matches!(
+                build_apple_dh_response(5, &prime, &valid_pub, "u", "p"),
+                Err(RfbError::InvalidDhParams(128))
+            ));
+        }
+
+        // g == 0, g == 1, and g >= p
+        assert!(matches!(
+            build_apple_dh_response(0, &valid_prime, &valid_pub, "u", "p"),
+            Err(RfbError::InvalidDhParams(128))
+        ));
+        assert!(matches!(
+            build_apple_dh_response(1, &valid_prime, &valid_pub, "u", "p"),
+            Err(RfbError::InvalidDhParams(128))
+        ));
+        let mut tiny_p = vec![0u8; key_len];
+        tiny_p[key_len - 1] = 5;
+        assert!(matches!(
+            build_apple_dh_response(5, &tiny_p, &valid_pub, "u", "p"),
+            Err(RfbError::InvalidDhParams(128))
+        ));
+
+        // s_pub == 0, s_pub == 1, s_pub == p - 1, s_pub == p
+        let zero_pub = vec![0u8; key_len];
+        let mut one_pub = vec![0u8; key_len];
+        one_pub[key_len - 1] = 1;
+        let p_minus_1_pub = pad_biguint_be(&(&p - BigUint::from(1u8)), key_len);
+        for bad_pub in [&zero_pub, &one_pub, &p_minus_1_pub, &valid_prime] {
+            assert!(matches!(
+                build_apple_dh_response(5, &valid_prime, bad_pub, "u", "p"),
+                Err(RfbError::InvalidDhParams(128))
+            ));
+        }
+
+        // Mismatched lengths
+        assert!(matches!(
+            build_apple_dh_response(5, &valid_prime, &valid_pub[..64], "u", "p"),
+            Err(RfbError::InvalidDhParams(128))
+        ));
+    }
+
+    #[tokio::test]
+    async fn server_init_rejects_oversized_dimensions_and_drains_huge_name_bounded() {
+        // 1. Oversized ServerInit dimensions (> MAX_FB_DIMENSION) must fail cleanly
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            s.write_all(&[1, 1]).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            // Send 16384 x 16384 (> MAX_FB_DIMENSION = 8192)
+            s.write_all(&16384u16.to_be_bytes()).await.unwrap();
+            s.write_all(&16384u16.to_be_bytes()).await.unwrap();
+        });
+        let err = connect_and_run_with_options(
+            vec![addr],
+            "bob".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(2),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("oversized ServerInit dimensions must be rejected");
+        assert!(matches!(err, RfbError::Decode(_)), "got {err:?}");
+
+        // 2. Malicious 4 GiB name_len followed by EOF must NOT allocate 4 GiB (bounded 4 KiB drain)
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener2.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            s.write_all(&[1, 1]).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&64u16.to_be_bytes()).await.unwrap();
+            s.write_all(&64u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            // Claim u32::MAX (4 GiB) desktop name and close immediately
+            s.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+            s.write_all(&[b'A'; 1024]).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+        let err2 = connect_and_run_with_options(
+            vec![addr2],
+            "bob".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(2),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("truncated 4 GiB name_len must fail with IO error without OOM");
+        assert!(matches!(err2, RfbError::Io(_)), "got {err2:?}");
+    }
+
+    #[tokio::test]
+    async fn zlib_rect_out_of_bounds_or_oversized_is_rejected_before_inflate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            s.write_all(&[1, 1]).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+
+            // ServerInit: 16x16 framebuffer
+            s.write_all(&16u16.to_be_bytes()).await.unwrap();
+            s.write_all(&16u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            s.write_all(&4u32.to_be_bytes()).await.unwrap();
+            s.write_all(b"Bomb").await.unwrap();
+
+            let mut pf = [0u8; 20];
+            s.read_exact(&mut pf).await.unwrap();
+            let mut enc_hdr = [0u8; 4];
+            s.read_exact(&mut enc_hdr).await.unwrap();
+            let n_enc = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+            let mut encs = vec![0u8; n_enc * 4];
+            s.read_exact(&mut encs).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+
+            // Send malicious Zlib rect claiming rx=10, rw=65535, rh=65535 (way out of 16x16 bounds & > MAX_RECT_BYTES)
+            let mut fbu = Vec::new();
+            fbu.extend_from_slice(&[0, 0, 0, 1]);
+            fbu.extend_from_slice(&10u16.to_be_bytes());
+            fbu.extend_from_slice(&0u16.to_be_bytes());
+            fbu.extend_from_slice(&65535u16.to_be_bytes());
+            fbu.extend_from_slice(&65535u16.to_be_bytes());
+            fbu.extend_from_slice(&6i32.to_be_bytes()); // Zlib
+            fbu.extend_from_slice(&4u32.to_be_bytes()); // tiny compressed payload
+            fbu.extend_from_slice(&[0x78, 0x01, 0x01, 0x00]);
+            let _ = s.write_all(&fbu).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RfbEvent>();
+        let handle = connect_and_run_with_options(
+            vec![addr],
+            "bob".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(2),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .await
+        .unwrap();
+
+        let _connected = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let err_ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(err_ev, RfbEvent::Error(ref msg) if msg.contains("bounds") || msg.contains("cap")),
+            "expected bounds/cap Error event, got {err_ev:?}"
+        );
+        handle.close();
+    }
+
+    #[tokio::test]
+    async fn server_cut_text_over_1mib_drains_cleanly_without_stream_desync() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            s.write_all(&[1, 1]).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+
+            // ServerInit: 4x4 screen with 20 KiB desktop name (tests bounded name drain too!)
+            s.write_all(&4u16.to_be_bytes()).await.unwrap();
+            s.write_all(&4u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            let long_name_len = 20 * 1024usize;
+            s.write_all(&(long_name_len as u32).to_be_bytes())
+                .await
+                .unwrap();
+            s.write_all(&vec![b'N'; long_name_len]).await.unwrap();
+
+            let mut pf = [0u8; 20];
+            s.read_exact(&mut pf).await.unwrap();
+            let mut enc_hdr = [0u8; 4];
+            s.read_exact(&mut enc_hdr).await.unwrap();
+            let n_enc = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+            let mut encs = vec![0u8; n_enc * 4];
+            s.read_exact(&mut encs).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+
+            // Send 1.5 MiB ServerCutText (> old 1 MiB cap that desynced the stream!)
+            let cut_len = 1536 * 1024usize;
+            s.write_all(&[3, 0, 0, 0]).await.unwrap();
+            s.write_all(&(cut_len as u32).to_be_bytes()).await.unwrap();
+            let chunk = vec![b'X'; 64 * 1024];
+            for _ in 0..(cut_len / chunk.len()) {
+                s.write_all(&chunk).await.unwrap();
+            }
+
+            // Immediately follow with a valid 4x4 Raw FramebufferUpdate; if stream stayed in sync,
+            // the client MUST decode these exact RGBA bytes cleanly.
+            let mut fbu = Vec::new();
+            fbu.extend_from_slice(&[0, 0, 0, 1]);
+            fbu.extend_from_slice(&0u16.to_be_bytes());
+            fbu.extend_from_slice(&0u16.to_be_bytes());
+            fbu.extend_from_slice(&4u16.to_be_bytes());
+            fbu.extend_from_slice(&4u16.to_be_bytes());
+            fbu.extend_from_slice(&0i32.to_be_bytes()); // Raw
+            fbu.extend_from_slice(&[0x11, 0x22, 0x33, 0x00].repeat(16));
+            s.write_all(&fbu).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RfbEvent>();
+        let handle = connect_and_run_with_options(
+            vec![addr],
+            "bob".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(3),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .await
+        .unwrap();
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev1 {
+            RfbEvent::Connected {
+                width,
+                height,
+                server_name,
+            } => {
+                assert_eq!((width, height), (4, 4));
+                assert_eq!(server_name.len(), 512);
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        }
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev2 {
+            RfbEvent::Frame {
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!((width, height), (4, 4));
+                assert_eq!(&rgba[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+            }
+            other => panic!("expected Frame after 1.5 MiB ServerCutText, got {other:?}"),
+        }
+        handle.close();
+    }
+
+    #[test]
+    fn zeroize_scrubs_sensitive_buffer_on_drop() {
+        use zeroize::Zeroize;
+        let mut secret = Zeroizing::new(b"top-secret-password".to_vec());
+        assert_eq!(secret.as_slice(), b"top-secret-password");
+        secret.zeroize();
+        assert!(secret.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn adversarial_malformed_inputs_never_panic_in_vela_rfb() {
+        // Deterministic PRNG exercising all RFB parsers/crypto/framebuffer helpers across 1,500
+        // corrupted, zero-size, extreme-dimension, and degenerate DH inputs — zero panics allowed!
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let mut raw_buf = Vec::with_capacity(256);
+        let mut fb = vec![0u8; 32 * 32 * 4];
+        for i in 0..1_500usize {
+            let len = (next_u64() as usize) % 128;
+            raw_buf.clear();
+            for _ in 0..len {
+                raw_buf.push((next_u64() & 0xFF) as u8);
+            }
+
+            // 1. Degenerate & adversarial Apple DH parameters (short/zero/max-edge/random)
+            let g = (next_u64() & 0xFFFF) as u16;
+            let p_len = (next_u64() as usize) % 16;
+            let s_len = (next_u64() as usize) % 16;
+            let p_bytes: Vec<u8> = (0..p_len).map(|_| (next_u64() & 0xFF) as u8).collect();
+            let s_bytes: Vec<u8> = (0..s_len).map(|_| (next_u64() & 0xFF) as u8).collect();
+            let _ = build_apple_dh_response(g, &p_bytes, &s_bytes, "user", "pass");
+            let _ = pad_biguint_be(
+                &BigUint::from_bytes_be(&p_bytes),
+                (next_u64() as usize) % 32,
+            );
+
+            // 2. Keysym mapper over edge unicode scalar values
+            if let Some(ch) = char::from_u32((next_u64() & 0x10_FFFF) as u32) {
+                let _ = char_to_rfb_keysym(ch);
+            }
+
+            // 3. Rect bounds, Zlib inflate with corrupted compressed bytes, blit & copy_rect
+            let rx = (next_u64() & 0xFFFF) as usize;
+            let ry = (next_u64() & 0xFFFF) as usize;
+            let rw = (next_u64() & 0xFFFF) as usize;
+            let rh = (next_u64() & 0xFFFF) as usize;
+            let _ = rect_in_bounds(rx, ry, rw, rh, 32, 32);
+
+            let mut decomp = Decompress::new(true);
+            let expected = (next_u64() as usize) % 1024;
+            let _ = inflate_rect(&mut decomp, &raw_buf, expected);
+
+            // Bounded random blit/copy into 32x32 framebuffer
+            let bw = (next_u64() % 40) as usize;
+            let bh = (next_u64() % 40) as usize;
+            let bx = (next_u64() % 40) as usize;
+            let by = (next_u64() % 40) as usize;
+            blit_rgba(&mut fb, 32, 32, bx, by, bw, bh, &raw_buf);
+            copy_rect(
+                &mut fb,
+                32,
+                32,
+                (next_u64() % 40) as usize,
+                (next_u64() % 40) as usize,
+                bx,
+                by,
+                bw,
+                bh,
+            );
+
+            // 4. Downscale & meaningful frame checks across malformed lengths/dimensions
+            if i % 10 == 0 {
+                let dw = ((next_u64() % 16) + 1) as usize;
+                let dh = ((next_u64() % 16) + 1) as usize;
+                let valid_fb = vec![(i & 0xFF) as u8; dw * dh * 4];
+                let _ = downscale_rgba(&valid_fb, dw, dh, ((next_u64() % 16) + 1) as usize);
+                let _ = is_meaningful_non_black_frame(&valid_fb);
+            }
+            let _ = is_meaningful_non_black_frame(&raw_buf);
+        }
     }
 }
