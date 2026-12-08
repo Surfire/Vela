@@ -439,16 +439,40 @@ where
                     }
                 }
                 RfbCommand::TypeUnlockPassword { mut password } => {
-                    // Wait until screensharingd delivers its first lock-screen frame (capped at 1.2s)
-                    // so we never type into a dark/uninitialized session before loginwindow wakes.
+                    // 1. Wait up to 1800ms for a meaningful non-black lock-screen frame (ignoring
+                    //    solid-black display-waking frames), then settle 250ms before sending input.
+                    //    Even a pure-black wallpaper will never stall past the 1800ms cap.
                     if !writer_first_frame_seen.load(Ordering::Acquire) {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(1200),
-                            writer_first_frame_notify.notified(),
-                        )
-                        .await;
+                        let notified = writer_first_frame_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !writer_first_frame_seen.load(Ordering::Acquire) {
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(1800), notified).await;
+                        }
                     }
-                    // Gently nudge pointer on primary screen to activate loginwindow UI without clicking.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if writer_closed.load(Ordering::Relaxed) {
+                        unsafe {
+                            password.as_bytes_mut().fill(0);
+                        }
+                        break;
+                    }
+
+                    // 2. Explicitly release any potentially stuck modifier keys before typing.
+                    const STUCK_MODIFIERS: [u32; 5] = [
+                        0xFFE1, // Shift_L
+                        0xFFE2, // Shift_R
+                        0xFFE3, // Control_L
+                        0xFFE9, // Alt_L
+                        0xFFEB, // Super_L (Command)
+                    ];
+                    for mod_ks in STUCK_MODIFIERS {
+                        let _ = write_key_event(&mut writer, mod_ks, false).await;
+                    }
+
+                    // 3. Gently nudge pointer on primary screen (center -> +4px) to activate
+                    //    loginwindow UI without clicking, then settle 150ms.
                     let packed = writer_dims.load(Ordering::Relaxed);
                     let w = (packed >> 16) as u16;
                     let h = (packed & 0xFFFF) as u16;
@@ -467,23 +491,38 @@ where
                         let _ = writer.write_all(&p1).await;
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         let _ = writer.write_all(&p2).await;
-                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
-                    // Reveal collapsed "Touch ID or Enter Password" box on macOS Sonoma/Sequoia/Tahoe:
-                    // NEVER send Escape (0xFF1B) — Escape collapses the password box & sleeps the screen!
-                    // Instead send Space (0x0020) to expand & focus the password field, wait 550ms for
-                    // the reveal animation, then send Backspace (0xFF08) x2 to clear the wake space cleanly.
-                    let _ = write_key_event(&mut writer, 0x0020, true).await;
-                    tokio::time::sleep(Duration::from_millis(12)).await;
-                    let _ = write_key_event(&mut writer, 0x0020, false).await;
-                    tokio::time::sleep(Duration::from_millis(550)).await;
+
+                    // 4. Reveal collapsed "Touch ID or Enter Password" box on macOS Sonoma/Sequoia/Tahoe:
+                    //    NEVER send Escape (0xFF1B — collapses box & sleeps screen) and NEVER send Space
+                    //    (0x0020 — inserts a literal space when the field is already focused).
+                    //    Tap Shift_L (0xFFE1) to expand/focus cleanly without typing any character, then wait 650ms.
+                    let _ = write_key_event(&mut writer, 0xFFE1, true).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = write_key_event(&mut writer, 0xFFE1, false).await;
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+
+                    // 5. Clear ANY stale characters left in the password field from prior failed attempts
+                    //    via Cmd+A (Super_L 0xFFEB + 'a' 0x0061) followed by Backspace (0xFF08) x2.
+                    let _ = write_key_event(&mut writer, 0xFFEB, true).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = write_key_event(&mut writer, 0x0061, true).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = write_key_event(&mut writer, 0x0061, false).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = write_key_event(&mut writer, 0xFFEB, false).await;
+                    tokio::time::sleep(Duration::from_millis(35)).await;
                     for _ in 0..2 {
                         let _ = write_key_event(&mut writer, 0xFF08, true).await;
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::time::sleep(Duration::from_millis(12)).await;
                         let _ = write_key_event(&mut writer, 0xFF08, false).await;
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+
+                    // 6. Type password characters cleanly (12ms press + 32ms inter-key gap), zero memory,
+                    //    settle 180ms, and submit with Return (0xFF0D).
                     for ch in password.chars() {
                         if writer_closed.load(Ordering::Relaxed) {
                             break;
@@ -492,18 +531,18 @@ where
                             if write_key_event(&mut writer, ks, true).await.is_err() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            tokio::time::sleep(Duration::from_millis(12)).await;
                             if write_key_event(&mut writer, ks, false).await.is_err() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(28)).await;
+                            tokio::time::sleep(Duration::from_millis(32)).await;
                         }
                     }
                     // Zero password bytes in memory
                     unsafe {
                         password.as_bytes_mut().fill(0);
                     }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    tokio::time::sleep(Duration::from_millis(180)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, true).await;
                     tokio::time::sleep(Duration::from_millis(12)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, false).await;
@@ -753,7 +792,10 @@ where
 
                     if had_pixels && fb_w > 0 && fb_h > 0 && !reader_paused.load(Ordering::Relaxed)
                     {
-                        if !reader_first_frame_seen.swap(true, Ordering::Release) {
+                        if !reader_first_frame_seen.load(Ordering::Acquire)
+                            && is_meaningful_non_black_frame(&fb)
+                            && !reader_first_frame_seen.swap(true, Ordering::Release)
+                        {
                             reader_first_frame_notify.notify_waiters();
                         }
                         let (ow, oh, rgba) = downscale_rgba(&fb, fb_w, fb_h, MAX_OUTPUT_DIMENSION);
@@ -930,6 +972,45 @@ fn copy_rect(
         let d = ((dst_y + row) * fb_w + dst_x) * 4;
         fb[d..d + copy_w * 4].copy_from_slice(&tmp[t..t + copy_w * 4]);
     }
+}
+
+/// Samples across an RGBA8888 framebuffer and returns `true` once meaningful non-black
+/// pixels appear, filtering out solid-black `(0, 0, 0)` and near-black waking frames
+/// emitted by `screensharingd` before macOS `loginwindow` renders its visible lock-screen UI.
+pub fn is_meaningful_non_black_frame(rgba: &[u8]) -> bool {
+    let total_pixels = rgba.len() / 4;
+    if total_pixels == 0 {
+        return false;
+    }
+    // Sample up to ~2048 evenly spaced pixels; odd stride avoids vertical column aliasing.
+    let raw_step = (total_pixels / 2048).max(1);
+    let stride = if raw_step > 1 && raw_step.is_multiple_of(2) {
+        raw_step + 1
+    } else {
+        raw_step
+    };
+    const NON_BLACK_CHANNEL_THRESHOLD: u8 = 24;
+    let mut sampled = 0usize;
+    let mut lit = 0usize;
+    let mut idx = 0usize;
+    while idx < total_pixels {
+        let off = idx * 4;
+        let r = rgba[off];
+        let g = rgba[off + 1];
+        let b = rgba[off + 2];
+        sampled += 1;
+        if r >= NON_BLACK_CHANNEL_THRESHOLD
+            || g >= NON_BLACK_CHANNEL_THRESHOLD
+            || b >= NON_BLACK_CHANNEL_THRESHOLD
+        {
+            lit += 1;
+        }
+        idx += stride;
+    }
+    // Reject tiny stray artifacts (e.g. a lone cursor on a waking black display) while
+    // accepting dark-mode lock screens and small synthetic framebuffers.
+    let min_lit = (sampled / 256).clamp(1, 6);
+    lit >= min_lit
 }
 
 /// Downscales large multi-monitor framebuffers cleanly so max(w, h) <= `max_side`.
@@ -1184,25 +1265,204 @@ mod tests {
             other => panic!("expected Frame, got {other:?}"),
         }
 
-        // Expect Space reveal + Backspace x2 clear + 'a', 'b', '1' + Return keydowns (NEVER Escape 0xFF1B!)
-        let mut keydowns = Vec::new();
-        for _ in 0..14 {
-            if let Ok(Some((ks, down))) =
-                tokio::time::timeout(Duration::from_secs(3), keys_rx.recv()).await
-                && down
-            {
-                keydowns.push(ks);
-            }
+        // Expect:
+        // 1. 5 stuck-modifier key-ups (Shift_L, Shift_R, Control_L, Alt_L, Super_L)
+        // 2. Shift_L reveal + Cmd+A (Super_L + 'a') + Backspace x2 clear + 'a', 'b', '1' + Return
+        //    (NEVER Escape 0xFF1B and NEVER Space 0x0020!)
+        let mut events = Vec::new();
+        for _ in 0..23 {
+            let ev = tokio::time::timeout(Duration::from_secs(4), keys_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            events.push(ev);
         }
+        assert_eq!(
+            &events[..5],
+            &[
+                (0xFFE1, false),
+                (0xFFE2, false),
+                (0xFFE3, false),
+                (0xFFE9, false),
+                (0xFFEB, false),
+            ],
+            "must explicitly release potentially stuck modifiers before unlock typing"
+        );
+        let keydowns: Vec<u32> = events
+            .iter()
+            .filter_map(|&(ks, down)| down.then_some(ks))
+            .collect();
         assert!(
             !keydowns.contains(&0xFF1B),
             "must never send Escape on macOS lock screen"
         );
+        assert!(
+            !keydowns.contains(&0x0020),
+            "must never send Space to wake macOS lock screen (pollutes already-focused field)"
+        );
         assert_eq!(
             keydowns,
             vec![
-                0x0020, 0xFF08, 0xFF08, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D
+                0xFFE1, 0xFFEB, 'a' as u32, 0xFF08, 0xFF08, 'a' as u32, 'b' as u32, '1' as u32,
+                0xFF0D,
             ]
+        );
+        handle.close();
+    }
+
+    #[test]
+    fn meaningful_non_black_frame_filters_black_and_near_black_waking_frames() {
+        // Empty / truncated slices -> false
+        assert!(!is_meaningful_non_black_frame(&[]));
+        assert!(!is_meaningful_non_black_frame(&[255, 255, 255]));
+
+        // Solid black (0, 0, 0, 255) -> false
+        let solid_black = [0u8, 0, 0, 255].repeat(64 * 64);
+        assert!(!is_meaningful_non_black_frame(&solid_black));
+
+        // Near-black waking frame (12, 14, 16, 255) -> false
+        let near_black = [12u8, 14, 16, 255].repeat(64 * 64);
+        assert!(!is_meaningful_non_black_frame(&near_black));
+
+        // Single stray bright pixel on a large black screen (e.g. lone waking cursor) -> false
+        let mut lone_pixel = [0u8, 0, 0, 255].repeat(128 * 128);
+        lone_pixel[0] = 255;
+        lone_pixel[1] = 255;
+        lone_pixel[2] = 255;
+        assert!(!is_meaningful_non_black_frame(&lone_pixel));
+
+        // Real UI lock-screen wallpaper / chrome -> true
+        let real_ui = [48u8, 72, 110, 255].repeat(64 * 64);
+        assert!(is_meaningful_non_black_frame(&real_ui));
+
+        // Dark-mode lock screen (black wallpaper with bright clock / password box ~5% of frame) -> true
+        let mut dark_mode_lock = [0u8, 0, 0, 255].repeat(100 * 100);
+        for px in dark_mode_lock[..500 * 4].chunks_exact_mut(4) {
+            px[0] = 220;
+            px[1] = 225;
+            px[2] = 235;
+            px[3] = 255;
+        }
+        assert!(is_meaningful_non_black_frame(&dark_mode_lock));
+    }
+
+    #[tokio::test]
+    async fn unlock_waits_past_solid_black_frame_until_visible_ui_frame_arrives() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (first_key_time_tx, first_key_time_rx) =
+            tokio::sync::oneshot::channel::<tokio::time::Instant>();
+        let (lit_sent_tx, lit_sent_rx) = tokio::sync::oneshot::channel::<tokio::time::Instant>();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+
+            // Security Type 1 (None) for lightweight loopback verification
+            s.write_all(&[1, 1]).await.unwrap();
+            let _chosen = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _shared = s.read_u8().await.unwrap();
+
+            // ServerInit: 4x4 screen
+            s.write_all(&4u16.to_be_bytes()).await.unwrap();
+            s.write_all(&4u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            s.write_all(&4u32.to_be_bytes()).await.unwrap();
+            s.write_all(b"Wake").await.unwrap();
+
+            let mut pf = [0u8; 20];
+            s.read_exact(&mut pf).await.unwrap();
+            let mut enc_hdr = [0u8; 4];
+            s.read_exact(&mut enc_hdr).await.unwrap();
+            let n_enc = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+            let mut encs = vec![0u8; n_enc * 4];
+            s.read_exact(&mut encs).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+
+            // Frame 1: solid black waking frame (Raw 4x4 all zeros)
+            let mut black_fbu = Vec::new();
+            black_fbu.extend_from_slice(&[0, 0, 0, 1]);
+            black_fbu.extend_from_slice(&0u16.to_be_bytes());
+            black_fbu.extend_from_slice(&0u16.to_be_bytes());
+            black_fbu.extend_from_slice(&4u16.to_be_bytes());
+            black_fbu.extend_from_slice(&4u16.to_be_bytes());
+            black_fbu.extend_from_slice(&0i32.to_be_bytes()); // Raw
+            black_fbu.extend_from_slice(&[0u8; 4 * 4 * 4]);
+            s.write_all(&black_fbu).await.unwrap();
+
+            // Wait 550ms (> 250ms settle) before sending a real lit lock-screen frame;
+            // if the black frame had falsely triggered first_frame_notify, keys would arrive around ~250ms.
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            let lit_sent = tokio::time::Instant::now();
+            let _ = lit_sent_tx.send(lit_sent);
+
+            let mut lit_fbu = Vec::new();
+            lit_fbu.extend_from_slice(&[0, 0, 0, 1]);
+            lit_fbu.extend_from_slice(&0u16.to_be_bytes());
+            lit_fbu.extend_from_slice(&0u16.to_be_bytes());
+            lit_fbu.extend_from_slice(&4u16.to_be_bytes());
+            lit_fbu.extend_from_slice(&4u16.to_be_bytes());
+            lit_fbu.extend_from_slice(&0i32.to_be_bytes()); // Raw
+            lit_fbu.extend_from_slice(&[80u8, 120, 200, 255].repeat(16));
+            s.write_all(&lit_fbu).await.unwrap();
+
+            let mut sent_first_key = Some(first_key_time_tx);
+            while let Ok(mt) = s.read_u8().await {
+                match mt {
+                    4 => {
+                        let mut rest = [0u8; 7];
+                        if s.read_exact(&mut rest).await.is_err() {
+                            break;
+                        }
+                        if let Some(tx) = sent_first_key.take() {
+                            let _ = tx.send(tokio::time::Instant::now());
+                            break;
+                        }
+                    }
+                    3 => {
+                        let mut rest = [0u8; 9];
+                        let _ = s.read_exact(&mut rest).await;
+                    }
+                    5 => {
+                        let mut rest = [0u8; 5];
+                        let _ = s.read_exact(&mut rest).await;
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let handle = connect_and_run(
+            vec![addr],
+            "bob".into(),
+            "x".into(),
+            true,
+            Duration::from_secs(3),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let lit_sent = tokio::time::timeout(Duration::from_secs(2), lit_sent_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_key = tokio::time::timeout(Duration::from_secs(2), first_key_time_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // First unlock KeyEvent must occur AFTER the visible frame was delivered (plus ~250ms settle),
+        // proving the initial solid-black frame did NOT prematurely trigger unlock typing.
+        assert!(
+            first_key >= lit_sent + Duration::from_millis(200),
+            "unlock typing started too early (delta={:?}); black frame must not trigger first_frame_notify",
+            first_key.saturating_duration_since(lit_sent)
         );
         handle.close();
     }

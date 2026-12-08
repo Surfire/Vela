@@ -2008,4 +2008,204 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(tracker.cleanedUp.contains("post-unlock-start"), "Stream started just before stop() must be cleaned up immediately")
         XCTAssertNil(tracker.activeLabel, "Active stream must be nil after stop()")
     }
+
+    // MARK: - Auto-Follow Newly Opened Windows Filter
+
+    func testAutoFollowSelectsBrandNewMainDisplayWindowWhenRemoteActiveAndHidIdle() {
+        let newSafari = AutoFollowWindowCandidate(
+            windowId: 5001,
+            pid: 420,
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            bounds: CGRect(x: 100, y: 100, width: 1024, height: 768),
+            isOnVirtualDisplay: false
+        )
+        let selected = HostSessionController.selectAutoFollowWindowIds(
+            candidates: [newSafari],
+            knownWindowIds: [1001, 1002],
+            isVirtualDisplayActive: true,
+            remoteInputAgeSec: 0.35,
+            localPhysicalHidIdleSec: 3.2,
+            hostPid: 9999
+        )
+        XCTAssertEqual(selected, [5001])
+
+        // Exact boundary values (remoteInputAgeSec == 4.0, localPhysicalHidIdleSec == 1.5, size == 200x120) must pass.
+        let minSizedWindow = AutoFollowWindowCandidate(
+            windowId: 5002,
+            pid: 421,
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            bounds: CGRect(x: 0, y: 0, width: 200, height: 120),
+            isOnVirtualDisplay: false
+        )
+        XCTAssertEqual(
+            HostSessionController.selectAutoFollowWindowIds(
+                candidates: [minSizedWindow],
+                knownWindowIds: [],
+                isVirtualDisplayActive: true,
+                remoteInputAgeSec: 4.0,
+                localPhysicalHidIdleSec: 1.5,
+                hostPid: 9999
+            ),
+            [5002]
+        )
+    }
+
+    func testAutoFollowBlocksStealOnActiveHidStaleRemoteInactiveVirtualDisplayAndExcludedWindows() {
+        let newChrome = AutoFollowWindowCandidate(
+            windowId: 6001,
+            pid: 500,
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            bounds: CGRect(x: 80, y: 80, width: 1200, height: 800),
+            isOnVirtualDisplay: false
+        )
+
+        // 1. Local physical Mac HID active (< 1.5s) MUST block auto-follow (AGENTS.md Red Line #1)
+        XCTAssertEqual(
+            HostSessionController.selectAutoFollowWindowIds(
+                candidates: [newChrome],
+                knownWindowIds: [],
+                isVirtualDisplayActive: true,
+                remoteInputAgeSec: 0.25,
+                localPhysicalHidIdleSec: 1.49,
+                hostPid: 9999
+            ),
+            []
+        )
+
+        // 2. Stale remote input (> 4.0s) MUST block auto-follow
+        XCTAssertEqual(
+            HostSessionController.selectAutoFollowWindowIds(
+                candidates: [newChrome],
+                knownWindowIds: [],
+                isVirtualDisplayActive: true,
+                remoteInputAgeSec: 4.01,
+                localPhysicalHidIdleSec: 10.0,
+                hostPid: 9999
+            ),
+            []
+        )
+        XCTAssertEqual(
+            HostSessionController.selectAutoFollowWindowIds(
+                candidates: [newChrome],
+                knownWindowIds: [],
+                isVirtualDisplayActive: true,
+                remoteInputAgeSec: .infinity,
+                localPhysicalHidIdleSec: 10.0,
+                hostPid: 9999
+            ),
+            []
+        )
+
+        // 3. Virtual display inactive MUST block auto-follow
+        XCTAssertEqual(
+            HostSessionController.selectAutoFollowWindowIds(
+                candidates: [newChrome],
+                knownWindowIds: [],
+                isVirtualDisplayActive: false,
+                remoteInputAgeSec: 0.2,
+                localPhysicalHidIdleSec: 10.0,
+                hostPid: 9999
+            ),
+            []
+        )
+
+        // 4. Filter out pre-existing windows, already-virtual windows, tiny popups, vela-host itself, and system chrome
+        let existingWin = AutoFollowWindowCandidate(
+            windowId: 7001,
+            pid: 501,
+            appName: "Terminal",
+            bundleId: "com.apple.Terminal",
+            bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+            isOnVirtualDisplay: false
+        )
+        let alreadyOnVirtual = AutoFollowWindowCandidate(
+            windowId: 7002,
+            pid: 502,
+            appName: "Finder",
+            bundleId: "com.apple.finder",
+            bounds: CGRect(x: 2000, y: 0, width: 900, height: 700),
+            isOnVirtualDisplay: true
+        )
+        let tinyPopupNarrow = AutoFollowWindowCandidate(
+            windowId: 7003,
+            pid: 503,
+            appName: "Popover",
+            bundleId: "com.example.App",
+            bounds: CGRect(x: 10, y: 10, width: 199, height: 300),
+            isOnVirtualDisplay: false
+        )
+        let tinyPopupShort = AutoFollowWindowCandidate(
+            windowId: 7004,
+            pid: 503,
+            appName: "Toast",
+            bundleId: "com.example.App",
+            bounds: CGRect(x: 10, y: 10, width: 320, height: 119),
+            isOnVirtualDisplay: false
+        )
+        let velaHostByPid = AutoFollowWindowCandidate(
+            windowId: 7005,
+            pid: 9999,
+            appName: "SomeHelper",
+            bundleId: "com.example.other",
+            bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+            isOnVirtualDisplay: false
+        )
+        let velaHostByBundle = AutoFollowWindowCandidate(
+            windowId: 7006,
+            pid: 504,
+            appName: "Vela Host",
+            bundleId: "app.vela.host",
+            bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+            isOnVirtualDisplay: false
+        )
+        let velaHostByName = AutoFollowWindowCandidate(
+            windowId: 7007,
+            pid: 505,
+            appName: "vela-host",
+            bundleId: "",
+            bounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+            isOnVirtualDisplay: false
+        )
+        let spotlightOverlay = AutoFollowWindowCandidate(
+            windowId: 7008,
+            pid: 506,
+            appName: "Spotlight",
+            bundleId: "com.apple.Spotlight",
+            bounds: CGRect(x: 300, y: 200, width: 680, height: 440),
+            isOnVirtualDisplay: false
+        )
+
+        let selected = HostSessionController.selectAutoFollowWindowIds(
+            candidates: [
+                existingWin,
+                alreadyOnVirtual,
+                tinyPopupNarrow,
+                tinyPopupShort,
+                velaHostByPid,
+                velaHostByBundle,
+                velaHostByName,
+                spotlightOverlay,
+                newChrome,
+                newChrome, // duplicate windowId must be deduplicated
+            ],
+            knownWindowIds: [7001],
+            isVirtualDisplayActive: true,
+            remoteInputAgeSec: 0.5,
+            localPhysicalHidIdleSec: 5.0,
+            hostPid: 9999
+        )
+        XCTAssertEqual(selected, [6001])
+
+        // 5. Verify virtual display active check helper invariants
+        let mainId: CGDirectDisplayID = 1
+        let virtualId: CGDirectDisplayID = 2
+        let validBounds = CGRect(x: 1920, y: 0, width: 1200, height: 800)
+        XCTAssertFalse(HostSessionController.isVirtualDisplayActive(displayID: nil, mainDisplayID: mainId, bounds: validBounds))
+        XCTAssertFalse(HostSessionController.isVirtualDisplayActive(displayID: mainId, mainDisplayID: mainId, bounds: validBounds))
+        XCTAssertFalse(HostSessionController.isVirtualDisplayActive(displayID: virtualId, mainDisplayID: mainId, bounds: .zero))
+        XCTAssertTrue(HostSessionController.isVirtualDisplayActive(displayID: virtualId, mainDisplayID: mainId, bounds: validBounds))
+    }
 }

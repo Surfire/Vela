@@ -6,9 +6,53 @@ import Foundation
 import IOKit.pwr_mgt
 import UserNotifications
 
+/// Lightweight snapshot of a layer-0 on-screen macOS window used by pure auto-follow filtering.
+public struct AutoFollowWindowCandidate: Sendable, Equatable {
+    public let windowId: UInt32
+    public let pid: pid_t
+    public let appName: String
+    public let bundleId: String
+    public let bounds: CGRect
+    public let isOnVirtualDisplay: Bool
+
+    public init(
+        windowId: UInt32,
+        pid: pid_t,
+        appName: String,
+        bundleId: String,
+        bounds: CGRect,
+        isOnVirtualDisplay: Bool
+    ) {
+        self.windowId = windowId
+        self.pid = pid
+        self.appName = appName
+        self.bundleId = bundleId
+        self.bounds = bounds
+        self.isOnVirtualDisplay = isOnVirtualDisplay
+    }
+}
+
 /// Top-level macOS Host coordinator wiring Rust QUIC server (`libvela_ffi.a`)
 /// to VirtualDisplayManager, CapturePipeline, and InputAndAXEngine.
 public final class HostSessionController: @unchecked Sendable {
+    public static let autoFollowRemoteInputWindowSec: TimeInterval = 4.0
+    public static let autoFollowMinHidIdleSec: TimeInterval = 1.5
+    public static let autoFollowMinWindowWidth: CGFloat = 200
+    public static let autoFollowMinWindowHeight: CGFloat = 120
+    public static let unlockDisplayAwakeDurationSec: TimeInterval = 30.0
+
+    private static let autoFollowExcludedBundleIds: Set<String> = [
+        "app.vela.host",
+        "com.apple.WindowManager",
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.Spotlight",
+        "com.apple.systemuiserver",
+        "com.apple.loginwindow",
+        "com.apple.ScreenSaver.Engine",
+    ]
+
     private var serverHandle: OpaquePointer?
     public let displayManager = VirtualDisplayManager()
     public let inputEngine = InputAndAXEngine()
@@ -28,6 +72,7 @@ public final class HostSessionController: @unchecked Sendable {
     private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
     private let fileQueue = DispatchQueue(label: "app.vela.host.files", qos: .utility)
     private var appActivationObserver: NSObjectProtocol?
+    private var appLaunchObserver: NSObjectProtocol?
     private var screenLockedObserver: NSObjectProtocol?
     private var screenUnlockedObserver: NSObjectProtocol?
     private var sentIconBundleIds: Set<String> = []
@@ -39,6 +84,14 @@ public final class HostSessionController: @unchecked Sendable {
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
     private var pendingWindowReturnItem: DispatchWorkItem?
+    private var lastRemoteInputUptime: TimeInterval = 0
+    private var knownWindowIds: Set<UInt32> = []
+    private var knownWindowIdsSeeded: Bool = false
+    private var autoFollowWorkItem: DispatchWorkItem?
+    private let unlockAssertionLock = NSLock()
+    private var unlockDisplayAssertionID: IOPMAssertionID = 0
+    private var unlockDisplayAssertionTimer: DispatchWorkItem?
+    private var unlockAssertionGeneration: UInt64 = 0
     private var nextFileTransferId: UInt64 = 1
     private var incomingFiles: [UInt64: (filename: String, sizeBytes: UInt64, sha256Hex: String)] = [:]
     private var outgoingFiles: [UInt64: URL] = [:]
@@ -126,6 +179,13 @@ public final class HostSessionController: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    deinit {
+        releaseUnlockDisplayAwakeAssertion()
+        autoFollowWorkItem?.cancel()
+        removeAppActivationObserver()
+        removeScreenLockObservers()
     }
 
     public func start(
@@ -227,6 +287,9 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public func stop() {
+        releaseUnlockDisplayAwakeAssertion()
+        autoFollowWorkItem?.cancel()
+        autoFollowWorkItem = nil
         usbAdbWatcher.stop()
         cursorTracker.stop()
         clipboardSync?.stopMonitoring()
@@ -278,6 +341,12 @@ public final class HostSessionController: @unchecked Sendable {
                 self.explicitDisconnectReceived = false
                 self.isClientConnected = false
                 self.activeStreamTarget = nil
+                self.autoFollowWorkItem?.cancel()
+                self.autoFollowWorkItem = nil
+                self.lastRemoteInputUptime = 0
+                self.knownWindowIds.removeAll()
+                self.knownWindowIdsSeeded = false
+                self.releaseUnlockDisplayAwakeAssertion()
                 self.incomingFiles.removeAll()
                 self.outgoingFiles.removeAll()
                 self.cursorTracker.stop()
@@ -355,6 +424,10 @@ public final class HostSessionController: @unchecked Sendable {
                 displayBounds: bounds
             )
         case .stylus:
+            let isContact = (pkt.flags & VelaStylusFlags.down) != 0
+            if isContact {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
             inputEngine.handleStylus(
                 xNorm: Double(pkt.f0),
                 yNorm: Double(pkt.f1),
@@ -364,6 +437,9 @@ public final class HostSessionController: @unchecked Sendable {
                 flags: pkt.flags,
                 displayBounds: bounds
             )
+            if isContact {
+                lastRemoteInputUptime = ProcessInfo.processInfo.systemUptime
+            }
         }
     }
 
@@ -443,13 +519,18 @@ public final class HostSessionController: @unchecked Sendable {
             self.currentCodec = preferCodec
             self.sessionGeneration &+= 1
             self.sentIconBundleIds.removeAll()
+            self.autoFollowWorkItem?.cancel()
+            self.autoFollowWorkItem = nil
+            self.lastRemoteInputUptime = 0
+            self.knownWindowIds.removeAll()
+            self.knownWindowIdsSeeded = false
 
             // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
             // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
             // Virtual display creation & window list sync run cleanly right after unlock.
             if Self.isScreenLocked() {
-                print("[vela-host] Mac screen is currently locked; waking display natively via IOKit & notifying client for RFB remote unlock")
-                Self.wakeDisplayNatively()
+                print("[vela-host] Mac screen is currently locked; waking display natively via IOKit & holding keep-awake assertion for RFB remote unlock")
+                self.holdDisplayAwakeForUnlock()
                 self.pendingLockedDisplaySpec = (w, h, scale, ori, preferCodec)
                 let existingBounds = displayManager.currentBounds
                 let ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(scale)) : w
@@ -465,10 +546,12 @@ public final class HostSessionController: @unchecked Sendable {
                     sendControl(ack)
                 }
                 emitHostCapabilities()
+                Self.wakeDisplayNatively()
                 emitCurrentScreenLockStateImmediate(locked: true)
                 return
             }
 
+            self.releaseUnlockDisplayAwakeAssertion()
             self.pendingLockedDisplaySpec = nil
             let target: (CGDirectDisplayID, UInt16, UInt16, UInt8)
             if let vd = displayManager.ensureDisplay(
@@ -514,6 +597,10 @@ public final class HostSessionController: @unchecked Sendable {
             // Start ScreenCaptureKit + VideoToolbox pipeline immediately before window icon extraction
             startActiveCaptureStream()
 
+            // Seed known windows baseline right after virtual display creation so pre-existing
+            // Mac windows are never mistaken for newly spawned windows during remote control.
+            seedKnownWindowsSnapshot()
+
             // Send initial window list and lazily push unseen app icons
             sendWindowListAndMissingIcons()
 
@@ -544,38 +631,46 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .pointerButton(x, y, btn, down, useCur):
             let bounds = displayManager.currentBounds
+            if down {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
             let ok = inputEngine.handlePointerButton(
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
                 displayBounds: bounds, forceBorrow: false
             )
             if !ok, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
                 sendControl(notice)
-            } else if ok && btn == .left {
-                let pt = useCur
-                    ? inputEngine.currentVirtualCursorPoint(in: bounds)
-                    : inputEngine.mapNormalized(x, y, in: bounds)
-                if down {
-                    lastLeftDownPoint = pt
-                } else {
-                    let draggedDistance: CGFloat
-                    if let downPt = lastLeftDownPoint {
-                        draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
+            } else if ok {
+                recordRemoteInput(scheduleAutoFollow: !down)
+                if btn == .left {
+                    let pt = useCur
+                        ? inputEngine.currentVirtualCursorPoint(in: bounds)
+                        : inputEngine.mapNormalized(x, y, in: bounds)
+                    if down {
+                        lastLeftDownPoint = pt
                     } else {
-                        draggedDistance = 0
-                    }
-                    lastLeftDownPoint = nil
-                    // Never summon the Android keyboard after dragging a window or selecting text (>8pt).
-                    if draggedDistance <= 8.0 {
-                        let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
-                        scheduleEditableFocusProbe(clickPoint: pt, fallbackYNorm: fallbackY, displayBounds: bounds)
+                        let draggedDistance: CGFloat
+                        if let downPt = lastLeftDownPoint {
+                            draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
+                        } else {
+                            draggedDistance = 0
+                        }
+                        lastLeftDownPoint = nil
+                        // Never summon the Android keyboard after dragging a window or selecting text (>8pt).
+                        if draggedDistance <= 8.0 {
+                            let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
+                            scheduleEditableFocusProbe(clickPoint: pt, fallbackYNorm: fallbackY, displayBounds: bounds)
+                        }
                     }
                 }
             }
 
         case let .confirmFocusBorrow(x, y, btn):
             let bounds = displayManager.currentBounds
+            baselineKnownWindowsIfRemoteWasIdle()
             _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
             _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
+            recordRemoteInput(scheduleAutoFollow: true)
             if btn == .left {
                 let clickPt = inputEngine.mapNormalized(x, y, in: bounds)
                 scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
@@ -585,17 +680,26 @@ public final class HostSessionController: @unchecked Sendable {
             inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, displayBounds: displayManager.currentBounds)
 
         case let .key(code, mods, down):
+            if down {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
             inputEngine.handleKey(macKeycode: code, modifiers: mods, down: down)
+            recordRemoteInput(scheduleAutoFollow: true)
 
         case let .textCommit(text, bracketed):
+            baselineKnownWindowsIfRemoteWasIdle()
             inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
+            recordRemoteInput(scheduleAutoFollow: text.contains("\n") || text.contains("\r"))
 
         case let .semanticTap(x, y):
+            baselineKnownWindowsIfRemoteWasIdle()
             let pt = inputEngine.mapNormalized(x, y, in: displayManager.currentBounds)
             if !inputEngine.trySemanticPressSync(at: pt) {
                 if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
                     sendControl(notice)
                 }
+            } else {
+                recordRemoteInput(scheduleAutoFollow: true)
             }
 
         case .windowListRequest:
@@ -788,6 +892,9 @@ public final class HostSessionController: @unchecked Sendable {
             self.explicitDisconnectReceived = true
             self.pendingWindowReturnItem?.cancel()
             self.pendingWindowReturnItem = nil
+            self.autoFollowWorkItem?.cancel()
+            self.autoFollowWorkItem = nil
+            self.releaseUnlockDisplayAwakeAssertion()
             self.inputEngine.returnAllPulledWindows()
         }
     }
@@ -813,7 +920,8 @@ public final class HostSessionController: @unchecked Sendable {
 
     private func installAppActivationObserver() {
         removeAppActivationObserver()
-        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        appActivationObserver = wsCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: nil
@@ -822,17 +930,258 @@ public final class HostSessionController: @unchecked Sendable {
                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let bundleId = app.bundleIdentifier ?? ""
             let appName = app.localizedName ?? ""
-            guard !bundleId.isEmpty || !appName.isEmpty else { return }
             self.workQueue.async {
-                self.emitActiveAppChanged(bundleId: bundleId, appName: appName)
+                if !bundleId.isEmpty || !appName.isEmpty {
+                    self.emitActiveAppChanged(bundleId: bundleId, appName: appName)
+                }
+                self.scheduleAutoFollowCheck(delay: 0.22)
+            }
+        }
+        appLaunchObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.workQueue.async {
+                self.scheduleAutoFollowCheck(delay: 0.32)
             }
         }
     }
 
     private func removeAppActivationObserver() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
         if let obs = appActivationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wsCenter.removeObserver(obs)
             appActivationObserver = nil
+        }
+        if let obs = appLaunchObserver {
+            wsCenter.removeObserver(obs)
+            appLaunchObserver = nil
+        }
+    }
+
+    // MARK: - Auto-Follow Newly Opened Windows onto Active Virtual Display
+
+    /// Pure check verifying that Vela's dedicated virtual display is active (distinct from the
+    /// primary Mac display and non-empty).
+    public static func isVirtualDisplayActive(
+        displayID: CGDirectDisplayID?,
+        mainDisplayID: CGDirectDisplayID = CGMainDisplayID(),
+        bounds: CGRect
+    ) -> Bool {
+        guard let id = displayID, id != kCGNullDirectDisplay, id != mainDisplayID else {
+            return false
+        }
+        return bounds.width > 1 && bounds.height > 1
+    }
+
+    /// Returns true if a window belongs to Vela Host itself or non-user macOS system chrome
+    /// that must never be auto-pulled onto the virtual display.
+    public static func isExcludedAutoFollowWindow(
+        pid: pid_t,
+        hostPid: pid_t,
+        bundleId: String,
+        appName: String
+    ) -> Bool {
+        if hostPid > 0 && pid == hostPid {
+            return true
+        }
+        let bidLower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if autoFollowExcludedBundleIds.contains(where: { $0.lowercased() == bidLower }) {
+            return true
+        }
+        if bidLower.hasPrefix("app.vela.") || bidLower.hasPrefix("com.apple.wallpaper") {
+            return true
+        }
+        let nameLower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if nameLower == "vela-host" || nameLower == "velahost" || nameLower == "vela host" {
+            return true
+        }
+        return false
+    }
+
+    /// Pure-Swift auto-follow filter obeying macOS single-seat HID safety:
+    /// selects newly opened normal windows (`>= 200x120`) on non-virtual displays ONLY when
+    /// Vela's virtual display is active, remote Android input occurred within 4.0s, and local
+    /// physical Mac HID has been idle for >= 1.5s.
+    public static func selectAutoFollowWindowIds(
+        candidates: [AutoFollowWindowCandidate],
+        knownWindowIds: Set<UInt32>,
+        isVirtualDisplayActive: Bool,
+        remoteInputAgeSec: TimeInterval,
+        localPhysicalHidIdleSec: TimeInterval,
+        hostPid: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [UInt32] {
+        guard isVirtualDisplayActive else { return [] }
+        guard remoteInputAgeSec.isFinite,
+              remoteInputAgeSec >= 0,
+              remoteInputAgeSec <= autoFollowRemoteInputWindowSec else {
+            return []
+        }
+        guard localPhysicalHidIdleSec.isFinite,
+              localPhysicalHidIdleSec >= autoFollowMinHidIdleSec else {
+            return []
+        }
+
+        var selected: [UInt32] = []
+        var seen = Set<UInt32>()
+        for w in candidates {
+            guard w.windowId != 0, seen.insert(w.windowId).inserted else { continue }
+            guard !knownWindowIds.contains(w.windowId) else { continue }
+            guard !w.isOnVirtualDisplay else { continue }
+            guard !isExcludedAutoFollowWindow(
+                pid: w.pid,
+                hostPid: hostPid,
+                bundleId: w.bundleId,
+                appName: w.appName
+            ) else {
+                continue
+            }
+            guard w.bounds.width >= autoFollowMinWindowWidth
+                    && w.bounds.height >= autoFollowMinWindowHeight else {
+                continue
+            }
+            selected.append(w.windowId)
+        }
+        return selected
+    }
+
+    /// Kernel-anchored physical Mac HID idle duration in seconds (`.hidSystemState`).
+    public static func localPhysicalHidIdleSeconds() -> TimeInterval {
+        let kbIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
+        let mouseClickIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
+        return min(kbIdle, min(mouseMoveIdle, mouseClickIdle))
+    }
+
+    private static func captureOnScreenWindowCandidates(virtualBounds: CGRect) -> [AutoFollowWindowCandidate] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var pidBundleCache: [pid_t: String] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.processIdentifier > 0 {
+            if let bid = app.bundleIdentifier {
+                pidBundleCache[app.processIdentifier] = bid
+            }
+        }
+        var result: [AutoFollowWindowCandidate] = []
+        result.reserveCapacity(list.count)
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            guard let wid = info[kCGWindowNumber as String] as? UInt32,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let rect = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 0,
+                height: boundsDict["Height"] ?? 0
+            )
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let bundleId = pidBundleCache[pid] ?? ""
+            let onVirtual = InputAndAXEngine.isWindowFrameOnDisplay(rect, displayBounds: virtualBounds)
+            result.append(AutoFollowWindowCandidate(
+                windowId: wid,
+                pid: pid,
+                appName: ownerName,
+                bundleId: bundleId,
+                bounds: rect,
+                isOnVirtualDisplay: onVirtual
+            ))
+        }
+        return result
+    }
+
+    private func seedKnownWindowsSnapshot() {
+        let virtualBounds = displayManager.currentBounds
+        let candidates = Self.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
+        knownWindowIds = Set(candidates.map(\.windowId))
+        knownWindowIdsSeeded = true
+    }
+
+    private func baselineKnownWindowsIfRemoteWasIdle() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let wasIdle = (lastRemoteInputUptime == 0) || ((now - lastRemoteInputUptime) > Self.autoFollowRemoteInputWindowSec)
+        guard wasIdle, isClientConnected, !Self.isScreenLocked(), autoFollowWorkItem == nil else { return }
+        let virtualBounds = displayManager.currentBounds
+        guard Self.isVirtualDisplayActive(
+            displayID: displayManager.displayID,
+            mainDisplayID: CGMainDisplayID(),
+            bounds: virtualBounds
+        ) else { return }
+        let existing = Self.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
+        knownWindowIds.formUnion(existing.map(\.windowId))
+        knownWindowIdsSeeded = true
+    }
+
+    private func recordRemoteInput(scheduleAutoFollow: Bool, delay: TimeInterval = 0.28) {
+        lastRemoteInputUptime = ProcessInfo.processInfo.systemUptime
+        if scheduleAutoFollow {
+            scheduleAutoFollowCheck(delay: delay)
+        }
+    }
+
+    private func scheduleAutoFollowCheck(delay: TimeInterval = 0.28) {
+        guard isClientConnected, !Self.isScreenLocked() else { return }
+        autoFollowWorkItem?.cancel()
+        let gen = self.sessionGeneration
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
+            self.autoFollowWorkItem = nil
+            self.autoFollowNewlyOpenedWindowsIfNeeded()
+        }
+        autoFollowWorkItem = item
+        workQueue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func autoFollowNewlyOpenedWindowsIfNeeded() {
+        guard isClientConnected, !Self.isScreenLocked() else { return }
+        let virtualBounds = displayManager.currentBounds
+        let virtualActive = Self.isVirtualDisplayActive(
+            displayID: displayManager.displayID,
+            mainDisplayID: CGMainDisplayID(),
+            bounds: virtualBounds
+        )
+        guard virtualActive else { return }
+
+        let candidates = Self.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
+        if !knownWindowIdsSeeded {
+            knownWindowIds = Set(candidates.map(\.windowId))
+            knownWindowIdsSeeded = true
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let remoteAge: TimeInterval = lastRemoteInputUptime > 0 ? max(0, now - lastRemoteInputUptime) : .infinity
+        let hidIdle = Self.localPhysicalHidIdleSeconds()
+
+        let toPull = Self.selectAutoFollowWindowIds(
+            candidates: candidates,
+            knownWindowIds: knownWindowIds,
+            isVirtualDisplayActive: virtualActive,
+            remoteInputAgeSec: remoteAge,
+            localPhysicalHidIdleSec: hidIdle
+        )
+
+        // Record normal-sized and already-virtual windows as known so windows created during
+        // local Mac activity or remote idle periods are never stolen by later remote taps.
+        for w in candidates where w.isOnVirtualDisplay
+            || (w.bounds.width >= Self.autoFollowMinWindowWidth && w.bounds.height >= Self.autoFollowMinWindowHeight) {
+            knownWindowIds.insert(w.windowId)
+        }
+
+        guard !toPull.isEmpty else { return }
+        for wid in toPull {
+            print("[vela-host] Auto-following newly opened window #\(wid) onto virtual display")
+            inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: virtualBounds)
+        }
+        scheduleWindowListRefresh()
+        let gen = self.sessionGeneration
+        workQueue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+            self.sendWindowListAndMissingIcons()
         }
     }
 
@@ -848,6 +1197,56 @@ public final class HostSessionController: @unchecked Sendable {
         )
         if status == kIOReturnSuccess && assertionID != 0 {
             IOPMAssertionRelease(assertionID)
+        }
+    }
+
+    /// Holds an active IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep` assertion for up to
+    /// `durationSeconds` (default 30s) so macOS does not re-sleep the display while the user
+    /// authenticates biometrics on Android and establishes the RFB lock-screen unlock session.
+    private func holdDisplayAwakeForUnlock(durationSeconds: TimeInterval = HostSessionController.unlockDisplayAwakeDurationSec) {
+        let gen: UInt64 = unlockAssertionLock.withLock {
+            unlockDisplayAssertionTimer?.cancel()
+            unlockDisplayAssertionTimer = nil
+            unlockAssertionGeneration &+= 1
+            if unlockDisplayAssertionID == 0 {
+                var newID: IOPMAssertionID = 0
+                let status = IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    "Vela Remote Unlock Display Keep-Awake" as CFString,
+                    &newID
+                )
+                if status == kIOReturnSuccess && newID != 0 {
+                    unlockDisplayAssertionID = newID
+                }
+            }
+            return unlockAssertionGeneration
+        }
+        let item = DispatchWorkItem { [weak self] in
+            self?.releaseUnlockDisplayAwakeAssertion(expectedGeneration: gen)
+        }
+        unlockAssertionLock.withLock {
+            if unlockAssertionGeneration == gen {
+                unlockDisplayAssertionTimer = item
+            }
+        }
+        workQueue.asyncAfter(deadline: .now() + durationSeconds, execute: item)
+    }
+
+    /// Immediately releases any held lock-screen display keep-awake `IOPMAssertionID`.
+    private func releaseUnlockDisplayAwakeAssertion(expectedGeneration: UInt64? = nil) {
+        let idToRelease: IOPMAssertionID = unlockAssertionLock.withLock {
+            if let expected = expectedGeneration, unlockAssertionGeneration != expected {
+                return 0
+            }
+            unlockDisplayAssertionTimer?.cancel()
+            unlockDisplayAssertionTimer = nil
+            let id = unlockDisplayAssertionID
+            unlockDisplayAssertionID = 0
+            return id
+        }
+        if idToRelease != 0 {
+            IOPMAssertionRelease(idToRelease)
         }
     }
 
@@ -920,9 +1319,13 @@ public final class HostSessionController: @unchecked Sendable {
             guard let self else { return }
             self.workQueue.async {
                 print("[vela-host] Screen locked; pausing capture & notifying connected client")
+                self.autoFollowWorkItem?.cancel()
+                self.autoFollowWorkItem = nil
                 self.cursorTracker.stop()
                 _ = self.capturePipeline?.enqueueStop()
                 if self.isClientConnected {
+                    self.holdDisplayAwakeForUnlock()
+                    Self.wakeDisplayNatively()
                     self.emitCurrentScreenLockStateImmediate(locked: true)
                 }
             }
@@ -935,7 +1338,8 @@ public final class HostSessionController: @unchecked Sendable {
             guard let self else { return }
             self.workQueue.async { [weak self] in
                 guard let self else { return }
-                print("[vela-host] Screen unlocked; resuming virtual display capture")
+                print("[vela-host] Screen unlocked; releasing keep-awake assertion & resuming virtual display capture")
+                self.releaseUnlockDisplayAwakeAssertion()
                 guard self.isClientConnected else { return }
                 self.emitHostCapabilities()
                 self.emitCurrentScreenLockStateImmediate(locked: false)
@@ -974,6 +1378,7 @@ public final class HostSessionController: @unchecked Sendable {
                     }
                     guard self.activeStreamTarget != nil else { return }
                     self.startActiveCaptureStream()
+                    self.seedKnownWindowsSnapshot()
                     self.sendWindowListAndMissingIcons()
 
                     // Secondary guard at +1.25s: macOS WindowServer + screensharingd can finish
@@ -1128,6 +1533,14 @@ public final class HostSessionController: @unchecked Sendable {
 
     private func sendWindowListAndMissingIcons() {
         let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
+        if !knownWindowIdsSeeded {
+            knownWindowIds = Set(wins.map(\.windowId))
+            knownWindowIdsSeeded = true
+        } else if autoFollowWorkItem == nil {
+            knownWindowIds.formUnion(wins.map(\.windowId))
+        } else {
+            knownWindowIds.formUnion(wins.filter(\.isOnVirtualDisplay).map(\.windowId))
+        }
         if let data = ProtocolCodec.windowList(wins) {
             sendControl(data)
         }
