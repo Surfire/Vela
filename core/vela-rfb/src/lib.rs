@@ -448,16 +448,42 @@ where
                         )
                         .await;
                     }
-                    // Wake dimmed display / screensaver with Shift_L and wait for loginwindow focus.
-                    let _ = write_key_event(&mut writer, 0xFFE1, true).await;
+                    // Gently nudge pointer on primary screen to activate loginwindow UI without clicking.
+                    let packed = writer_dims.load(Ordering::Relaxed);
+                    let w = (packed >> 16) as u16;
+                    let h = (packed & 0xFFFF) as u16;
+                    if w > 1 && h > 1 {
+                        let px1 = w / 2;
+                        let py1 = h / 2;
+                        let px2 = (w / 2).saturating_add(4).min(w - 1);
+                        let mut p1 = [0u8; 6];
+                        p1[0] = 5;
+                        p1[2..4].copy_from_slice(&px1.to_be_bytes());
+                        p1[4..6].copy_from_slice(&py1.to_be_bytes());
+                        let mut p2 = [0u8; 6];
+                        p2[0] = 5;
+                        p2[2..4].copy_from_slice(&px2.to_be_bytes());
+                        p2[4..6].copy_from_slice(&py1.to_be_bytes());
+                        let _ = writer.write_all(&p1).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let _ = writer.write_all(&p2).await;
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                    }
+                    // Reveal collapsed "Touch ID or Enter Password" box on macOS Sonoma/Sequoia/Tahoe:
+                    // NEVER send Escape (0xFF1B) — Escape collapses the password box & sleeps the screen!
+                    // Instead send Space (0x0020) to expand & focus the password field, wait 550ms for
+                    // the reveal animation, then send Backspace (0xFF08) x2 to clear the wake space cleanly.
+                    let _ = write_key_event(&mut writer, 0x0020, true).await;
                     tokio::time::sleep(Duration::from_millis(12)).await;
-                    let _ = write_key_event(&mut writer, 0xFFE1, false).await;
-                    tokio::time::sleep(Duration::from_millis(750)).await;
-                    // Clear any stale partial text in the macOS lock-screen password box with Escape.
-                    let _ = write_key_event(&mut writer, 0xFF1B, true).await;
-                    tokio::time::sleep(Duration::from_millis(12)).await;
-                    let _ = write_key_event(&mut writer, 0xFF1B, false).await;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = write_key_event(&mut writer, 0x0020, false).await;
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    for _ in 0..2 {
+                        let _ = write_key_event(&mut writer, 0xFF08, true).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let _ = write_key_event(&mut writer, 0xFF08, false).await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                     for ch in password.chars() {
                         if writer_closed.load(Ordering::Relaxed) {
                             break;
@@ -466,18 +492,18 @@ where
                             if write_key_event(&mut writer, ks, true).await.is_err() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(8)).await;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                             if write_key_event(&mut writer, ks, false).await.is_err() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(22)).await;
+                            tokio::time::sleep(Duration::from_millis(28)).await;
                         }
                     }
                     // Zero password bytes in memory
                     unsafe {
                         password.as_bytes_mut().fill(0);
                     }
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, true).await;
                     tokio::time::sleep(Duration::from_millis(12)).await;
                     let _ = write_key_event(&mut writer, 0xFF0D, false).await;
@@ -1102,6 +1128,11 @@ mod tests {
                         let mut rest = [0u8; 9];
                         let _ = s.read_exact(&mut rest).await;
                     }
+                    5 => {
+                        // PointerEvent (5 bytes payload after type byte)
+                        let mut rest = [0u8; 5];
+                        let _ = s.read_exact(&mut rest).await;
+                    }
                     _ => break,
                 }
             }
@@ -1153,9 +1184,9 @@ mod tests {
             other => panic!("expected Frame, got {other:?}"),
         }
 
-        // Expect Shift_L wake + Escape clear + 'a', 'b', '1' + Return keydowns
+        // Expect Space reveal + Backspace x2 clear + 'a', 'b', '1' + Return keydowns (NEVER Escape 0xFF1B!)
         let mut keydowns = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..14 {
             if let Ok(Some((ks, down))) =
                 tokio::time::timeout(Duration::from_secs(3), keys_rx.recv()).await
                 && down
@@ -1163,9 +1194,15 @@ mod tests {
                 keydowns.push(ks);
             }
         }
+        assert!(
+            !keydowns.contains(&0xFF1B),
+            "must never send Escape on macOS lock screen"
+        );
         assert_eq!(
             keydowns,
-            vec![0xFFE1, 0xFF1B, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D]
+            vec![
+                0x0020, 0xFF08, 0xFF08, 'a' as u32, 'b' as u32, '1' as u32, 0xFF0D
+            ]
         );
         handle.close();
     }

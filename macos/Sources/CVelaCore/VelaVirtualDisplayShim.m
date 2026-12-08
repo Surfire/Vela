@@ -18,12 +18,16 @@
 static id _Nullable createMode(uint32_t width, uint32_t height, double refreshRate) {
     Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
     if (!modeCls) return nil;
-    id allocObj = ((id (*)(Class, SEL))objc_msgSend)(modeCls, sel_registerName("alloc"));
     SEL initSel = sel_registerName("initWithWidth:height:refreshRate:");
-    if (![allocObj respondsToSelector:initSel]) return nil;
-    return ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(
-        allocObj, initSel, width, height, refreshRate
+    if (![modeCls instancesRespondToSelector:initSel]) return nil;
+    // Use raw void* + __bridge_transfer so Objective-C ARC consumes the exact +1 from alloc/init
+    // without over-retaining and leaking CGVirtualDisplayMode objects.
+    void *rawAlloc = ((void *(*)(Class, SEL))objc_msgSend)(modeCls, sel_registerName("alloc"));
+    if (!rawAlloc) return nil;
+    void *rawMode = ((void *(*)(void *, SEL, unsigned int, unsigned int, double))objc_msgSend)(
+        rawAlloc, initSel, width, height, refreshRate
     );
+    return rawMode ? (__bridge_transfer id)rawMode : nil;
 }
 
 static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
@@ -65,12 +69,17 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
     [desc setValue:[NSValue valueWithSize:sizeMM] forKey:@"sizeInMillimeters"];
     [desc setValue:@(0x5645) forKey:@"vendorID"];  // "VE"
     [desc setValue:@(0x4C41) forKey:@"productID"]; // "LA"
-    [desc setValue:@(arc4random_uniform(100000) + 1) forKey:@"serialNum"];
+    [desc setValue:@(1) forKey:@"serialNum"];
     [desc setValue:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) forKey:@"queue"];
 
     SEL initDispSel = sel_registerName("initWithDescriptor:");
-    id allocDisp = ((id (*)(Class, SEL))objc_msgSend)(dispCls, sel_registerName("alloc"));
-    id display = ((id (*)(id, SEL, id))objc_msgSend)(allocDisp, initDispSel, desc);
+    // Transfer exact +1 ownership from alloc/initWithDescriptor: to ARC so setting
+    // self.virtualDisplay = nil invokes -[CGVirtualDisplay dealloc] and removes the display cleanly.
+    void *rawAllocDisp = ((void *(*)(Class, SEL))objc_msgSend)(dispCls, sel_registerName("alloc"));
+    void *rawDisplay = rawAllocDisp
+        ? ((void *(*)(void *, SEL, id))objc_msgSend)(rawAllocDisp, initDispSel, desc)
+        : NULL;
+    id display = rawDisplay ? (__bridge_transfer id)rawDisplay : nil;
     if (!display) {
         NSLog(@"[vela-vdisplay] initWithDescriptor returned nil (maxPixels=%u)", maxPixels);
         return nil;
@@ -258,7 +267,10 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale) {
 }
 
 - (void)teardown {
-    if (self.hasDisplayModeOverride) {
+    if (self.displayID != kCGNullDirectDisplay || self.hasDisplayModeOverride) {
+        // Always release session-scoped display configuration (including pinToMainDisplayCorner
+        // and CGDisplaySetDisplayMode overrides) BEFORE dropping virtualDisplay so WindowServer
+        // immediately unregisters the virtual monitor without leaving ghost displays behind.
         CGRestorePermanentDisplayConfiguration();
         self.hasDisplayModeOverride = NO;
     }

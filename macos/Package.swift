@@ -39,6 +39,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("UserNotifications")

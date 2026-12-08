@@ -5,7 +5,7 @@ import Foundation
 /// Manages a single session-scoped HiDPI virtual display with:
 /// - Paired Portrait + Landscape modes on the same CGDirectDisplayID (zero replug flicker)
 /// - 1px diagonal corner pinning to keep the physical Mac cursor from drifting in
-/// - Lazy 10-minute cooldown teardown so no phantom display persists 24/7 when disconnected
+/// - On-demand session lifecycle (immediate teardown on explicit disconnect, 20s grace on sudden drop)
 public final class VirtualDisplayManager: @unchecked Sendable {
     private let lock = NSLock()
     private var shim: VelaVirtualDisplayShim?
@@ -155,9 +155,9 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return result
     }
 
-    /// Schedules lazy teardown (default 10 minutes) after client disconnects; invokes `beforeTeardown`
-    /// to return any pulled windows to their original physical displays first.
-    public func scheduleLazyTeardown(afterSeconds: TimeInterval = 600, beforeTeardown: @escaping @Sendable () -> Void) {
+    /// Schedules short reconnect-grace teardown (default 20 seconds) after an unexpected disconnect;
+    /// invokes `beforeTeardown` to return any pulled windows to their physical displays first.
+    public func scheduleLazyTeardown(afterSeconds: TimeInterval = 20, beforeTeardown: @escaping @Sendable () -> Void) {
         lock.lock()
         teardownWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in

@@ -3,6 +3,7 @@ import CVelaCore
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit.pwr_mgt
 import UserNotifications
 
 /// Top-level macOS Host coordinator wiring Rust QUIC server (`libvela_ffi.a`)
@@ -265,25 +266,28 @@ public final class HostSessionController: @unchecked Sendable {
                 let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
                     if shouldAutoReturn {
-                        print("[vela-host] Client cleanly disconnected: \(remote) (pulled windows returned immediately; virtual display lazy cooldown 10m)")
+                        print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
                         self.inputEngine.returnAllPulledWindows()
                     } else {
-                        print("[vela-host] Client cleanly disconnected: \(remote) (auto-return disabled; virtual display lazy cooldown 10m)")
+                        print("[vela-host] Client cleanly disconnected: \(remote) (tearing down virtual display immediately)")
                     }
-                } else if shouldAutoReturn {
-                    print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return windows in 15s unless reconnected)")
-                    self.pendingWindowReturnItem?.cancel()
-                    let returnItem = DispatchWorkItem { [weak self] in
-                        print("[vela-host] Reconnect grace elapsed; returning pulled windows to physical displays")
+                    self.displayManager.teardownNow()
+                } else {
+                    if shouldAutoReturn {
+                        print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return windows in 15s & teardown display in 20s unless reconnected)")
+                        self.pendingWindowReturnItem?.cancel()
+                        let returnItem = DispatchWorkItem { [weak self] in
+                            print("[vela-host] Reconnect grace elapsed; returning pulled windows to physical displays")
+                            self?.inputEngine.returnAllPulledWindows()
+                        }
+                        self.pendingWindowReturnItem = returnItem
+                        self.workQueue.asyncAfter(deadline: .now() + 15.0, execute: returnItem)
+                    } else {
+                        print("[vela-host] Client disconnected unexpectedly: \(remote) (tearing down virtual display in 20s unless reconnected)")
+                    }
+                    self.displayManager.scheduleLazyTeardown(afterSeconds: 20) { [weak self] in
                         self?.inputEngine.returnAllPulledWindows()
                     }
-                    self.pendingWindowReturnItem = returnItem
-                    self.workQueue.asyncAfter(deadline: .now() + 15.0, execute: returnItem)
-                } else {
-                    print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return disabled)")
-                }
-                self.displayManager.scheduleLazyTeardown(afterSeconds: 600) { [weak self] in
-                    self?.inputEngine.returnAllPulledWindows()
                 }
 
             case UInt32(VELA_EVENT_REQUEST_KEYFRAME):
@@ -324,7 +328,8 @@ public final class HostSessionController: @unchecked Sendable {
             // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
             // Virtual display creation & window list sync run cleanly right after unlock.
             if Self.isScreenLocked() {
-                print("[vela-host] Mac screen is currently locked; notifying client immediately for RFB remote unlock")
+                print("[vela-host] Mac screen is currently locked; waking display natively via IOKit & notifying client for RFB remote unlock")
+                Self.wakeDisplayNatively()
                 self.pendingLockedDisplaySpec = (w, h, scale, ori, preferCodec)
                 let existingBounds = displayManager.currentBounds
                 let ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(scale)) : w
@@ -644,6 +649,21 @@ public final class HostSessionController: @unchecked Sendable {
         if let obs = appActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             appActivationObserver = nil
+        }
+    }
+
+    /// Declares native local user activity via IOKit (`IOPMAssertionDeclareUserActivity`,
+    /// equivalent to `caffeinate -u`) so a sleeping Mac display & screensaver wake immediately
+    /// before RFB lock-screen unlock runs.
+    public static func wakeDisplayNatively() {
+        var assertionID: IOPMAssertionID = 0
+        let status = IOPMAssertionDeclareUserActivity(
+            "Vela Remote Unlock Display Wake" as CFString,
+            kIOPMUserActiveLocal,
+            &assertionID
+        )
+        if status == kIOReturnSuccess && assertionID != 0 {
+            IOPMAssertionRelease(assertionID)
         }
     }
 
