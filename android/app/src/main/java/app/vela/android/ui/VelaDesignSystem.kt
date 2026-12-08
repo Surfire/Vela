@@ -63,6 +63,7 @@ object VelaColors {
     val OnAccent = Color(0xFF03171C)
     val ComposingAccent = Color(0xFF7AF0FA)
     val ConnectedGreen = Color(0xFF30D158)
+    val WarningAmber = Color(0xFFFF9F0A)
     val DestructiveRed = Color(0xFFFF453A)
     val TextPrimary = Color(0xFFF3F7FA)
     val TextSecondary = Color(0xFF9EA7B3)

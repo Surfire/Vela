@@ -1,0 +1,81 @@
+# Vela Android Baseline Profile (ART AOT startup & 120Hz remote-session hot paths)
+# Compiled by AGP :app:compileReleaseArtProfile into assets/dexopt/baseline.prof
+# and installed automatically on device via androidx.profileinstaller.
+
+# Startup & Home UI
+Lapp/vela/android/MainActivity;
+HSPLapp/vela/android/MainActivity;->**(**)**
+Lapp/vela/android/MainActivityKt;
+HSPLapp/vela/android/MainActivityKt;->**(**)**
+Lapp/vela/android/prefs/VelaHostStore;
+HSPLapp/vela/android/prefs/VelaHostStore;->**(**)**
+Lapp/vela/android/prefs/VelaAppPrefs;
+HSPLapp/vela/android/prefs/VelaAppPrefs;->**(**)**
+Lapp/vela/android/prefs/VelaDisplayProfile;
+HSPLapp/vela/android/prefs/VelaDisplayProfile;->**(**)**
+Lapp/vela/android/prefs/VelaHardwareCapabilities;
+HSPLapp/vela/android/prefs/VelaHardwareCapabilities;->**(**)**
+
+# Session Activity, UDF State Store & Extracted Overlays / Dock
+Lapp/vela/android/SessionActivity;
+HSPLapp/vela/android/SessionActivity;->**(**)**
+Lapp/vela/android/session/SessionUiState;
+Lapp/vela/android/session/SessionStateStore;
+HSPLapp/vela/android/session/SessionStateStore;->**(**)**
+Lapp/vela/android/session/SessionControlParser;
+HSPLapp/vela/android/session/SessionControlParser;->**(**)**
+Lapp/vela/android/ui/SessionDockBarKt;
+HSPLapp/vela/android/ui/SessionDockBarKt;->**(**)**
+Lapp/vela/android/ui/SessionOverlaysKt;
+HSPLapp/vela/android/ui/SessionOverlaysKt;->**(**)**
+Lapp/vela/android/ui/VelaDesignSystemKt;
+HSPLapp/vela/android/ui/VelaDesignSystemKt;->**(**)**
+Lapp/vela/android/ui/VelaColors;
+Lapp/vela/android/ui/VelaHaptics;
+HSPLapp/vela/android/ui/VelaHaptics;->**(**)**
+
+# Zero-Copy Video Pipeline & 250ms 4:4:4 BitmapOverlay
+Lapp/vela/android/video/FrameSurfacePresenter;
+HSPLapp/vela/android/video/FrameSurfacePresenter;->**(**)**
+Lapp/vela/android/video/StillFrameGuard;
+HSPLapp/vela/android/video/StillFrameGuard;->**(**)**
+Lapp/vela/android/video/StillBitmapPoolTracker;
+HSPLapp/vela/android/video/StillBitmapPoolTracker;->**(**)**
+Lapp/vela/android/video/BoundedVideoFrameQueue;
+HSPLapp/vela/android/video/BoundedVideoFrameQueue;->**(**)**
+Lapp/vela/android/video/VideoDecodeRouteState;
+HSPLapp/vela/android/video/VideoDecodeRouteState;->**(**)**
+Lapp/vela/android/video/RemoteCursorOverlayView;
+HSPLapp/vela/android/video/RemoteCursorOverlayView;->**(**)**
+Lapp/vela/android/video/VideoViewportRect;
+HSPLapp/vela/android/video/VideoViewportRect;->**(**)**
+
+# 120Hz Input, Touchpad Physics, IME Bridge & Hardware Peripherals
+Lapp/vela/android/input/TouchpadGestureEngine;
+HSPLapp/vela/android/input/TouchpadGestureEngine;->**(**)**
+Lapp/vela/android/input/TouchpadPhysics;
+HSPLapp/vela/android/input/TouchpadPhysics;->**(**)**
+Lapp/vela/android/input/VsyncInputDispatcher;
+HSPLapp/vela/android/input/VsyncInputDispatcher;->**(**)**
+Lapp/vela/android/input/InputCoalescer;
+HSPLapp/vela/android/input/InputCoalescer;->**(**)**
+Lapp/vela/android/input/VelaImeProxyView;
+HSPLapp/vela/android/input/VelaImeProxyView;->**(**)**
+Lapp/vela/android/input/SentinelImeState;
+HSPLapp/vela/android/input/SentinelImeState;->**(**)**
+Lapp/vela/android/input/HardwareInputMapper;
+HSPLapp/vela/android/input/HardwareInputMapper;->**(**)**
+
+# QUIC / RFB JNI Transport & Adaptive Audio Player
+Lapp/vela/android/transport/VelaNativeClient;
+HSPLapp/vela/android/transport/VelaNativeClient;->**(**)**
+Lapp/vela/android/transport/VelaRfbClient;
+HSPLapp/vela/android/transport/VelaRfbClient;->**(**)**
+Lapp/vela/android/transport/ConnectionPathClassifier;
+HSPLapp/vela/android/transport/ConnectionPathClassifier;->**(**)**
+Lapp/vela/android/audio/VelaAudioPlayer;
+HSPLapp/vela/android/audio/VelaAudioPlayer;->**(**)**
+Lapp/vela/android/audio/AudioJitterBuffer;
+HSPLapp/vela/android/audio/AudioJitterBuffer;->**(**)**
+Lapp/vela/android/audio/AudioPcmConcealer;
+HSPLapp/vela/android/audio/AudioPcmConcealer;->**(**)**

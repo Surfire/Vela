@@ -95,6 +95,15 @@ internal interface VelaNativeBridge {
 
     fun rebindNetwork(handle: Long): Boolean
     fun pollNdkTelemetry(handle: Long): LongArray?
+    fun setNdkVideoConfig(
+        handle: Long,
+        targetFps: Int,
+        colorRange: Int,
+        colorStandard: Int,
+        colorTransfer: Int
+    ): Boolean = false
+    fun authorizeFileTransfer(handle: Long, transferId: Long, maxSizeBytes: Long): Boolean = false
+    fun getCurrentPathLabel(handle: Long): String? = null
     fun disconnect(handle: Long)
 }
 
@@ -289,11 +298,36 @@ class VelaNativeClient internal constructor(
         withHandleReadLock(false) { h -> bridge.rebindNetwork(h) }
 
     /**
-     * Additive Wave 1 NDK telemetry poll returning `[decodedFrames, latestGopId, latestFrameId, firstFrameRendered, width, height]`
+     * Additive Wave 1 NDK telemetry poll returning `[decodedFrames, latestGopId, latestFrameId, firstFrameRendered, width, height, fallbackTriggered]`
      * when supported by `libvela_ffi.so`, or `null` otherwise.
      */
     fun pollNdkTelemetry(): LongArray? =
         withHandleReadLock(null) { h -> bridge.pollNdkTelemetry(h) }
+
+    /**
+     * Configures the NDK Zero-GC `AMediaCodec` target FPS and color space hints when supported
+     * by `libvela_ffi.so`.
+     */
+    fun setNdkVideoConfig(
+        targetFps: Int,
+        colorRange: Int = 0,
+        colorStandard: Int = 0,
+        colorTransfer: Int = 0
+    ): Boolean = withHandleReadLock(false) { h ->
+        bridge.setNdkVideoConfig(h, targetFps, colorRange, colorStandard, colorTransfer)
+    }
+
+    /**
+     * Pre-authorizes an incoming file transfer in Rust `FileTransferAuthorizer` before disk writes.
+     */
+    fun authorizeFileTransfer(transferId: Long, maxSizeBytes: Long): Boolean =
+        withHandleReadLock(false) { h -> bridge.authorizeFileTransfer(h, transferId, maxSizeBytes) }
+
+    /**
+     * Queries the live active transport path label (e.g. direct vs relay after iroh upgrade).
+     */
+    fun getCurrentPathLabel(): String? =
+        withHandleReadLock(null) { h -> bridge.getCurrentPathLabel(h) }
 
     fun sendFastInput(
         op: Int,
@@ -646,6 +680,14 @@ class VelaNativeClient internal constructor(
             ).toString()
         )
 
+    fun sendPing(tsUs: Long): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "Ping",
+                JSONObject().put("ts_us", tsUs.coerceAtLeast(0L))
+            ).toString()
+        )
+
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 
     private object JniNativeBridge : VelaNativeBridge {
@@ -728,6 +770,34 @@ class VelaNativeClient internal constructor(
             null
         }
 
+        override fun setNdkVideoConfig(
+            handle: Long,
+            targetFps: Int,
+            colorRange: Int,
+            colorStandard: Int,
+            colorTransfer: Int
+        ): Boolean = try {
+            nativeSetNdkVideoConfig(handle, targetFps, colorRange, colorStandard, colorTransfer)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun authorizeFileTransfer(
+            handle: Long,
+            transferId: Long,
+            maxSizeBytes: Long
+        ): Boolean = try {
+            nativeAuthorizeFileTransfer(handle, transferId, maxSizeBytes)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun getCurrentPathLabel(handle: Long): String? = try {
+            nativeGetCurrentPathLabel(handle)?.takeIf { it.isNotBlank() }
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
+
         override fun disconnect(handle: Long) {
             nativeDisconnect(handle)
         }
@@ -763,11 +833,23 @@ class VelaNativeClient internal constructor(
             }
         }
 
+        fun getClientFingerprint(): String? = try {
+            ensureNativeLoaded()
+            nativeGetClientFingerprint()?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+
         @JvmStatic
         private external fun nativeInitContext(appContext: Context)
 
         @JvmStatic
         private external fun nativeSetIdentityDir(dirPath: String)
+
+        @JvmStatic
+        private external fun nativeGetClientFingerprint(): String?
 
         @JvmStatic
         private external fun nativeConnect(
@@ -818,7 +900,26 @@ class VelaNativeClient internal constructor(
         private external fun nativeRebindNetwork(handle: Long): Boolean
 
         @JvmStatic
+        private external fun nativeGetCurrentPathLabel(handle: Long): String?
+
+        @JvmStatic
         private external fun nativeGetNdkTelemetry(handle: Long): LongArray?
+
+        @JvmStatic
+        private external fun nativeSetNdkVideoConfig(
+            handle: Long,
+            targetFps: Int,
+            colorRange: Int,
+            colorStandard: Int,
+            colorTransfer: Int
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeAuthorizeFileTransfer(
+            handle: Long,
+            transferId: Long,
+            maxSizeBytes: Long
+        ): Boolean
 
         @JvmStatic
         private external fun nativeDisconnect(handle: Long)

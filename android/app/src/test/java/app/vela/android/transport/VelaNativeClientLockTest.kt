@@ -23,8 +23,12 @@ class VelaNativeClientLockTest {
         val totalControlWrites = AtomicInteger(0)
         val totalFastInputs = AtomicInteger(0)
         val totalDisconnects = AtomicInteger(0)
+        val totalNdkConfigs = AtomicInteger(0)
+        val totalFileAuths = AtomicInteger(0)
         @Volatile
         var lastControlJson: String = ""
+        @Volatile
+        var currentPathLabel: String? = "p2p-direct:node-abc"
         @Volatile
         var connectHook: (() -> Unit)? = null
 
@@ -89,6 +93,28 @@ class VelaNativeClientLockTest {
         override fun pollNdkTelemetry(handle: Long): LongArray? {
             checkLive(handle)
             return null
+        }
+
+        override fun setNdkVideoConfig(
+            handle: Long,
+            targetFps: Int,
+            colorRange: Int,
+            colorStandard: Int,
+            colorTransfer: Int
+        ): Boolean {
+            if (!checkLive(handle)) return false
+            totalNdkConfigs.incrementAndGet()
+            return true
+        }
+
+        override fun authorizeFileTransfer(handle: Long, transferId: Long, maxSizeBytes: Long): Boolean {
+            if (!checkLive(handle)) return false
+            totalFileAuths.incrementAndGet()
+            return true
+        }
+
+        override fun getCurrentPathLabel(handle: Long): String? {
+            return if (checkLive(handle)) currentPathLabel else null
         }
 
         override fun disconnect(handle: Long) {
@@ -301,6 +327,21 @@ class VelaNativeClientLockTest {
         val authed = JSONObject(bridge.lastControlJson).getJSONObject("Hello")
         assertEquals("tok-1234", authed.getString("pairing_token"))
         assertEquals("cid-99", authed.getString("client_id"))
+
+        assertTrue(client.sendPing(123456789L))
+        val pingObj = JSONObject(bridge.lastControlJson).getJSONObject("Ping")
+        assertEquals(123456789L, pingObj.getLong("ts_us"))
+
+        assertTrue(client.setNdkVideoConfig(120, 1, 1, 3))
+        assertTrue(client.authorizeFileTransfer(77L, 1024L))
+        assertEquals("p2p-direct:node-abc", client.getCurrentPathLabel())
+        assertEquals(1, bridge.totalNdkConfigs.get())
+        assertEquals(1, bridge.totalFileAuths.get())
+
         client.disconnect()
+        assertFalse(client.setNdkVideoConfig(60, 0, 1, 3))
+        assertFalse(client.authorizeFileTransfer(78L, 1024L))
+        assertEquals(null, client.getCurrentPathLabel())
+        assertEquals(0, bridge.useAfterFreeViolations.get())
     }
 }

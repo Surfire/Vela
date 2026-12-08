@@ -23,6 +23,7 @@ object VelaAppPrefs {
     private const val KEY_VIDEO_COLOR_MODE = "video_color_mode"
     private const val KEY_SWAP_CTRL_CMD = "swap_ctrl_cmd"
     private const val KEY_AUTO_ACCEPT_FILES = "auto_accept_files"
+    private const val KEY_TELEMETRY_HUD_ENABLED = "telemetry_hud_enabled"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -34,6 +35,7 @@ object VelaAppPrefs {
     const val DEFAULT_VIDEO_COLOR_MODE: String = "auto"
     const val DEFAULT_SWAP_CTRL_CMD: Boolean = false
     const val DEFAULT_AUTO_ACCEPT_FILES: Boolean = false
+    const val DEFAULT_TELEMETRY_HUD_ENABLED: Boolean = false
     const val UPDATE_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
 
     fun loadDisplayZoomPreset(context: Context): DisplayZoomPreset {
@@ -262,4 +264,17 @@ object VelaAppPrefs {
 
     fun setAutoAcceptFilesEnabled(context: Context, enabled: Boolean) =
         setAutoAcceptFilesEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun isTelemetryHudEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_TELEMETRY_HUD_ENABLED, DEFAULT_TELEMETRY_HUD_ENABLED)
+
+    internal fun setTelemetryHudEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TELEMETRY_HUD_ENABLED, enabled).apply()
+    }
+
+    fun isTelemetryHudEnabled(context: Context): Boolean =
+        isTelemetryHudEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setTelemetryHudEnabled(context: Context, enabled: Boolean) =
+        setTelemetryHudEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
 }

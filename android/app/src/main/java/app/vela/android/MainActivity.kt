@@ -87,6 +87,9 @@ class MainActivity : FragmentActivity() {
                             putExtra("fingerprint", host.fingerprint.trim())
                             putExtra("p2p_endpoint_id", host.p2pEndpointId.trim())
                             putExtra("host_os", host.normalizedOs)
+                            if (host.pairingToken.isNotBlank()) {
+                                putExtra("pairing_token", host.pairingToken.trim())
+                            }
                         }
                         startActivity(intent)
                     }
@@ -421,7 +424,8 @@ private fun VelaHomeScreen(
             fingerprint = payload.fingerprint,
             p2pEndpointId = payload.p2pEndpointId,
             hostOs = payload.hostOs,
-            markConnectedNow = autoConnect
+            markConnectedNow = autoConnect,
+            pairingToken = payload.pairingToken.takeIf { it.isNotBlank() }
         )
         hostSnapshot = updated
         editingHostId = saved.id

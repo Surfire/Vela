@@ -20,7 +20,8 @@ data class SavedVelaHost(
     val p2pEndpointId: String = "",
     val hostOs: String = "",
     val rfbUsername: String = "",
-    val lastConnectedMs: Long = 0L
+    val lastConnectedMs: Long = 0L,
+    val pairingToken: String = ""
 ) {
     val hasAnyEndpoint: Boolean
         get() = lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()
@@ -59,6 +60,9 @@ data class SavedVelaHost(
         put("host_os", hostOs)
         put("rfb_username", rfbUsername)
         put("last_connected_ms", lastConnectedMs)
+        if (pairingToken.isNotBlank()) {
+            put("pairing_token", pairingToken)
+        }
     }
 
     companion object {
@@ -76,7 +80,8 @@ data class SavedVelaHost(
                 p2pEndpointId = obj.optString("p2p_endpoint_id").trim(),
                 hostOs = obj.optString("host_os").trim().lowercase(),
                 rfbUsername = obj.optString("rfb_username").trim(),
-                lastConnectedMs = obj.optLong("last_connected_ms", 0L)
+                lastConnectedMs = obj.optLong("last_connected_ms", 0L),
+                pairingToken = obj.optString("pairing_token").trim()
             )
         }
     }
@@ -154,7 +159,8 @@ object VelaHostStore {
         p2pEndpointId: String,
         hostOs: String = "",
         rfbUsername: String? = null,
-        markConnectedNow: Boolean = false
+        markConnectedNow: Boolean = false,
+        pairingToken: String? = null
     ): Pair<Snapshot, SavedVelaHost> = upsertHost(
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         explicitHostId = explicitHostId,
@@ -166,7 +172,8 @@ object VelaHostStore {
         p2pEndpointId = p2pEndpointId,
         hostOs = hostOs,
         rfbUsername = rfbUsername,
-        markConnectedNow = markConnectedNow
+        markConnectedNow = markConnectedNow,
+        pairingToken = pairingToken
     )
 
     internal fun upsertHost(
@@ -180,7 +187,8 @@ object VelaHostStore {
         p2pEndpointId: String,
         hostOs: String = "",
         rfbUsername: String? = null,
-        markConnectedNow: Boolean = false
+        markConnectedNow: Boolean = false,
+        pairingToken: String? = null
     ): Pair<Snapshot, SavedVelaHost> {
         val current = load(prefs).hosts.toMutableList()
         val cleanName = name.trim().ifEmpty { "My Computer" }
@@ -190,6 +198,7 @@ object VelaHostStore {
         val cleanFp = fingerprint.trim().lowercase()
         val cleanP2p = p2pEndpointId.trim()
         val cleanOs = hostOs.trim().lowercase()
+        val cleanToken = pairingToken?.trim()
 
         val matchIdx = findMatchingIndex(
             hosts = current,
@@ -212,7 +221,8 @@ object VelaHostStore {
                 p2pEndpointId = if (explicitHostId != null) cleanP2p else cleanP2p.ifBlank { prev.p2pEndpointId },
                 hostOs = cleanOs.ifBlank { prev.hostOs },
                 rfbUsername = rfbUsername?.trim() ?: prev.rfbUsername,
-                lastConnectedMs = if (now > 0L) now else prev.lastConnectedMs
+                lastConnectedMs = if (now > 0L) now else prev.lastConnectedMs,
+                pairingToken = cleanToken ?: prev.pairingToken
             )
             current[matchIdx] = merged
             merged
@@ -227,7 +237,8 @@ object VelaHostStore {
                 p2pEndpointId = cleanP2p,
                 hostOs = cleanOs,
                 rfbUsername = rfbUsername?.trim().orEmpty(),
-                lastConnectedMs = now
+                lastConnectedMs = now,
+                pairingToken = cleanToken.orEmpty()
             )
             current.add(created)
             created
@@ -244,7 +255,9 @@ object VelaHostStore {
         p2pEndpointId: String? = null,
         hostOs: String? = null,
         lanIp: String? = null,
-        rfbUsername: String? = null
+        rfbUsername: String? = null,
+        pairingToken: String? = null,
+        clearPairingToken: Boolean = false
     ): Snapshot = updateHostMetadata(
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         hostId = hostId,
@@ -252,7 +265,9 @@ object VelaHostStore {
         p2pEndpointId = p2pEndpointId,
         hostOs = hostOs,
         lanIp = lanIp,
-        rfbUsername = rfbUsername
+        rfbUsername = rfbUsername,
+        pairingToken = pairingToken,
+        clearPairingToken = clearPairingToken
     )
 
     internal fun updateHostMetadata(
@@ -262,7 +277,9 @@ object VelaHostStore {
         p2pEndpointId: String? = null,
         hostOs: String? = null,
         lanIp: String? = null,
-        rfbUsername: String? = null
+        rfbUsername: String? = null,
+        pairingToken: String? = null,
+        clearPairingToken: Boolean = false
     ): Snapshot {
         val snap = load(prefs)
         val targetId = hostId?.takeIf { it.isNotBlank() } ?: snap.selectedHostId ?: return snap
@@ -270,12 +287,18 @@ object VelaHostStore {
             if (host.id != targetId) {
                 host
             } else {
+                val resolvedToken = when {
+                    clearPairingToken -> ""
+                    pairingToken != null -> pairingToken.trim()
+                    else -> host.pairingToken
+                }
                 host.copy(
                     fingerprint = fingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.fingerprint,
                     p2pEndpointId = p2pEndpointId?.trim()?.takeIf { it.isNotEmpty() } ?: host.p2pEndpointId,
                     hostOs = hostOs?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.hostOs,
                     lanIp = lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: host.lanIp,
-                    rfbUsername = rfbUsername?.trim()?.takeIf { it.isNotEmpty() } ?: host.rfbUsername
+                    rfbUsername = rfbUsername?.trim()?.takeIf { it.isNotEmpty() } ?: host.rfbUsername,
+                    pairingToken = resolvedToken
                 )
             }
         }

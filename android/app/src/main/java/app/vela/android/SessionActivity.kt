@@ -2,6 +2,8 @@ package app.vela.android
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -12,6 +14,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Outline
 import android.media.AudioManager
+import android.media.MediaFormat
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -24,6 +27,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.RecognitionListener
@@ -31,7 +35,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Base64
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -47,22 +50,11 @@ import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import app.vela.android.session.SessionBackGuard
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
-import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.Lifecycle
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -75,24 +67,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -100,10 +84,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import app.vela.android.audio.VelaAudioPlayer
 import app.vela.android.clipboard.VelaClipboardBridge
-import app.vela.android.input.AppAwareShortcutPresets
 import app.vela.android.input.CoalescedInputEvent
 import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.StylusTiltConverter
@@ -121,7 +106,12 @@ import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
+import app.vela.android.session.FocusBorrowNotice
 import app.vela.android.session.LockScreenDecision
+import app.vela.android.session.PendingIncomingFileOffer
+import app.vela.android.session.SessionBackGuard
+import app.vela.android.session.SessionControlParser
+import app.vela.android.session.SessionStateStore
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
@@ -130,8 +120,13 @@ import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.transport.VelaRfbCallback
 import app.vela.android.transport.VelaRfbClient
-import app.vela.android.ui.CapsuleAppSwitcherButton
-import app.vela.android.ui.EmptyVirtualDesktopPrompt
+import app.vela.android.ui.ImmersiveOledSheet
+import app.vela.android.ui.SessionBottomDockBar
+import app.vela.android.ui.SessionImeAndVoiceOverlay
+import app.vela.android.ui.SessionIncomingFileOfferOverlay
+import app.vela.android.ui.SessionLaunchContinuityOverlay
+import app.vela.android.ui.SessionMoreSheetContent
+import app.vela.android.ui.SessionStatusAndNoticesOverlay
 import app.vela.android.ui.VelaAppSwitcherSheetContent
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaHaptics
@@ -160,7 +155,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 
 data class MacWindowItem(
     val windowId: Int,
@@ -222,27 +216,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     @Volatile
     private var currentViewportShiftY: Float = 0f
 
-    private var statusText by mutableStateOf("正在连接…")
-    private var lastError by mutableStateOf("")
-    private var connectedAddr by mutableStateOf("")
-    private var isConnected by mutableStateOf(false)
-    private var hasFirstFrame by mutableStateOf(false)
-    private var isReconnecting by mutableStateOf(false)
-    private var reconnectExhausted by mutableStateOf(false)
-    private var liveFps by mutableIntStateOf(0)
-    private var liveStillActive by mutableStateOf(false)
-    private var transientToast by mutableStateOf<String?>(null)
+    // Single source of truth for session UDF UI state (JVM-testable, strictly isolated from VelaVideoSurfaceSlot)
+    private val sessionStore = SessionStateStore()
+
     private var toastHideRunnable: Runnable? = null
-    private var ambientBadgeText by mutableStateOf<String?>(null)
     private var ambientBadgeHideRunnable: Runnable? = null
     private var launchPreviewBitmap by mutableStateOf<ImageBitmap?>(null)
-    private var imeVisibleState by mutableStateOf(false)
 
     private val reconnectBackoff = ReconnectBackoff(
         jitterFraction = ReconnectBackoff.DEFAULT_JITTER_FRACTION
     )
     private val ndkTelemetryActive = AtomicBoolean(false)
     private var ndkTelemetryPollJob: Job? = null
+    private var telemetryPingJob: Job? = null
     private var lastNdkDecodedFrames: Long = 0L
     private var lastNdkGopId: Int = 0
     private var lastNdkFrameId: Int = 0
@@ -257,17 +243,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var activeTransportIsWifi: Boolean? = null
     private var powerManager: PowerManager? = null
     private var thermalListenerRegistered = false
-    @Volatile
-    private var thermalThrottled = false
-    private var swapCtrlAndCmd by mutableStateOf(VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD)
-    private var sessionAutoAcceptFiles by mutableStateOf(false)
-
-    private data class PendingIncomingFileOffer(
-        val transferId: Long,
-        val filename: String,
-        val sizeBytes: Long
-    )
-    private var pendingIncomingFileOffer by mutableStateOf<PendingIncomingFileOffer?>(null)
 
     // Reusable triple-buffered RFB bitmap pool (eliminates per-frame GC allocations while keeping
     // both the RenderThread-displayed frame and any in-flight mainHandler.post frame immutable)
@@ -291,6 +266,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var rfbCandidates: List<String> = emptyList()
     private var connectPinnedFp: String = ""
     private var connectP2pEndpointId: String = ""
+    private var connectPairingToken: String = ""
     private var connectLanIp: String = ""
     private var connectRemoteIp: String = ""
     private var connectPort: Int = 47890
@@ -307,36 +283,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
+    // Isolated 120Hz IME composing preview (read ONLY by SessionImeOverlaySlot)
     private var composingPreview by mutableStateOf("")
-    private var dockExpanded by mutableStateOf(true)
-    private var showShortcutStrip by mutableStateOf(false)
-    private var directTouchMode by mutableStateOf(false)
-    private var orientationLocked by mutableStateOf(false)
-    private var isPortrait by mutableStateOf(true)
-    private var preferredRefreshHz by mutableIntStateOf(VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ)
-    private var displayPlacement by mutableStateOf(VelaAppPrefs.DEFAULT_PHONE_DISPLAY_PLACEMENT)
-    private var clientCursorEnabled by mutableStateOf(VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED)
-    private var videoColorMode by mutableStateOf(VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE)
 
-    // Focus-Borrow confirmation notice (shown when Mac physical HID is active <1.5s)
-    private var focusNotice by mutableStateOf<Triple<String, Float, Float>?>(null)
-
-    // Bottom sheets: Window Pull/Return, More/Telemetry, Custom Shortcuts, and AX Semantic Reader
-    private var showWindowsSheet by mutableStateOf(false)
-    private var showMoreSheet by mutableStateOf(false)
-    private var showShortcutEditorSheet by mutableStateOf(false)
+    // Heavy bitmap/list collections for Window Overview & Custom Shortcuts
     private var windowsList by mutableStateOf<List<MacWindowItem>>(emptyList())
     private var appIcons by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
     private var windowThumbnails by mutableStateOf<Map<Int, ImageBitmap>>(emptyMap())
-    private var activeAppBundleId by mutableStateOf("")
-    private var activeAppName by mutableStateOf("")
-    private var activeAppIsTerminal by mutableStateOf(false)
-    private var hostOs by mutableStateOf("macos")
-    private var hostAudioSupported by mutableStateOf(false)
-    private var hostP2pEndpointId by mutableStateOf("")
-    private var hostFileTransferSupported by mutableStateOf(false)
-    private var remoteAudioEnabled by mutableStateOf(true)
-    private var fileTransferBanner by mutableStateOf<String?>(null)
     private val videoRootLocation = IntArray(2)
     private var customShortcuts by mutableStateOf<List<VelaShortcut>>(VelaShortcutCodec.defaultShortcuts())
 
@@ -348,10 +301,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     )
     private val pendingOutgoingFiles = ConcurrentHashMap<Long, PendingOutgoingFile>()
     private val nextTransferId = AtomicLong((System.currentTimeMillis() and 0x7FFF_FFFFL).coerceAtLeast(1L))
-
-    // Voice preview capsule (physical-level terminal safety: never auto-Enter!)
-    private var voiceCapsuleText by mutableStateOf<String?>(null)
-    private var isListeningVoice by mutableStateOf(false)
 
     // Cross-OS Lock-Screen remote unlock state (macOS Apple RFB + Windows live Winlogon SAS/Biometric)
     private var isMacLocked by mutableStateOf(false)
@@ -388,7 +337,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         if (granted) {
             startVoiceRecognitionInternal()
         } else {
-            voiceCapsuleText = ""
+            sessionStore.setVoiceCapsuleText("")
             showToast("未授予麦克风权限，可手动输入预览")
         }
     }
@@ -412,26 +361,18 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
 
         customShortcuts = VelaShortcutPrefs.load(this)
-        directTouchMode = VelaAppPrefs.loadDefaultDirectTouch(this)
-        remoteAudioEnabled = VelaAppPrefs.isRemoteAudioEnabled(this)
+        val initialDirectTouch = VelaAppPrefs.loadDefaultDirectTouch(this)
+        val initialRemoteAudio = VelaAppPrefs.isRemoteAudioEnabled(this)
         hardwareCapabilities = VelaHardwareCapabilities.probe(this)
         val initialFormFactor = currentTargetDisplaySpec().formFactor
-        preferredRefreshHz = VelaAppPrefs.getPreferredRefreshHz(this)
-        displayPlacement = VelaAppPrefs.getDisplayPlacement(this, initialFormFactor)
-        clientCursorEnabled = VelaAppPrefs.isClientCursorEnabled(this)
-        videoColorMode = VelaAppPrefs.getVideoColorMode(this)
-        swapCtrlAndCmd = VelaAppPrefs.isSwapCtrlCmdEnabled(this)
-        sessionAutoAcceptFiles = VelaAppPrefs.isAutoAcceptFilesEnabled(this)
-        applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
-        inputDispatcher = VsyncInputDispatcher { ev -> dispatchCoalescedInput(ev) }
-        audioPlayer = VelaAudioPlayer(initialMuted = !remoteAudioEnabled)
-        clipboardBridge = VelaClipboardBridge(
-            context = this,
-            isEnabled = { isConnected && VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity) },
-            onPushText = { text -> client.sendClipboardPush(text) },
-            onPushImage = { mime, b64, hash -> client.sendClipboardImage(mime, b64, hash) }
-        )
-        isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        val initialRefreshHz = VelaAppPrefs.getPreferredRefreshHz(this)
+        val initialPlacement = VelaAppPrefs.getDisplayPlacement(this, initialFormFactor)
+        val initialClientCursor = VelaAppPrefs.isClientCursorEnabled(this)
+        val initialColorMode = VelaAppPrefs.getVideoColorMode(this)
+        val initialSwapCtrlCmd = VelaAppPrefs.isSwapCtrlCmdEnabled(this)
+        val initialAutoAcceptFiles = VelaAppPrefs.isAutoAcceptFilesEnabled(this)
+        val initialTelemetryHud = VelaAppPrefs.isTelemetryHudEnabled(this)
+        val initialPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         connectHostId = intent.getStringExtra("host_id").orEmpty().trim()
         connectHostName = intent.getStringExtra("name").orEmpty().ifBlank { "My Computer" }
@@ -442,6 +383,41 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         connectPort = intent.getIntExtra("port", 47890)
         connectPinnedFp = intent.getStringExtra("fingerprint").orEmpty()
         connectP2pEndpointId = intent.getStringExtra("p2p_endpoint_id").orEmpty().trim()
+        val savedHostEntry = VelaHostStore.load(this).hosts.firstOrNull {
+            connectHostId.isNotBlank() && it.id == connectHostId
+        }
+        connectPairingToken = intent.getStringExtra("pairing_token").orEmpty().trim()
+            .ifBlank { savedHostEntry?.pairingToken.orEmpty().trim() }
+        val intentOs = intent.getStringExtra("host_os").orEmpty().trim()
+        val initialOs = savedHostEntry?.normalizedOs?.takeIf { it.isNotBlank() }
+            ?: intentOs.takeIf { it.isNotBlank() }
+            ?: "macos"
+
+        sessionStore.initialize(
+            hostName = connectHostName,
+            hostOs = initialOs,
+            directTouchMode = initialDirectTouch,
+            remoteAudioEnabled = initialRemoteAudio,
+            preferredRefreshHz = initialRefreshHz,
+            displayPlacement = initialPlacement,
+            clientCursorEnabled = initialClientCursor,
+            videoColorMode = initialColorMode,
+            swapCtrlAndCmd = initialSwapCtrlCmd,
+            sessionAutoAcceptFiles = initialAutoAcceptFiles,
+            telemetryHudEnabled = initialTelemetryHud,
+            isPortrait = initialPortrait
+        )
+
+        applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
+        inputDispatcher = VsyncInputDispatcher { ev -> dispatchCoalescedInput(ev) }
+        audioPlayer = VelaAudioPlayer(initialMuted = !initialRemoteAudio)
+        clipboardBridge = VelaClipboardBridge(
+            context = this,
+            isEnabled = { sessionStore.current.isConnected && VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity) },
+            onPushText = { text -> client.sendClipboardPush(text) },
+            onPushImage = { mime, b64, hash -> client.sendClipboardImage(mime, b64, hash) }
+        )
+
         loadLaunchPreviewSnapshotAsync(connectHostId)
         refreshBiometricVaultState()
         registerNetworkRoamingCallback()
@@ -452,15 +428,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (remoteIp.isNotBlank() && remoteIp != lanIp) add("$remoteIp:$connectPort")
         }
         rfbCandidates = VelaRfbClient.buildRfbEndpoints(lanIp, remoteIp)
-        val savedHostEntry = VelaHostStore.load(this).hosts.firstOrNull {
-            connectHostId.isNotBlank() && it.id == connectHostId
-        }
-        val intentOs = intent.getStringExtra("host_os").orEmpty().trim()
-        val initialOs = savedHostEntry?.normalizedOs?.takeIf { it.isNotBlank() }
-            ?: intentOs.takeIf { it.isNotBlank() }
-        if (initialOs != null) {
-            hostOs = initialOs
-        }
         rfbSuggestedUsername = savedHostEntry?.rfbUsername
             ?.takeIf { it.isNotBlank() }
             ?: getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
@@ -526,17 +493,23 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun handleSessionBackPressed() {
-        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (sessionStore.current.axInspectSnapshot != null) {
+            sessionStore.dismissAxInspect()
+            lastBackPressMs = 0L
+            return
+        }
+        val snap = sessionStore.current
+        val nowMs = SystemClock.uptimeMillis()
         val action = SessionBackGuard.decide(
             state = SessionBackGuard.State(
                 showWindowsPasswordDialog = showWindowsPasswordDialog,
-                showShortcutEditorSheet = showShortcutEditorSheet,
-                showMoreSheet = showMoreSheet,
-                showWindowsSheet = showWindowsSheet,
-                hasVoiceCapsule = voiceCapsuleText != null,
-                hasFocusNotice = focusNotice != null,
-                isConnected = isConnected,
-                isReconnecting = isReconnecting
+                showShortcutEditorSheet = snap.showShortcutEditorSheet,
+                showMoreSheet = snap.showMoreSheet,
+                showWindowsSheet = snap.showWindowsSheet,
+                hasVoiceCapsule = snap.voiceCapsuleText != null,
+                hasFocusNotice = snap.focusNotice != null,
+                isConnected = snap.isConnected,
+                isReconnecting = snap.isReconnecting
             ),
             nowMs = nowMs,
             lastBackPressMs = lastBackPressMs
@@ -547,25 +520,25 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_SHORTCUT_EDITOR -> {
-                showShortcutEditorSheet = false
+                sessionStore.setShowShortcutEditorSheet(false)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_MORE_DRAWER -> {
-                showMoreSheet = false
+                sessionStore.setShowMoreSheet(false)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_WINDOWS_DRAWER -> {
-                showWindowsSheet = false
+                sessionStore.setShowWindowsSheet(false)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_VOICE_CAPSULE -> {
                 runCatching { speechRecognizer?.cancel() }
-                isListeningVoice = false
-                voiceCapsuleText = null
+                sessionStore.setListeningVoice(false)
+                sessionStore.setVoiceCapsuleText(null)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_FOCUS_NOTICE -> {
-                focusNotice = null
+                sessionStore.setFocusNotice(null)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.WARN_PRESS_BACK_AGAIN -> {
@@ -582,6 +555,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun markIntentionalDisconnect() {
         val alreadyMarked = intentionalDisconnect
         intentionalDisconnect = true
+        stopTelemetryPingLoop()
         clearPendingUnlockRetry()
         reconnectBackoff.cancel()
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -615,8 +589,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             }
             if (!isAutoReconnect) {
                 withContext(Dispatchers.Main) {
-                    lastError = ""
-                    reconnectExhausted = false
+                    sessionStore.onInitialConnectAttempt()
                 }
             }
             val ok = client.connectEx(
@@ -632,15 +605,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     if (generation != connectGeneration || intentionalDisconnect || isDestroyed || isFinishing) {
                         return@post
                     }
-                    isConnected = false
                     if (isAutoReconnect) {
                         scheduleAutoReconnect()
                     } else {
-                        isReconnecting = false
-                        reconnectExhausted = true
-                        if (lastError.isEmpty()) {
-                            statusText = "连接失败：请确认电脑已运行 Vela Host (UDP $connectPort)"
-                        }
+                        sessionStore.onInitialConnectFailed(connectPort)
                     }
                 }
             }
@@ -652,16 +620,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         val delayMs = reconnectBackoff.nextDelayMs()
         if (delayMs == null) {
-            isReconnecting = false
-            reconnectExhausted = true
-            statusText = "连接中断，自动重连失败"
+            sessionStore.onAutoReconnectExhausted()
             return
         }
-        isReconnecting = true
-        reconnectExhausted = false
-        val attempt = reconnectBackoff.attemptCount
-        val max = reconnectBackoff.maxAttempts
-        statusText = "连接中断，正在自动重连 ($attempt/$max)…"
+        sessionStore.onAutoReconnectScheduled(
+            attempt = reconnectBackoff.attemptCount,
+            maxAttempts = reconnectBackoff.maxAttempts
+        )
         val task = Runnable {
             if (intentionalDisconnect || isDestroyed || isFinishing || reconnectBackoff.isCancelled) {
                 return@Runnable
@@ -677,10 +642,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
         reconnectBackoff.reset()
-        isReconnecting = true
-        reconnectExhausted = false
-        lastError = ""
-        statusText = "正在重新连接…"
+        sessionStore.onManualReconnectStarted()
         initiateConnect(isAutoReconnect = false)
     }
 
@@ -700,8 +662,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun showAmbientBadge(message: String, durationMs: Long = 2200L) {
         ambientBadgeHideRunnable?.let { mainHandler.removeCallbacks(it) }
-        ambientBadgeText = message
-        val hide = Runnable { ambientBadgeText = null }
+        sessionStore.setAmbientBadge(message)
+        val hide = Runnable { sessionStore.setAmbientBadge(null) }
         ambientBadgeHideRunnable = hide
         mainHandler.postDelayed(hide, durationMs)
     }
@@ -721,9 +683,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             } catch (_: Throwable) {
                 null
             }
-            if (bmp != null && !hasFirstFrame && !isDestroyed && !isFinishing) {
+            if (bmp != null && !sessionStore.current.hasFirstFrame && !isDestroyed && !isFinishing) {
                 withContext(Dispatchers.Main) {
-                    if (!hasFirstFrame) {
+                    if (!sessionStore.current.hasFirstFrame) {
                         launchPreviewBitmap = bmp
                     }
                 }
@@ -824,33 +786,33 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun handleNetworkRoamingEvent(label: String) {
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
-            if (isConnected) {
+            val snap = sessionStore.current
+            if (snap.isConnected) {
                 lifecycleScope.launch(Dispatchers.IO) {
                     val rebound = client.rebindNetwork()
+                    val refreshedPath = client.getCurrentPathLabel()
                     withContext(Dispatchers.Main) {
                         if (intentionalDisconnect || isDestroyed || isFinishing) return@withContext
+                        if (!refreshedPath.isNullOrBlank()) {
+                            sessionStore.onPathLabelRefreshed(refreshedPath)
+                        }
                         if (rebound) {
                             showAmbientBadge("$label · 已平滑迁移", 2000L)
                         } else if (hasConnectedOnce) {
                             reconnectBackoff.onNetworkAvailable()
                             reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
                             reconnectRunnable = null
-                            isReconnecting = true
-                            reconnectExhausted = false
-                            statusText = "$label，正在快速重连…"
+                            sessionStore.onNetworkRoamingReconnect(label, clearError = false)
                             showToast("$label，正在快速重连…", 1800L)
                             initiateConnect(isAutoReconnect = true)
                         }
                     }
                 }
-            } else if (hasConnectedOnce || reconnectExhausted || isReconnecting) {
+            } else if (hasConnectedOnce || snap.reconnectExhausted || snap.isReconnecting) {
                 if (reconnectBackoff.onNetworkAvailable()) {
                     reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
                     reconnectRunnable = null
-                    isReconnecting = true
-                    reconnectExhausted = false
-                    lastError = ""
-                    statusText = "$label，正在自动恢复连接…"
+                    sessionStore.onNetworkRoamingReconnect(label, clearError = true)
                     showToast("$label，正在恢复连接…", 1800L)
                     initiateConnect(isAutoReconnect = true)
                 }
@@ -861,23 +823,26 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private val thermalStatusListener = PowerManager.OnThermalStatusChangedListener { status ->
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            val snap = sessionStore.current
             if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
-                if (!thermalThrottled) {
-                    thermalThrottled = true
+                if (!snap.thermalThrottled) {
+                    sessionStore.onThermalThrottleChanged(true)
                     applyPreferredWindowRefreshRate(60)
-                    if (isConnected) {
+                    if (snap.isConnected) {
                         client.sendRefreshRate(60)
                         client.sendVideoQuality("8bit_420")
+                        syncNdkVideoConfig(targetHz = 60, colorMode = "8bit_420")
                     }
                     showToast("设备温度较高，已切换 60Hz / 8-bit 节能模式", 2600L)
                 }
-            } else if (status <= PowerManager.THERMAL_STATUS_LIGHT && thermalThrottled) {
-                thermalThrottled = false
+            } else if (status <= PowerManager.THERMAL_STATUS_LIGHT && snap.thermalThrottled) {
+                sessionStore.onThermalThrottleChanged(false)
                 val targetHz = effectiveTargetRefreshHz()
                 applyPreferredWindowRefreshRate(targetHz)
-                if (isConnected) {
+                if (snap.isConnected) {
                     client.sendRefreshRate(targetHz)
-                    client.sendVideoQuality(videoColorMode)
+                    client.sendVideoQuality(snap.videoColorMode)
+                    syncNdkVideoConfig(targetHz = targetHz, colorMode = snap.videoColorMode)
                 }
                 showAmbientBadge("温度恢复 · ${targetHz}Hz", 2000L)
             }
@@ -923,8 +888,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun showToast(message: String, durationMs: Long = 2200L) {
         toastHideRunnable?.let { mainHandler.removeCallbacks(it) }
-        transientToast = message
-        val hide = Runnable { transientToast = null }
+        sessionStore.setToast(message)
+        val hide = Runnable { sessionStore.setToast(null) }
         toastHideRunnable = hide
         mainHandler.postDelayed(hide, durationMs)
     }
@@ -952,7 +917,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun scheduleGeometryResizeCheck(newW: Int, newH: Int) {
-        if (!isConnected || orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) return
+        val snap = sessionStore.current
+        if (!snap.isConnected || snap.orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) return
         if (newW <= 0 || newH <= 0 || lastSentContainerW <= 0 || lastSentContainerH <= 0) return
         if (isLikelyImeOnlyHeightChange(newW, newH)) return
         if (!VelaDisplayProfile.hasMeaningfulGeometryChange(lastSentContainerW, lastSentContainerH, newW, newH)) {
@@ -962,7 +928,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         // 250ms debounce for snappy orientation changes without flapping the host display.
         geometryResizeDebounce?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
-            if (!isConnected || orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) {
+            val latest = sessionStore.current
+            if (!latest.isConnected || latest.orientationLocked || intentionalDisconnect || isDestroyed || isFinishing) {
                 return@Runnable
             }
             val (cw, ch) = currentContainerSize()
@@ -977,7 +944,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             lastSentDisplayW = spec.pixelWidth
             lastSentDisplayH = spec.pixelHeight
             lastSentPortrait = spec.isPortrait
-            isPortrait = spec.isPortrait
+            sessionStore.setPortrait(spec.isPortrait)
             client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
             val toastMsg = if (orientationChanged) {
                 if (spec.isPortrait) "已切换竖屏" else "已切换横屏"
@@ -993,7 +960,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun openWindowsOverview() {
         client.requestWindows()
         client.requestWindowThumbnails()
-        showWindowsSheet = true
+        sessionStore.setShowWindowsSheet(true)
     }
 
     private fun updateRemoteVideoSize(width: Int, height: Int) {
@@ -1017,8 +984,26 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun effectiveTargetRefreshHz(): Int {
-        val base = VelaAppPrefs.resolveTargetRefreshHz(preferredRefreshHz, hardwareCapabilities.maxRefreshHz)
-        return if (thermalThrottled) minOf(base, 60) else base
+        val snap = sessionStore.current
+        val base = VelaAppPrefs.resolveTargetRefreshHz(snap.preferredRefreshHz, hardwareCapabilities.maxRefreshHz)
+        return if (snap.thermalThrottled) minOf(base, 60) else base
+    }
+
+    private fun syncNdkVideoConfig(
+        targetHz: Int = effectiveTargetRefreshHz(),
+        colorMode: String = sessionStore.current.videoColorMode
+    ) {
+        val colorRange = if (colorMode == "444") {
+            MediaFormat.COLOR_RANGE_FULL
+        } else {
+            0 // AUTO -> honor Annex-B SPS VUI video_full_range_flag
+        }
+        client.setNdkVideoConfig(
+            targetFps = targetHz.coerceIn(30, 120),
+            colorRange = colorRange,
+            colorStandard = MediaFormat.COLOR_STANDARD_BT709,
+            colorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+        )
     }
 
     private fun applyPreferredWindowRefreshRate(targetHz: Int) {
@@ -1043,6 +1028,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
         presenter?.setTargetRefreshHz(clampedHz.toFloat())
         applySurfaceFrameRate(videoDecodeRoute.activeSurface, clampedHz.toFloat())
+        syncNdkVideoConfig(targetHz = clampedHz)
     }
 
     private fun attachActiveVideoSurface(surface: Surface) {
@@ -1050,16 +1036,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         applySurfaceFrameRate(surface, targetHz)
         val attachedNdk = videoDecodeRoute.onSurfaceAvailable(
             surface = surface,
-            tryAttachNdk = isConnected,
+            tryAttachNdk = sessionStore.current.isConnected,
             attachNdk = { client.attachVideoSurface(it) }
         )
         if (attachedNdk) {
+            syncNdkVideoConfig()
             presenter?.bindExternalSurfaceForTelemetry(surface)
             startNdkTelemetryPolling()
             mainHandler.post {
                 videoStillOverlay?.visibility = View.GONE
                 if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && currentLockDecision().keepLiveStream) {
-                    hasFirstFrame = true
+                    sessionStore.onFirstFrameRendered()
                 }
             }
             client.requestKeyframe()
@@ -1083,7 +1070,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         lastNdkGopId = 0
         lastNdkFrameId = 0
         ndkTelemetryPollJob = lifecycleScope.launch(Dispatchers.Default) {
-            while (isActive && videoDecodeRoute.ndkActive && isConnected && !intentionalDisconnect) {
+            var pathRefreshTick = 0
+            while (isActive && videoDecodeRoute.ndkActive && sessionStore.current.isConnected && !intentionalDisconnect) {
                 val stats = client.pollNdkTelemetry()
                 if (stats != null && stats.size >= 4) {
                     ndkTelemetryActive.set(true)
@@ -1093,8 +1081,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     val firstRendered = stats[3] != 0L
                     val w = if (stats.size >= 5) stats[4].toInt() else remoteVideoWidth
                     val h = if (stats.size >= 6) stats[5].toInt() else remoteVideoHeight
-                    if (firstRendered && !hasFirstFrame) {
-                        withContext(Dispatchers.Main) { hasFirstFrame = true }
+                    if (firstRendered && !sessionStore.current.hasFirstFrame) {
+                        withContext(Dispatchers.Main) { sessionStore.onFirstFrameRendered() }
                     }
                     val deltaFrames = (totalDecoded - lastNdkDecodedFrames).coerceAtLeast(0L).toInt()
                     if (deltaFrames > 0 || gopId != lastNdkGopId || frameId != lastNdkFrameId) {
@@ -1108,6 +1096,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             height = h,
                             renderedFramesDelta = deltaFrames
                         )
+                    }
+                    pathRefreshTick += 1
+                    if (pathRefreshTick % 8 == 0) {
+                        val livePath = client.getCurrentPathLabel()
+                        if (!livePath.isNullOrBlank()) {
+                            sessionStore.onPathLabelRefreshed(livePath)
+                        }
                     }
                     delay(250L)
                 } else {
@@ -1124,7 +1119,31 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         ndkTelemetryActive.set(false)
     }
 
+    private fun startTelemetryPingLoopIfNeeded() {
+        stopTelemetryPingLoop()
+        if (!sessionStore.current.telemetryHudEnabled || !sessionStore.current.isConnected || intentionalDisconnect) {
+            return
+        }
+        telemetryPingJob = lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive && sessionStore.current.telemetryHudEnabled && sessionStore.current.isConnected && !intentionalDisconnect) {
+                val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                client.sendPing(nowUs)
+                val livePath = client.getCurrentPathLabel()
+                if (!livePath.isNullOrBlank()) {
+                    sessionStore.onPathLabelRefreshed(livePath)
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun stopTelemetryPingLoop() {
+        telemetryPingJob?.cancel()
+        telemetryPingJob = null
+    }
+
     private fun sendCurrentClientCapabilities() {
+        val snap = sessionStore.current
         val spec = currentTargetDisplaySpec()
         val formFactorStr = when (spec.formFactor) {
             DeviceFormFactor.TABLET -> "tablet"
@@ -1134,10 +1153,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         client.sendClientCapabilities(
             maxRefreshHz = effectiveTargetRefreshHz(),
             formFactor = formFactorStr,
-            displayPlacement = displayPlacement,
+            displayPlacement = snap.displayPlacement,
             supportsHevc10Bit = hardwareCapabilities.supportsHevc10Bit,
             supportsHevc444 = hardwareCapabilities.supportsHevc444,
-            supportsClientCursor = clientCursorEnabled,
+            supportsClientCursor = snap.clientCursorEnabled,
             supportsStylus = hardwareCapabilities.supportsStylus
         )
     }
@@ -1234,6 +1253,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
         // Pure OLED black canvas; displayCutoutPadding protects host menu/top bar from punch-holes
         // while keeping Android system status bar and navigation bar completely hidden.
+        // Isolation invariant: SessionRootUi NEVER collects sessionStore.state or reads composingPreview,
+        // so VelaVideoSurfaceSlot undergoes ZERO recomposition at 120Hz HUD/telemetry/IME ticks!
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1244,1178 +1265,326 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 factory = videoContainerFactory,
                 modifier = Modifier.fillMaxSize()
             )
-            SessionLaunchContinuityOverlay()
-            SessionStatusAndNoticesOverlay()
-            SessionImeAndVoiceOverlay()
-            SessionIncomingFileOfferOverlay()
-            SessionBottomDockOverlay()
-            SessionSheetsOverlay()
-            SessionLockAndUnlockOverlay()
+            SessionOverlayLayer()
+            SessionImeOverlaySlot()
         }
     }
 
     @Composable
-    private fun BoxScope.SessionLaunchContinuityOverlay() {
-        val lockDecision = WindowsLockUnlockPolicy.resolve(
-            hostOs = hostOs,
-            locked = isMacLocked,
-            screenSharingAvailable = macScreenSharingAvailable
+    private fun BoxScope.SessionImeOverlaySlot() {
+        val uiState by sessionStore.state.collectAsState()
+        SessionImeAndVoiceOverlay(
+            composingPreview = composingPreview,
+            voiceCapsuleText = uiState.voiceCapsuleText,
+            imeVisible = uiState.imeVisible,
+            onVoiceTextChange = { sessionStore.setVoiceCapsuleText(it) },
+            onCommitVoiceOnly = { text ->
+                client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                sessionStore.setVoiceCapsuleText(null)
+            },
+            onCommitVoiceAndEnter = { text ->
+                client.sendTextCommit(text, bracketedPasteIfMultiline = true)
+                client.sendKeyTap(36 /* Return */)
+                sessionStore.setVoiceCapsuleText(null)
+            },
+            onCancelVoice = { sessionStore.setVoiceCapsuleText(null) }
         )
-        val visible = !hasFirstFrame && !showRfbUnlockUi && !lockDecision.showWindowsUserModeCard && !reconnectExhausted
-        val preview = launchPreviewBitmap
-
-        // Spatial continuity: cross-fade blurred cached last_preview.jpg into the live SurfaceView
-        AnimatedVisibility(
-            visible = visible,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(260)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                if (preview != null) {
-                    val blurModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Modifier.blur(18.dp)
-                    } else {
-                        Modifier
-                    }
-                    Image(
-                        bitmap = preview,
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        alpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.42f else 0.24f,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(blurModifier)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0x88000000))
-                    )
-                }
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.padding(horizontal = 32.dp)
-                ) {
-                    app.vela.android.ui.VelaBrandMark(size = 48.dp)
-                    CircularProgressIndicator(
-                        color = VelaColors.AccentCyan,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Text(
-                        text = if (!isConnected) "正在连接 $connectHostName…" else "正在准备虚拟副屏…",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = VelaColors.TextPrimary
-                    )
-                }
-            }
-        }
     }
 
     @Composable
-    private fun BoxScope.SessionStatusAndNoticesOverlay() {
-        val lockDecision = WindowsLockUnlockPolicy.resolve(
-            hostOs = hostOs,
-            locked = isMacLocked,
-            screenSharingAvailable = macScreenSharingAvailable
+    private fun BoxScope.SessionOverlayLayer() {
+        val uiState by sessionStore.state.collectAsState()
+        val composeView = LocalView.current
+
+        SessionLaunchContinuityOverlay(
+            uiState = uiState,
+            launchPreviewBitmap = launchPreviewBitmap,
+            isMacLocked = isMacLocked,
+            macScreenSharingAvailable = macScreenSharingAvailable,
+            showRfbUnlockUi = showRfbUnlockUi
         )
-        val bannerText = when {
-            !isConnected -> statusText
-            transientToast != null -> transientToast
-            fileTransferBanner != null -> fileTransferBanner
-            else -> null
-        }
 
-        // Whisper-quiet auto-fading ambient link/sharpness pill (only when no active toast/error banner)
-        AnimatedVisibility(
-            visible = bannerText == null && isConnected && ambientBadgeText != null && !showRfbUnlockUi,
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(340)),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = if (lockDecision.showWindowsUnlockBar) 64.dp else 10.dp)
-        ) {
-            Surface(
-                color = VelaColors.GlassPill,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.28f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(VelaColors.AccentCyan, CircleShape)
-                    )
-                    Text(
-                        text = ambientBadgeText.orEmpty(),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = VelaColors.TextPrimary
-                    )
+        SessionStatusAndNoticesOverlay(
+            uiState = uiState,
+            isMacLocked = isMacLocked,
+            macScreenSharingAvailable = macScreenSharingAvailable,
+            showRfbUnlockUi = showRfbUnlockUi,
+            hasRfbCandidates = rfbCandidates.isNotEmpty(),
+            onRetryManualReconnect = { retryManualReconnect() },
+            onOpenManualRfbUnlock = {
+                rfbError = ""
+                showRfbUnlockUi = true
+            },
+            onConfirmFocusBorrow = { nx, ny ->
+                client.sendConfirmFocusBorrow(nx, ny, "Left")
+                sessionStore.setFocusNotice(null)
+            },
+            onDismissFocusBorrow = { sessionStore.setFocusNotice(null) },
+            onCopyAxText = { text ->
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Vela AX", text))
+                    showToast("已复制语义文本", 1400L)
+                } catch (_: Throwable) {
                 }
-            }
-        }
+            },
+            onDismissAxInspect = { sessionStore.dismissAxInspect() }
+        )
 
-        // Transient Status Pill: ONLY shown while connecting, on error, or briefly (2.2s) on mode/orientation switches.
-        AnimatedVisibility(
-            visible = bannerText != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = if (lockDecision.showWindowsUnlockBar) 64.dp else 10.dp)
-        ) {
-            Surface(
-                color = VelaColors.GlassPillHigh,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, VelaColors.Hairline)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .background(
-                                if (isConnected) VelaColors.ConnectedGreen
-                                else if (reconnectExhausted || lastError.isNotEmpty()) VelaColors.DestructiveRed
-                                else VelaColors.AccentCyan,
-                                CircleShape
-                            )
-                    )
-                    Text(
-                        text = bannerText.orEmpty(),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = VelaColors.TextPrimary
-                    )
-                    if (!isConnected && reconnectExhausted) {
-                        Surface(
-                            color = VelaColors.AccentCyan,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { retryManualReconnect() }
-                        ) {
-                            Text(
-                                text = "重新连接",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = VelaColors.OnAccent,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                        if (WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock(hostOs, rfbCandidates.isNotEmpty())) {
-                            Surface(
-                                color = VelaColors.ElevatedSurface,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        rfbError = ""
-                                        showRfbUnlockUi = true
-                                    }
-                            ) {
-                                Text(
-                                    text = "屏幕共享解锁",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.TextPrimary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        SessionIncomingFileOfferOverlay(
+            hostName = uiState.hostName,
+            offer = uiState.pendingIncomingFileOffer,
+            onReject = { offer -> rejectIncomingFileOffer(offer, "用户已拒绝") },
+            onAcceptAndAutoAcceptSession = { offer ->
+                sessionStore.setSessionAutoAcceptFiles(true)
+                acceptIncomingFileOffer(offer)
+            },
+            onAccept = { offer -> acceptIncomingFileOffer(offer) }
+        )
 
-        // Focus-Borrow Notice (when Mac physical HID is active <1.5s)
-        focusNotice?.let { (reason, nx, ny) ->
-            Surface(
-                color = VelaColors.GlassPillHigh,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 48.dp, start = 16.dp, end = 16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(reason, fontSize = 13.sp, color = VelaColors.TextPrimary, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        client.sendConfirmFocusBorrow(nx, ny, "Left")
-                        focusNotice = null
-                    }) { Text("借用焦点", color = VelaColors.AccentCyan) }
-                    TextButton(onClick = { focusNotice = null }) {
-                        Text("取消", color = VelaColors.TextSecondary)
-                    }
-                }
-            }
-        }
-    }
+        SessionBottomDockBar(
+            uiState = uiState,
+            windowsList = windowsList,
+            appIcons = appIcons,
+            customShortcuts = customShortcuts,
+            onToggleDirectTouch = {
+                val next = sessionStore.toggleDirectTouchMode()
+                showToast(if (next) "直触模式" else "触控板模式", 1400L)
+            },
+            onShowKeyboard = {
+                releaseMousePointerCapture()
+                imeProxyView?.showKeyboard()
+            },
+            onToggleVoice = {
+                releaseMousePointerCapture()
+                toggleVoiceInput()
+            },
+            onOpenWindowsOverview = {
+                releaseMousePointerCapture()
+                openWindowsOverview()
+            },
+            onToggleShortcutStrip = { sessionStore.toggleShortcutStrip() },
+            onOpenShortcutEditor = {
+                releaseMousePointerCapture()
+                sessionStore.setShowShortcutEditorSheet(true)
+            },
+            onOpenMoreSheet = {
+                releaseMousePointerCapture()
+                sessionStore.setShowMoreSheet(true)
+            },
+            onCollapseDock = { sessionStore.setDockExpanded(false) },
+            onExpandDock = { sessionStore.setDockExpanded(true) },
+            onSendKeyTap = { keycode, modifiers -> client.sendKeyTap(keycode, modifiers) },
+            onSwitchSpace = { direction -> client.sendSwitchSpace(direction) }
+        )
 
-    @Composable
-    private fun BoxScope.SessionIncomingFileOfferOverlay() {
-        val offer = pendingIncomingFileOffer ?: return
-        val sizeLabel = if (offer.sizeBytes > 0L) {
-            VelaFileTransferUtils.formatByteSize(offer.sizeBytes)
-        } else {
-            "未知大小"
-        }
-        Surface(
-            color = VelaColors.GlassPillHigh,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 52.dp, start = 16.dp, end = 16.dp)
-                .widthIn(max = 460.dp)
-                .fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = VelaIcons.UploadFile,
-                        contentDescription = null,
-                        tint = VelaColors.AccentCyan,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "收到来自 $connectHostName 的文件",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = VelaColors.TextPrimary
-                        )
-                        Text(
-                            text = "${offer.filename} · $sizeLabel",
-                            fontSize = 12.sp,
-                            color = VelaColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = { rejectIncomingFileOffer(offer, "用户已拒绝") },
-                        border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text("拒绝", fontSize = 12.sp, color = VelaColors.TextSecondary)
-                    }
-                    TextButton(
-                        onClick = {
-                            sessionAutoAcceptFiles = true
-                            acceptIncomingFileOffer(offer)
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text("本次自动接收", fontSize = 12.sp, color = VelaColors.TextSecondary)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Button(
-                        onClick = { acceptIncomingFileOffer(offer) },
-                        colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text("接收", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnAccent)
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun BoxScope.SessionImeAndVoiceOverlay() {
-        val imeVisible = imeVisibleState
-
-        // 120Hz Local IME Composing Preview Pill (isolated from VideoSurfaceSlot!)
-        if (composingPreview.isNotEmpty()) {
-            Surface(
-                color = VelaColors.GlassPillHigh,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .imePadding()
-                    .padding(bottom = 10.dp)
-            ) {
-                Text(
-                    text = composingPreview,
-                    color = VelaColors.ComposingAccent,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
-                )
-            }
-        }
-
-        // Voice Preview Capsule (terminal-safe: explicit [仅填入] vs [填入并回车 ↵])
-        voiceCapsuleText?.let { vText ->
-            Surface(
-                color = VelaColors.GlassPillHigh,
-                shape = RoundedCornerShape(22.dp),
-                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .imePadding()
-                    .padding(bottom = if (imeVisible) 12.dp else 80.dp, start = 14.dp, end = 14.dp)
-                    .fillMaxWidth()
-            ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = vText,
-                        onValueChange = { voiceCapsuleText = it },
-                        label = { Text("语音预览（终端防误回车）", fontSize = 12.sp) },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = VelaColors.AccentCyan,
-                            unfocusedBorderColor = VelaColors.Hairline,
-                            focusedContainerColor = VelaColors.CardSurface,
-                            unfocusedContainerColor = VelaColors.CardSurface
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                client.sendTextCommit(vText, bracketedPasteIfMultiline = true)
-                                voiceCapsuleText = null
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
-                            shape = RoundedCornerShape(18.dp)
-                        ) { Text("仅填入", color = VelaColors.OnAccent, fontWeight = FontWeight.SemiBold) }
-                        OutlinedButton(
-                            onClick = {
-                                client.sendTextCommit(vText, bracketedPasteIfMultiline = true)
-                                client.sendKeyTap(36 /* Return */)
-                                voiceCapsuleText = null
-                            },
-                            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
-                            shape = RoundedCornerShape(18.dp)
-                        ) { Text("填入并回车 ↵", color = VelaColors.TextPrimary) }
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { voiceCapsuleText = null }) {
-                            Text("取消", color = VelaColors.TextSecondary)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun BoxScope.SessionBottomDockOverlay() {
-        val composeView = LocalView.current
-        val imeVisible = imeVisibleState
-
-        // Responsive Floating Liquid Glass Bottom Capsule + Expandable ⌘ Shortcut Strip
-        BoxWithConstraints(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-        ) {
-            val isNarrowCover = maxWidth < 380.dp
-            val isWideTablet = maxWidth >= 600.dp
-            val dockButtonSize = when {
-                isNarrowCover -> 36.dp
-                isWideTablet -> 42.dp
-                else -> 40.dp
-            }
-            val dockIconSize = if (isNarrowCover) 18.dp else 20.dp
-            val dockSpacing = when {
-                isNarrowCover -> 1.dp
-                isWideTablet -> 6.dp
-                else -> 2.dp
-            }
-            val collapseSize = if (isNarrowCover) 44.dp else 48.dp
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp, start = 10.dp, end = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled or IME is open)
-                AnimatedVisibility(
-                    visible = isConnected && windowsList.isNotEmpty() && windowsList.none { it.onVirtual } && dockExpanded && !showShortcutStrip && !imeVisible,
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 }
-                ) {
-                    EmptyVirtualDesktopPrompt(
-                        windowsList = windowsList,
-                        appIcons = appIcons,
-                        onClick = {
-                            VelaHaptics.tick(composeView)
-                            openWindowsOverview()
-                        }
-                    )
-                }
-
-                // Expandable ⌘ Shortcut Strip
-                val smartShortcuts = remember(activeAppBundleId, activeAppIsTerminal, customShortcuts) {
-                    AppAwareShortcutPresets.forApp(
-                        bundleId = activeAppBundleId,
-                        isTerminal = activeAppIsTerminal,
-                        existing = customShortcuts
-                    )
-                }
-                AnimatedVisibility(
-                    visible = dockExpanded && showShortcutStrip && !imeVisible,
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 }
-                ) {
-                    Surface(
-                        color = VelaColors.GlassPillHigh,
-                        shape = RoundedCornerShape(22.dp),
-                        border = BorderStroke(1.dp, VelaColors.Hairline)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                customShortcuts.forEach { s ->
-                                    KeycapChip(label = s.label) {
-                                        VelaHaptics.tick(composeView)
-                                        client.sendKeyTap(s.macKeycode, s.modifiers)
-                                    }
-                                }
-                                if (customShortcuts.isNotEmpty() && smartShortcuts.isNotEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(horizontal = 2.dp)
-                                            .width(1.dp)
-                                            .height(18.dp)
-                                            .background(VelaColors.Divider)
-                                    )
-                                }
-                                smartShortcuts.forEach { s ->
-                                    KeycapChip(label = s.label, smartIndicator = true) {
-                                        VelaHaptics.tick(composeView)
-                                        client.sendKeyTap(s.macKeycode, s.modifiers)
-                                    }
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .width(1.dp)
-                                    .height(18.dp)
-                                    .background(VelaColors.Divider)
-                            )
-                            Surface(
-                                color = VelaColors.AccentCyan.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        releaseMousePointerCapture()
-                                        showShortcutEditorSheet = true
-                                    }
-                            ) {
-                                Text(
-                                    text = "+ 自定义",
-                                    color = VelaColors.AccentCyan,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Main Liquid Glass Pill + Detached Collapse Circle
-                AnimatedVisibility(
-                    visible = dockExpanded && !imeVisible,
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 }
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (isNarrowCover) 6.dp else 10.dp)
-                    ) {
-                        Surface(
-                            color = VelaColors.GlassPill,
-                            shape = RoundedCornerShape(26.dp),
-                            border = BorderStroke(1.dp, VelaColors.Hairline),
-                            modifier = Modifier.pointerInput(Unit) {
-                                val thresholdPx = 56.dp.toPx()
-                                var totalDragX = 0f
-                                var triggered = false
-                                detectHorizontalDragGestures(
-                                    onDragStart = {
-                                        totalDragX = 0f
-                                        triggered = false
-                                    },
-                                    onDragEnd = {
-                                        totalDragX = 0f
-                                        triggered = false
-                                    },
-                                    onDragCancel = {
-                                        totalDragX = 0f
-                                        triggered = false
-                                    },
-                                    onHorizontalDrag = { change, dragAmount ->
-                                        totalDragX += dragAmount
-                                        if (!triggered && abs(totalDragX) >= thresholdPx) {
-                                            triggered = true
-                                            change.consume()
-                                            val direction = if (totalDragX < 0f) +1 else -1
-                                            client.sendSwitchSpace(direction)
-                                            VelaHaptics.gestureEnd(composeView)
-                                        }
-                                    }
-                                )
-                            }
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.padding(
-                                    horizontal = if (isNarrowCover) 4.dp else 6.dp,
-                                    vertical = 4.dp
-                                )
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(dockSpacing)
-                                ) {
-                                    CapsuleIconButton(
-                                        icon = if (directTouchMode) VelaIcons.DirectTouch else VelaIcons.PointerArrow,
-                                        contentDescription = if (directTouchMode) "直触模式" else "触控板模式",
-                                        active = directTouchMode,
-                                        buttonSize = dockButtonSize,
-                                        iconSize = dockIconSize,
-                                        onClick = {
-                                            VelaHaptics.tick(composeView)
-                                            directTouchMode = !directTouchMode
-                                            showToast(if (directTouchMode) "直触模式" else "触控板模式", 1400L)
-                                        }
-                                    )
-                                    CapsuleIconButton(
-                                        icon = VelaIcons.Keyboard,
-                                        contentDescription = "输入法",
-                                        buttonSize = dockButtonSize,
-                                        iconSize = dockIconSize,
-                                        onClick = {
-                                            VelaHaptics.tick(composeView)
-                                            releaseMousePointerCapture()
-                                            imeProxyView?.showKeyboard()
-                                        }
-                                    )
-                                    CapsuleIconButton(
-                                        icon = VelaIcons.Waveform,
-                                        contentDescription = "语音输入",
-                                        active = isListeningVoice,
-                                        buttonSize = dockButtonSize,
-                                        iconSize = dockIconSize,
-                                        onClick = {
-                                            VelaHaptics.tick(composeView)
-                                            releaseMousePointerCapture()
-                                            toggleVoiceInput()
-                                        }
-                                    )
-                                    CapsuleAppSwitcherButton(
-                                        windowsList = windowsList,
-                                        appIcons = appIcons,
-                                        activeAppBundleId = activeAppBundleId,
-                                        activeAppName = activeAppName,
-                                        onClick = {
-                                            VelaHaptics.tick(composeView)
-                                            releaseMousePointerCapture()
-                                            openWindowsOverview()
-                                        }
-                                    )
-                                    CapsuleIconButton(
-                                        icon = VelaIcons.CommandKey,
-                                        contentDescription = "快捷键",
-                                        active = showShortcutStrip,
-                                        buttonSize = dockButtonSize,
-                                        iconSize = dockIconSize,
-                                        onClick = {
-                                            VelaHaptics.tick(composeView)
-                                            showShortcutStrip = !showShortcutStrip
-                                        }
-                                    )
-
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(horizontal = if (isNarrowCover) 2.dp else 4.dp)
-                                            .width(1.dp)
-                                            .height(20.dp)
-                                            .background(VelaColors.Divider)
-                                    )
-
-                                    CapsuleIconButton(
-                                        icon = VelaIcons.MoreHorizontal,
-                                        contentDescription = "更多与连接状态",
-                                        buttonSize = dockButtonSize,
-                                        iconSize = dockIconSize,
-                                        onClick = {
-                                            VelaHaptics.tick(composeView)
-                                            releaseMousePointerCapture()
-                                            showMoreSheet = true
-                                        }
-                                    )
-                                }
-
-                                // Subtle Space-swipe discovery micro-cue (horizontal drag switches desktop Spaces)
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(top = 1.dp, bottom = 1.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(3.dp)
-                                            .background(VelaColors.TextTertiary.copy(alpha = 0.55f), CircleShape)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(18.dp)
-                                            .height(2.5.dp)
-                                            .background(VelaColors.TextTertiary.copy(alpha = 0.65f), RoundedCornerShape(2.dp))
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .size(3.dp)
-                                            .background(VelaColors.TextTertiary.copy(alpha = 0.55f), CircleShape)
-                                    )
-                                }
-                            }
-                        }
-
-                        // Detached circular collapse handle
-                        Surface(
-                            color = VelaColors.GlassPill,
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, VelaColors.Hairline),
-                            modifier = Modifier
-                                .size(collapseSize)
-                                .clip(CircleShape)
-                                .semantics { contentDescription = "收起工具栏" }
-                                .clickable {
-                                    VelaHaptics.tick(composeView)
-                                    showShortcutStrip = false
-                                    dockExpanded = false
-                                }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = VelaIcons.ChevronDown,
-                                    contentDescription = "收起工具栏",
-                                    tint = VelaColors.TextPrimary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Collapsed Expand Handle: Bottom-center >=48dp touch target — ZERO Android 10+ edge-back conflict!
-            AnimatedVisibility(
-                visible = !dockExpanded && !imeVisible,
-                enter = fadeIn() + slideInVertically { it / 2 },
-                exit = fadeOut() + slideOutVertically { it / 2 },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 6.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(88.dp)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .semantics { contentDescription = "展开工具栏" }
-                        .clickable {
-                            VelaHaptics.tick(composeView)
-                            dockExpanded = true
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Surface(
-                        color = VelaColors.GlassPill,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, VelaColors.HairlineStrong)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(26.dp)
-                                    .height(3.5.dp)
-                                    .background(VelaColors.AccentCyan.copy(alpha = 0.85f), RoundedCornerShape(2.dp))
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun BoxScope.SessionSheetsOverlay() {
-        val composeView = LocalView.current
         // In-window Immersive OLED Bottom Sheets (never opens a separate Dialog window,
         // so Android system status bar and navigation bar stay 100% hidden!).
         ImmersiveOledSheet(
-            visible = showMoreSheet,
+            visible = uiState.showMoreSheet,
             maxWidth = 520.dp,
-            onDismiss = { showMoreSheet = false }
+            onDismiss = { sessionStore.setShowMoreSheet(false) }
         ) {
-                val hasPulledWindows = windowsList.any { it.onVirtual }
-                val pathKind = remember(connectedAddr) { ConnectionPathClassifier.classify(connectedAddr) }
-                val primaryStatusLine = if (isConnected) {
-                    if (!liveStillActive && liveFps > 0) "已连接 · ${liveFps}fps" else "已连接"
-                } else {
-                    statusText
+            SessionMoreSheetContent(
+                uiState = uiState,
+                windowsList = windowsList,
+                maxPanelRefreshHz = hardwareCapabilities.maxRefreshHz,
+                onToggleRemoteAudio = { toggleRemoteAudioMute() },
+                onSelectRefreshHz = { selectedHz ->
+                    sessionStore.setPreferredRefreshHz(selectedHz)
+                    VelaAppPrefs.setPreferredRefreshHz(this@SessionActivity, selectedHz)
+                    val resolvedHz = effectiveTargetRefreshHz()
+                    applyPreferredWindowRefreshRate(resolvedHz)
+                    if (sessionStore.current.isConnected) {
+                        client.sendRefreshRate(resolvedHz)
+                    }
+                    showToast("已切换至 ${resolvedHz}Hz", 1400L)
+                },
+                onSelectDisplayPlacement = { placement ->
+                    sessionStore.setDisplayPlacement(placement)
+                    VelaAppPrefs.setTabletDisplayPlacement(this@SessionActivity, placement)
+                    if (sessionStore.current.isConnected) {
+                        client.sendDisplayPlacement(placement)
+                    }
+                    val label = when (placement) {
+                        "right" -> "右侧拼接"
+                        "left" -> "左侧拼接"
+                        else -> "独立防误入"
+                    }
+                    showToast("副屏位置：$label", 1400L)
+                },
+                onSelectVideoColorMode = { mode ->
+                    sessionStore.setVideoColorMode(mode)
+                    VelaAppPrefs.setVideoColorMode(this@SessionActivity, mode)
+                    syncNdkVideoConfig(colorMode = mode)
+                    if (sessionStore.current.isConnected) {
+                        client.sendVideoQuality(mode)
+                    }
+                    val label = when (mode) {
+                        "10bit_420" -> "10-bit"
+                        "444" -> "4:4:4"
+                        "8bit_420" -> "8-bit"
+                        else -> "自动"
+                    }
+                    showToast("色彩画质：$label", 1400L)
+                },
+                onToggleClientCursor = { enabled ->
+                    sessionStore.setClientCursorEnabled(enabled)
+                    VelaAppPrefs.setClientCursorEnabled(this@SessionActivity, enabled)
+                    videoCursorOverlay?.setCursorEnabled(enabled)
+                    if (sessionStore.current.isConnected) {
+                        sendCurrentClientCapabilities()
+                    }
+                    showToast(if (enabled) "已开启本地低延迟光标" else "已关闭本地低延迟光标", 1400L)
+                },
+                onToggleSwapCtrlCmd = { enabled ->
+                    sessionStore.setSwapCtrlAndCmd(enabled)
+                    VelaAppPrefs.setSwapCtrlCmdEnabled(this@SessionActivity, enabled)
+                    showToast(
+                        if (enabled) "已开启 Ctrl ↔ ⌘ 互换" else "已恢复默认键位",
+                        1400L
+                    )
+                },
+                onToggleTelemetryHud = { enabled ->
+                    sessionStore.setTelemetryHudEnabled(enabled)
+                    VelaAppPrefs.setTelemetryHudEnabled(this@SessionActivity, enabled)
+                    if (enabled) {
+                        startTelemetryPingLoopIfNeeded()
+                        showToast("已开启性能遥测浮层", 1400L)
+                    } else {
+                        stopTelemetryPingLoop()
+                        showToast("已关闭性能遥测浮层", 1400L)
+                    }
+                },
+                onInspectAxCenter = {
+                    sessionStore.setShowMoreSheet(false)
+                    client.inspectAx(0.5f, lastFocusYNorm.coerceIn(0f, 1f))
+                },
+                onSendFileToHost = {
+                    if (!sessionStore.current.isConnected) {
+                        showToast("尚未连接到电脑", 1500L)
+                        return@SessionMoreSheetContent
+                    }
+                    sessionStore.setShowMoreSheet(false)
+                    try {
+                        openDocumentLauncher.launch(arrayOf("*/*"))
+                    } catch (_: Throwable) {
+                        showToast("无法打开文件选择器", 1800L)
+                    }
+                },
+                onToggleOrientationLock = {
+                    val locked = sessionStore.toggleOrientationLocked()
+                    sessionStore.setShowMoreSheet(false)
+                    showToast(if (locked) "已锁定屏幕方向" else "已取消方向锁定", 1500L)
+                },
+                onReturnAllWindows = {
+                    client.returnAllWindows()
+                    sessionStore.setShowMoreSheet(false)
+                    showToast("已将副屏窗口全部归位", 1600L)
+                    mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                },
+                onDisconnect = {
+                    sessionStore.setShowMoreSheet(false)
+                    markIntentionalDisconnect()
+                    finish()
                 }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    // Clean connection status card with honest transport path badge
-                    Surface(
-                        color = VelaColors.CardSurface,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, VelaColors.Hairline),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .background(
-                                        if (isConnected) VelaColors.ConnectedGreen else VelaColors.DestructiveRed,
-                                        CircleShape
-                                    )
-                            )
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = primaryStatusLine,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "$connectHostName · ${if (isPortrait) "竖屏" else "横屏"}",
-                                    fontSize = 12.sp,
-                                    color = VelaColors.TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (isConnected) {
-                                val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else Color(0xFFFF9F0A)
-                                Surface(
-                                    color = badgeColor.copy(alpha = 0.16f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.4f))
-                                ) {
-                                    Text(
-                                        text = pathKind.label,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = badgeColor,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
+            )
+        }
 
-                    // 1-tap Remote Audio Mute / Unmute chip
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val audioChipColor = if (remoteAudioEnabled) VelaColors.AccentBlue else VelaColors.TextSecondary
-                        Surface(
-                            color = if (remoteAudioEnabled) VelaColors.AccentBlue.copy(alpha = 0.16f) else VelaColors.CardSurface,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (remoteAudioEnabled) VelaColors.AccentBlue.copy(alpha = 0.45f) else VelaColors.Hairline
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable { toggleRemoteAudioMute() }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
-                                    contentDescription = if (remoteAudioEnabled) "声音开启" else "已静音",
-                                    tint = audioChipColor,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = if (remoteAudioEnabled) "声音开启" else "已静音",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (remoteAudioEnabled) VelaColors.TextPrimary else VelaColors.TextSecondary
-                                )
-                            }
-                        }
-                    }
-
-                    // Progressive-disclosure display & input tuning (v0.3 smart defaults, live overrides)
-                    Surface(
-                        color = VelaColors.CardSurface,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, VelaColors.Hairline),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            // Refresh rate: 自动 (120Hz/60Hz) / 60Hz
-                            val autoHzLabel = "自动 (${hardwareCapabilities.maxRefreshHz}Hz)"
-                            MoreOptionPillRow(
-                                label = "刷新率",
-                                options = listOf(
-                                    0 to autoHzLabel,
-                                    60 to "60Hz"
-                                ),
-                                selectedKey = if (preferredRefreshHz == 60) 60 else 0,
-                                onSelect = { selectedHz ->
-                                    preferredRefreshHz = selectedHz
-                                    VelaAppPrefs.setPreferredRefreshHz(this@SessionActivity, selectedHz)
-                                    val resolvedHz = effectiveTargetRefreshHz()
-                                    applyPreferredWindowRefreshRate(resolvedHz)
-                                    if (isConnected) {
-                                        client.sendRefreshRate(resolvedHz)
-                                    }
-                                    showToast("已切换至 ${resolvedHz}Hz", 1400L)
-                                }
-                            )
-
-                            // Extended display placement: 右侧拼接 / 左侧拼接 / 独立防误入
-                            MoreOptionPillRow(
-                                label = "副屏位置",
-                                options = listOf(
-                                    "right" to "右侧拼接",
-                                    "left" to "左侧拼接",
-                                    "corner" to "独立防误入"
-                                ),
-                                selectedKey = displayPlacement,
-                                onSelect = { placement ->
-                                    displayPlacement = placement
-                                    VelaAppPrefs.setTabletDisplayPlacement(this@SessionActivity, placement)
-                                    if (isConnected) {
-                                        client.sendDisplayPlacement(placement)
-                                    }
-                                    val label = when (placement) {
-                                        "right" -> "右侧拼接"
-                                        "left" -> "左侧拼接"
-                                        else -> "独立防误入"
-                                    }
-                                    showToast("副屏位置：$label", 1400L)
-                                }
-                            )
-
-                            // Video color mode: 自动 / 10-bit / 4:4:4 / 8-bit
-                            MoreOptionPillRow(
-                                label = "色彩画质",
-                                options = listOf(
-                                    "auto" to "自动",
-                                    "10bit_420" to "10-bit",
-                                    "444" to "4:4:4",
-                                    "8bit_420" to "8-bit"
-                                ),
-                                selectedKey = videoColorMode,
-                                onSelect = { mode ->
-                                    videoColorMode = mode
-                                    VelaAppPrefs.setVideoColorMode(this@SessionActivity, mode)
-                                    if (isConnected) {
-                                        client.sendVideoQuality(mode)
-                                    }
-                                    val label = when (mode) {
-                                        "10bit_420" -> "10-bit"
-                                        "444" -> "4:4:4"
-                                        "8bit_420" -> "8-bit"
-                                        else -> "自动"
-                                    }
-                                    showToast("色彩画质：$label", 1400L)
-                                }
-                            )
-
-                            // Local 120Hz zero-latency cursor toggle
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "本地低延迟光标",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.TextPrimary
-                                )
-                                Switch(
-                                    checked = clientCursorEnabled,
-                                    onCheckedChange = { enabled ->
-                                        clientCursorEnabled = enabled
-                                        VelaAppPrefs.setClientCursorEnabled(this@SessionActivity, enabled)
-                                        videoCursorOverlay?.setCursorEnabled(enabled)
-                                        if (isConnected) {
-                                            sendCurrentClientCapabilities()
-                                        }
-                                        showToast(if (enabled) "已开启本地低延迟光标" else "已关闭本地低延迟光标", 1400L)
-                                    },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = VelaColors.OnAccent,
-                                        checkedTrackColor = VelaColors.AccentCyan,
-                                        uncheckedThumbColor = VelaColors.TextSecondary,
-                                        uncheckedTrackColor = VelaColors.ElevatedSurface,
-                                        uncheckedBorderColor = VelaColors.HairlineStrong
-                                    )
-                                )
-                            }
-
-                            // Configurable Ctrl <-> Cmd remap for external keyboards on macOS
-                            if (!WindowsLockUnlockPolicy.isWindowsHost(hostOs)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "外接键盘 Ctrl ↔ ⌘ 互换",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = VelaColors.TextPrimary
-                                    )
-                                    Switch(
-                                        checked = swapCtrlAndCmd,
-                                        onCheckedChange = { enabled ->
-                                            swapCtrlAndCmd = enabled
-                                            VelaAppPrefs.setSwapCtrlCmdEnabled(this@SessionActivity, enabled)
-                                            showToast(
-                                                if (enabled) "已开启 Ctrl ↔ ⌘ 互换" else "已恢复默认键位",
-                                                1400L
-                                            )
-                                        },
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = VelaColors.OnAccent,
-                                            checkedTrackColor = VelaColors.AccentCyan,
-                                            uncheckedThumbColor = VelaColors.TextSecondary,
-                                            uncheckedTrackColor = VelaColors.ElevatedSurface,
-                                            uncheckedBorderColor = VelaColors.HairlineStrong
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    SheetActionRow(
-                        icon = VelaIcons.UploadFile,
-                        title = "发送文件到电脑",
-                        tint = if (isConnected) VelaColors.TextPrimary else VelaColors.TextTertiary,
-                        onClick = {
-                            if (!isConnected) {
-                                showToast("尚未连接到电脑", 1500L)
-                                return@SheetActionRow
-                            }
-                            showMoreSheet = false
-                            try {
-                                openDocumentLauncher.launch(arrayOf("*/*"))
-                            } catch (_: Throwable) {
-                                showToast("无法打开文件选择器", 1800L)
-                            }
-                        }
-                    )
-
-                    SheetActionRow(
-                        icon = VelaIcons.Lock,
-                        title = if (orientationLocked) "取消方向锁定" else "锁定屏幕方向",
-                        tint = if (orientationLocked) VelaColors.AccentBlue else VelaColors.TextPrimary,
-                        onClick = {
-                            orientationLocked = !orientationLocked
-                            showMoreSheet = false
-                            showToast(if (orientationLocked) "已锁定屏幕方向" else "已取消方向锁定", 1500L)
-                        }
-                    )
-                    if (hasPulledWindows) {
-                        SheetActionRow(
-                            icon = VelaIcons.ReturnWindows,
-                            title = "全部窗口归位",
-                            onClick = {
-                                client.returnAllWindows()
-                                showMoreSheet = false
-                                showToast("已将副屏窗口全部归位", 1600L)
-                                mainHandler.postDelayed({ client.requestWindows() }, 350L)
-                            }
-                        )
-                    }
-                    SheetActionRow(
-                        icon = VelaIcons.CloseX,
-                        title = "断开连接",
-                        tint = VelaColors.DestructiveRed,
-                        onClick = {
-                            showMoreSheet = false
-                            markIntentionalDisconnect()
-                            finish()
-                        }
-                    )
+        // Mission Control Visual Window Overview In-Window OLED Sheet
+        ImmersiveOledSheet(
+            visible = uiState.showWindowsSheet,
+            maxWidth = 780.dp,
+            onDismiss = { sessionStore.setShowWindowsSheet(false) }
+        ) {
+            VelaAppSwitcherSheetContent(
+                windowsList = windowsList,
+                appIcons = appIcons,
+                windowThumbnails = windowThumbnails,
+                activeAppBundleId = uiState.activeAppBundleId,
+                onRefresh = {
+                    client.requestWindows()
+                    client.requestWindowThumbnails()
+                },
+                onReturnAll = {
+                    VelaHaptics.gestureEnd(composeView)
+                    client.returnAllWindows()
+                    sessionStore.setShowWindowsSheet(false)
+                    showToast("已将副屏应用全部归位", 1600L)
+                    mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                },
+                onFocusWindow = { windowId ->
+                    VelaHaptics.tick(composeView)
+                    client.focusWindow(windowId)
+                    sessionStore.setShowWindowsSheet(false)
+                },
+                onReturnWindow = { windowId ->
+                    VelaHaptics.gestureEnd(composeView)
+                    client.returnWindow(windowId)
+                    mainHandler.postDelayed({ client.requestWindows() }, 350L)
+                },
+                onPullWindow = { windowId ->
+                    VelaHaptics.gestureEnd(composeView)
+                    client.pullWindow(windowId)
+                    sessionStore.setShowWindowsSheet(false)
+                    mainHandler.postDelayed({ client.requestWindows() }, 350L)
                 }
-            }
+            )
+        }
 
-            // Mission Control Visual Window Overview In-Window OLED Sheet
-            ImmersiveOledSheet(
-                visible = showWindowsSheet,
-                maxWidth = 780.dp,
-                onDismiss = { showWindowsSheet = false }
-            ) {
-                VelaAppSwitcherSheetContent(
-                    windowsList = windowsList,
-                    appIcons = appIcons,
-                    windowThumbnails = windowThumbnails,
-                    activeAppBundleId = activeAppBundleId,
-                    onRefresh = {
-                        client.requestWindows()
-                        client.requestWindowThumbnails()
-                    },
-                    onReturnAll = {
-                        VelaHaptics.gestureEnd(composeView)
-                        client.returnAllWindows()
-                        showWindowsSheet = false
-                        showToast("已将副屏应用全部归位", 1600L)
-                        mainHandler.postDelayed({ client.requestWindows() }, 350L)
-                    },
-                    onFocusWindow = { windowId ->
-                        VelaHaptics.tick(composeView)
-                        client.focusWindow(windowId)
-                        showWindowsSheet = false
-                    },
-                    onReturnWindow = { windowId ->
-                        VelaHaptics.gestureEnd(composeView)
-                        client.returnWindow(windowId)
-                        mainHandler.postDelayed({ client.requestWindows() }, 350L)
-                    },
-                    onPullWindow = { windowId ->
-                        VelaHaptics.gestureEnd(composeView)
-                        client.pullWindow(windowId)
-                        showWindowsSheet = false
-                        mainHandler.postDelayed({ client.requestWindows() }, 350L)
-                    }
-                )
-            }
-
-            // Custom Shortcut Editor In-Window OLED Sheet (zero system bar flash)
-            ImmersiveOledSheet(
-                visible = showShortcutEditorSheet,
-                maxWidth = 520.dp,
-                onDismiss = { showShortcutEditorSheet = false }
-            ) {
-                VelaShortcutEditorSheetContent(
-                    shortcuts = customShortcuts,
-                    onAddShortcut = { added ->
-                        val updated = customShortcuts + added
+        // Custom Shortcut Editor In-Window OLED Sheet (zero system bar flash)
+        ImmersiveOledSheet(
+            visible = uiState.showShortcutEditorSheet,
+            maxWidth = 520.dp,
+            onDismiss = { sessionStore.setShowShortcutEditorSheet(false) }
+        ) {
+            VelaShortcutEditorSheetContent(
+                shortcuts = customShortcuts,
+                onAddShortcut = { added ->
+                    val updated = customShortcuts + added
+                    customShortcuts = updated
+                    VelaShortcutPrefs.save(this@SessionActivity, updated)
+                    showToast("已添加快捷键 ${added.label}", 1400L)
+                },
+                onMoveUp = { idx ->
+                    if (idx in 1 until customShortcuts.size) {
+                        val updated = customShortcuts.toMutableList().apply {
+                            val item = removeAt(idx)
+                            add(idx - 1, item)
+                        }
                         customShortcuts = updated
                         VelaShortcutPrefs.save(this@SessionActivity, updated)
-                        showToast("已添加快捷键 ${added.label}", 1400L)
-                    },
-                    onMoveUp = { idx ->
-                        if (idx in 1 until customShortcuts.size) {
-                            val updated = customShortcuts.toMutableList().apply {
-                                val item = removeAt(idx)
-                                add(idx - 1, item)
-                            }
-                            customShortcuts = updated
-                            VelaShortcutPrefs.save(this@SessionActivity, updated)
-                        }
-                    },
-                    onMoveDown = { idx ->
-                        if (idx in 0 until customShortcuts.lastIndex) {
-                            val updated = customShortcuts.toMutableList().apply {
-                                val item = removeAt(idx)
-                                add(idx + 1, item)
-                            }
-                            customShortcuts = updated
-                            VelaShortcutPrefs.save(this@SessionActivity, updated)
-                        }
-                    },
-                    onDelete = { idx ->
-                        if (idx in customShortcuts.indices) {
-                            val updated = customShortcuts.toMutableList().apply { removeAt(idx) }
-                            customShortcuts = updated
-                            VelaShortcutPrefs.save(this@SessionActivity, updated)
-                        }
-                    },
-                    onResetDefaults = {
-                        customShortcuts = VelaShortcutPrefs.reset(this@SessionActivity)
-                        showToast("已恢复默认快捷键", 1400L)
                     }
-                )
-            }
+                },
+                onMoveDown = { idx ->
+                    if (idx in 0 until customShortcuts.lastIndex) {
+                        val updated = customShortcuts.toMutableList().apply {
+                            val item = removeAt(idx)
+                            add(idx + 1, item)
+                        }
+                        customShortcuts = updated
+                        VelaShortcutPrefs.save(this@SessionActivity, updated)
+                    }
+                },
+                onDelete = { idx ->
+                    if (idx in customShortcuts.indices) {
+                        val updated = customShortcuts.toMutableList().apply { removeAt(idx) }
+                        customShortcuts = updated
+                        VelaShortcutPrefs.save(this@SessionActivity, updated)
+                    }
+                },
+                onResetDefaults = {
+                    customShortcuts = VelaShortcutPrefs.reset(this@SessionActivity)
+                    showToast("已恢复默认快捷键", 1400L)
+                }
+            )
+        }
+
+        SessionLockAndUnlockOverlay(hostOs = uiState.hostOs)
     }
 
     @Composable
-    private fun BoxScope.SessionLockAndUnlockOverlay() {
+    private fun BoxScope.SessionLockAndUnlockOverlay(hostOs: String) {
         val lockDecision = WindowsLockUnlockPolicy.resolve(
             hostOs = hostOs,
             locked = isMacLocked,
@@ -2837,212 +2006,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             }
     }
 
-    @Composable
-    private fun BoxScope.ImmersiveOledSheet(
-        visible: Boolean,
-        maxWidth: Dp = 520.dp,
-        onDismiss: () -> Unit,
-        content: @Composable () -> Unit
-    ) {
-        AnimatedVisibility(
-            visible = visible,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x88000000))
-                    .clickable(onClick = onDismiss)
-            )
-        }
-        AnimatedVisibility(
-            visible = visible,
-            enter = slideInVertically { it } + fadeIn(),
-            exit = slideOutVertically { it } + fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .wrapContentWidth(Alignment.CenterHorizontally)
-                .widthIn(max = maxWidth)
-        ) {
-            Surface(
-                color = VelaColors.SheetSurface,
-                shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-                border = BorderStroke(1.dp, VelaColors.Hairline),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = false) {}
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 10.dp, bottom = 14.dp)
-                            .width(38.dp)
-                            .height(4.dp)
-                            .background(VelaColors.HairlineStrong, RoundedCornerShape(2.dp))
-                    )
-                    content()
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun CapsuleIconButton(
-        icon: ImageVector,
-        contentDescription: String,
-        active: Boolean = false,
-        buttonSize: Dp = 40.dp,
-        iconSize: Dp = 20.dp,
-        onClick: () -> Unit
-    ) {
-        Box(
-            modifier = Modifier
-                .size(buttonSize)
-                .clip(CircleShape)
-                .background(if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else Color.Transparent)
-                .semantics { this.contentDescription = contentDescription }
-                .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
-                modifier = Modifier.size(iconSize)
-            )
-        }
-    }
-
-    @Composable
-    private fun KeycapChip(
-        label: String,
-        smartIndicator: Boolean = false,
-        onClick: () -> Unit
-    ) {
-        Surface(
-            color = VelaColors.ElevatedSurface,
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(
-                1.dp,
-                if (smartIndicator) VelaColors.AccentBlue.copy(alpha = 0.4f) else VelaColors.Hairline
-            ),
-            modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onClick)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                if (smartIndicator) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(VelaColors.AccentBlue)
-                    )
-                }
-                Text(
-                    text = label,
-                    color = VelaColors.TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-    }
-
-    @Composable
-    private fun SheetActionRow(
-        icon: ImageVector,
-        title: String,
-        subtitle: String? = null,
-        tint: Color = VelaColors.TextPrimary,
-        onClick: () -> Unit
-    ) {
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, VelaColors.Hairline),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .clickable(onClick = onClick)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = tint,
-                    modifier = Modifier.size(20.dp)
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = tint)
-                    if (!subtitle.isNullOrBlank()) {
-                        Text(subtitle, fontSize = 12.sp, color = VelaColors.TextSecondary)
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun <T> MoreOptionPillRow(
-        label: String,
-        options: List<Pair<T, String>>,
-        selectedKey: T,
-        onSelect: (T) -> Unit
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = label,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = VelaColors.TextSecondary
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                options.forEach { (key, title) ->
-                    val selected = key == selectedKey
-                    Surface(
-                        color = if (selected) VelaColors.AccentBlue.copy(alpha = 0.22f) else VelaColors.OledBlack.copy(alpha = 0.45f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (selected) VelaColors.AccentBlue.copy(alpha = 0.65f) else VelaColors.Hairline
-                        ),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelect(key) }
-                    ) {
-                        Text(
-                            text = title,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     private fun applyRoundedCorners(view: View, radiusPx: Float) {
         view.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
@@ -3065,8 +2028,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             val nowVisible = imeBottom > 0
-            if (imeVisibleState != nowVisible) {
-                imeVisibleState = nowVisible
+            if (sessionStore.current.imeVisible != nowVisible) {
+                sessionStore.setImeVisible(nowVisible)
                 if (nowVisible) {
                     releaseMousePointerCapture()
                 }
@@ -3086,8 +2049,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 ): WindowInsetsCompat {
                     val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
                     val nowVisible = imeBottom > 0
-                    if (imeVisibleState != nowVisible) {
-                        imeVisibleState = nowVisible
+                    if (sessionStore.current.imeVisible != nowVisible) {
+                        sessionStore.setImeVisible(nowVisible)
                     }
                     if (imeBottom != currentImeBottomPx) {
                         currentImeBottomPx = imeBottom
@@ -3123,7 +2086,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 Gravity.CENTER
             )
             applyRoundedCorners(this, cornerPx)
-            setCursorEnabled(clientCursorEnabled)
+            setCursorEnabled(sessionStore.current.clientCursorEnabled)
         }
         this.videoSurfaceView = surfaceView
         this.videoStillOverlay = stillOverlay
@@ -3173,10 +2136,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val p = FrameSurfacePresenter(
             stillOverlayView = stillOverlay,
             onStatsUpdate = { fps, _, _, still ->
-                val wasStill = liveStillActive
-                liveFps = fps
-                liveStillActive = still
-                if (still && !wasStill && isConnected && hasFirstFrame) {
+                val prev = sessionStore.current
+                val wasStill = prev.liveStillActive
+                sessionStore.onVideoStatsUpdated(fps = fps, stillActive = still)
+                if (still && !wasStill && prev.isConnected && prev.hasFirstFrame) {
                     showAmbientBadge("4:4:4 锐化", 1800L)
                 }
             },
@@ -3196,7 +2159,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         })
 
         val engine = TouchpadGestureEngine(
-            isDirectMode = { directTouchMode },
+            isDirectMode = { sessionStore.current.directTouchMode },
             getViewportRect = { activeVideoViewport(root) },
             onMoveDelta = { dx, dy ->
                 val vp = activeVideoViewport(root)
@@ -3278,15 +2241,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         return if (shift > 0) base.copy(top = base.top - shift) else base
     }
 
-    private fun isRemoteHardwareInputActive(): Boolean =
-        isConnected &&
+    private fun isRemoteHardwareInputActive(): Boolean {
+        val snap = sessionStore.current
+        return snap.isConnected &&
             !showRfbUnlockUi &&
             !showWindowsPasswordDialog &&
             !currentLockDecision().showWindowsUserModeCard &&
-            voiceCapsuleText == null &&
-            !showWindowsSheet &&
-            !showMoreSheet &&
-            !showShortcutEditorSheet
+            snap.voiceCapsuleText == null &&
+            !snap.showWindowsSheet &&
+            !snap.showMoreSheet &&
+            !snap.showShortcutEditorSheet
+    }
 
     private fun isHardwareKeyboardEvent(event: KeyEvent): Boolean {
         if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD || event.deviceId <= 0) return false
@@ -3423,11 +2388,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 }
 
                 // Allow hardware keyboards to compose CJK through Android IME when composing or IME-focused.
+                val snap = sessionStore.current
                 val delegateToIme = HardwareInputMapper.shouldDelegateToImeForCjk(
                     keyCode = event.keyCode,
                     metaState = event.metaState,
                     imeComposingActive = composingPreview.isNotEmpty() || imeProxyView?.isComposing() == true,
-                    imeFocusActive = imeVisibleState && imeProxyView?.hasFocus() == true
+                    imeFocusActive = snap.imeVisible && imeProxyView?.hasFocus() == true
                 )
                 if (delegateToIme) {
                     return super.dispatchKeyEvent(event)
@@ -3438,8 +2404,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     val mapped = HardwareInputMapper.mapHardwareKey(
                         keyCode = event.keyCode,
                         metaState = event.metaState,
-                        hostOs = hostOs,
-                        swapCtrlAndCmd = swapCtrlAndCmd
+                        hostOs = snap.hostOs,
+                        swapCtrlAndCmd = snap.swapCtrlAndCmd
                     )
                     if (mapped != null) {
                         if (mapped.isModifierOnly && action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
@@ -3538,13 +2504,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun toggleVoiceInput() {
-        if (isListeningVoice) {
+        if (sessionStore.current.isListeningVoice) {
             speechRecognizer?.stopListening()
-            isListeningVoice = false
+            sessionStore.setListeningVoice(false)
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            voiceCapsuleText = ""
+            sessionStore.setVoiceCapsuleText("")
             return
         }
         val hasAudioPermission = ContextCompat.checkSelfPermission(
@@ -3563,23 +2529,23 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             speechRecognizer = it
         }
         sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { isListeningVoice = true }
+            override fun onReadyForSpeech(params: Bundle?) { sessionStore.setListeningVoice(true) }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { isListeningVoice = false }
-            override fun onError(error: Int) { isListeningVoice = false }
+            override fun onEndOfSpeech() { sessionStore.setListeningVoice(false) }
+            override fun onError(error: Int) { sessionStore.setListeningVoice(false) }
             override fun onResults(results: Bundle?) {
-                isListeningVoice = false
+                sessionStore.setListeningVoice(false)
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 if (!text.isNullOrBlank()) {
-                    voiceCapsuleText = text
+                    sessionStore.setVoiceCapsuleText(text)
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                 if (!text.isNullOrBlank()) {
-                    voiceCapsuleText = text
+                    sessionStore.setVoiceCapsuleText(text)
                 }
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -3599,31 +2565,26 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
             reconnectRunnable = null
-            val wasReconnect = hasConnectedOnce || isReconnecting
+            val wasReconnect = hasConnectedOnce || sessionStore.current.isReconnecting
             hasConnectedOnce = true
             reconnectBackoff.reset()
-            isReconnecting = false
-            reconnectExhausted = false
-            lastError = ""
 
-            connectedAddr = remoteAddr
-            isConnected = true
             val pathKind = ConnectionPathClassifier.classify(remoteAddr)
             val connectedLabel = if (wasReconnect) {
                 "已自动重连 · ${pathKind.label}"
             } else {
                 "已连接 · ${pathKind.label}"
             }
-            statusText = connectedLabel
+            sessionStore.onConnected(remoteAddr = remoteAddr, connectedLabel = connectedLabel)
             showToast(connectedLabel, 1800L)
             mainHandler.postDelayed({
-                if (isConnected && !intentionalDisconnect && !isDestroyed && !isFinishing) {
+                if (sessionStore.current.isConnected && !intentionalDisconnect && !isDestroyed && !isFinishing) {
                     showAmbientBadge("${effectiveTargetRefreshHz()}Hz · ${pathKind.label}", 2400L)
                 }
             }, 2000L)
             acquireLowLatencyWifiLock()
 
-            audioPlayer?.setMuted(!remoteAudioEnabled)
+            audioPlayer?.setMuted(!sessionStore.current.remoteAudioEnabled)
             if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
                 clipboardBridge?.start()
             }
@@ -3662,23 +2623,26 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             lastSentDisplayW = spec.pixelWidth
             lastSentDisplayH = spec.pixelHeight
             lastSentPortrait = spec.isPortrait
-            isPortrait = spec.isPortrait
+            sessionStore.setPortrait(spec.isPortrait)
 
             videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
                 attachActiveVideoSurface(surface)
             }
 
+            val clientId = VelaNativeClient.getClientFingerprint()
             val sent = client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
                 width = spec.pixelWidth,
                 height = spec.pixelHeight,
                 scale = spec.scale,
                 portrait = spec.isPortrait,
-                hevc = true
+                hevc = true,
+                pairingToken = connectPairingToken.ifBlank { null },
+                clientId = clientId
             )
             android.util.Log.i(
                 "Vela",
-                "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} ok=$sent"
+                "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${connectPairingToken.isNotBlank()} ok=$sent"
             )
         }
     }
@@ -3687,15 +2651,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         android.util.Log.w("Vela", "onDisconnected reason=$reason")
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
-            isConnected = false
-            hasFirstFrame = false
+            stopTelemetryPingLoop()
+            sessionStore.onDisconnected()
             if (videoDecodeRoute.onDisconnected()) {
                 client.detachVideoSurface()
             }
             videoCursorOverlay?.clearShapes()
-            fileTransferBanner = null
             clipboardBridge?.stop()
-            if (!isReconnecting) {
+            if (!sessionStore.current.isReconnecting) {
                 scheduleAutoReconnect()
             }
         }
@@ -3705,17 +2668,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         android.util.Log.e("Vela", "onError error=$error")
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
-            isConnected = false
-            lastError = error
+            stopTelemetryPingLoop()
+            sessionStore.onConnectionError(error)
             if (videoDecodeRoute.onDisconnected()) {
                 client.detachVideoSurface()
             }
             videoCursorOverlay?.clearShapes()
-            fileTransferBanner = null
             clipboardBridge?.stop()
-            if (!isReconnecting) {
-                statusText = "连接错误: $error"
-            }
         }
     }
 
@@ -3731,13 +2690,16 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         updateRemoteVideoSize(w, h)
                         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
                         sendCurrentClientCapabilities()
-                        if (videoColorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
-                            client.sendVideoQuality(videoColorMode)
+                        val colorMode = sessionStore.current.videoColorMode
+                        if (colorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
+                            client.sendVideoQuality(colorMode)
                         }
-                        if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !hasFirstFrame) {
+                        syncNdkVideoConfig(colorMode = colorMode)
+                        startTelemetryPingLoopIfNeeded()
+                        if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !sessionStore.current.hasFirstFrame) {
                             mainHandler.postDelayed({
-                                if (videoDecodeRoute.ndkActive && isConnected && currentLockDecision().keepLiveStream) {
-                                    hasFirstFrame = true
+                                if (videoDecodeRoute.ndkActive && sessionStore.current.isConnected && currentLockDecision().keepLiveStream) {
+                                    sessionStore.onFirstFrameRendered()
                                 }
                             }, 120L)
                         }
@@ -3748,13 +2710,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val audioSupported = o.optBoolean("audio_supported", false)
                         val p2pEndpointId = o.optString("p2p_endpoint_id", "").trim()
                         val fileTransferSupported = o.optBoolean("file_transfer_supported", false)
-                        hostOs = resolvedOs
+                        sessionStore.onHostCapabilities(
+                            hostOs = resolvedOs,
+                            audioSupported = audioSupported,
+                            p2pEndpointId = p2pEndpointId,
+                            fileTransferSupported = fileTransferSupported
+                        )
                         if (WindowsLockUnlockPolicy.isWindowsHost(resolvedOs) && showRfbUnlockUi) {
                             stopRfbUnlock(hideUi = true)
                         }
-                        hostAudioSupported = audioSupported
-                        hostP2pEndpointId = p2pEndpointId
-                        hostFileTransferSupported = fileTransferSupported
                         val p2pChanged = p2pEndpointId.isNotEmpty() && p2pEndpointId != connectP2pEndpointId
                         if (p2pChanged) {
                             connectP2pEndpointId = p2pEndpointId
@@ -3766,8 +2730,24 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             hostOs = resolvedOs
                         )
                         if (audioSupported) {
-                            audioPlayer?.setMuted(!remoteAudioEnabled)
-                            client.sendAudioControl(remoteAudioEnabled)
+                            val enabled = sessionStore.current.remoteAudioEnabled
+                            audioPlayer?.setMuted(!enabled)
+                            client.sendAudioControl(enabled)
+                        }
+                    }
+                    root.has("Pong") -> {
+                        val o = root.getJSONObject("Pong")
+                        val sample = SessionControlParser.parsePong(o)
+                        val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                        sessionStore.onPongReceived(sample = sample, nowUs = nowUs)
+                    }
+                    root.has("AxInspectResponse") -> {
+                        val o = root.getJSONObject("AxInspectResponse")
+                        val snapshot = SessionControlParser.parseAxInspectResponse(o)
+                        if (snapshot.hasContent) {
+                            sessionStore.onAxInspectReceived(snapshot)
+                        } else {
+                            showToast("当前位置未检测到可读取的语义节点", 1600L)
                         }
                     }
                     root.has("ClipboardPush") -> {
@@ -3797,13 +2777,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     )
                                 }
                                 showToast("已拒绝超大文件：$safeName（上限 512 MB）", 2600L)
-                            } else if (sessionAutoAcceptFiles || VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)) {
+                            } else if (sessionStore.current.sessionAutoAcceptFiles || VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)) {
                                 acceptIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes))
                             } else {
-                                pendingIncomingFileOffer?.let { previous ->
+                                sessionStore.current.pendingIncomingFileOffer?.let { previous ->
                                     rejectIncomingFileOffer(previous, "被新文件请求替代", silent = true)
                                 }
-                                pendingIncomingFileOffer = PendingIncomingFileOffer(transferId, safeName, sizeBytes)
+                                sessionStore.onIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes))
                             }
                         }
                     }
@@ -3815,14 +2795,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val pending = pendingOutgoingFiles[transferId]
                         if (pending != null) {
                             if (accepted) {
-                                fileTransferBanner = "正在发送 ${pending.filename}…"
+                                sessionStore.setFileTransferBanner("正在发送 ${pending.filename}…")
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     val started = client.sendFile(transferId, pending.tempFile.absolutePath)
                                     if (!started) {
                                         pendingOutgoingFiles.remove(transferId)
                                         pending.tempFile.delete()
                                         withContext(Dispatchers.Main) {
-                                            fileTransferBanner = null
+                                            sessionStore.setFileTransferBanner(null)
                                             showToast("发送失败：当前传输内核未就绪", 2400L)
                                         }
                                     }
@@ -3830,7 +2810,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             } else {
                                 pendingOutgoingFiles.remove(transferId)
                                 pending.tempFile.delete()
-                                fileTransferBanner = null
+                                sessionStore.setFileTransferBanner(null)
                                 showToast(
                                     if (reason.isNotBlank()) "电脑拒绝接收：$reason" else "电脑已拒绝接收 ${pending.filename}",
                                     2400L
@@ -3848,19 +2828,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val pending = pendingOutgoingFiles[transferId]
                         if (error.isNotBlank()) {
                             pendingOutgoingFiles.remove(transferId)?.tempFile?.delete()
-                            fileTransferBanner = null
+                            sessionStore.setFileTransferBanner(null)
                             showToast("文件传输失败：$error", 2800L)
                         } else if (done) {
                             val removed = pendingOutgoingFiles.remove(transferId)
                             removed?.tempFile?.delete()
-                            fileTransferBanner = null
+                            sessionStore.setFileTransferBanner(null)
                             if (removed != null) {
                                 showToast("已发送：${removed.filename}", 2200L)
                             }
                         } else if (totalBytes > 0L) {
                             val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
                             val label = pending?.filename ?: "文件"
-                            fileTransferBanner = "传输中 $label · $pct%"
+                            sessionStore.setFileTransferBanner("传输中 $label · $pct%")
                         }
                     }
                     root.has("DisplayChanged") -> {
@@ -3871,10 +2851,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                     root.has("FocusRequiredNotice") -> {
                         val o = root.getJSONObject("FocusRequiredNotice")
-                        focusNotice = Triple(
-                            o.optString("reason"),
-                            o.optDouble("x_norm", 0.5).toFloat(),
-                            o.optDouble("y_norm", 0.5).toFloat()
+                        sessionStore.setFocusNotice(
+                            FocusBorrowNotice(
+                                reason = o.optString("reason"),
+                                xNorm = o.optDouble("x_norm", 0.5).toFloat(),
+                                yNorm = o.optDouble("y_norm", 0.5).toFloat()
+                            )
                         )
                     }
                     root.has("WindowListResponse") -> {
@@ -3969,9 +2951,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                     root.has("ActiveAppChanged") -> {
                         val o = root.getJSONObject("ActiveAppChanged")
-                        activeAppBundleId = o.optString("bundle_id")
-                        activeAppName = o.optString("app_name")
-                        activeAppIsTerminal = o.optBoolean("is_terminal", false)
+                        sessionStore.onActiveAppChanged(
+                            bundleId = o.optString("bundle_id"),
+                            appName = o.optString("app_name"),
+                            isTerminal = o.optBoolean("is_terminal", false)
+                        )
                     }
                     root.has("TextInputFocus") -> {
                         val o = root.getJSONObject("TextInputFocus")
@@ -3997,8 +2981,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         if (suggestedUser.isNotBlank() && rfbSuggestedUsername.isBlank()) {
                             rfbSuggestedUsername = suggestedUser
                         }
+                        val activeHostOs = sessionStore.current.hostOs
                         val decision = WindowsLockUnlockPolicy.resolve(
-                            hostOs = hostOs,
+                            hostOs = activeHostOs,
                             locked = locked,
                             screenSharingAvailable = sharingAvail
                         )
@@ -4007,7 +2992,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             windowsUnlockError = ""
                             refreshBiometricVaultState()
                             if (decision.useMacRfb) {
-                                hasFirstFrame = false
+                                sessionStore.resetFirstFrame()
                                 showRfbUnlockUi = true
                                 if (rfbConnected) {
                                     // Resume RFB live lock-screen view if the idle keepalive socket is already open
@@ -4031,7 +3016,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 if (decision.keepLiveStream) {
                                     // Case A: Windows SYSTEM service active — keep live Winlogon stream visible.
                                     if (videoDecodeRoute.ndkActive && remoteVideoWidth > 0 && remoteVideoHeight > 0) {
-                                        hasFirstFrame = true
+                                        sessionStore.onFirstFrameRendered()
                                     }
                                     client.requestKeyframe()
                                     if (
@@ -4046,7 +3031,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     }
                                 } else {
                                     // Case B: Windows user/portable mode — show clean non-RFB informational card.
-                                    hasFirstFrame = false
+                                    sessionStore.resetFirstFrame()
                                     showWindowsPasswordDialog = false
                                     autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
                                     autoBiometricRunnable = null
@@ -4077,9 +3062,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 showRfbUnlockUi = false
                                 if (videoDecodeRoute.ndkActive) {
                                     client.requestKeyframe()
-                                    hasFirstFrame = true
+                                    sessionStore.onFirstFrameRendered()
                                 }
-                                showToast(WindowsLockUnlockPolicy.unlockedToastText(hostOs), 1800L)
+                                showToast(WindowsLockUnlockPolicy.unlockedToastText(activeHostOs), 1800L)
                             }
                         }
                     }
@@ -4494,7 +3479,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun currentLockDecision(): LockScreenDecision =
         WindowsLockUnlockPolicy.resolve(
-            hostOs = hostOs,
+            hostOs = sessionStore.current.hostOs,
             locked = isMacLocked,
             screenSharingAvailable = macScreenSharingAvailable
         )
@@ -4612,7 +3597,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             WINDOWS_UNLOCK_FALLBACK_RETURN_DELAY_MS
         )
         mainHandler.postDelayed({
-            if (!isFinishing && !isDestroyed && isConnected && isMacLocked && currentLockDecision().canSendSas) {
+            if (!isFinishing && !isDestroyed && sessionStore.current.isConnected && isMacLocked && currentLockDecision().canSendSas) {
                 client.sendKeyTap(WindowsLockUnlockPolicy.RETURN_MAC_KEYCODE)
             }
         }, returnDelayMs)
@@ -4628,7 +3613,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (retryChars == null) return@Runnable
             val decision = currentLockDecision()
             if (
-                isConnected &&
+                sessionStore.current.isConnected &&
                 isMacLocked &&
                 !decision.useMacRfb &&
                 decision.canSendSas &&
@@ -4818,15 +3803,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (width > 0 && height > 0) {
                 updateRemoteVideoSize(width, height)
             }
-            hasFirstFrame = true
+            sessionStore.onFirstFrameRendered()
         }
     }
 
     override fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
         if (intentionalDisconnect) return
         ndkTelemetryActive.set(true)
-        if (!hasFirstFrame && fps > 0) {
-            mainHandler.post { hasFirstFrame = true }
+        if (!sessionStore.current.hasFirstFrame && fps > 0) {
+            mainHandler.post { sessionStore.onFirstFrameRendered() }
         }
         presenter?.onExternalFpsReport(fps, gopId, frameId, width, height)
     }
@@ -4834,8 +3819,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) {
         if (intentionalDisconnect) return
         ndkTelemetryActive.set(true)
-        if (!hasFirstFrame) {
-            mainHandler.post { hasFirstFrame = true }
+        if (!sessionStore.current.hasFirstFrame) {
+            mainHandler.post { sessionStore.onFirstFrameRendered() }
         }
         presenter?.onExternalVideoFrameMeta(gopId, frameId, width, height, renderedFramesDelta = 1)
     }
@@ -4865,8 +3850,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 mainHandler.post { updateRemoteVideoSize(width, height) }
             }
         }
-        if (!hasFirstFrame) {
-            mainHandler.post { hasFirstFrame = true }
+        if (!sessionStore.current.hasFirstFrame) {
+            mainHandler.post { sessionStore.onFirstFrameRendered() }
         }
         presenter?.submitVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload)
     }
@@ -4880,8 +3865,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         payload: ByteArray
     ) {
         if (intentionalDisconnect) return
-        if (!hasFirstFrame) {
-            mainHandler.post { hasFirstFrame = true }
+        if (!sessionStore.current.hasFirstFrame) {
+            mainHandler.post { sessionStore.onFirstFrameRendered() }
         }
         // Display 250ms 4:4:4 BitmapOverlay in Kotlin mode AND seamlessly in NDK mode once NDK
         // telemetry is active so StillFrameGuard clears the overlay immediately on motion resume.
@@ -4926,8 +3911,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun toggleRemoteAudioMute() {
-        val nextEnabled = !remoteAudioEnabled
-        remoteAudioEnabled = nextEnabled
+        val nextEnabled = !sessionStore.current.remoteAudioEnabled
+        sessionStore.setRemoteAudioEnabled(nextEnabled)
         audioPlayer?.setMuted(!nextEnabled)
         client.sendAudioControl(nextEnabled)
         showToast(if (nextEnabled) "声音已开启" else "已静音", 1400L)
@@ -4957,13 +3942,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun handlePickedOutgoingFile(uri: Uri) {
-        if (!isConnected) {
+        if (!sessionStore.current.isConnected) {
             showToast("尚未连接到电脑", 1600L)
             return
         }
         val filename = resolveDisplayName(uri)
         val transferId = nextTransferId.incrementAndGet()
-        fileTransferBanner = "正在准备 $filename…"
+        sessionStore.setFileTransferBanner("正在准备 $filename…")
         lifecycleScope.launch(Dispatchers.IO) {
             val outDir = File(cacheDir, "outgoing").apply { mkdirs() }
             val tempFile = File(outDir, "${transferId}_$filename")
@@ -4977,7 +3962,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 if (sizeBytes <= 0L) {
                     tempFile.delete()
                     withContext(Dispatchers.Main) {
-                        fileTransferBanner = null
+                        sessionStore.setFileTransferBanner(null)
                         showToast("文件为空，未发送", 2000L)
                     }
                     return@launch
@@ -4992,18 +3977,20 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 val offered = client.sendFileOffer(transferId, filename, sizeBytes, sha256Hex)
                 withContext(Dispatchers.Main) {
                     if (offered) {
-                        fileTransferBanner = "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
+                        sessionStore.setFileTransferBanner(
+                            "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
+                        )
                     } else {
                         pendingOutgoingFiles.remove(transferId)
                         tempFile.delete()
-                        fileTransferBanner = null
+                        sessionStore.setFileTransferBanner(null)
                         showToast("发送文件请求失败", 2000L)
                     }
                 }
             } catch (t: Throwable) {
                 tempFile.delete()
                 withContext(Dispatchers.Main) {
-                    fileTransferBanner = null
+                    sessionStore.setFileTransferBanner(null)
                     showToast("读取文件失败：${t.message.orEmpty()}", 2400L)
                 }
             }
@@ -5011,11 +3998,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun acceptIncomingFileOffer(offer: PendingIncomingFileOffer) {
-        if (pendingIncomingFileOffer?.transferId == offer.transferId) {
-            pendingIncomingFileOffer = null
-        }
+        sessionStore.clearIncomingFileOffer(offer.transferId)
         lifecycleScope.launch(Dispatchers.IO) {
             client.setDownloadDir(resolveDownloadDir().absolutePath)
+            client.authorizeFileTransfer(
+                transferId = offer.transferId,
+                maxSizeBytes = offer.sizeBytes.coerceIn(0L, MAX_INCOMING_FILE_BYTES)
+            )
             client.sendFileResponse(offer.transferId, accepted = true, reason = "")
         }
         val sizeLabel = if (offer.sizeBytes > 0L) {
@@ -5023,7 +4012,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         } else {
             ""
         }
-        fileTransferBanner = "正在接收 ${offer.filename}$sizeLabel…"
+        sessionStore.setFileTransferBanner("正在接收 ${offer.filename}$sizeLabel…")
         showToast("开始接收文件：${offer.filename}", 1800L)
     }
 
@@ -5032,9 +4021,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         reason: String,
         silent: Boolean = false
     ) {
-        if (pendingIncomingFileOffer?.transferId == offer.transferId) {
-            pendingIncomingFileOffer = null
-        }
+        sessionStore.clearIncomingFileOffer(offer.transferId)
         lifecycleScope.launch(Dispatchers.IO) {
             client.sendFileResponse(offer.transferId, accepted = false, reason = reason)
         }
@@ -5095,7 +4082,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         lifecycleScope.launch(Dispatchers.IO) {
             exportToPublicDownloads(file)
             withContext(Dispatchers.Main) {
-                fileTransferBanner = null
+                sessionStore.setFileTransferBanner(null)
                 val sizeLabel = if (sizeBytes > 0L) {
                     " (${VelaFileTransferUtils.formatByteSize(sizeBytes)})"
                 } else {
@@ -5108,6 +4095,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onDestroy() {
         markIntentionalDisconnect()
+        stopTelemetryPingLoop()
         stopNdkTelemetryPolling()
         releaseMousePointerCapture()
         unregisterNetworkRoamingCallback()

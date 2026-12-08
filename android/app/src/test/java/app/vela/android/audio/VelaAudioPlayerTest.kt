@@ -78,4 +78,143 @@ class VelaAudioPlayerTest {
         assertEquals(false, player.isMuted())
         player.release()
     }
+
+    @Test
+    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo15To25Ms() {
+        val jb = AudioJitterBuffer()
+        assertTrue(jb.targetDelayMs in 15..25)
+
+        fun pkt(seq: Int, ptsMs: Long): AudioPacket = AudioPacket(
+            seq = seq,
+            ptsUs = ptsMs * 1_000L,
+            sampleRate = 48_000,
+            channels = 2,
+            codec = VelaAudioPlayer.CODEC_OPUS,
+            payload = byteArrayOf(seq.toByte()),
+            durationMs = 10
+        )
+
+        // Arrival order: 2, 1, 3 (each 10ms) -> should prime after 20ms buffered and emit 1, 2, 3!
+        jb.offer(pkt(2, 20L), nowMs = 100L)
+        assertTrue(jb.pollNext(nowMs = 105L) is AudioPlayoutStep.Wait)
+
+        jb.offer(pkt(1, 10L), nowMs = 108L)
+        jb.offer(pkt(3, 30L), nowMs = 115L)
+
+        val step1 = jb.pollNext(nowMs = 120L)
+        assertTrue(step1 is AudioPlayoutStep.Play)
+        assertEquals(1, (step1 as AudioPlayoutStep.Play).packet.seq)
+
+        // Late duplicate of seq=1 must be dropped silently
+        jb.offer(pkt(1, 10L), nowMs = 122L)
+
+        val step2 = jb.pollNext(nowMs = 130L)
+        assertTrue(step2 is AudioPlayoutStep.Play)
+        assertEquals(2, (step2 as AudioPlayoutStep.Play).packet.seq)
+
+        val step3 = jb.pollNext(nowMs = 140L)
+        assertTrue(step3 is AudioPlayoutStep.Play)
+        assertEquals(3, (step3 as AudioPlayoutStep.Play).packet.seq)
+
+        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [15, 25]ms
+        var t = 200L
+        for (s in 4..30) {
+            t += if (s % 2 == 0) 2L else 35L
+            jb.offer(pkt(s, s * 10L), nowMs = t)
+            assertTrue("Target delay must remain within 15..25ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 15..25)
+        }
+        assertEquals(25, jb.targetDelayMs)
+    }
+
+    @Test
+    fun jitterBufferEmitsConcealOnMissingSequenceAndResyncsOnLargeGap() {
+        val jb = AudioJitterBuffer()
+        fun pkt(seq: Int): AudioPacket = AudioPacket(
+            seq = seq,
+            ptsUs = seq * 10_000L,
+            sampleRate = 48_000,
+            channels = 2,
+            codec = VelaAudioPlayer.CODEC_OPUS,
+            payload = byteArrayOf(1, 2),
+            durationMs = 10
+        )
+
+        // Prime with seq 10, 11, then skip 12 and deliver 13, 14
+        jb.offer(pkt(10), nowMs = 0L)
+        jb.offer(pkt(11), nowMs = 10L)
+        jb.offer(pkt(13), nowMs = 30L)
+        jb.offer(pkt(14), nowMs = 40L)
+
+        assertEquals(10, (jb.pollNext(40L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(11, (jb.pollNext(50L) as AudioPlayoutStep.Play).packet.seq)
+
+        // seq 12 is missing while >=20ms (13, 14) is buffered -> must emit Conceal(12), then Play(13)
+        val conceal = jb.pollNext(60L)
+        assertTrue("Missing packet should trigger PLC concealment, got $conceal", conceal is AudioPlayoutStep.Conceal)
+        assertEquals(12, (conceal as AudioPlayoutStep.Conceal).missingSeq)
+        assertEquals(13, (jb.pollNext(70L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(14, (jb.pollNext(80L) as AudioPlayoutStep.Play).packet.seq)
+
+        // Large jump (seq 15..24 lost -> seq 25 arrives) must resync directly without infinite PLC
+        jb.offer(pkt(25), nowMs = 180L)
+        val resync = jb.pollNext(180L)
+        assertTrue(resync is AudioPlayoutStep.Play)
+        assertEquals(25, (resync as AudioPlayoutStep.Play).packet.seq)
+    }
+
+    @Test
+    fun jitterBufferHandles32BitSequenceWraparoundCleanly() {
+        val jb = AudioJitterBuffer()
+        fun pkt(seq: Int, ptsMs: Long): AudioPacket = AudioPacket(
+            seq = seq,
+            ptsUs = ptsMs * 1_000L,
+            sampleRate = 48_000,
+            channels = 2,
+            codec = VelaAudioPlayer.CODEC_OPUS,
+            payload = byteArrayOf(7),
+            durationMs = 10
+        )
+        val s0 = Int.MAX_VALUE - 1
+        val s1 = Int.MAX_VALUE
+        val s2 = Int.MIN_VALUE // Int.MAX_VALUE + 1 wraps to Int.MIN_VALUE
+        jb.offer(pkt(s1, 20L), nowMs = 10L)
+        jb.offer(pkt(s0, 10L), nowMs = 12L)
+        jb.offer(pkt(s2, 30L), nowMs = 20L)
+
+        assertEquals(s0, (jb.pollNext(30L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(s1, (jb.pollNext(40L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(s2, (jb.pollNext(50L) as AudioPlayoutStep.Play).packet.seq)
+    }
+
+    @Test
+    fun pcmConcealerAttenuatesSmoothlyAndFadesInOnRecovery() {
+        val concealer = AudioPcmConcealer()
+        val sampleRate = 48_000
+        val channels = 2
+        val samples = 480 // 10ms @ 48kHz
+        val goodFrame = ByteArray(samples * channels * 2)
+        val bb = ByteBuffer.wrap(goodFrame).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(samples * channels) { bb.putShort(20_000) }
+
+        concealer.onGoodPcmFrame(goodFrame, goodFrame.size, sampleRate, channels)
+
+        val (plc1, len1) = concealer.generateConcealmentFrame(sampleRate, channels, durationMs = 10)
+        assertEquals(goodFrame.size, len1)
+        val plc1Start = ByteBuffer.wrap(plc1, 0, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
+        val plc1End = ByteBuffer.wrap(plc1, len1 - 2, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
+        assertTrue("First PLC frame must attenuate smoothly ($plc1Start -> $plc1End)", plc1Start in 10_000..16_000)
+        assertTrue("PLC frame must decay toward its tail", plc1End < plc1Start)
+
+        val (plc2, _) = concealer.generateConcealmentFrame(sampleRate, channels, durationMs = 10)
+        val plc2Start = ByteBuffer.wrap(plc2, 0, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
+        assertTrue("Consecutive PLC frame must continue decaying", plc2Start < plc1Start)
+
+        // Recovery good frame must apply linear fade-in on first sample (avoiding step click)
+        val recovery = goodFrame.copyOf()
+        concealer.onGoodPcmFrame(recovery, recovery.size, sampleRate, channels)
+        val recoveredFirst = ByteBuffer.wrap(recovery, 0, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
+        val recoveredTail = ByteBuffer.wrap(recovery, recovery.size - 2, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
+        assertTrue("First recovery sample should ramp up smoothly ($recoveredFirst)", recoveredFirst < 1_000)
+        assertEquals("Tail of recovery frame remains full scale", 20_000, recoveredTail)
+    }
 }

@@ -152,4 +152,50 @@ class VelaHostStoreTest {
         assertEquals("电脑", neutral.osDisplayLabel)
         assertEquals("PC", neutral.osShortTag)
     }
+
+    @Test
+    fun persistsAndPreservesPairingTokenAcrossManualEdits() {
+        val prefs = MapPrefs()
+        val fp = "9".repeat(64)
+        val (_, created) = VelaHostStore.upsertHost(
+            prefs = prefs,
+            name = "M4 Pro",
+            lanIp = "192.168.1.20",
+            remoteIp = "",
+            port = 47890,
+            fingerprint = fp,
+            p2pEndpointId = "p2p-m4",
+            hostOs = "macos",
+            pairingToken = "pair-secret-01"
+        )
+        assertEquals("pair-secret-01", created.pairingToken)
+
+        // Reloading from prefs must restore pairingToken
+        val reloaded = VelaHostStore.load(prefs).selectedHost
+        assertEquals("pair-secret-01", reloaded?.pairingToken)
+
+        // Manual edit passing pairingToken = null must preserve existing pairingToken
+        val (_, edited) = VelaHostStore.upsertHost(
+            prefs = prefs,
+            explicitHostId = created.id,
+            name = "M4 Pro Desk",
+            lanIp = "192.168.1.25",
+            remoteIp = "100.64.0.5",
+            port = 47890,
+            fingerprint = fp,
+            p2pEndpointId = "p2p-m4",
+            hostOs = "macos",
+            pairingToken = null
+        )
+        assertEquals("pair-secret-01", edited.pairingToken)
+        assertEquals("192.168.1.25", edited.lanIp)
+
+        // Explicit clearPairingToken wipes stored token cleanly
+        val cleared = VelaHostStore.updateHostMetadata(
+            prefs = prefs,
+            hostId = created.id,
+            clearPairingToken = true
+        )
+        assertEquals("", cleared.selectedHost?.pairingToken)
+    }
 }
