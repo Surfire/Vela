@@ -62,7 +62,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
-    private var windowOpGenerations: [UInt32: UInt64] = [:]
+    public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
     private var pressedMouseButton: VelaMouseButton?
     private var rejectedMouseButtons: Set<VelaMouseButton> = []
@@ -1614,17 +1614,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func nextWindowGeneration(for windowId: UInt32) -> UInt64 {
-        stateLock.withLock {
-            let next = (windowOpGenerations[windowId] ?? 0) &+ 1
-            windowOpGenerations[windowId] = next
-            return next
-        }
+        windowGenerations.nextGeneration(for: windowId)
     }
 
     private func isCurrentWindowGeneration(_ gen: UInt64, for windowId: UInt32) -> Bool {
-        stateLock.withLock {
-            windowOpGenerations[windowId] == gen
-        }
+        windowGenerations.isCurrent(gen, for: windowId)
     }
 
     /// Spaced 3-step cross-display placement (`POS -> 80ms -> SIZE -> 80ms -> POS`):

@@ -2642,4 +2642,230 @@ final class VelaHostCoreTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Wave 2 Modular Architecture: WorkspaceProfileStore, WindowOrchestrator, SessionTelemetry
+
+    func testWorkspaceProfileStorePersistencePerDeviceIsolationPermissionsAndCorruptionRecovery() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-profiles-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let storeURL = tempDir.appendingPathComponent("workspace-profiles.json", isDirectory: false)
+
+        // 1. Save distinct profiles for phone, foldable, and tablet
+        let store = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertFalse(store.didRecoverFromCorruption)
+        XCTAssertNil(store.profile(forClient: "Pixel 9 Pro"))
+
+        store.saveProfile(
+            forClient: "Pixel 9 Pro",
+            displayPlacement: .corner,
+            targetRefreshHz: 60,
+            colorMode: .sdr8Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        store.saveProfile(
+            forClient: "Xiaomi Pad 7 Ultra",
+            displayPlacement: .right,
+            targetRefreshHz: 120,
+            colorMode: .hdr10Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        store.saveProfile(
+            forClient: "Galaxy Z Fold 6",
+            displayPlacement: .left,
+            targetRefreshHz: 120,
+            colorMode: .chroma444,
+            preferredScale: 1,
+            synchronous: true
+        )
+
+        // Verify strict 0o600 POSIX permissions on persisted profile store
+        let attrs = try FileManager.default.attributesOfItem(atPath: storeURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600)
+
+        // 2. Reload from disk and verify exact per-device isolation + case/whitespace key normalization
+        let reloaded = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertFalse(reloaded.didRecoverFromCorruption)
+
+        let phone = try XCTUnwrap(reloaded.profile(forClient: "  pixel 9 PRO "))
+        XCTAssertEqual(phone.resolvedPlacement, .corner)
+        XCTAssertEqual(phone.targetRefreshHz, 60)
+        XCTAssertEqual(phone.resolvedColorMode, .sdr8Bit420)
+        XCTAssertEqual(phone.preferredScale, 2)
+
+        let tablet = try XCTUnwrap(reloaded.profile(forClient: "Xiaomi Pad 7 Ultra"))
+        XCTAssertEqual(tablet.resolvedPlacement, .right)
+        XCTAssertEqual(tablet.targetRefreshHz, 120)
+        XCTAssertEqual(tablet.resolvedColorMode, .hdr10Bit420)
+        XCTAssertEqual(tablet.preferredScale, 2)
+
+        let foldable = try XCTUnwrap(reloaded.profile(forClient: "Galaxy Z Fold 6"))
+        XCTAssertEqual(foldable.resolvedPlacement, .left)
+        XCTAssertEqual(foldable.targetRefreshHz, 120)
+        XCTAssertEqual(foldable.resolvedColorMode, .chroma444)
+        XCTAssertEqual(foldable.preferredScale, 1)
+
+        // 3. Corruption recovery: write truncated garbage JSON, ensure store recovers without crash and saves cleanly
+        try Data("{corrupt-json".utf8).write(to: storeURL, options: .atomic)
+        let recovered = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertTrue(recovered.didRecoverFromCorruption)
+        XCTAssertTrue(recovered.allProfiles().isEmpty)
+
+        recovered.saveProfile(forClient: "Pixel 9 Pro", displayPlacement: .right, targetRefreshHz: 120, synchronous: true)
+        let verifiedAfterRecovery = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertFalse(verifiedAfterRecovery.didRecoverFromCorruption)
+        XCTAssertEqual(verifiedAfterRecovery.profile(forClient: "Pixel 9 Pro")?.resolvedPlacement, .right)
+        XCTAssertEqual(verifiedAfterRecovery.profile(forClient: "Pixel 9 Pro")?.targetRefreshHz, 120)
+    }
+
+    func testWindowOrchestratorGenerationCancellationPidAutoFollowAndIconDedup() {
+        // 1. Per-window generation token cancellation
+        let tracker = WindowOperationGenerationTracker()
+        let g1 = tracker.nextGeneration(for: 100)
+        let gOther = tracker.nextGeneration(for: 200)
+        XCTAssertTrue(tracker.isCurrent(g1, for: 100))
+        XCTAssertTrue(tracker.isCurrent(gOther, for: 200))
+
+        let g2 = tracker.nextGeneration(for: 100)
+        XCTAssertFalse(tracker.isCurrent(g1, for: 100))
+        XCTAssertTrue(tracker.isCurrent(g2, for: 100))
+        XCTAssertTrue(tracker.isCurrent(gOther, for: 200))
+
+        tracker.invalidate(windowId: 100)
+        XCTAssertFalse(tracker.isCurrent(g2, for: 100))
+        tracker.reset()
+        XCTAssertFalse(tracker.isCurrent(gOther, for: 200))
+
+        // 2. Stateful PID-correlated auto-follow & known-window deduplication
+        let orchestrator = WindowOrchestrator()
+        orchestrator.seedKnownWindows([1001])
+        orchestrator.recordRemoteInput(at: 100.0)
+        orchestrator.recordActivatedOrLaunchedPid(500)
+
+        let bgCandidate = AutoFollowWindowCandidate(
+            windowId: 2001,
+            pid: 999,
+            appName: "BackgroundApp",
+            bundleId: "com.example.bg",
+            bounds: CGRect(x: 0, y: 0, width: 900, height: 600),
+            isOnVirtualDisplay: false
+        )
+        let launchedCandidate = AutoFollowWindowCandidate(
+            windowId: 2002,
+            pid: 500,
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            bounds: CGRect(x: 50, y: 50, width: 1000, height: 700),
+            isOnVirtualDisplay: false
+        )
+
+        let firstPull = orchestrator.evaluateAutoFollow(
+            candidates: [bgCandidate, launchedCandidate],
+            isVirtualDisplayActive: true,
+            nowUptime: 100.4,
+            localPhysicalHidIdleSec: 3.0,
+            frontmostPid: 500,
+            hostPid: 42
+        )
+        XCTAssertEqual(firstPull, [2002])
+
+        // Re-running with same candidates must NOT re-pull already-known windows
+        let secondPull = orchestrator.evaluateAutoFollow(
+            candidates: [bgCandidate, launchedCandidate],
+            isVirtualDisplayActive: true,
+            nowUptime: 100.6,
+            localPhysicalHidIdleSec: 3.2,
+            frontmostPid: 500,
+            hostPid: 42
+        )
+        XCTAssertEqual(secondPull, [])
+
+        // 3. Icon deduplication across window list reconciliations
+        let win1 = VelaWindowInfo(windowId: 3001, pid: 500, appName: "Safari", bundleId: "com.apple.Safari", title: "Docs", displayIndex: 1, isOnVirtualDisplay: false)
+        let win2 = VelaWindowInfo(windowId: 3002, pid: 500, appName: "Safari", bundleId: "com.apple.Safari", title: "Mail", displayIndex: 1, isOnVirtualDisplay: false)
+        let firstReconcile = orchestrator.reconcileWindowList([win1, win2], autoFollowPending: false)
+        XCTAssertEqual(firstReconcile.missingBundleIds, ["com.apple.Safari"])
+        XCTAssertEqual(firstReconcile.pidMap["com.apple.Safari"], 500)
+
+        let secondReconcile = orchestrator.reconcileWindowList([win1, win2], autoFollowPending: false)
+        XCTAssertTrue(secondReconcile.missingBundleIds.isEmpty)
+
+        orchestrator.resetSessionState(clearIconCache: true)
+        let afterReset = orchestrator.reconcileWindowList([win1], autoFollowPending: false)
+        XCTAssertEqual(afterReset.missingBundleIds, ["com.apple.Safari"])
+    }
+
+    func testSessionTelemetryPercentilesRingWraparoundAndOptInGate() {
+        // 1. Exact nearest-rank percentiles over 1...100
+        let ring = ZeroAllocLatencyRing(capacity: 128)
+        XCTAssertEqual(ring.percentiles(), .empty)
+        for v: UInt32 in 1...100 {
+            ring.record(v)
+        }
+        let p = ring.percentiles()
+        XCTAssertEqual(p.count, 100)
+        XCTAssertEqual(p.minUs, 1)
+        XCTAssertEqual(p.p50Us, 50)
+        XCTAssertEqual(p.p95Us, 95)
+        XCTAssertEqual(p.p99Us, 99)
+        XCTAssertEqual(p.maxUs, 100)
+
+        // 2. Ring wraparound retains exact latest `capacity` samples
+        let smallRing = ZeroAllocLatencyRing(capacity: 16)
+        for v: UInt32 in 1...40 {
+            smallRing.record(v * 100)
+        }
+        let wrapped = smallRing.percentiles()
+        XCTAssertEqual(wrapped.count, 16)
+        XCTAssertEqual(wrapped.minUs, 2500)
+        XCTAssertEqual(wrapped.maxUs, 4000)
+
+        // 3. SessionTelemetry is opt-in (disabled by default = zero recording overhead)
+        let telemetry = SessionTelemetry()
+        XCTAssertFalse(telemetry.isEnabled)
+        telemetry.recordEncode(durationUs: 2400, byteCount: 16_384)
+        telemetry.recordPingProcessing(durationUs: 120)
+        telemetry.recordEncodeError()
+        let disabledSnap = telemetry.snapshot()
+        XCTAssertFalse(disabledSnap.enabled)
+        XCTAssertEqual(disabledSnap.encodedFrames, 0)
+        XCTAssertEqual(disabledSnap.encodeErrors, 0)
+        XCTAssertEqual(disabledSnap.totalEncodedBytes, 0)
+        XCTAssertEqual(disabledSnap.encodeLatencyUs, .empty)
+        XCTAssertEqual(disabledSnap.pingProcessingUs, .empty)
+
+        // 4. Enabled telemetry records encode, ping, error, and byte stats accurately and resets cleanly
+        telemetry.isEnabled = true
+        for v: UInt32 in [1200, 1500, 1800, 2100, 3500] {
+            telemetry.recordEncode(durationUs: v, byteCount: 10_000)
+        }
+        for v: UInt32 in [40, 80, 120, 200] {
+            telemetry.recordPingProcessing(durationUs: v)
+        }
+        telemetry.recordEncodeError()
+
+        let activeSnap = telemetry.snapshot()
+        XCTAssertTrue(activeSnap.enabled)
+        XCTAssertEqual(activeSnap.encodedFrames, 5)
+        XCTAssertEqual(activeSnap.encodeErrors, 1)
+        XCTAssertEqual(activeSnap.totalEncodedBytes, 50_000)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.count, 5)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.minUs, 1200)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.p50Us, 1800)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.maxUs, 3500)
+        XCTAssertEqual(activeSnap.pingProcessingUs.count, 4)
+        XCTAssertEqual(activeSnap.pingProcessingUs.minUs, 40)
+        XCTAssertEqual(activeSnap.pingProcessingUs.maxUs, 200)
+
+        telemetry.reset()
+        let resetSnap = telemetry.snapshot()
+        XCTAssertEqual(resetSnap.encodedFrames, 0)
+        XCTAssertEqual(resetSnap.encodeErrors, 0)
+        XCTAssertEqual(resetSnap.totalEncodedBytes, 0)
+        XCTAssertEqual(resetSnap.encodeLatencyUs, .empty)
+        XCTAssertEqual(resetSnap.pingProcessingUs, .empty)
+    }
 }

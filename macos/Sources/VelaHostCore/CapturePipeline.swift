@@ -120,6 +120,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     private let callbacks: EncodedVideoCallback
+    public let telemetry: SessionTelemetry?
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "app.vela.audio", qos: .userInteractive)
     private let audioEncoder: AudioCaptureEncoder
@@ -209,8 +210,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return types.contains("org.webmproject.webp")
     }()
 
-    public init(callbacks: EncodedVideoCallback) {
+    public init(callbacks: EncodedVideoCallback, telemetry: SessionTelemetry? = nil) {
         self.callbacks = callbacks
+        self.telemetry = telemetry
         let audioCallback = callbacks.onAudio
         self.audioEncoder = AudioCaptureEncoder { seq, ptsUs, sampleRate, channels, codec, data in
             audioCallback?(seq, ptsUs, sampleRate, channels, codec, data)
@@ -741,16 +743,25 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if forceKey {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
         }
+        // Zero-allocation encode-start timestamp passed via sourceFrameRefcon when opt-in telemetry is enabled.
+        let encodeStartRefcon: UnsafeMutableRawPointer?
+        if telemetry?.isEnabled == true {
+            let startUs = max(1, DispatchTime.now().uptimeNanoseconds / 1_000)
+            encodeStartRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: startUs))
+        } else {
+            encodeStartRefcon = nil
+        }
         let encodeStatus = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: frameProps,
-            sourceFrameRefcon: nil,
+            sourceFrameRefcon: encodeStartRefcon,
             infoFlagsOut: nil
         )
         if encodeStatus != noErr {
+            telemetry?.recordEncodeError()
             recoverCompressionSession(reason: "VTCompressionSessionEncodeFrame", status: encodeStatus)
             return
         }
@@ -912,7 +923,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
-    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
         else { return }
@@ -1015,6 +1026,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let payloadCount = payload.count
         annexBLock.unlock()
 
+        if let telemetry, telemetry.isEnabled, let refcon = sourceFrameRefcon {
+            let nowUs = DispatchTime.now().uptimeNanoseconds / 1_000
+            let startUs = UInt64(UInt(bitPattern: refcon))
+            let durationUs = UInt32(min(UInt64(UInt32.max), nowUs >= startUs ? (nowUs - startUs) : 0))
+            telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount)
+        }
+
         callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
         if shouldLogFirstKeyframe {
             print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) mode=\(curColorMode.rawValue) bytes=\(payloadCount)")
@@ -1036,9 +1054,10 @@ private func vtOutputCallback(
     guard let refcon = outputCallbackRefCon else { return }
     let pipeline = Unmanaged<CapturePipeline>.fromOpaque(refcon).takeUnretainedValue()
     if status != noErr {
+        pipeline.telemetry?.recordEncodeError()
         pipeline.recoverCompressionSession(reason: "vtOutputCallback", status: status)
         return
     }
     guard let sampleBuffer else { return }
-    pipeline.handleEncodedSampleBuffer(sampleBuffer)
+    pipeline.handleEncodedSampleBuffer(sampleBuffer, sourceFrameRefcon: sourceFrameRefCon)
 }

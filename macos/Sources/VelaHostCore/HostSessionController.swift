@@ -35,33 +35,26 @@ public struct AutoFollowWindowCandidate: Sendable, Equatable {
 /// Top-level macOS Host coordinator wiring Rust QUIC server (`libvela_ffi.a`)
 /// to VirtualDisplayManager, CapturePipeline, and InputAndAXEngine.
 public final class HostSessionController: @unchecked Sendable {
-    public static let autoFollowRemoteInputWindowSec: TimeInterval = 4.0
-    public static let autoFollowMinHidIdleSec: TimeInterval = 1.5
-    public static let autoFollowMinWindowWidth: CGFloat = 200
-    public static let autoFollowMinWindowHeight: CGFloat = 120
+    public static let autoFollowRemoteInputWindowSec: TimeInterval = WindowOrchestrator.autoFollowRemoteInputWindowSec
+    public static let autoFollowMinHidIdleSec: TimeInterval = WindowOrchestrator.autoFollowMinHidIdleSec
+    public static let autoFollowMinWindowWidth: CGFloat = WindowOrchestrator.autoFollowMinWindowWidth
+    public static let autoFollowMinWindowHeight: CGFloat = WindowOrchestrator.autoFollowMinWindowHeight
     public static let unlockDisplayAwakeDurationSec: TimeInterval = 30.0
-
-    private static let autoFollowExcludedBundleIds: Set<String> = [
-        "app.vela.host",
-        "com.apple.WindowManager",
-        "com.apple.dock",
-        "com.apple.controlcenter",
-        "com.apple.notificationcenterui",
-        "com.apple.Spotlight",
-        "com.apple.systemuiserver",
-        "com.apple.loginwindow",
-        "com.apple.ScreenSaver.Engine",
-    ]
 
     private let serverHandleLock = NSLock()
     private var serverHandle: OpaquePointer?
     public let displayManager = VirtualDisplayManager()
     public let inputEngine = InputAndAXEngine()
     public let p2pBridge = VelaP2PBridge()
+    public let workspaceProfileStore: WorkspaceProfileStore
+    public let windowOrchestrator = WindowOrchestrator()
+    public let telemetry: SessionTelemetry
     private let cursorTracker = CursorOverlayTracker()
     private let usbAdbWatcher = UsbAdbBridgeWatcher()
     private var capturePipeline: CapturePipeline?
     private var clipboardSync: ClipboardSyncManager?
+    private var currentClientDeviceKey: String?
+    private var restoredSavedWorkspaceProfile: Bool = false
     private var currentCodec: VelaVideoCodec = .hevc
     private var targetRefreshHz: UInt16 = 60
     private var displayPlacement: VelaDisplayPlacement = .corner
@@ -82,7 +75,6 @@ public final class HostSessionController: @unchecked Sendable {
     private var appLaunchObserver: NSObjectProtocol?
     private var screenLockedObserver: NSObjectProtocol?
     private var screenUnlockedObserver: NSObjectProtocol?
-    private var sentIconBundleIds: Set<String> = []
     private var sessionGeneration: UInt64 = 0
     private var explicitDisconnectReceived = false
     private var isClientConnected = false
@@ -91,10 +83,6 @@ public final class HostSessionController: @unchecked Sendable {
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
     private var pendingWindowReturnItem: DispatchWorkItem?
-    private var lastRemoteInputUptime: TimeInterval = 0
-    private var knownWindowIds: Set<UInt32> = []
-    private var knownWindowIdsSeeded: Bool = false
-    private var recentAutoFollowPids: Set<pid_t> = []
     private var autoFollowWorkItem: DispatchWorkItem?
     private let unlockAssertionLock = NSLock()
     private var unlockDisplayAssertionID: IOPMAssertionID = 0
@@ -159,7 +147,12 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    public init() {
+    public init(
+        workspaceProfileStore: WorkspaceProfileStore = WorkspaceProfileStore(),
+        telemetry: SessionTelemetry = SessionTelemetry()
+    ) {
+        self.workspaceProfileStore = workspaceProfileStore
+        self.telemetry = telemetry
         self.fastControlQueue.setSpecific(key: Self.fastControlQueueKey, value: 1)
         self.inputFastQueue.setSpecific(key: Self.inputFastQueueKey, value: 1)
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
@@ -172,7 +165,7 @@ public final class HostSessionController: @unchecked Sendable {
             onAudio: { [weak self] seq, ptsUs, sampleRate, channels, codec, data in
                 self?.sendAudioFrame(seq: seq, ptsUs: ptsUs, sampleRate: sampleRate, channels: channels, codec: codec, data: data)
             }
-        ))
+        ), telemetry: telemetry)
         self.clipboardSync = ClipboardSyncManager(enabled: true) { [weak self] payload in
             guard let self else { return }
             self.workQueue.async { [weak self] in
@@ -357,6 +350,7 @@ public final class HostSessionController: @unchecked Sendable {
         inputEngine.returnAllPulledWindows(synchronous: true)
         displayManager.teardownNow()
         updateCachedDisplayBounds()
+        workspaceProfileStore.flush()
         let handleToStop: OpaquePointer? = serverHandleLock.withLock {
             let h = serverHandle
             serverHandle = nil
@@ -413,6 +407,7 @@ public final class HostSessionController: @unchecked Sendable {
                         arrivedNs: arrivedNs,
                         respondedNs: DispatchTime.now().uptimeNanoseconds
                     )
+                    self.telemetry.recordPingProcessing(durationUs: procUs)
                     if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: procUs, fps: currentFps, bitrateKbps: currentKbps) {
                         self.sendControl(pong)
                     }
@@ -444,7 +439,9 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientSupportsHevc10Bit = false
                 self.clientSupportsHevc444 = false
                 self.clientSupportsCursor = false
-                self.recentAutoFollowPids.removeAll()
+                self.currentClientDeviceKey = nil
+                self.restoredSavedWorkspaceProfile = false
+                self.windowOrchestrator.resetSessionState(clearIconCache: true)
                 self.cursorTracker.stop()
                 self.capturePipeline?.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps
                 self.capturePipeline?.setAudioEnabled(true)
@@ -459,10 +456,9 @@ public final class HostSessionController: @unchecked Sendable {
                 self.activeStreamTarget = nil
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
-                self.lastRemoteInputUptime = 0
-                self.knownWindowIds.removeAll()
-                self.knownWindowIdsSeeded = false
-                self.recentAutoFollowPids.removeAll()
+                self.currentClientDeviceKey = nil
+                self.restoredSavedWorkspaceProfile = false
+                self.windowOrchestrator.resetSessionState(clearIconCache: false)
                 self.releaseUnlockDisplayAwakeAssertion()
                 self.incomingFiles.removeAll()
                 self.outgoingFiles.removeAll()
@@ -545,7 +541,7 @@ public final class HostSessionController: @unchecked Sendable {
                 workQueue.async { [weak self] in
                     guard let self else { return }
                     self.baselineKnownWindowsIfRemoteWasIdle()
-                    self.lastRemoteInputUptime = ProcessInfo.processInfo.systemUptime
+                    self.windowOrchestrator.recordRemoteInput()
                 }
             }
         }
@@ -626,13 +622,31 @@ public final class HostSessionController: @unchecked Sendable {
             self.explicitDisconnectReceived = false
             self.currentCodec = preferCodec
             self.sessionGeneration &+= 1
-            self.sentIconBundleIds.removeAll()
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
-            self.lastRemoteInputUptime = 0
-            self.knownWindowIds.removeAll()
-            self.knownWindowIdsSeeded = false
-            self.recentAutoFollowPids.removeAll()
+            self.windowOrchestrator.resetSessionState(clearIconCache: true)
+
+            // Restore per-device adaptive workspace profile if previously saved for this client.
+            let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(clientName)
+            self.currentClientDeviceKey = deviceKey
+            let effectiveScale: UInt8
+            if let savedProfile = workspaceProfileStore.profile(forClient: deviceKey) {
+                self.displayPlacement = savedProfile.resolvedPlacement
+                self.targetRefreshHz = savedProfile.targetRefreshHz
+                self.requestedColorMode = savedProfile.resolvedColorMode
+                self.restoredSavedWorkspaceProfile = true
+                effectiveScale = savedProfile.preferredScale
+            } else {
+                self.restoredSavedWorkspaceProfile = false
+                effectiveScale = scale
+                workspaceProfileStore.saveProfile(
+                    forClient: deviceKey,
+                    displayPlacement: displayPlacement,
+                    targetRefreshHz: targetRefreshHz,
+                    colorMode: requestedColorMode,
+                    preferredScale: scale
+                )
+            }
 
             // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
             // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
@@ -640,15 +654,15 @@ public final class HostSessionController: @unchecked Sendable {
             if Self.isScreenLocked() {
                 print("[vela-host] Mac screen is currently locked; waking display natively via IOKit & holding keep-awake assertion for RFB remote unlock")
                 self.holdDisplayAwakeForUnlock()
-                self.pendingLockedDisplaySpec = (w, h, scale, ori, preferCodec)
+                self.pendingLockedDisplaySpec = (w, h, effectiveScale, ori, preferCodec)
                 let existingBounds = displayManager.currentBounds
-                let ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(scale)) : w
-                let ackH = existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(scale)) : h
+                let ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(effectiveScale)) : w
+                let ackH = existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(effectiveScale)) : h
                 if let ack = ProtocolCodec.helloAck(
                     hostName: Host.current().localizedName ?? "Mac",
                     width: ackW,
                     height: ackH,
-                    scale: scale,
+                    scale: effectiveScale,
                     orientation: ori,
                     codec: preferCodec
                 ) {
@@ -666,7 +680,7 @@ public final class HostSessionController: @unchecked Sendable {
             if let vd = displayManager.ensureDisplay(
                 physWidth: w,
                 physHeight: h,
-                scale: scale,
+                scale: effectiveScale,
                 orientation: ori,
                 refreshHz: targetRefreshHz,
                 placement: displayPlacement
@@ -950,19 +964,36 @@ public final class HostSessionController: @unchecked Sendable {
             let prevColor = resolvedVideoColorMode()
             let prevCursor = clientSupportsCursor
 
-            let newHz = VirtualDisplayManager.normalizeRefreshHz(maxRefreshHz)
-            let newPlacement = VelaDisplayPlacement(wireValue: placementWire)
+            let capHz = VirtualDisplayManager.normalizeRefreshHz(maxRefreshHz)
+            let capPlacement = VelaDisplayPlacement(wireValue: placementWire)
+            let newHz: UInt16
+            let newPlacement: VelaDisplayPlacement
+            if restoredSavedWorkspaceProfile {
+                // Preserve user's persisted per-device placement & refresh rate while respecting device ceiling.
+                newHz = min(targetRefreshHz, capHz)
+                newPlacement = displayPlacement
+            } else {
+                newHz = capHz
+                newPlacement = capPlacement
+            }
             targetRefreshHz = newHz
             displayPlacement = newPlacement
             clientSupportsHevc10Bit = supportsHevc10Bit
             clientSupportsHevc444 = supportsHevc444
             clientSupportsCursor = supportsClientCursor
 
-            print("[vela-host] ClientCapabilities form=\(formFactor) hz=\(newHz) placement=\(newPlacement.wireValue) 10bit=\(supportsHevc10Bit) 444=\(supportsHevc444) cursor=\(supportsClientCursor) stylus=\(supportsStylus)")
+            print("[vela-host] ClientCapabilities form=\(formFactor) hz=\(newHz) placement=\(newPlacement.wireValue) 10bit=\(supportsHevc10Bit) 444=\(supportsHevc444) cursor=\(supportsClientCursor) stylus=\(supportsStylus) restoredProfile=\(restoredSavedWorkspaceProfile)")
 
             _ = displayManager.setRefreshHz(newHz)
             _ = displayManager.setPlacement(newPlacement)
             updateCachedDisplayBounds()
+            if !restoredSavedWorkspaceProfile, let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(
+                    forClient: deviceKey,
+                    displayPlacement: newPlacement,
+                    targetRefreshHz: newHz
+                )
+            }
             let maxKbps: UInt32 = (newHz > 60) ? CapturePipeline.maxHighRefreshBitrateKbps : CapturePipeline.maxBitrateKbps
             capturePipeline?.dynamicMaxBitrateKbps = maxKbps
             _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
@@ -978,6 +1009,9 @@ public final class HostSessionController: @unchecked Sendable {
             displayPlacement = newPlacement
             _ = displayManager.setPlacement(newPlacement)
             updateCachedDisplayBounds()
+            if let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(forClient: deviceKey, displayPlacement: newPlacement)
+            }
             print("[vela-host] DisplayPlacementControl updated -> \(newPlacement.wireValue)")
 
         case let .refreshRateControl(targetHz):
@@ -985,6 +1019,9 @@ public final class HostSessionController: @unchecked Sendable {
             let changed = (newHz != targetRefreshHz)
             targetRefreshHz = newHz
             _ = displayManager.setRefreshHz(newHz)
+            if let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(forClient: deviceKey, targetRefreshHz: newHz)
+            }
             let maxKbps: UInt32 = (newHz > 60) ? CapturePipeline.maxHighRefreshBitrateKbps : CapturePipeline.maxBitrateKbps
             capturePipeline?.dynamicMaxBitrateKbps = maxKbps
             _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
@@ -996,6 +1033,9 @@ public final class HostSessionController: @unchecked Sendable {
         case let .videoQualityControl(colorModeWire):
             let prevColor = resolvedVideoColorMode()
             requestedColorMode = VelaVideoColorMode(wireValue: colorModeWire)
+            if let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(forClient: deviceKey, colorMode: requestedColorMode)
+            }
             let newColor = resolvedVideoColorMode()
             print("[vela-host] VideoQualityControl updated -> requested=\(requestedColorMode.rawValue) resolved=\(newColor.rawValue)")
             if newColor != prevColor && activeStreamTarget != nil {
@@ -1054,7 +1094,7 @@ public final class HostSessionController: @unchecked Sendable {
             let activatedPid = app.processIdentifier
             self.workQueue.async {
                 if activatedPid > 0 {
-                    self.recentAutoFollowPids.insert(activatedPid)
+                    self.windowOrchestrator.recordActivatedOrLaunchedPid(activatedPid)
                 }
                 if !bundleId.isEmpty || !appName.isEmpty {
                     self.emitActiveAppChanged(bundleId: bundleId, appName: appName)
@@ -1071,7 +1111,7 @@ public final class HostSessionController: @unchecked Sendable {
             let launchedPid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier ?? 0
             self.workQueue.async {
                 if launchedPid > 0 {
-                    self.recentAutoFollowPids.insert(launchedPid)
+                    self.windowOrchestrator.recordActivatedOrLaunchedPid(launchedPid)
                 }
                 self.scheduleAutoFollowCheck(delay: 0.32)
             }
@@ -1090,7 +1130,7 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    // MARK: - Auto-Follow Newly Opened Windows onto Active Virtual Display
+    // MARK: - Auto-Follow Newly Opened Windows (Delegated to WindowOrchestrator)
 
     /// Pure check verifying that Vela's dedicated virtual display is active (distinct from the
     /// primary Mac display and non-empty).
@@ -1099,10 +1139,7 @@ public final class HostSessionController: @unchecked Sendable {
         mainDisplayID: CGDirectDisplayID = CGMainDisplayID(),
         bounds: CGRect
     ) -> Bool {
-        guard let id = displayID, id != kCGNullDirectDisplay, id != mainDisplayID else {
-            return false
-        }
-        return bounds.width > 1 && bounds.height > 1
+        WindowOrchestrator.isVirtualDisplayActive(displayID: displayID, mainDisplayID: mainDisplayID, bounds: bounds)
     }
 
     /// Returns true if a window belongs to Vela Host itself or non-user macOS system chrome
@@ -1113,28 +1150,10 @@ public final class HostSessionController: @unchecked Sendable {
         bundleId: String,
         appName: String
     ) -> Bool {
-        if hostPid > 0 && pid == hostPid {
-            return true
-        }
-        let bidLower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if autoFollowExcludedBundleIds.contains(where: { $0.lowercased() == bidLower }) {
-            return true
-        }
-        if bidLower.hasPrefix("app.vela.") || bidLower.hasPrefix("com.apple.wallpaper") {
-            return true
-        }
-        let nameLower = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if nameLower == "vela-host" || nameLower == "velahost" || nameLower == "vela host" {
-            return true
-        }
-        return false
+        WindowOrchestrator.isExcludedAutoFollowWindow(pid: pid, hostPid: hostPid, bundleId: bundleId, appName: appName)
     }
 
-    /// Pure-Swift auto-follow filter obeying macOS single-seat HID safety:
-    /// selects newly opened normal windows (`>= 200x120`) on non-virtual displays ONLY when
-    /// Vela's virtual display is active, remote Android input occurred within 4.0s, local
-    /// physical Mac HID has been idle for >= 1.5s, and (when `allowedPids` is provided) the
-    /// window belongs to the active or just-launched PID.
+    /// Pure-Swift auto-follow filter obeying macOS single-seat HID safety.
     public static func selectAutoFollowWindowIds(
         candidates: [AutoFollowWindowCandidate],
         knownWindowIds: Set<UInt32>,
@@ -1144,41 +1163,15 @@ public final class HostSessionController: @unchecked Sendable {
         hostPid: pid_t = ProcessInfo.processInfo.processIdentifier,
         allowedPids: Set<pid_t>? = nil
     ) -> [UInt32] {
-        guard isVirtualDisplayActive else { return [] }
-        guard remoteInputAgeSec.isFinite,
-              remoteInputAgeSec >= 0,
-              remoteInputAgeSec <= autoFollowRemoteInputWindowSec else {
-            return []
-        }
-        guard localPhysicalHidIdleSec.isFinite,
-              localPhysicalHidIdleSec >= autoFollowMinHidIdleSec else {
-            return []
-        }
-
-        var selected: [UInt32] = []
-        var seen = Set<UInt32>()
-        for w in candidates {
-            guard w.windowId != 0, seen.insert(w.windowId).inserted else { continue }
-            guard !knownWindowIds.contains(w.windowId) else { continue }
-            guard !w.isOnVirtualDisplay else { continue }
-            if let allowedPids, !allowedPids.contains(w.pid) {
-                continue
-            }
-            guard !isExcludedAutoFollowWindow(
-                pid: w.pid,
-                hostPid: hostPid,
-                bundleId: w.bundleId,
-                appName: w.appName
-            ) else {
-                continue
-            }
-            guard w.bounds.width >= autoFollowMinWindowWidth
-                    && w.bounds.height >= autoFollowMinWindowHeight else {
-                continue
-            }
-            selected.append(w.windowId)
-        }
-        return selected
+        WindowOrchestrator.selectAutoFollowWindowIds(
+            candidates: candidates,
+            knownWindowIds: knownWindowIds,
+            isVirtualDisplayActive: isVirtualDisplayActive,
+            remoteInputAgeSec: remoteInputAgeSec,
+            localPhysicalHidIdleSec: localPhysicalHidIdleSec,
+            hostPid: hostPid,
+            allowedPids: allowedPids
+        )
     }
 
     /// Kernel-anchored physical Mac HID idle duration in seconds (`.hidSystemState`).
@@ -1186,69 +1179,29 @@ public final class HostSessionController: @unchecked Sendable {
         InputAndAXEngine.localPhysicalHidIdleSeconds()
     }
 
-    private static func captureOnScreenWindowCandidates(virtualBounds: CGRect) -> [AutoFollowWindowCandidate] {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-        var pidBundleCache: [pid_t: String] = [:]
-        for app in NSWorkspace.shared.runningApplications where app.processIdentifier > 0 {
-            if let bid = app.bundleIdentifier {
-                pidBundleCache[app.processIdentifier] = bid
-            }
-        }
-        var result: [AutoFollowWindowCandidate] = []
-        result.reserveCapacity(list.count)
-        for info in list {
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? -1
-            guard layer == 0 else { continue }
-            guard let wid = info[kCGWindowNumber as String] as? UInt32,
-                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-            let rect = CGRect(
-                x: boundsDict["X"] ?? 0,
-                y: boundsDict["Y"] ?? 0,
-                width: boundsDict["Width"] ?? 0,
-                height: boundsDict["Height"] ?? 0
-            )
-            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
-            let bundleId = pidBundleCache[pid] ?? ""
-            let onVirtual = InputAndAXEngine.isWindowFrameOnDisplay(rect, displayBounds: virtualBounds)
-            result.append(AutoFollowWindowCandidate(
-                windowId: wid,
-                pid: pid,
-                appName: ownerName,
-                bundleId: bundleId,
-                bounds: rect,
-                isOnVirtualDisplay: onVirtual
-            ))
-        }
-        return result
-    }
-
     private func seedKnownWindowsSnapshot() {
         let virtualBounds = displayManager.currentBounds
-        let candidates = Self.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
-        knownWindowIds = Set(candidates.map(\.windowId))
-        knownWindowIdsSeeded = true
+        let candidates = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
+        windowOrchestrator.seedKnownWindows(candidates.map(\.windowId))
     }
 
     private func baselineKnownWindowsIfRemoteWasIdle() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let wasIdle = (lastRemoteInputUptime == 0) || ((now - lastRemoteInputUptime) > Self.autoFollowRemoteInputWindowSec)
-        guard wasIdle, isClientConnected, !Self.isScreenLocked(), autoFollowWorkItem == nil else { return }
+        guard windowOrchestrator.isRemoteInputIdle(),
+              isClientConnected,
+              !Self.isScreenLocked(),
+              autoFollowWorkItem == nil else { return }
         let virtualBounds = displayManager.currentBounds
         guard Self.isVirtualDisplayActive(
             displayID: displayManager.displayID,
             mainDisplayID: CGMainDisplayID(),
             bounds: virtualBounds
         ) else { return }
-        let existing = Self.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
-        knownWindowIds.formUnion(existing.map(\.windowId))
-        knownWindowIdsSeeded = true
+        let existing = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
+        windowOrchestrator.mergeKnownWindows(existing.map(\.windowId))
     }
 
     private func recordRemoteInput(scheduleAutoFollow: Bool, delay: TimeInterval = 0.28) {
-        lastRemoteInputUptime = ProcessInfo.processInfo.systemUptime
+        windowOrchestrator.recordRemoteInput()
         if scheduleAutoFollow {
             scheduleAutoFollowCheck(delay: delay)
         }
@@ -1277,38 +1230,13 @@ public final class HostSessionController: @unchecked Sendable {
         )
         guard virtualActive else { return }
 
-        let candidates = Self.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
-        if !knownWindowIdsSeeded {
-            knownWindowIds = Set(candidates.map(\.windowId))
-            knownWindowIdsSeeded = true
-            return
-        }
-
-        let now = ProcessInfo.processInfo.systemUptime
-        let remoteAge: TimeInterval = lastRemoteInputUptime > 0 ? max(0, now - lastRemoteInputUptime) : .infinity
-        let hidIdle = Self.localPhysicalHidIdleSeconds()
-
-        var allowedPids = recentAutoFollowPids
-        if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier, frontPid > 0 {
-            allowedPids.insert(frontPid)
-        }
-        recentAutoFollowPids.removeAll()
-
-        let toPull = Self.selectAutoFollowWindowIds(
+        let candidates = WindowOrchestrator.captureOnScreenWindowCandidates(virtualBounds: virtualBounds)
+        let toPull = windowOrchestrator.evaluateAutoFollow(
             candidates: candidates,
-            knownWindowIds: knownWindowIds,
             isVirtualDisplayActive: virtualActive,
-            remoteInputAgeSec: remoteAge,
-            localPhysicalHidIdleSec: hidIdle,
-            allowedPids: allowedPids
+            localPhysicalHidIdleSec: Self.localPhysicalHidIdleSeconds(),
+            frontmostPid: NSWorkspace.shared.frontmostApplication?.processIdentifier
         )
-
-        // Record normal-sized and already-virtual windows as known so windows created during
-        // local Mac activity or remote idle periods are never stolen by later remote taps.
-        for w in candidates where w.isOnVirtualDisplay
-            || (w.bounds.width >= Self.autoFollowMinWindowWidth && w.bounds.height >= Self.autoFollowMinWindowHeight) {
-            knownWindowIds.insert(w.windowId)
-        }
 
         guard !toPull.isEmpty else { return }
         for wid in toPull {
@@ -1673,29 +1601,12 @@ public final class HostSessionController: @unchecked Sendable {
 
     private func sendWindowListAndMissingIcons() {
         let wins = inputEngine.listWindows(virtualDisplayID: displayManager.displayID)
-        if !knownWindowIdsSeeded {
-            knownWindowIds = Set(wins.map(\.windowId))
-            knownWindowIdsSeeded = true
-        } else if autoFollowWorkItem == nil {
-            knownWindowIds.formUnion(wins.map(\.windowId))
-        } else {
-            knownWindowIds.formUnion(wins.filter(\.isOnVirtualDisplay).map(\.windowId))
-        }
+        let (missingBundleIds, pidMap) = windowOrchestrator.reconcileWindowList(
+            wins,
+            autoFollowPending: autoFollowWorkItem != nil
+        )
         if let data = ProtocolCodec.windowList(wins) {
             sendControl(data)
-        }
-
-        var missingBundleIds: [String] = []
-        var pidMap: [String: pid_t] = [:]
-        for win in wins {
-            guard !win.bundleId.isEmpty else { continue }
-            if pidMap[win.bundleId] == nil {
-                pidMap[win.bundleId] = win.pid
-            }
-            if !sentIconBundleIds.contains(win.bundleId) {
-                sentIconBundleIds.insert(win.bundleId)
-                missingBundleIds.append(win.bundleId)
-            }
         }
 
         guard !missingBundleIds.isEmpty else { return }
