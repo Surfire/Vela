@@ -14,14 +14,34 @@ import kotlin.math.roundToInt
 
 /**
  * Runtime hardware capability probe for adaptive 120Hz refresh rate,
- * hardware HEVC 10-bit / 4:4:4 decoder support, and native stylus digitizer detection.
+ * hardware HEVC 10-bit / 4:4:4 decoder support, display P3/HDR10 color gamut,
+ * and native stylus digitizer detection.
  */
 data class VelaHardwareCapabilities(
     val maxRefreshHz: Int,
     val supportsHevc10Bit: Boolean,
     val supportsHevc444: Boolean,
-    val supportsStylus: Boolean
+    val supportsStylus: Boolean,
+    val supportsWideColorGamut: Boolean = false,
+    val supportsHdr10: Boolean = false,
+    val supportsHlg: Boolean = false
 ) {
+    /** Canonical `ClientCapabilities.color_primaries` string aligned with `core/vela-protocol`. */
+    val preferredColorPrimaries: String
+        get() = when {
+            (supportsHdr10 || supportsHlg) && supportsHevc10Bit -> "bt2020"
+            supportsWideColorGamut -> "display_p3"
+            else -> "bt709"
+        }
+
+    /** Canonical `ClientCapabilities.color_transfer` string aligned with `core/vela-protocol`. */
+    val preferredColorTransfer: String
+        get() = when {
+            supportsHdr10 && supportsHevc10Bit -> "pq"
+            supportsHlg && supportsHevc10Bit -> "hlg"
+            else -> "bt709"
+        }
+
     companion object {
         // Android / vendor HEVC Main 4:4:4 profile constant (API 33+ / MediaCodecInfo.CodecProfileLevel)
         const val HEVC_PROFILE_MAIN_444 = 0x10000
@@ -32,11 +52,15 @@ data class VelaHardwareCapabilities(
             val maxRefreshHz = probeMaxRefreshHz(display)
             val (supports10Bit, supports444) = probeHevcDecoderCapabilities()
             val supportsStylus = probeStylusSupport(context)
+            val (wideGamut, hdr10, hlg) = probeDisplayColorCapabilities(context, display)
             return VelaHardwareCapabilities(
                 maxRefreshHz = maxRefreshHz,
                 supportsHevc10Bit = supports10Bit,
                 supportsHevc444 = supports444,
-                supportsStylus = supportsStylus
+                supportsStylus = supportsStylus,
+                supportsWideColorGamut = wideGamut,
+                supportsHdr10 = hdr10,
+                supportsHlg = hlg
             )
         }
 
@@ -173,6 +197,48 @@ data class VelaHardwareCapabilities(
                 }
             }
             return has10Bit to has444
+        }
+
+        private fun probeDisplayColorCapabilities(
+            context: Context,
+            display: Display?
+        ): Triple<Boolean, Boolean, Boolean> {
+            var wideGamut = false
+            var hdr10 = false
+            var hlg = false
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (display?.isWideColorGamut == true || context.resources.configuration.isScreenWideColorGamut) {
+                        wideGamut = true
+                    }
+                }
+                val hdrTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    display?.mode?.supportedHdrTypes
+                } else {
+                    @Suppress("DEPRECATION")
+                    display?.hdrCapabilities?.supportedHdrTypes
+                }
+                if (hdrTypes != null) {
+                    val (hasHdr10, hasHlg) = detectHdrTypes(hdrTypes)
+                    hdr10 = hasHdr10
+                    hlg = hasHlg
+                }
+            } catch (_: Throwable) {
+            }
+            return Triple(wideGamut, hdr10, hlg)
+        }
+
+        internal fun detectHdrTypes(hdrTypes: IntArray): Pair<Boolean, Boolean> {
+            var hasHdr10 = false
+            var hasHlg = false
+            for (t in hdrTypes) {
+                when (t) {
+                    Display.HdrCapabilities.HDR_TYPE_HDR10,
+                    Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS -> hasHdr10 = true
+                    Display.HdrCapabilities.HDR_TYPE_HLG -> hasHlg = true
+                }
+            }
+            return hasHdr10 to hasHlg
         }
 
         private fun probeStylusSupport(context: Context): Boolean {

@@ -7,3 +7,5 @@
 -keep interface app.vela.android.transport.VelaRfbCallback { *; }
 -keep class app.vela.android.transport.VelaRfbCallback { *; }
 -keep class * implements app.vela.android.transport.VelaRfbCallback { *; }
+
+-keep class app.vela.android.audio.VelaNativeAudio { *; }

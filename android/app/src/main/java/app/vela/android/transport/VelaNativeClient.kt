@@ -104,6 +104,14 @@ internal interface VelaNativeBridge {
     ): Boolean = false
     fun authorizeFileTransfer(handle: Long, transferId: Long, maxSizeBytes: Long): Boolean = false
     fun getCurrentPathLabel(handle: Long): String? = null
+    fun sendClientAudio(
+        handle: Long,
+        seq: Int,
+        ptsUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        payload: ByteArray
+    ): Boolean = false
     fun disconnect(handle: Long)
 }
 
@@ -328,6 +336,22 @@ class VelaNativeClient internal constructor(
      */
     fun getCurrentPathLabel(): String? =
         withHandleReadLock(null) { h -> bridge.getCurrentPathLabel(h) }
+
+    /**
+     * Streams a client-to-host Opus virtual microphone packet over QUIC `UniStreamKind::ClientAudioFrame (0x08)`.
+     */
+    fun sendClientAudio(
+        seq: Int,
+        ptsUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        payload: ByteArray
+    ): Boolean {
+        if (payload.isEmpty() || sampleRate <= 0 || channels !in 1..8) return false
+        return withHandleReadLock(false) { h ->
+            bridge.sendClientAudio(h, seq, ptsUs.coerceAtLeast(0L), sampleRate, channels, payload)
+        }
+    }
 
     fun sendFastInput(
         op: Int,
@@ -642,7 +666,10 @@ class VelaNativeClient internal constructor(
         supportsHevc10Bit: Boolean,
         supportsHevc444: Boolean,
         supportsClientCursor: Boolean,
-        supportsStylus: Boolean
+        supportsStylus: Boolean,
+        supportsClientMic: Boolean = false,
+        colorPrimaries: String? = null,
+        colorTransfer: String? = null
     ): Boolean {
         val body = JSONObject().apply {
             put("max_refresh_hz", maxRefreshHz)
@@ -652,9 +679,24 @@ class VelaNativeClient internal constructor(
             put("supports_hevc_444", supportsHevc444)
             put("supports_client_cursor", supportsClientCursor)
             put("supports_stylus", supportsStylus)
+            put("supports_client_mic", supportsClientMic)
+            if (!colorPrimaries.isNullOrBlank()) {
+                put("color_primaries", colorPrimaries.trim())
+            }
+            if (!colorTransfer.isNullOrBlank()) {
+                put("color_transfer", colorTransfer.trim())
+            }
         }
         return sendControlJson(JSONObject().put("ClientCapabilities", body).toString())
     }
+
+    fun sendAudioMicControl(micEnabled: Boolean): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "AudioMicControl",
+                JSONObject().put("mic_enabled", micEnabled)
+            ).toString()
+        )
 
     fun sendDisplayPlacement(placement: String): Boolean =
         sendControlJson(
@@ -798,6 +840,19 @@ class VelaNativeClient internal constructor(
             null
         }
 
+        override fun sendClientAudio(
+            handle: Long,
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            payload: ByteArray
+        ): Boolean = try {
+            nativeSendClientAudio(handle, seq, ptsUs, sampleRate, channels, payload)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
         override fun disconnect(handle: Long) {
             nativeDisconnect(handle)
         }
@@ -836,6 +891,33 @@ class VelaNativeClient internal constructor(
         fun getClientFingerprint(): String? = try {
             ensureNativeLoaded()
             nativeGetClientFingerprint()?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+
+        /**
+         * Verifies an Ed25519 detached manifest signature via Rust `vela-domain` (`ring`).
+         * Returns `true` / `false` when native verification ran, or `null` if the native symbol
+         * is unavailable (e.g. pure JVM unit test or legacy `.so`).
+         */
+        fun verifyManifestEd25519(
+            publicKey: ByteArray,
+            message: ByteArray,
+            signature: ByteArray
+        ): Boolean? = try {
+            ensureNativeLoaded()
+            nativeVerifyManifestEd25519(publicKey, message, signature)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+
+        fun sanitizeFilenameNative(rawName: String): String? = try {
+            ensureNativeLoaded()
+            nativeSanitizeFilename(rawName)?.takeIf { it.isNotBlank() }
         } catch (_: UnsatisfiedLinkError) {
             null
         } catch (_: Throwable) {
@@ -920,6 +1002,26 @@ class VelaNativeClient internal constructor(
             transferId: Long,
             maxSizeBytes: Long
         ): Boolean
+
+        @JvmStatic
+        private external fun nativeSendClientAudio(
+            handle: Long,
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            payload: ByteArray
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeVerifyManifestEd25519(
+            publicKey: ByteArray,
+            message: ByteArray,
+            signature: ByteArray
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeSanitizeFilename(rawName: String): String?
 
         @JvmStatic
         private external fun nativeDisconnect(handle: Long)

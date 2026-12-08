@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import app.vela.android.transport.VelaNativeClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -140,8 +141,17 @@ data class VelaAndroidRelease(
     val url: String,
     val sha256: String,
     val notes: String,
-    val minSdk: Int
+    val minSdk: Int,
+    val signature: String = ""
 )
+
+enum class ManifestSignatureResult {
+    VERIFIED,
+    SKIPPED_NO_KEY_OR_SIGNATURE,
+    SKIPPED_NATIVE_UNAVAILABLE,
+    MISSING_SIGNATURE,
+    INVALID
+}
 
 /**
  * Self-contained Android update checker & verified APK downloader/installer backed by GitHub Releases.
@@ -157,9 +167,18 @@ object VelaUpdateChecker {
 
     internal val ALLOWED_DOWNLOAD_HOSTS: Set<String> = setOf(
         "github.com",
-        "objects.githubusercontent.com"
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
     )
     internal val ALLOWED_METADATA_HOSTS: Set<String> = ALLOWED_DOWNLOAD_HOSTS + "api.github.com"
+
+    /**
+     * Optional pinned 32-byte Ed25519 release manifest public key (hex or base64).
+     * When non-blank, `checkForUpdate` enforces detached Ed25519 signature verification via
+     * `VelaNativeClient.verifyManifestEd25519` (`core/vela-domain`).
+     */
+    @Volatile
+    var pinnedManifestPublicKey: String = ""
 
     internal fun resolveValidatedRedirectUrl(
         currentUrl: String,
@@ -220,6 +239,8 @@ object VelaUpdateChecker {
 
             val notes = obj.optString("notes", "").trim()
             val minSdk = obj.optInt("min_sdk", 29).coerceAtLeast(1)
+            val signature = obj.optString("signature", "").trim()
+                .ifEmpty { obj.optString("ed25519_signature", "").trim() }
 
             VelaAndroidRelease(
                 version = version.removePrefix("v").removePrefix("V"),
@@ -227,7 +248,8 @@ object VelaUpdateChecker {
                 url = url,
                 sha256 = sha256,
                 notes = notes,
-                minSdk = minSdk
+                minSdk = minSdk,
+                signature = signature
             )
         } catch (_: Throwable) {
             null
@@ -321,6 +343,76 @@ object VelaUpdateChecker {
     }
 
     /**
+     * Deterministic canonical signing payload for embedded Ed25519 manifest signatures.
+     * Deliberately excludes the `"signature"` field itself so signing and verification operate
+     * over the exact same canonical bytes.
+     */
+    fun canonicalManifestSigningPayload(release: VelaAndroidRelease): ByteArray {
+        val canonical = buildString {
+            append("vela-android-manifest:v1\n")
+            append(release.version.trim()).append('\n')
+            append(release.versionCode).append('\n')
+            append(release.url.trim()).append('\n')
+            append(release.sha256.trim().lowercase()).append('\n')
+            append(release.minSdk).append('\n')
+        }
+        return canonical.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Fail-closed policy gate: whenever a pinned Ed25519 public key is configured, ONLY
+     * [ManifestSignatureResult.VERIFIED] is allowed (rejecting `INVALID`, `MISSING_SIGNATURE`,
+     * and `SKIPPED_NATIVE_UNAVAILABLE`).
+     */
+    fun isManifestSignatureAccepted(
+        result: ManifestSignatureResult,
+        publicKeyUtf8: String = pinnedManifestPublicKey
+    ): Boolean {
+        if (publicKeyUtf8.trim().isEmpty()) {
+            return result == ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE ||
+                result == ManifestSignatureResult.VERIFIED
+        }
+        return result == ManifestSignatureResult.VERIFIED
+    }
+
+    /**
+     * Verifies an optional Ed25519 detached signature over a release manifest using Rust
+     * `vela-domain` (`VelaNativeClient.verifyManifestEd25519`).
+     *
+     * - If [publicKeyUtf8] is blank (no pinned key configured yet), returns [ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE].
+     * - If [publicKeyUtf8] is present and [signatureUtf8] is blank, returns [ManifestSignatureResult.MISSING_SIGNATURE].
+     * - Otherwise passes UTF-8 bytes of key/signature (accepted directly as raw/hex/base64 by
+     *   `verify_ed25519_flexible` in `core/vela-ffi`) + [manifestBytes] to [nativeVerifier].
+     */
+    fun verifyReleaseManifestSignature(
+        manifestBytes: ByteArray,
+        signatureUtf8: String,
+        publicKeyUtf8: String = pinnedManifestPublicKey,
+        nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
+            VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
+        }
+    ): ManifestSignatureResult {
+        val cleanKey = publicKeyUtf8.trim()
+        if (cleanKey.isEmpty()) {
+            return ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE
+        }
+        val cleanSig = signatureUtf8.trim()
+        if (cleanSig.isEmpty()) {
+            return ManifestSignatureResult.MISSING_SIGNATURE
+        }
+        val verified = nativeVerifier(
+            cleanKey.toByteArray(Charsets.UTF_8),
+            manifestBytes,
+            cleanSig.toByteArray(Charsets.UTF_8)
+        )
+        return when (verified) {
+            true -> ManifestSignatureResult.VERIFIED
+            false -> ManifestSignatureResult.INVALID
+            null -> ManifestSignatureResult.SKIPPED_NATIVE_UNAVAILABLE
+        }
+    }
+
+    /**
      * Queries GitHub Releases for a newer Android release on the requested [channel].
      */
     suspend fun checkForUpdate(
@@ -357,6 +449,16 @@ object VelaUpdateChecker {
 
             val release = parseReleaseManifest(manifestBody)
                 ?: return@withContext Result.failure(IOException("更新清单格式无效"))
+
+            val pinnedKey = pinnedManifestPublicKey
+            val sigResult = verifyReleaseManifestSignature(
+                manifestBytes = canonicalManifestSigningPayload(release),
+                signatureUtf8 = release.signature,
+                publicKeyUtf8 = pinnedKey
+            )
+            if (!isManifestSignatureAccepted(sigResult, pinnedKey)) {
+                return@withContext Result.failure(SecurityException("更新清单 Ed25519 签名验证失败 ($sigResult)"))
+            }
 
             val update = if (isUpdateAvailable(currentVersion, currentVersionCode, release, deviceSdk)) {
                 release

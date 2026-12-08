@@ -25,6 +25,7 @@ class VelaNativeClientLockTest {
         val totalDisconnects = AtomicInteger(0)
         val totalNdkConfigs = AtomicInteger(0)
         val totalFileAuths = AtomicInteger(0)
+        val totalClientAudio = AtomicInteger(0)
         @Volatile
         var lastControlJson: String = ""
         @Volatile
@@ -115,6 +116,19 @@ class VelaNativeClientLockTest {
 
         override fun getCurrentPathLabel(handle: Long): String? {
             return if (checkLive(handle)) currentPathLabel else null
+        }
+
+        override fun sendClientAudio(
+            handle: Long,
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            payload: ByteArray
+        ): Boolean {
+            if (!checkLive(handle)) return false
+            totalClientAudio.incrementAndGet()
+            return true
         }
 
         override fun disconnect(handle: Long) {
@@ -334,13 +348,16 @@ class VelaNativeClientLockTest {
 
         assertTrue(client.setNdkVideoConfig(120, 1, 1, 3))
         assertTrue(client.authorizeFileTransfer(77L, 1024L))
+        assertTrue(client.sendClientAudio(1, 20_000L, 48_000, 1, byteArrayOf(1, 2, 3)))
         assertEquals("p2p-direct:node-abc", client.getCurrentPathLabel())
         assertEquals(1, bridge.totalNdkConfigs.get())
         assertEquals(1, bridge.totalFileAuths.get())
+        assertEquals(1, bridge.totalClientAudio.get())
 
         client.disconnect()
         assertFalse(client.setNdkVideoConfig(60, 0, 1, 3))
         assertFalse(client.authorizeFileTransfer(78L, 1024L))
+        assertFalse(client.sendClientAudio(2, 40_000L, 48_000, 1, byteArrayOf(4, 5)))
         assertEquals(null, client.getCurrentPathLabel())
         assertEquals(0, bridge.useAfterFreeViolations.get())
     }

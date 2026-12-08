@@ -250,4 +250,52 @@ class VelaUpdateCheckerTest {
         assertFalse(VelaUpdateChecker.verifyFileSha256(file, "0".repeat(64)))
         assertFalse(VelaUpdateChecker.verifyFileSha256(file, "invalid"))
     }
+
+    @Test
+    fun parsesReleaseManifestEd25519SignatureAndEnforcesVerificationResult() {
+        val manifest = """
+            {
+              "version": "0.5.0",
+              "version_code": 6,
+              "url": "https://release-assets.githubusercontent.com/github-production-release-asset/1234/Vela-android-arm64.apk",
+              "sha256": "${"d".repeat(64)}",
+              "notes": "Wave 3",
+              "min_sdk": 29,
+              "signature": "sig-ed25519-hex"
+            }
+        """.trimIndent()
+        val parsed = VelaUpdateChecker.parseReleaseManifest(manifest)
+        assertNotNull(parsed)
+        assertEquals("sig-ed25519-hex", parsed!!.signature)
+        assertTrue(VelaUpdateChecker.isAllowedDownloadUrl(parsed.url))
+
+        // Canonical signing payload must exclude the embedded `signature` field itself
+        val payloadA = VelaUpdateChecker.canonicalManifestSigningPayload(parsed)
+        val payloadB = VelaUpdateChecker.canonicalManifestSigningPayload(parsed.copy(signature = "different-sig"))
+        val payloadNoSig = VelaUpdateChecker.canonicalManifestSigningPayload(parsed.copy(signature = ""))
+        assertEquals(String(payloadA, Charsets.UTF_8), String(payloadB, Charsets.UTF_8))
+        assertEquals(String(payloadA, Charsets.UTF_8), String(payloadNoSig, Charsets.UTF_8))
+        assertFalse(String(payloadA, Charsets.UTF_8).contains("sig-ed25519-hex"))
+
+        val noKeyRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "")
+        assertEquals(ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE, noKeyRes)
+        assertTrue(VelaUpdateChecker.isManifestSignatureAccepted(noKeyRes, publicKeyUtf8 = ""))
+
+        val missingRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, "", publicKeyUtf8 = "pk-hex")
+        assertEquals(ManifestSignatureResult.MISSING_SIGNATURE, missingRes)
+        assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(missingRes, publicKeyUtf8 = "pk-hex"))
+
+        val verifiedRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> true }
+        assertEquals(ManifestSignatureResult.VERIFIED, verifiedRes)
+        assertTrue(VelaUpdateChecker.isManifestSignatureAccepted(verifiedRes, publicKeyUtf8 = "pk-hex"))
+
+        val invalidRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> false }
+        assertEquals(ManifestSignatureResult.INVALID, invalidRes)
+        assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(invalidRes, publicKeyUtf8 = "pk-hex"))
+
+        // Fail-closed: when a pinned public key is configured, unavailable native verifier MUST NOT pass!
+        val unavailRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> null }
+        assertEquals(ManifestSignatureResult.SKIPPED_NATIVE_UNAVAILABLE, unavailRes)
+        assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(unavailRes, publicKeyUtf8 = "pk-hex"))
+    }
 }

@@ -217,4 +217,98 @@ class VelaAudioPlayerTest {
         assertTrue("First recovery sample should ramp up smoothly ($recoveredFirst)", recoveredFirst < 1_000)
         assertEquals("Tail of recovery frame remains full scale", 20_000, recoveredTail)
     }
+
+    @Test
+    fun aaudioPcmSinkWritesNativeShortsAndFallsBackOnOpenOrWriteFailure() {
+        var openReturn = 77L
+        var writeReturn = 4
+        var lastMuted: Boolean? = null
+        var closedHandle = 0L
+        var writtenShorts: ShortArray = ShortArray(0)
+
+        val fakeNative = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long = openReturn
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
+                writtenShorts = pcm.copyOf(count)
+                return writeReturn
+            }
+            override fun setMuted(handle: Long, muted: Boolean) { lastMuted = muted }
+            override fun close(handle: Long) { closedHandle = handle }
+        }
+
+        var fallbackConfigured = false
+        var fallbackWrites = 0
+        var fallbackReleased = false
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean { fallbackConfigured = true; return true }
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean { fallbackWrites++; return true }
+            override fun pauseAndFlush() {}
+            override fun release() { fallbackReleased = true }
+        }
+
+        val sink = AaudioPcmSink(bridge = fakeNative, fallbackSink = fakeFallback)
+        assertTrue(sink.configure(48_000, 2))
+        assertTrue(sink.isUsingNativeAaudio)
+        assertTrue(sink.ensurePlaying())
+        assertEquals(false, lastMuted)
+
+        // Two stereo frames (4 samples = 8 LE bytes): [1000, -1000, 2000, -2000]
+        val pcm = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(1000).putShort(-1000).putShort(2000).putShort(-2000).array()
+        assertTrue(sink.writePcm(pcm, pcm.size))
+        assertArrayEquals(shortArrayOf(1000, -1000, 2000, -2000), writtenShorts)
+        assertEquals(0, fallbackWrites)
+
+        sink.pauseAndFlush()
+        assertEquals(true, lastMuted)
+
+        // Simulate AAudio mid-stream disconnect (nativeWritePcm16 returns -1) -> must close native & fallback!
+        writeReturn = -1
+        assertTrue(sink.writePcm(pcm, pcm.size))
+        assertEquals(77L, closedHandle)
+        assertTrue(fallbackConfigured)
+        assertEquals(1, fallbackWrites)
+        assertEquals(false, sink.isUsingNativeAaudio)
+
+        sink.release()
+        assertTrue(fallbackReleased)
+
+        // If nativeOpen fails (0L), configure falls back immediately to AudioTrackPcmSink
+        openReturn = 0L
+        fallbackConfigured = false
+        val sink2 = AaudioPcmSink(bridge = fakeNative, fallbackSink = fakeFallback)
+        assertTrue(sink2.configure(48_000, 2))
+        assertEquals(false, sink2.isUsingNativeAaudio)
+        assertTrue(fallbackConfigured)
+    }
+
+    @Test
+    fun micFrameFramerEmitsExact20msChunksWithMonotonicPtsAndSeq() {
+        val framer = VelaMicFrameFramer(sampleRate = 48_000, channels = 1, frameDurationMs = 20)
+        assertEquals(960, framer.samplesPerFrame)
+        assertEquals(1920, framer.bytesPerFrame)
+
+        val emittedPts = mutableListOf<Long>()
+        val emittedSizes = mutableListOf<Int>()
+        val seqs = mutableListOf<Int>()
+
+        // Irregular reads: 500 + 1500 + 1840 = 3840 bytes -> exactly two 1920B frames
+        framer.feedPcm(ByteArray(500), 500) { frame, pts ->
+            emittedSizes += frame.size; emittedPts += pts; seqs += framer.nextEncodedSeq()
+        }
+        assertEquals(0, emittedSizes.size)
+
+        framer.feedPcm(ByteArray(1500), 1500) { frame, pts ->
+            emittedSizes += frame.size; emittedPts += pts; seqs += framer.nextEncodedSeq()
+        }
+        assertEquals(1, emittedSizes.size)
+
+        framer.feedPcm(ByteArray(1840), 1840) { frame, pts ->
+            emittedSizes += frame.size; emittedPts += pts; seqs += framer.nextEncodedSeq()
+        }
+        assertEquals(listOf(1920, 1920), emittedSizes)
+        assertEquals(listOf(0L, 20_000L), emittedPts)
+        assertEquals(listOf(0, 1), seqs)
+    }
 }

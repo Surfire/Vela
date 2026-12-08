@@ -127,6 +127,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 lastError = "",
                 connectedAddr = remoteAddr,
                 statusText = connectedLabel,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
                 telemetry = it.telemetry.copy(
                     rttMs = 0f,
                     p95RttMs = 0f,
@@ -160,6 +162,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isConnected = false,
                 hasFirstFrame = false,
+                micStreamingEnabled = false,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
                 fileTransferBanner = null,
                 axInspectSnapshot = null
             )
@@ -170,6 +175,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                micStreamingEnabled = false,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
                 lastError = error,
                 fileTransferBanner = null,
                 statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText
@@ -416,6 +424,25 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setRemoteAudioEnabled(enabled: Boolean) {
         _state.update { it.copy(remoteAudioEnabled = enabled) }
+    }
+
+    fun setMicStreamingEnabled(enabled: Boolean) {
+        _state.update {
+            if (it.micStreamingEnabled == enabled) it else it.copy(micStreamingEnabled = enabled)
+        }
+    }
+
+    fun onDisplayColorSpaceChanged(colorPrimaries: String?, colorTransfer: String?) {
+        _state.update {
+            if (it.negotiatedColorPrimaries == colorPrimaries && it.negotiatedColorTransfer == colorTransfer) {
+                it
+            } else {
+                it.copy(
+                    negotiatedColorPrimaries = colorPrimaries,
+                    negotiatedColorTransfer = colorTransfer
+                )
+            }
+        }
     }
 
     fun setTelemetryHudEnabled(enabled: Boolean) {
