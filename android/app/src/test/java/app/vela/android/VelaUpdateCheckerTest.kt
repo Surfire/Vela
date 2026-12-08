@@ -250,4 +250,45 @@ class VelaUpdateCheckerTest {
         assertFalse(VelaUpdateChecker.verifyFileSha256(file, "0".repeat(64)))
         assertFalse(VelaUpdateChecker.verifyFileSha256(file, "invalid"))
     }
+
+    @Test
+    fun parsesReleaseManifestEd25519SignatureAndEnforcesVerificationResult() {
+        val manifest = """
+            {
+              "version": "0.5.0",
+              "version_code": 6,
+              "url": "https://release-assets.githubusercontent.com/github-production-release-asset/1234/Vela-android-arm64.apk",
+              "sha256": "${"d".repeat(64)}",
+              "notes": "Wave 3",
+              "min_sdk": 29,
+              "signature": "sig-ed25519-hex"
+            }
+        """.trimIndent()
+        val parsed = VelaUpdateChecker.parseReleaseManifest(manifest)
+        assertNotNull(parsed)
+        assertEquals("sig-ed25519-hex", parsed!!.signature)
+        assertTrue(VelaUpdateChecker.isAllowedDownloadUrl(parsed.url))
+
+        val bytes = manifest.toByteArray(Charsets.UTF_8)
+        assertEquals(
+            ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE,
+            VelaUpdateChecker.verifyReleaseManifestSignature(bytes, parsed.signature, publicKeyUtf8 = "")
+        )
+        assertEquals(
+            ManifestSignatureResult.MISSING_SIGNATURE,
+            VelaUpdateChecker.verifyReleaseManifestSignature(bytes, "", publicKeyUtf8 = "pk-hex")
+        )
+        assertEquals(
+            ManifestSignatureResult.VERIFIED,
+            VelaUpdateChecker.verifyReleaseManifestSignature(bytes, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> true }
+        )
+        assertEquals(
+            ManifestSignatureResult.INVALID,
+            VelaUpdateChecker.verifyReleaseManifestSignature(bytes, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> false }
+        )
+        assertEquals(
+            ManifestSignatureResult.SKIPPED_NATIVE_UNAVAILABLE,
+            VelaUpdateChecker.verifyReleaseManifestSignature(bytes, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> null }
+        )
+    }
 }

@@ -22,15 +22,79 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
+ * Resolved Android `MediaFormat` & NDK `nativeSetNdkVideoConfig` color-space constants derived
+ * from negotiated `DisplayChanged` protocol strings (`bt709`/`display_p3`/`bt2020`, `srgb`/`bt709`/`pq`/`hlg`).
+ */
+internal data class VideoColorSpaceSpec(
+    val colorRange: Int = COLOR_RANGE_AUTO,
+    val colorStandard: Int = COLOR_STANDARD_BT709,
+    val colorTransfer: Int = COLOR_TRANSFER_SDR_VIDEO
+) {
+    val isHdr: Boolean
+        get() = colorTransfer == COLOR_TRANSFER_ST2084 || colorTransfer == COLOR_TRANSFER_HLG
+
+    companion object {
+        // Exact integer values matching both Android MediaFormat.COLOR_* and core/vela-ffi/src/android_ndk_codec.rs
+        const val COLOR_RANGE_AUTO: Int = 0
+        const val COLOR_RANGE_FULL: Int = 1
+        const val COLOR_RANGE_LIMITED: Int = 2
+        const val COLOR_STANDARD_BT709: Int = 1
+        const val COLOR_STANDARD_BT2020: Int = 6
+        const val COLOR_TRANSFER_LINEAR: Int = 1
+        const val COLOR_TRANSFER_SDR_VIDEO: Int = 3
+        const val COLOR_TRANSFER_ST2084: Int = 6
+        const val COLOR_TRANSFER_HLG: Int = 7
+
+        fun fromProtocol(
+            colorPrimaries: String?,
+            colorTransfer: String?,
+            colorMode: String = "auto"
+        ): VideoColorSpaceSpec {
+            val normPrimaries = colorPrimaries?.trim()?.lowercase().orEmpty()
+            val normTransfer = colorTransfer?.trim()?.lowercase().orEmpty()
+            val normMode = colorMode.trim().lowercase()
+
+            val transfer = when (normTransfer) {
+                "pq", "st2084", "smpte2084" -> COLOR_TRANSFER_ST2084
+                "hlg", "arib_std_b67" -> COLOR_TRANSFER_HLG
+                "linear" -> COLOR_TRANSFER_LINEAR
+                else -> COLOR_TRANSFER_SDR_VIDEO
+            }
+            val standard = when (normPrimaries) {
+                "bt2020", "rec2020" -> COLOR_STANDARD_BT2020
+                else -> if (transfer == COLOR_TRANSFER_ST2084 || transfer == COLOR_TRANSFER_HLG) {
+                    COLOR_STANDARD_BT2020
+                } else {
+                    COLOR_STANDARD_BT709
+                }
+            }
+            val range = when {
+                transfer == COLOR_TRANSFER_ST2084 || transfer == COLOR_TRANSFER_HLG -> COLOR_RANGE_LIMITED
+                normMode == "444" -> COLOR_RANGE_FULL
+                else -> COLOR_RANGE_AUTO
+            }
+            return VideoColorSpaceSpec(
+                colorRange = range,
+                colorStandard = standard,
+                colorTransfer = transfer
+            )
+        }
+    }
+}
+
+/**
  * Pure Kotlin codec reconfiguration key matching `vela-protocol` `VideoFrameHeader` flags:
- * reconfigures hardware MediaCodec whenever dimensions, codec, 10-bit depth, or 4:4:4 chroma changes.
+ * reconfigures hardware MediaCodec whenever dimensions, codec, 10-bit depth, 4:4:4 chroma,
+ * or negotiated color space changes.
  */
 internal data class VideoCodecConfigKey(
     val width: Int,
     val height: Int,
     val codecId: Int,
     val isTenBit: Boolean,
-    val isChroma444: Boolean
+    val isChroma444: Boolean,
+    val colorStandard: Int = VideoColorSpaceSpec.COLOR_STANDARD_BT709,
+    val colorTransfer: Int = VideoColorSpaceSpec.COLOR_TRANSFER_SDR_VIDEO
 ) {
     companion object {
         const val VIDEO_FLAG_KEYFRAME: Int = 0x01
@@ -38,13 +102,21 @@ internal data class VideoCodecConfigKey(
         const val VIDEO_FLAG_TEN_BIT: Int = 0x04
         const val VIDEO_FLAG_CHROMA_444: Int = 0x08
 
-        fun fromFrame(width: Int, height: Int, codecId: Int, flags: Int): VideoCodecConfigKey =
+        fun fromFrame(
+            width: Int,
+            height: Int,
+            codecId: Int,
+            flags: Int,
+            colorSpace: VideoColorSpaceSpec = VideoColorSpaceSpec()
+        ): VideoCodecConfigKey =
             VideoCodecConfigKey(
                 width = width,
                 height = height,
                 codecId = codecId,
                 isTenBit = (flags and VIDEO_FLAG_TEN_BIT) != 0,
-                isChroma444 = (flags and VIDEO_FLAG_CHROMA_444) != 0
+                isChroma444 = (flags and VIDEO_FLAG_CHROMA_444) != 0,
+                colorStandard = colorSpace.colorStandard,
+                colorTransfer = colorSpace.colorTransfer
             )
     }
 }
@@ -405,6 +477,8 @@ class FrameSurfacePresenter(
     private var surface: Surface? = null
     @Volatile
     private var targetRefreshHz: Float = initialTargetRefreshHz.coerceIn(60f, 120f)
+    @Volatile
+    private var negotiatedColorSpace: VideoColorSpaceSpec = VideoColorSpaceSpec()
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
     private var configuredKey: VideoCodecConfigKey? = null
@@ -441,6 +515,14 @@ class FrameSurfacePresenter(
             if (released.get()) return@post
             applySurfaceFrameRate(surface, clamped)
         }
+    }
+
+    internal fun setNegotiatedColorSpace(spec: VideoColorSpaceSpec) {
+        negotiatedColorSpace = spec
+    }
+
+    fun setNegotiatedColorSpace(colorPrimaries: String?, colorTransfer: String?, colorMode: String = "auto") {
+        negotiatedColorSpace = VideoColorSpaceSpec.fromProtocol(colorPrimaries, colorTransfer, colorMode)
     }
 
     fun attachSurface(newSurface: Surface, requestKeyframe: Boolean = true) {
@@ -575,7 +657,7 @@ class FrameSurfacePresenter(
             if (!s.isValid) return@post
 
             val isKeyframe = (flags and VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME) != 0
-            val desiredKey = VideoCodecConfigKey.fromFrame(width, height, codecId, flags)
+            val desiredKey = VideoCodecConfigKey.fromFrame(width, height, codecId, flags, negotiatedColorSpace)
             if (codec == null || configuredKey != desiredKey) {
                 if (!isKeyframe) {
                     if (!waitingForKeyframe) {
@@ -878,9 +960,15 @@ class FrameSurfacePresenter(
                         }
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
-                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                        val colorSpec = negotiatedColorSpace
+                        val effectiveRange = when (colorSpec.colorRange) {
+                            VideoColorSpaceSpec.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
+                            VideoColorSpaceSpec.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
+                            else -> if (colorSpec.isHdr) MediaFormat.COLOR_RANGE_LIMITED else MediaFormat.COLOR_RANGE_FULL
+                        }
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, effectiveRange)
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, key.colorStandard)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, key.colorTransfer)
                     }
                 }
             }

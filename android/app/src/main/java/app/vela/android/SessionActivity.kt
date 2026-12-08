@@ -88,6 +88,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import app.vela.android.audio.VelaAudioPlayer
+import app.vela.android.audio.VelaMicCapture
 import app.vela.android.clipboard.VelaClipboardBridge
 import app.vela.android.input.CoalescedInputEvent
 import app.vela.android.input.HardwareInputMapper
@@ -137,6 +138,7 @@ import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.video.FrameSurfacePresenter
 import app.vela.android.video.RemoteCursorOverlayView
+import app.vela.android.video.VideoColorSpaceSpec
 import app.vela.android.video.VideoDecodeRouteState
 import app.vela.android.video.VideoViewportRect
 import app.vela.android.video.applySurfaceFrameRate
@@ -188,6 +190,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private val rfbClient = VelaRfbClient()
     private var presenter: FrameSurfacePresenter? = null
     private var audioPlayer: VelaAudioPlayer? = null
+    private var micCapture: VelaMicCapture? = null
+    private var pendingMicPermissionStart: Boolean = false
     private var clipboardBridge: VelaClipboardBridge? = null
     private var gestureEngine: TouchpadGestureEngine? = null
     private var imeProxyView: VelaImeProxyView? = null
@@ -334,6 +338,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val forMicStream = pendingMicPermissionStart
+        pendingMicPermissionStart = false
+        if (forMicStream) {
+            if (granted) {
+                startClientMicCaptureInternal()
+            } else {
+                sessionStore.setMicStreamingEnabled(false)
+                showToast("未授予麦克风权限，无法开启手机麦克风传输", 2200L)
+            }
+            return@registerForActivityResult
+        }
         if (granted) {
             startVoiceRecognitionInternal()
         } else {
@@ -482,6 +497,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     override fun onStop() {
+        stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         releaseMousePointerCapture()
         releaseLowLatencyWifiLock()
         super.onStop()
@@ -555,6 +571,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun markIntentionalDisconnect() {
         val alreadyMarked = intentionalDisconnect
         intentionalDisconnect = true
+        stopClientMicCapture(notifyHost = !alreadyMarked && sessionStore.current.isConnected)
         stopTelemetryPingLoop()
         clearPendingUnlockRetry()
         reconnectBackoff.cancel()
@@ -991,18 +1008,21 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun syncNdkVideoConfig(
         targetHz: Int = effectiveTargetRefreshHz(),
-        colorMode: String = sessionStore.current.videoColorMode
+        colorMode: String = sessionStore.current.videoColorMode,
+        colorPrimaries: String? = sessionStore.current.negotiatedColorPrimaries,
+        colorTransfer: String? = sessionStore.current.negotiatedColorTransfer
     ) {
-        val colorRange = if (colorMode == "444") {
-            MediaFormat.COLOR_RANGE_FULL
-        } else {
-            0 // AUTO -> honor Annex-B SPS VUI video_full_range_flag
-        }
+        val colorSpec = VideoColorSpaceSpec.fromProtocol(
+            colorPrimaries = colorPrimaries,
+            colorTransfer = colorTransfer,
+            colorMode = colorMode
+        )
+        presenter?.setNegotiatedColorSpace(colorSpec)
         client.setNdkVideoConfig(
             targetFps = targetHz.coerceIn(30, 120),
-            colorRange = colorRange,
-            colorStandard = MediaFormat.COLOR_STANDARD_BT709,
-            colorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+            colorRange = colorSpec.colorRange,
+            colorStandard = colorSpec.colorStandard,
+            colorTransfer = colorSpec.colorTransfer
         )
     }
 
@@ -1157,8 +1177,78 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             supportsHevc10Bit = hardwareCapabilities.supportsHevc10Bit,
             supportsHevc444 = hardwareCapabilities.supportsHevc444,
             supportsClientCursor = snap.clientCursorEnabled,
-            supportsStylus = hardwareCapabilities.supportsStylus
+            supportsStylus = hardwareCapabilities.supportsStylus,
+            supportsClientMic = true,
+            colorPrimaries = hardwareCapabilities.preferredColorPrimaries,
+            colorTransfer = hardwareCapabilities.preferredColorTransfer
         )
+    }
+
+    private fun toggleClientMic(enabled: Boolean) {
+        if (!enabled) {
+            stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
+            showToast("已关闭手机麦克风传输", 1500L)
+            return
+        }
+        if (!sessionStore.current.isConnected) {
+            sessionStore.setMicStreamingEnabled(false)
+            showToast("尚未连接到电脑", 1600L)
+            return
+        }
+        val hasAudioPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudioPermission) {
+            pendingMicPermissionStart = true
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        startClientMicCaptureInternal()
+    }
+
+    private fun startClientMicCaptureInternal() {
+        if (!sessionStore.current.isConnected || intentionalDisconnect || isDestroyed || isFinishing) {
+            sessionStore.setMicStreamingEnabled(false)
+            return
+        }
+        stopClientMicCapture(notifyHost = false)
+        val capture = VelaMicCapture(
+            onEncodedPacket = { seq, ptsUs, sampleRate, channels, opusPayload ->
+                if (!sessionStore.current.isConnected || intentionalDisconnect) {
+                    false
+                } else {
+                    client.sendClientAudio(seq, ptsUs, sampleRate, channels, opusPayload)
+                }
+            },
+            onStateChanged = { active, errorMessage ->
+                mainHandler.post {
+                    if (isDestroyed || isFinishing) return@post
+                    sessionStore.setMicStreamingEnabled(active)
+                    if (active) {
+                        client.sendAudioMicControl(true)
+                        showAmbientBadge("手机麦克风传输中", 2000L)
+                    } else if (!errorMessage.isNullOrBlank()) {
+                        if (sessionStore.current.isConnected) {
+                            client.sendAudioMicControl(false)
+                        }
+                        showToast(errorMessage, 2400L)
+                    }
+                }
+            }
+        )
+        micCapture = capture
+        capture.start()
+    }
+
+    private fun stopClientMicCapture(notifyHost: Boolean) {
+        val hadMic = micCapture != null || sessionStore.current.micStreamingEnabled
+        micCapture?.stop()
+        micCapture = null
+        sessionStore.setMicStreamingEnabled(false)
+        if (notifyHost && hadMic) {
+            client.sendAudioMicControl(false)
+        }
     }
 
     private fun dispatchCoalescedInput(ev: CoalescedInputEvent) {
@@ -1328,7 +1418,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 } catch (_: Throwable) {
                 }
             },
-            onDismissAxInspect = { sessionStore.dismissAxInspect() }
+            onDismissAxInspect = { sessionStore.dismissAxInspect() },
+            onStopClientMic = { toggleClientMic(false) }
         )
 
         SessionIncomingFileOfferOverlay(
@@ -1390,6 +1481,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 windowsList = windowsList,
                 maxPanelRefreshHz = hardwareCapabilities.maxRefreshHz,
                 onToggleRemoteAudio = { toggleRemoteAudioMute() },
+                onToggleClientMic = { enabled -> toggleClientMic(enabled) },
                 onSelectRefreshHz = { selectedHz ->
                     sessionStore.setPreferredRefreshHz(selectedHz)
                     VelaAppPrefs.setPreferredRefreshHz(this@SessionActivity, selectedHz)
@@ -2518,6 +2610,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasAudioPermission) {
+            pendingMicPermissionStart = false
             recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
@@ -2651,6 +2744,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         android.util.Log.w("Vela", "onDisconnected reason=$reason")
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            stopClientMicCapture(notifyHost = false)
             stopTelemetryPingLoop()
             sessionStore.onDisconnected()
             if (videoDecodeRoute.onDisconnected()) {
@@ -2668,6 +2762,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         android.util.Log.e("Vela", "onError error=$error")
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            stopClientMicCapture(notifyHost = false)
             stopTelemetryPingLoop()
             sessionStore.onConnectionError(error)
             if (videoDecodeRoute.onDisconnected()) {
@@ -2845,9 +2940,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                     root.has("DisplayChanged") -> {
                         val o = root.getJSONObject("DisplayChanged")
-                        val w = o.optInt("width", 0)
-                        val h = o.optInt("height", 0)
-                        updateRemoteVideoSize(w, h)
+                        val dc = SessionControlParser.parseDisplayChanged(o)
+                        updateRemoteVideoSize(dc.width, dc.height)
+                        if (dc.colorPrimaries != null || dc.colorTransfer != null) {
+                            sessionStore.onDisplayColorSpaceChanged(dc.colorPrimaries, dc.colorTransfer)
+                            syncNdkVideoConfig(
+                                colorPrimaries = dc.colorPrimaries,
+                                colorTransfer = dc.colorTransfer
+                            )
+                        }
                     }
                     root.has("FocusRequiredNotice") -> {
                         val o = root.getJSONObject("FocusRequiredNotice")
@@ -4095,6 +4196,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onDestroy() {
         markIntentionalDisconnect()
+        stopClientMicCapture(notifyHost = false)
         stopTelemetryPingLoop()
         stopNdkTelemetryPolling()
         releaseMousePointerCapture()

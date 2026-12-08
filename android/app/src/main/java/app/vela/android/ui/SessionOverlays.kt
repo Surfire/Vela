@@ -162,7 +162,8 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
     onConfirmFocusBorrow: (xNorm: Float, yNorm: Float) -> Unit,
     onDismissFocusBorrow: () -> Unit,
     onCopyAxText: (String) -> Unit,
-    onDismissAxInspect: () -> Unit
+    onDismissAxInspect: () -> Unit,
+    onStopClientMic: () -> Unit = {}
 ) {
     val lockDecision = WindowsLockUnlockPolicy.resolve(
         hostOs = uiState.hostOs,
@@ -253,6 +254,49 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Subtle live ambient virtual-mic indicator (only visible when opt-in 0x08 mic streaming is active)
+    AnimatedVisibility(
+        visible = uiState.micStreamingEnabled && uiState.isConnected && !showRfbUnlockUi,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(220)),
+        modifier = Modifier
+            .align(Alignment.TopStart)
+            .padding(top = topInset, start = 12.dp)
+    ) {
+        Surface(
+            color = VelaColors.GlassPill,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(onClick = onStopClientMic)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(VelaColors.DestructiveRed, CircleShape)
+                )
+                Icon(
+                    imageVector = VelaIcons.Waveform,
+                    contentDescription = "手机麦克风传输中",
+                    tint = VelaColors.AccentCyan,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "麦克风",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = VelaColors.TextPrimary
+                )
             }
         }
     }
@@ -681,6 +725,7 @@ fun SessionMoreSheetContent(
     windowsList: List<MacWindowItem>,
     maxPanelRefreshHz: Int,
     onToggleRemoteAudio: () -> Unit,
+    onToggleClientMic: (Boolean) -> Unit = {},
     onSelectRefreshHz: (Int) -> Unit,
     onSelectDisplayPlacement: (String) -> Unit,
     onSelectVideoColorMode: (String) -> Unit,
@@ -861,6 +906,12 @@ fun SessionMoreSheetContent(
                         onCheckedChange = onToggleSwapCtrlCmd
                     )
                 }
+
+                SessionSwitchRow(
+                    label = "传输手机麦克风",
+                    checked = uiState.micStreamingEnabled,
+                    onCheckedChange = onToggleClientMic
+                )
 
                 SessionSwitchRow(
                     label = "性能遥测浮层 (RTT / FPS)",

@@ -178,4 +178,28 @@ class StillFrameGuardTest {
         org.junit.Assert.assertNotEquals("bmp3", s4.reusable)
         org.junit.Assert.assertTrue(s4.reusable == "bmp1" || s4.reusable == "bmp2")
     }
+
+    @Test
+    fun videoColorSpaceSpecMapsProtocolHdrAndP3AndTriggersCodecReconfigKeyChange() {
+        val hdrPq = VideoColorSpaceSpec.fromProtocol("bt2020", "pq", "10bit_420")
+        org.junit.Assert.assertTrue(hdrPq.isHdr)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_STANDARD_BT2020, hdrPq.colorStandard)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_TRANSFER_ST2084, hdrPq.colorTransfer)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_RANGE_LIMITED, hdrPq.colorRange)
+
+        val hdrHlg = VideoColorSpaceSpec.fromProtocol("display_p3", "hlg", "auto")
+        org.junit.Assert.assertTrue(hdrHlg.isHdr)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_STANDARD_BT2020, hdrHlg.colorStandard)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_TRANSFER_HLG, hdrHlg.colorTransfer)
+
+        val sdr444 = VideoColorSpaceSpec.fromProtocol("display_p3", "bt709", "444")
+        org.junit.Assert.assertFalse(sdr444.isHdr)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_STANDARD_BT709, sdr444.colorStandard)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_TRANSFER_SDR_VIDEO, sdr444.colorTransfer)
+        org.junit.Assert.assertEquals(VideoColorSpaceSpec.COLOR_RANGE_FULL, sdr444.colorRange)
+
+        val sdrKey = VideoCodecConfigKey.fromFrame(1920, 1080, 2, VideoCodecConfigKey.VIDEO_FLAG_TEN_BIT, sdr444)
+        val hdrKey = VideoCodecConfigKey.fromFrame(1920, 1080, 2, VideoCodecConfigKey.VIDEO_FLAG_TEN_BIT, hdrPq)
+        org.junit.Assert.assertNotEquals("SDR -> HDR10 transition must trigger codec reconfiguration", sdrKey, hdrKey)
+    }
 }

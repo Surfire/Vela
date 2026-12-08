@@ -75,7 +75,13 @@ Lapp/vela/android/transport/ConnectionPathClassifier;
 HSPLapp/vela/android/transport/ConnectionPathClassifier;->**(**)**
 Lapp/vela/android/audio/VelaAudioPlayer;
 HSPLapp/vela/android/audio/VelaAudioPlayer;->**(**)**
+Lapp/vela/android/audio/VelaNativeAudio;
+HSPLapp/vela/android/audio/VelaNativeAudio;->**(**)**
+Lapp/vela/android/audio/AaudioPcmSink;
+HSPLapp/vela/android/audio/AaudioPcmSink;->**(**)**
 Lapp/vela/android/audio/AudioJitterBuffer;
 HSPLapp/vela/android/audio/AudioJitterBuffer;->**(**)**
 Lapp/vela/android/audio/AudioPcmConcealer;
 HSPLapp/vela/android/audio/AudioPcmConcealer;->**(**)**
+Lapp/vela/android/audio/VelaMicCapture;
+HSPLapp/vela/android/audio/VelaMicCapture;->**(**)**

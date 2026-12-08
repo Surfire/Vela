@@ -524,7 +524,8 @@ internal class AudioPcmConcealer {
  * - codec = 1: Opus 48kHz stereo via native Android `MediaCodec("audio/opus")` (zero third-party libopus)
  * - codec = 2: Direct PCM16 little-endian passthrough
  * - Adaptive 15-25ms [AudioJitterBuffer] with sequence-gap PLC/crossfade smoothing ([AudioPcmConcealer])
- * - Clean [AudioPcmSink] boundary ready for Wave 3 native AAudio / Oboe
+ * - Clean [AudioPcmSink] boundary preferring native low-latency [AaudioPcmSink] with instant
+ *   fallback to [AudioTrackPcmSink]
  *
  * Threading invariant:
  * - `setMuted()` NEVER acquires `hwLock` on the UI thread; it flips lock-free `AtomicBoolean` flags
@@ -532,12 +533,12 @@ internal class AudioPcmConcealer {
  */
 class VelaAudioPlayer internal constructor(
     initialMuted: Boolean = false,
-    private val pcmSink: AudioPcmSink = AudioTrackPcmSink(),
+    private val pcmSink: AudioPcmSink = AaudioPcmSink(),
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }
 ) {
     constructor(initialMuted: Boolean = false) : this(
         initialMuted = initialMuted,
-        pcmSink = AudioTrackPcmSink(),
+        pcmSink = AaudioPcmSink(),
         clockMs = { SystemClock.elapsedRealtime() }
     )
 

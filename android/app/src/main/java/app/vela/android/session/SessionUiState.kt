@@ -35,6 +35,18 @@ data class AxInspectSnapshot(
 }
 
 /**
+ * Parsed payload of `ControlMessage::DisplayChanged` including optional v0.5 HDR/P3 color space.
+ */
+data class DisplayChangedPayload(
+    val width: Int,
+    val height: Int,
+    val scale: Int,
+    val orientation: String,
+    val colorPrimaries: String?,
+    val colorTransfer: String?
+)
+
+/**
  * Parsed payload of `ControlMessage::Pong`.
  */
 data class PongTelemetrySample(
@@ -107,7 +119,10 @@ data class SessionUiState(
     val swapCtrlAndCmd: Boolean = VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD,
     val sessionAutoAcceptFiles: Boolean = VelaAppPrefs.DEFAULT_AUTO_ACCEPT_FILES,
     val remoteAudioEnabled: Boolean = VelaAppPrefs.DEFAULT_REMOTE_AUDIO_ENABLED,
+    val micStreamingEnabled: Boolean = false,
     val telemetryHudEnabled: Boolean = VelaAppPrefs.DEFAULT_TELEMETRY_HUD_ENABLED,
+    val negotiatedColorPrimaries: String? = null,
+    val negotiatedColorTransfer: String? = null,
     val showWindowsSheet: Boolean = false,
     val showMoreSheet: Boolean = false,
     val showShortcutEditorSheet: Boolean = false,
@@ -127,6 +142,31 @@ data class SessionUiState(
  * Pure JVM-testable JSON parsers for control-channel telemetry & AX inspection messages.
  */
 object SessionControlParser {
+    fun parseDisplayChanged(obj: JSONObject): DisplayChangedPayload {
+        val width = obj.optInt("width", 0).coerceAtLeast(0)
+        val height = obj.optInt("height", 0).coerceAtLeast(0)
+        val scale = obj.optInt("scale", 2).coerceIn(1, 4)
+        val orientation = obj.optString("orientation", "").trim()
+        val primaries = if (obj.has("color_primaries") && !obj.isNull("color_primaries")) {
+            obj.optString("color_primaries", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val transfer = if (obj.has("color_transfer") && !obj.isNull("color_transfer")) {
+            obj.optString("color_transfer", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        return DisplayChangedPayload(
+            width = width,
+            height = height,
+            scale = scale,
+            orientation = orientation,
+            colorPrimaries = primaries,
+            colorTransfer = transfer
+        )
+    }
+
     fun parsePong(obj: JSONObject): PongTelemetrySample {
         val tsUs = obj.optLong("ts_us", 0L).coerceAtLeast(0L)
         val rttUs = obj.optLong("rtt_us", 0L).coerceAtLeast(0L)
