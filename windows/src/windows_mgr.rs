@@ -1,9 +1,23 @@
-//! Win32 window enumeration (`EnumWindows` + `IsWindowVisible` + `DWMWA_CLOAKED`)
-//! and pull/focus/return management across physical and virtual monitors.
+//! Win32 window enumeration (`EnumWindows` + `IsWindowVisible` + `DWMWA_CLOAKED`),
+//! pull/focus/return management across physical and virtual monitors,
+//! deduplicated 32x32 RGBA PNG app icon extraction, and `PrintWindow` + `HALFTONE`
+//! window thumbnail capture.
 
-use std::collections::HashMap;
+#[path = "interaction.rs"]
+pub mod interaction;
+
+use base64::Engine as _;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::sync::Mutex;
-use vela_protocol::WindowInfo;
+use vela_protocol::{WindowInfo, WindowThumbnailEntry};
+
+/// Normalized edge dimension (pixels) for pushed Windows app icons (32x32 RGBA PNG).
+pub const APP_ICON_SIZE: u16 = 32;
+/// Hard batch cap on captured window thumbnails per request.
+pub const MAX_WINDOW_THUMBNAILS: usize = 16;
 
 /// Saved original window rectangle before pulling onto the target Vela monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,7 +28,7 @@ pub struct SavedWindowRect {
     pub height: i32,
 }
 
-/// Manages window enumeration and pull/return state cleanly across monitors.
+/// Manages window enumeration, pull/return state, app icon extraction, and thumbnail capture.
 #[derive(Default)]
 pub struct WindowManager {
     saved_rects: Mutex<HashMap<u32, SavedWindowRect>>,
@@ -100,6 +114,83 @@ impl WindowManager {
             let _ = window_id;
         }
     }
+
+    /// Extracts `(bundle_id, png_base64)` for each unseen application in `windows`,
+    /// recording newly extracted `bundle_id`s in `sent_bundle_ids` so icons are sent once per app.
+    pub fn collect_missing_app_icons(
+        &self,
+        windows: &[WindowInfo],
+        sent_bundle_ids: &mut HashSet<String>,
+    ) -> Vec<(String, String)> {
+        collect_missing_app_icons_with(windows, sent_bundle_ids, |win| {
+            extract_app_icon_png_base64(win.window_id, win.pid)
+        })
+    }
+
+    /// Captures downscaled PNG-base64 thumbnails for up to `MAX_WINDOW_THUMBNAILS` (16)
+    /// visible top-level windows, failing soft per window so protected windows never break the batch.
+    pub fn capture_window_thumbnails(
+        &self,
+        max_width: u16,
+        max_height: u16,
+    ) -> Vec<WindowThumbnailEntry> {
+        if max_width == 0 || max_height == 0 {
+            return Vec::new();
+        }
+        #[cfg(windows)]
+        {
+            windows_impl::capture_window_thumbnails_win32(max_width.min(1024), max_height.min(1024))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (max_width, max_height);
+            Vec::new()
+        }
+    }
+}
+
+/// Extracts a 32x32 RGBA PNG (base64-encoded) for the given window/process.
+/// Returns `None` on non-Windows hosts or if the icon cannot be resolved.
+pub fn extract_app_icon_png_base64(window_id: u32, pid: i32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_impl::extract_app_icon_png_base64_win32(window_id, pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window_id, pid);
+        None
+    }
+}
+
+/// Pure-Rust icon batch deduplicator shared by `WindowManager::collect_missing_app_icons` and tests.
+pub fn collect_missing_app_icons_with<F>(
+    windows: &[WindowInfo],
+    sent_bundle_ids: &mut HashSet<String>,
+    mut extractor: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(&WindowInfo) -> Option<String>,
+{
+    let mut out = Vec::new();
+    let mut attempted_in_batch: HashSet<&str> = HashSet::new();
+
+    for win in windows {
+        let bundle = win.bundle_id.trim();
+        if bundle.is_empty()
+            || sent_bundle_ids.contains(bundle)
+            || !attempted_in_batch.insert(bundle)
+        {
+            continue;
+        }
+        if let Some(png_b64) = extractor(win)
+            && !png_b64.is_empty()
+        {
+            sent_bundle_ids.insert(bundle.to_string());
+            out.push((bundle.to_string(), png_b64));
+        }
+    }
+    out
 }
 
 /// Checks whether a window center `(cx, cy)` lies inside `monitor_rect` `(left, top, width, height)`.
@@ -129,26 +220,310 @@ pub fn compute_pulled_rect(
     }
 }
 
+/// Computes aspect-ratio-preserving thumbnail dimensions clamped to `<= max_width x max_height`
+/// without upscaling small windows beyond their native size.
+pub fn compute_thumbnail_dimensions(
+    src_w: i32,
+    src_h: i32,
+    max_width: u16,
+    max_height: u16,
+) -> Option<(u16, u16)> {
+    if src_w <= 0 || src_h <= 0 || max_width == 0 || max_height == 0 {
+        return None;
+    }
+    let sw = f64::from(src_w);
+    let sh = f64::from(src_h);
+    let scale = (f64::from(max_width) / sw)
+        .min(f64::from(max_height) / sh)
+        .min(1.0);
+    let dst_w = (sw * scale).round().clamp(1.0, f64::from(max_width)) as u16;
+    let dst_h = (sh * scale).round().clamp(1.0, f64::from(max_height)) as u16;
+    Some((dst_w, dst_h))
+}
+
+/// Converts top-down 32-bit BGRA pixels into RGBA8.
+///
+/// - When `force_opaque` is `true` (e.g. `PrintWindow` GDI captures whose alpha bytes may be 0),
+///   every pixel's alpha is forced to `255`.
+/// - When `force_opaque` is `false` (icons), preserves native alpha when any pixel has non-zero alpha;
+///   otherwise applies `and_mask_bgra` (when provided) or promotes non-black pixels to alpha `255`.
+pub fn bgra_to_rgba(bgra: &[u8], and_mask_bgra: Option<&[u8]>, force_opaque: bool) -> Vec<u8> {
+    let pixel_count = bgra.len() / 4;
+    let mut rgba = vec![0u8; pixel_count * 4];
+    let has_native_alpha = !force_opaque && bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let usable_mask = if !force_opaque && !has_native_alpha {
+        and_mask_bgra.filter(|m| m.len() >= pixel_count * 4)
+    } else {
+        None
+    };
+
+    for i in 0..pixel_count {
+        let p = i * 4;
+        let b = bgra[p];
+        let g = bgra[p + 1];
+        let r = bgra[p + 2];
+        let a = if force_opaque {
+            255
+        } else if has_native_alpha {
+            bgra[p + 3]
+        } else if let Some(mask) = usable_mask {
+            // In Win32 icon AND masks, white (>127) means transparent and black (<=127) means opaque.
+            if mask[p] > 127 { 0 } else { 255 }
+        } else if r != 0 || g != 0 || b != 0 {
+            255
+        } else {
+            0
+        };
+        rgba[p] = r;
+        rgba[p + 1] = g;
+        rgba[p + 2] = b;
+        rgba[p + 3] = a;
+    }
+    rgba
+}
+
+/// Resizes an RGBA8 image cleanly to `(dst_w, dst_h)` using bilinear interpolation.
+pub fn scale_rgba_bilinear(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u16,
+    dst_h: u16,
+) -> Option<Vec<u8>> {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < expected {
+        return None;
+    }
+    if src_w == u32::from(dst_w) && src_h == u32::from(dst_h) {
+        return Some(rgba[..expected].to_vec());
+    }
+
+    let dw = usize::from(dst_w);
+    let dh = usize::from(dst_h);
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for y in 0..dh {
+        let fy = if dh > 1 {
+            (y as f64) * ((sh - 1) as f64) / ((dh - 1) as f64)
+        } else {
+            0.0
+        };
+        let y0 = (fy.floor() as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f64;
+
+        for x in 0..dw {
+            let fx = if dw > 1 {
+                (x as f64) * ((sw - 1) as f64) / ((dw - 1) as f64)
+            } else {
+                0.0
+            };
+            let x0 = (fx.floor() as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f64;
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+            let dst = (y * dw + x) * 4;
+
+            for c in 0..4 {
+                let top = f64::from(rgba[i00 + c]) * (1.0 - wx) + f64::from(rgba[i10 + c]) * wx;
+                let bot = f64::from(rgba[i01 + c]) * (1.0 - wx) + f64::from(rgba[i11 + c]) * wx;
+                let val = top * (1.0 - wy) + bot * wy;
+                out[dst + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Encodes an RGBA8 pixel buffer into a compact zlib-compressed PNG byte stream using `flate2`.
+pub fn encode_rgba_png_compressed(rgba: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let row_bytes = w.checked_mul(4)?;
+    let expected = row_bytes.checked_mul(h)?;
+    if w == 0 || h == 0 || rgba.len() < expected {
+        return None;
+    }
+
+    let mut encoder = ZlibEncoder::new(Vec::with_capacity(expected / 2 + 64), Compression::fast());
+    for y in 0..h {
+        encoder.write_all(&[0u8]).ok()?; // Filter type 0 (None)
+        let row_start = y * row_bytes;
+        encoder
+            .write_all(&rgba[row_start..row_start + row_bytes])
+            .ok()?;
+    }
+    let zlib_data = encoder.finish().ok()?;
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib_data.len() + 12);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&u32::from(width).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&u32::from(height).to_be_bytes());
+    ihdr[8] = 8; // bit depth: 8
+    ihdr[9] = 6; // color type: RGBA
+    ihdr[10] = 0; // compression: deflate
+    ihdr[11] = 0; // filter: adaptive
+    ihdr[12] = 0; // interlace: none
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib_data);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Some(png)
+}
+
+/// Encodes an RGBA8 buffer as a base64-encoded compressed PNG string.
+pub fn encode_rgba_png_base64(rgba: &[u8], width: u16, height: u16) -> Option<String> {
+    let png = encode_rgba_png_compressed(rgba, width, height)?;
+    Some(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_png(chunk_type, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
 #[cfg(windows)]
 mod windows_impl {
-    use super::{SavedWindowRect, compute_pulled_rect, is_center_in_monitor};
+    use super::{
+        APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, SavedWindowRect, bgra_to_rgba, compute_pulled_rect,
+        compute_thumbnail_dimensions, encode_rgba_png_base64, is_center_in_monitor,
+        scale_rgba_bilinear,
+    };
     use std::ffi::c_void;
     use std::path::Path;
-    use vela_protocol::WindowInfo;
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use vela_protocol::{WindowInfo, WindowThumbnailEntry};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HALFTONE, HBITMAP,
+        HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode,
+        StretchBlt,
+    };
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-        GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SetForegroundWindow, SetWindowPos, ShowWindow, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE,
+        GetAncestor, GetClassLongPtrW, GetClassNameW, GetIconInfo, GetShellWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
+        ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+        SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_GETICON, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
-    use windows_core::{BOOL, PWSTR};
+    use windows_core::{BOOL, PCWSTR, PWSTR};
+
+    // `user32!PrintWindow` is declared directly via Rust 2024 `unsafe extern "system"` because
+    // `Win32_Storage_Xps` is not in `windows/Cargo.toml`'s feature list.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+    }
+
+    fn print_window(hwnd: HWND, hdc: HDC, flags: u32) -> bool {
+        unsafe { PrintWindow(hwnd, hdc, flags).as_bool() }
+    }
+
+    // ---- RAII GDI & User32 Handle Guards (ZERO handle leaks) ----
+
+    struct OwnedIconGuard(HICON);
+    impl Drop for OwnedIconGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
+                }
+            }
+        }
+    }
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = ReleaseDC(None, self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct SelectedObjGuard {
+        dc: HDC,
+        prev: HGDIOBJ,
+    }
+    impl SelectedObjGuard {
+        fn select(dc: HDC, obj: HGDIOBJ) -> Option<Self> {
+            let prev = unsafe { SelectObject(dc, obj) };
+            if prev.is_invalid() {
+                None
+            } else {
+                Some(Self { dc, prev })
+            }
+        }
+    }
+    impl Drop for SelectedObjGuard {
+        fn drop(&mut self) {
+            if !self.dc.is_invalid() && !self.prev.is_invalid() {
+                unsafe {
+                    let _ = SelectObject(self.dc, self.prev);
+                }
+            }
+        }
+    }
 
     fn is_cloaked(hwnd: HWND) -> bool {
         let mut cloaked: u32 = 0;
@@ -163,11 +538,51 @@ mod windows_impl {
         res.is_ok() && cloaked != 0
     }
 
-    fn process_exe_info(pid: u32) -> (String, String) {
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-        else {
-            return ("Application".to_string(), format!("pid:{pid}"));
-        };
+    fn is_eligible_user_window(hwnd: HWND, shell: HWND) -> bool {
+        if hwnd.0.is_null() || hwnd == shell {
+            return false;
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            return false;
+        }
+        if unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } != hwnd {
+            return false;
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        if (style & WS_CHILD.0) != 0 {
+            return false;
+        }
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            return false;
+        }
+        if is_cloaked(hwnd) {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn process_exe_full_path(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = unsafe {
@@ -183,9 +598,15 @@ mod windows_impl {
             let _ = CloseHandle(handle);
         }
         if !ok || len == 0 {
-            return ("Application".to_string(), format!("pid:{pid}"));
+            return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn process_exe_info(pid: u32) -> (String, String) {
+        let Some(full) = process_exe_full_path(pid) else {
+            return ("Application".to_string(), format!("pid:{pid}"));
+        };
         let path = Path::new(&full);
         let exe_name = path
             .file_name()
@@ -209,41 +630,8 @@ mod windows_impl {
 
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
-            if hwnd.0.is_null() || hwnd == ctx.shell {
+            if !is_eligible_user_window(hwnd, ctx.shell) {
                 return BOOL(1);
-            }
-            if unsafe { !IsWindowVisible(hwnd).as_bool() } {
-                return BOOL(1);
-            }
-            if unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } != hwnd {
-                return BOOL(1);
-            }
-            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-            if (style & WS_CHILD.0) != 0 {
-                return BOOL(1);
-            }
-            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-            if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
-                return BOOL(1);
-            }
-            if is_cloaked(hwnd) {
-                return BOOL(1);
-            }
-
-            let mut class_buf = [0u16; 128];
-            let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-            if class_len > 0 {
-                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-                if matches!(
-                    class_name.as_str(),
-                    "Progman"
-                        | "WorkerW"
-                        | "Shell_TrayWnd"
-                        | "Shell_SecondaryTrayWnd"
-                        | "Windows.UI.Core.CoreWindow"
-                ) {
-                    return BOOL(1);
-                }
             }
 
             let mut title_buf = [0u16; 256];
@@ -356,11 +744,355 @@ mod windows_impl {
             let _ = SetForegroundWindow(hwnd);
         }
     }
+
+    // ---- App Icon Extraction (`WM_GETICON` -> `GetClassLongPtrW` -> `SHGetFileInfoW`) ----
+
+    fn send_wm_geticon(hwnd: HWND, icon_type: u32) -> Option<HICON> {
+        let mut result: usize = 0;
+        let ret = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_type as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut result),
+            )
+        };
+        if ret.0 != 0 && result != 0 {
+            let hicon = HICON(result as *mut c_void);
+            if !hicon.is_invalid() {
+                return Some(hicon);
+            }
+        }
+        None
+    }
+
+    fn resolve_window_hicon(hwnd: HWND, pid: u32) -> Option<(HICON, Option<OwnedIconGuard>)> {
+        if !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            for icon_type in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+                if let Some(hicon) = send_wm_geticon(hwnd, icon_type) {
+                    return Some((hicon, None));
+                }
+            }
+            for idx in [GCLP_HICON, GCLP_HICONSM] {
+                let raw = unsafe { GetClassLongPtrW(hwnd, idx) };
+                if raw != 0 {
+                    let hicon = HICON(raw as *mut c_void);
+                    if !hicon.is_invalid() {
+                        return Some((hicon, None));
+                    }
+                }
+            }
+        }
+
+        // Fallback: extract shell icon directly from executable path (owned HICON -> DestroyIcon on drop).
+        let exe_path = process_exe_full_path(pid)?;
+        let path_w: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut shfi = SHFILEINFOW::default();
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR::from_raw(path_w.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut shfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if ok != 0 && !shfi.hIcon.is_invalid() {
+            let hicon = shfi.hIcon;
+            return Some((hicon, Some(OwnedIconGuard(hicon))));
+        }
+        None
+    }
+
+    fn read_bitmap_top_down_bgra(hdc: HDC, hbm: HBITMAP) -> Option<(Vec<u8>, u32, u32)> {
+        if hbm.is_invalid() {
+            return None;
+        }
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                hbm.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&raw mut bm).cast()),
+            )
+        };
+        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            return None;
+        }
+        let w = bm.bmWidth as u32;
+        let h = bm.bmHeight as u32;
+        let total = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; total];
+        let lines = unsafe {
+            GetDIBits(
+                hdc,
+                hbm,
+                0,
+                h,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return None;
+        }
+        Some((bgra, w, h))
+    }
+
+    pub fn extract_app_icon_png_base64_win32(window_id: u32, pid: i32) -> Option<String> {
+        let hwnd = HWND(window_id as usize as *mut c_void);
+        let pid_u32 = u32::try_from(pid).unwrap_or(0);
+        let (hicon, _owned_icon_guard) = resolve_window_hicon(hwnd, pid_u32)?;
+
+        let mut icon_info = ICONINFO::default();
+        unsafe { GetIconInfo(hicon, &mut icon_info) }.ok()?;
+        let _color_guard = BitmapGuard(icon_info.hbmColor);
+        let _mask_guard = BitmapGuard(icon_info.hbmMask);
+
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let _dc_guard = ScreenDcGuard(screen_dc);
+
+        let (rgba, src_w, src_h) = if !icon_info.hbmColor.is_invalid() {
+            let (color_bgra, w, h) = read_bitmap_top_down_bgra(screen_dc, icon_info.hbmColor)?;
+            let mask_bgra = if !icon_info.hbmMask.is_invalid() {
+                read_bitmap_top_down_bgra(screen_dc, icon_info.hbmMask)
+                    .filter(|(_, mw, mh)| *mw == w && *mh == h)
+                    .map(|(buf, _, _)| buf)
+            } else {
+                None
+            };
+            let rgba = bgra_to_rgba(&color_bgra, mask_bgra.as_deref(), false);
+            (rgba, w, h)
+        } else if !icon_info.hbmMask.is_invalid() {
+            let (buf, w, full_h) = read_bitmap_top_down_bgra(screen_dc, icon_info.hbmMask)?;
+            if full_h < 2 {
+                return None;
+            }
+            let h = full_h / 2;
+            let plane_bytes = (w as usize) * (h as usize) * 4;
+            if buf.len() < plane_bytes * 2 {
+                return None;
+            }
+            let and_plane = &buf[..plane_bytes];
+            let xor_plane = &buf[plane_bytes..plane_bytes * 2];
+            let mut rgba = vec![0u8; plane_bytes];
+            for idx in 0..(w as usize * h as usize) {
+                let p = idx * 4;
+                let and_white = and_plane[p] > 127;
+                let xor_white = xor_plane[p] > 127;
+                match (and_white, xor_white) {
+                    (false, false) => rgba[p..p + 4].copy_from_slice(&[0, 0, 0, 255]),
+                    (false, true) => rgba[p..p + 4].copy_from_slice(&[255, 255, 255, 255]),
+                    (true, true) => rgba[p..p + 4].copy_from_slice(&[64, 64, 64, 220]),
+                    (true, false) => rgba[p..p + 4].copy_from_slice(&[0, 0, 0, 0]),
+                }
+            }
+            (rgba, w, h)
+        } else {
+            return None;
+        };
+
+        let resized = scale_rgba_bilinear(&rgba, src_w, src_h, APP_ICON_SIZE, APP_ICON_SIZE)?;
+        encode_rgba_png_base64(&resized, APP_ICON_SIZE, APP_ICON_SIZE)
+    }
+
+    // ---- Window Thumbnails (`PrintWindow` + `HALFTONE` `StretchBlt` + compressed PNG) ----
+
+    fn capture_single_window_thumbnail(
+        hwnd: HWND,
+        screen_dc: HDC,
+        max_width: u16,
+        max_height: u16,
+    ) -> Option<WindowThumbnailEntry> {
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return None;
+        }
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        let src_w = rect.right - rect.left;
+        let src_h = rect.bottom - rect.top;
+        if src_w < 16 || src_h < 16 {
+            return None;
+        }
+        let (dst_w, dst_h) = compute_thumbnail_dimensions(src_w, src_h, max_width, max_height)?;
+
+        let src_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if src_dc.is_invalid() {
+            return None;
+        }
+        let _src_dc_guard = MemDcGuard(src_dc);
+
+        let src_bmp = unsafe { CreateCompatibleBitmap(screen_dc, src_w, src_h) };
+        if src_bmp.is_invalid() {
+            return None;
+        }
+        let _src_bmp_guard = BitmapGuard(src_bmp);
+        let _src_sel = SelectedObjGuard::select(src_dc, src_bmp.into())?;
+
+        // Render full DWM content (falls back to flags=0 for legacy non-DWM windows).
+        let printed =
+            print_window(hwnd, src_dc, PW_RENDERFULLCONTENT) || print_window(hwnd, src_dc, 0);
+        if !printed {
+            return None;
+        }
+
+        let dst_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if dst_dc.is_invalid() {
+            return None;
+        }
+        let _dst_dc_guard = MemDcGuard(dst_dc);
+
+        let dst_bmp =
+            unsafe { CreateCompatibleBitmap(screen_dc, i32::from(dst_w), i32::from(dst_h)) };
+        if dst_bmp.is_invalid() {
+            return None;
+        }
+        let _dst_bmp_guard = BitmapGuard(dst_bmp);
+
+        {
+            let _dst_sel = SelectedObjGuard::select(dst_dc, dst_bmp.into())?;
+            unsafe {
+                let _ = SetStretchBltMode(dst_dc, HALFTONE);
+                let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
+            }
+            let stretched = unsafe {
+                StretchBlt(
+                    dst_dc,
+                    0,
+                    0,
+                    i32::from(dst_w),
+                    i32::from(dst_h),
+                    Some(src_dc),
+                    0,
+                    0,
+                    src_w,
+                    src_h,
+                    SRCCOPY,
+                )
+                .as_bool()
+            };
+            if !stretched {
+                return None;
+            }
+        } // `_dst_sel` restores previous bitmap before `GetDIBits` per MSDN requirement.
+
+        let total = usize::from(dst_w) * usize::from(dst_h) * 4;
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: i32::from(dst_w),
+                biHeight: -i32::from(dst_h), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; total];
+        let lines = unsafe {
+            GetDIBits(
+                dst_dc,
+                dst_bmp,
+                0,
+                u32::from(dst_h),
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return None;
+        }
+
+        let rgba = bgra_to_rgba(&bgra, None, true);
+        let png_b64 = encode_rgba_png_base64(&rgba, dst_w, dst_h)?;
+        Some(WindowThumbnailEntry {
+            window_id: (hwnd.0 as usize & 0xFFFF_FFFF) as u32,
+            width: dst_w,
+            height: dst_h,
+            jpeg_base64: png_b64,
+        })
+    }
+
+    pub fn capture_window_thumbnails_win32(
+        max_width: u16,
+        max_height: u16,
+    ) -> Vec<WindowThumbnailEntry> {
+        struct EnumCtx {
+            shell: HWND,
+            hwnds: Vec<HWND>,
+        }
+
+        unsafe extern "system" fn collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+            if ctx.hwnds.len() >= MAX_WINDOW_THUMBNAILS * 2 {
+                return BOOL(0);
+            }
+            if !is_eligible_user_window(hwnd, ctx.shell) {
+                return BOOL(1);
+            }
+            let mut title_buf = [0u16; 64];
+            if unsafe { GetWindowTextW(hwnd, &mut title_buf) } <= 0 {
+                return BOOL(1);
+            }
+            ctx.hwnds.push(hwnd);
+            BOOL(1)
+        }
+
+        let mut ctx = EnumCtx {
+            shell: unsafe { GetShellWindow() },
+            hwnds: Vec::new(),
+        };
+        let ptr = (&raw mut ctx) as isize;
+        let _ = unsafe { EnumWindows(Some(collect_cb), LPARAM(ptr)) };
+
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return Vec::new();
+        }
+        let _dc_guard = ScreenDcGuard(screen_dc);
+
+        let mut thumbnails = Vec::with_capacity(MAX_WINDOW_THUMBNAILS);
+        for hwnd in ctx.hwnds {
+            if thumbnails.len() >= MAX_WINDOW_THUMBNAILS {
+                break;
+            }
+            // Fail-soft per window so one DRM/protected window never breaks the batch.
+            if let Some(entry) =
+                capture_single_window_thumbnail(hwnd, screen_dc, max_width, max_height)
+            {
+                thumbnails.push(entry);
+            }
+        }
+        thumbnails
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read as _;
 
     #[test]
     fn pull_rect_centers_and_clamps_to_target_monitor() {
@@ -380,5 +1112,141 @@ mod tests {
             dst.top + dst.height / 2,
             (1920, 0, 1920, 1080)
         ));
+    }
+
+    #[test]
+    fn computes_aspect_preserving_thumbnail_dimensions_without_upscaling() {
+        assert_eq!(
+            compute_thumbnail_dimensions(1920, 1080, 320, 240),
+            Some((320, 180))
+        );
+        assert_eq!(
+            compute_thumbnail_dimensions(600, 1200, 320, 240),
+            Some((120, 240))
+        );
+        assert_eq!(
+            compute_thumbnail_dimensions(160, 120, 320, 240),
+            Some((160, 120))
+        );
+        assert_eq!(compute_thumbnail_dimensions(0, 100, 320, 240), None);
+        assert_eq!(compute_thumbnail_dimensions(100, 100, 0, 240), None);
+    }
+
+    #[test]
+    fn bgra_conversion_handles_native_alpha_mask_and_opaque_thumbnails() {
+        // Native alpha preserved: BGRA (10, 20, 30, 128) -> RGBA (30, 20, 10, 128).
+        let native = bgra_to_rgba(&[10, 20, 30, 128, 0, 0, 0, 0], None, false);
+        assert_eq!(native, vec![30, 20, 10, 128, 0, 0, 0, 0]);
+
+        // Legacy zero-alpha icon with AND mask: black pixel opaque (mask=0), white mask pixel transparent (mask=255).
+        let legacy_bgra = [0, 0, 0, 0, 10, 20, 30, 0];
+        let mask = [0, 0, 0, 0, 255, 255, 255, 0];
+        let masked = bgra_to_rgba(&legacy_bgra, Some(&mask), false);
+        assert_eq!(masked, vec![0, 0, 0, 255, 30, 20, 10, 0]);
+
+        // Window thumbnail capture forces alpha = 255 even when GDI leaves alpha = 0.
+        let thumb = bgra_to_rgba(&[5, 15, 25, 0], None, true);
+        assert_eq!(thumb, vec![25, 15, 5, 255]);
+    }
+
+    #[test]
+    fn encodes_compressed_zlib_png_with_valid_signature_chunks_and_payload() {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for (idx, px) in rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (idx % 256) as u8;
+            px[1] = ((idx / 32) * 8) as u8;
+            px[2] = 200;
+            px[3] = 255;
+        }
+        let png = encode_rgba_png_compressed(&rgba, 32, 32).unwrap();
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        // Verify IHDR width/height = 32x32, RGBA8.
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 32);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 32);
+        assert_eq!(png[24], 8);
+        assert_eq!(png[25], 6);
+
+        // Extract IDAT chunk and verify zlib stream decompresses cleanly to 32 * (1 + 32*4) bytes.
+        let idat_offset = 8 + 4 + 4 + 13 + 4;
+        let idat_len =
+            u32::from_be_bytes(png[idat_offset..idat_offset + 4].try_into().unwrap()) as usize;
+        assert_eq!(&png[idat_offset + 4..idat_offset + 8], b"IDAT");
+        let idat_data = &png[idat_offset + 8..idat_offset + 8 + idat_len];
+        assert!(
+            idat_len < rgba.len(),
+            "expected zlib compression to shrink PNG"
+        );
+
+        let mut raw = Vec::new();
+        ZlibDecoder::new(idat_data).read_to_end(&mut raw).unwrap();
+        assert_eq!(raw.len(), 32 * (1 + 32 * 4));
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+
+        // Verify base64 roundtrip.
+        let b64 = encode_rgba_png_base64(&rgba, 32, 32).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(decoded, png);
+    }
+
+    #[test]
+    fn bilinear_scaler_normalizes_icon_dimensions_to_32x32() {
+        let src = vec![0x80u8; 64 * 64 * 4];
+        let dst = scale_rgba_bilinear(&src, 64, 64, APP_ICON_SIZE, APP_ICON_SIZE).unwrap();
+        assert_eq!(dst.len(), 32 * 32 * 4);
+        assert!(dst.iter().all(|&b| b == 0x80));
+    }
+
+    #[test]
+    fn collect_missing_app_icons_deduplicates_seen_and_same_batch_bundles() {
+        let make_win = |id: u32, bundle: &str| WindowInfo {
+            window_id: id,
+            pid: id as i32,
+            app_name: bundle.to_string(),
+            bundle_id: bundle.to_string(),
+            title: format!("Window {id}"),
+            display_index: 0,
+            is_on_virtual_display: true,
+        };
+
+        let windows = vec![
+            make_win(1, "code.exe"),
+            make_win(2, "code.exe"), // duplicate in same batch
+            make_win(3, "chrome.exe"),
+            make_win(4, "failed.exe"), // extractor returns None -> not marked sent
+            make_win(5, ""),
+        ];
+
+        let mut sent = HashSet::new();
+        sent.insert("chrome.exe".to_string());
+
+        let mut calls = 0usize;
+        let icons = collect_missing_app_icons_with(&windows, &mut sent, |w| {
+            calls += 1;
+            if w.bundle_id == "failed.exe" {
+                None
+            } else {
+                Some(format!("png-for-{}", w.bundle_id))
+            }
+        });
+
+        assert_eq!(calls, 2); // code.exe (once) + failed.exe (once); chrome.exe already sent
+        assert_eq!(
+            icons,
+            vec![("code.exe".to_string(), "png-for-code.exe".to_string())]
+        );
+        assert!(sent.contains("code.exe"));
+        assert!(!sent.contains("failed.exe"));
+
+        // Second pass skips code.exe and chrome.exe completely.
+        let icons2 = collect_missing_app_icons_with(&windows, &mut sent, |w| {
+            Some(format!("retry-{}", w.bundle_id))
+        });
+        assert_eq!(
+            icons2,
+            vec![("failed.exe".to_string(), "retry-failed.exe".to_string())]
+        );
     }
 }
