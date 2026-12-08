@@ -1,6 +1,9 @@
-# Vela 项目工程交接与演进记录（v0.3.0 三端 GA）
+# Vela 项目工程交接与演进记录（历史快照 · M0–v0.3.0）
 
-> **最后更新**：2026-12-08（v0.3.0 三端正式版：macOS 15+ · Windows 11/10 x64 · Android 11+）
+> [!NOTE]
+> **历史演进快照说明**：本文档归档记录了 Vela 从 M0 到 v0.3.0 阶段的关键决策、真机排障与里程碑交接上下文。如需查阅最新的线上三端架构（含双向 Ed25519 `AuthorizedClientsStore`、QUIC Datagrams `0x05`/`0x06`、ABR 2.0 + BBR3、NDK Zero-GC、Windows 3 槽环与设计规范）以及版本变更，请以 **[docs/ARCHITECTURE.md](ARCHITECTURE.md)** 与 **[CHANGELOG.md](../CHANGELOG.md)** 为准。
+
+> **快照归档时间**：2026-12-08（v0.3.0 三端正式版基线）
 > **项目路径**：`<workspace>/Vela`（`main` 分支）
 > **开源协议**：MIT License（Copyright 2026 Surfire）
 > **官网主页**：<https://surfire.github.io/Vela/>

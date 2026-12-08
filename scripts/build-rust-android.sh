@@ -3,7 +3,24 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
-NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-$HOME/Library/Android/sdk/ndk/28.2.13676358}}}"
+if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+  NDK_HOME="$ANDROID_NDK_HOME"
+elif [ -n "${ANDROID_NDK_ROOT:-}" ]; then
+  NDK_HOME="$ANDROID_NDK_ROOT"
+elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+  NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+else
+  SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+  LATEST_NDK=""
+  if [ -d "$SDK_ROOT/ndk" ]; then
+    LATEST_NDK="$(ls -1 "$SDK_ROOT/ndk" 2>/dev/null | sort -V | tail -n 1)"
+  fi
+  if [ -z "$LATEST_NDK" ]; then
+    echo "ERROR: No Android NDK found under $SDK_ROOT/ndk. Install NDK or set ANDROID_NDK_HOME." >&2
+    exit 1
+  fi
+  NDK_HOME="$SDK_ROOT/ndk/$LATEST_NDK"
+fi
 case "$(uname -s)" in
   Darwin) HOST_TAG="darwin-x86_64" ;;
   Linux)  HOST_TAG="linux-x86_64" ;;

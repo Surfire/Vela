@@ -1,0 +1,161 @@
+{
+  "$schema": "https://vela.surfire.dev/schemas/design-tokens-2.0.json",
+  "version": "2.0.0",
+  "name": "Vela Design Language 2.0",
+  "description": "Single canonical cross-platform design token specification for macOS (SwiftUI), Windows (WinUI/WebView2), Android (Jetpack Compose), and Web (site/).",
+  "wcag": {
+    "target": "AA",
+    "minimumTextContrast": 4.5,
+    "recommendedMutedContrast": 4.6
+  },
+  "themes": {
+    "lightEditorial": {
+      "name": "Light Editorial Warm-Paper",
+      "usage": "macOS Light, Windows Light, Android Home Light, Website Light",
+      "surfaces": {
+        "canvas": "#FAF8F5",
+        "canvasAlt": "#F3EFE8",
+        "card": "#FFFFFF",
+        "well": "#F1EEE8"
+      },
+      "inks": {
+        "primary": "#1C1917",
+        "secondary": "#57534E",
+        "muted": "#6B655F",
+        "onAccent": "#FFFFFF"
+      },
+      "accent": {
+        "primary": "#0C7C94",
+        "bright": "#0F91AB",
+        "hover": "#08667B",
+        "soft": "rgba(15, 145, 171, 0.12)"
+      },
+      "semantic": {
+        "success": "#1F7A3F",
+        "warning": "#9A5B00",
+        "danger": "#C42B2B"
+      },
+      "borders": {
+        "subtle": "rgba(28, 25, 23, 0.10)",
+        "strong": "rgba(28, 25, 23, 0.17)"
+      }
+    },
+    "darkEditorial": {
+      "name": "Dark Editorial",
+      "usage": "macOS Dark, Windows Dark, Android Home Dark, Website Dark",
+      "surfaces": {
+        "canvas": "#1C1C1F",
+        "canvasAlt": "#202024",
+        "card": "#232327",
+        "well": "#2B2B31"
+      },
+      "inks": {
+        "primary": "#F4F4F6",
+        "secondary": "#A9A9B4",
+        "muted": "#92929E",
+        "onAccent": "#FFFFFF"
+      },
+      "accent": {
+        "primary": "#2AD1E3",
+        "deep": "#149EB8",
+        "hover": "#17A4C0",
+        "soft": "rgba(42, 209, 227, 0.15)"
+      },
+      "semantic": {
+        "success": "#52C47B",
+        "warning": "#F2B645",
+        "danger": "#FF7A7A"
+      },
+      "borders": {
+        "subtle": "rgba(255, 255, 255, 0.10)",
+        "strong": "rgba(255, 255, 255, 0.18)"
+      }
+    },
+    "sessionOled": {
+      "name": "Session OLED",
+      "usage": "Android Full-Screen Remote Session, Immersive Sheets, Dock",
+      "surfaces": {
+        "canvas": "#000000",
+        "card": "#121417",
+        "well": "#1B1E23"
+      },
+      "inks": {
+        "primary": "#F4F6F8",
+        "secondary": "#A2A8B0",
+        "muted": "#8F96A0",
+        "onAccent": "#04161B"
+      },
+      "accent": {
+        "primary": "#2AD1E3",
+        "deep": "#149EB8",
+        "hover": "#46DFF0",
+        "soft": "rgba(42, 209, 227, 0.16)"
+      },
+      "semantic": {
+        "success": "#4AD67D",
+        "warning": "#F5BD4F",
+        "danger": "#FF7575"
+      },
+      "borders": {
+        "subtle": "rgba(255, 255, 255, 0.10)",
+        "strong": "rgba(255, 255, 255, 0.20)"
+      }
+    }
+  },
+  "radii": {
+    "xs": 6,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 20,
+    "pill": 999
+  },
+  "spacing": {
+    "2xs": 4,
+    "xs": 8,
+    "sm": 12,
+    "md": 16,
+    "lg": 20,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48,
+    "4xl": 64
+  },
+  "typography": {
+    "families": {
+      "sans": "-apple-system, BlinkMacSystemFont, \"SF Pro Display\", \"SF Pro Text\", \"PingFang SC\", \"Hiragino Sans GB\", \"Segoe UI\", Roboto, sans-serif",
+      "mono": "\"SF Mono\", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+    },
+    "weights": {
+      "regular": 400,
+      "medium": 500,
+      "semibold": 600,
+      "bold": 700
+    },
+    "scale": {
+      "caption": { "size": 12, "lineHeight": 1.45, "weight": 500 },
+      "bodySm": { "size": 14, "lineHeight": 1.55, "weight": 400 },
+      "body": { "size": 16, "lineHeight": 1.65, "weight": 400 },
+      "titleSm": { "size": 18, "lineHeight": 1.35, "weight": 600 },
+      "titleMd": { "size": 24, "lineHeight": 1.25, "weight": 700 },
+      "titleLg": { "size": 32, "lineHeight": 1.2, "weight": 700 },
+      "display": { "size": 48, "lineHeight": 1.15, "weight": 700 }
+    }
+  },
+  "motion": {
+    "springs": {
+      "snappy": { "response": 0.24, "dampingFraction": 0.86, "stiffness": 520, "damping": 38 },
+      "smooth": { "response": 0.36, "dampingFraction": 0.88, "stiffness": 320, "damping": 32 },
+      "gentle": { "response": 0.48, "dampingFraction": 0.92, "stiffness": 200, "damping": 26 }
+    },
+    "durationsMs": {
+      "fast": 150,
+      "normal": 240,
+      "slow": 360
+    },
+    "easing": {
+      "standard": "cubic-bezier(0.2, 0.0, 0.0, 1.0)",
+      "decelerate": "cubic-bezier(0.0, 0.0, 0.2, 1.0)"
+    }
+  }
+}
