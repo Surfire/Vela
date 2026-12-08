@@ -72,6 +72,8 @@ public final class HostSessionController: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "app.vela.host.ctrl", qos: .userInitiated)
     private let inputFastQueue = DispatchQueue(label: "app.vela.host.input.fast", qos: .userInteractive)
     private let fastControlQueue = DispatchQueue(label: "app.vela.host.ctrl.fast", qos: .userInteractive)
+    private static let fastControlQueueKey = DispatchSpecificKey<UInt8>()
+    private static let inputFastQueueKey = DispatchSpecificKey<UInt8>()
     private let iconQueue = DispatchQueue(label: "app.vela.host.icons", qos: .utility)
     private let fileQueue = DispatchQueue(label: "app.vela.host.files", qos: .utility)
     private let displayBoundsLock = NSLock()
@@ -158,6 +160,8 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public init() {
+        self.fastControlQueue.setSpecific(key: Self.fastControlQueueKey, value: 1)
+        self.inputFastQueue.setSpecific(key: Self.inputFastQueueKey, value: 1)
         self.capturePipeline = CapturePipeline(callbacks: EncodedVideoCallback(
             onVideo: { [weak self] gopId, frameId, ptsUs, w, h, codec, flags, annexB in
                 self?.sendVideo(gopId: gopId, frameId: frameId, ptsUs: ptsUs, width: w, height: h, codec: codec, flags: flags, data: annexB)
@@ -325,7 +329,7 @@ public final class HostSessionController: @unchecked Sendable {
     public func teardownVirtualDisplayNow() {
         cursorTracker.stop()
         _ = capturePipeline?.enqueueStop()
-        inputEngine.returnAllPulledWindows()
+        inputEngine.returnAllPulledWindows(synchronous: true)
         displayManager.teardownNow()
         updateCachedDisplayBounds()
     }
@@ -348,13 +352,23 @@ public final class HostSessionController: @unchecked Sendable {
             }
             _ = sem.wait(timeout: .now() + 2.0)
         }
-        inputEngine.returnAllPulledWindows()
+        // Synchronously restore pulled windows on axQueue BEFORE tearing down CGVirtualDisplay
+        // so CLI Ctrl+C / app exit never strands windows on a vanishing display.
+        inputEngine.returnAllPulledWindows(synchronous: true)
         displayManager.teardownNow()
         updateCachedDisplayBounds()
         let handleToStop: OpaquePointer? = serverHandleLock.withLock {
             let h = serverHandle
             serverHandle = nil
             return h
+        }
+        // Drain in-flight hot-path Ping/ABR/FastInput closures AFTER clearing `serverHandle = nil`
+        // so no concurrent FFI send can race `vela_server_stop(h)`.
+        if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
+            fastControlQueue.sync {}
+        }
+        if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
+            inputFastQueue.sync {}
         }
         if let h = handleToStop {
             vela_server_stop(h)

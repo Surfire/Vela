@@ -146,9 +146,12 @@ struct VelaHostMain {
         let shutdownOnce = ShutdownOnce()
         let performCleanShutdown: @Sendable () -> Void = {
             guard shutdownOnce.tryBegin() else { return }
+            let bonjourDone = DispatchSemaphore(value: 0)
             DispatchQueue.main.async {
                 cliBonjour.stop()
+                bonjourDone.signal()
             }
+            _ = bonjourDone.wait(timeout: .now() + 1.0)
             controller.stop()
             exit(0)
         }

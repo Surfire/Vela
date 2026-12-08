@@ -2451,39 +2451,117 @@ final class VelaHostCoreTests: XCTestCase {
 
     @MainActor
     func testCursorOverlayTrackerShapeMemoizerEliminatesIdlePngCompression() throws {
-        let imgA = NSImage(size: NSSize(width: 24, height: 24))
-        imgA.lockFocus()
-        NSColor.white.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 24, height: 24)).fill()
-        imgA.unlockFocus()
+        func makeSolidImage(size: CGFloat, color: NSColor) -> NSImage {
+            let img = NSImage(size: NSSize(width: size, height: size))
+            img.lockFocus()
+            color.setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: size, height: size)).fill()
+            img.unlockFocus()
+            return img
+        }
 
-        let imgB = NSImage(size: NSSize(width: 32, height: 32))
-        imgB.lockFocus()
-        NSColor.black.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 32, height: 32)).fill()
-        imgB.unlockFocus()
+        let imgA1 = makeSolidImage(size: 24, color: .white)
+        let imgA2 = makeSolidImage(size: 24, color: .white) // Distinct object, identical pixels
+        let imgB = makeSolidImage(size: 32, color: .black)
+        let imgSameSizeDiffColor = makeSolidImage(size: 24, color: .systemRed)
 
-        let cursorA = NSCursor(image: imgA, hotSpot: NSPoint(x: 2, y: 2))
+        let cursorA1 = NSCursor(image: imgA1, hotSpot: NSPoint(x: 2, y: 2))
+        let cursorA2 = NSCursor(image: imgA2, hotSpot: NSPoint(x: 2, y: 2))
         let cursorB = NSCursor(image: imgB, hotSpot: NSPoint(x: 8, y: 8))
+        let cursorRed = NSCursor(image: imgSameSizeDiffColor, hotSpot: NSPoint(x: 2, y: 2))
         let memoizer = CursorShapeMemoizer()
 
-        let first = try XCTUnwrap(memoizer.shape(for: cursorA))
+        let first = try XCTUnwrap(memoizer.shape(forSeed: 100) { cursorA1 })
+        XCTAssertEqual(memoizer.cursorFetchCount, 1)
         XCTAssertEqual(memoizer.rasterizeCount, 1)
 
-        // 30 repeated idle polls on the same cursor MUST incur 0 additional PNG rasterizations!
+        // 30 repeated idle polls on the same CGSCurrentCursorSeed() MUST incur 0 cursor fetches & 0 PNG encodes!
         for _ in 0..<30 {
-            let hit = try XCTUnwrap(memoizer.shape(for: cursorA))
+            let hit = try XCTUnwrap(memoizer.shape(forSeed: 100) {
+                XCTFail("Idle poll with unchanged seed must never fetch NSCursor.currentSystem")
+                return cursorA2
+            })
             XCTAssertEqual(hit, first)
         }
+        XCTAssertEqual(memoizer.cursorFetchCount, 1)
         XCTAssertEqual(memoizer.rasterizeCount, 1)
 
-        // Switching to cursorB rasterizes once; switching back to cursorA hits cache!
-        let second = try XCTUnwrap(memoizer.shape(for: cursorB))
+        // Switching seed to cursorB rasterizes once
+        let second = try XCTUnwrap(memoizer.shape(forSeed: 101) { cursorB })
         XCTAssertNotEqual(second.shapeHash, first.shapeHash)
+        XCTAssertEqual(memoizer.cursorFetchCount, 2)
         XCTAssertEqual(memoizer.rasterizeCount, 2)
 
-        _ = memoizer.shape(for: cursorA)
+        // New seed returning a fresh NSCursor wrapper with identical pixels to cursorA hits bitmap-content cache (0 PNG encode)
+        let backToA = try XCTUnwrap(memoizer.shape(forSeed: 102) { cursorA2 })
+        XCTAssertEqual(backToA, first)
+        XCTAssertEqual(memoizer.cursorFetchCount, 3)
         XCTAssertEqual(memoizer.rasterizeCount, 2)
+
+        // Same size (24x24) & hotspot (2,2) but different bitmap content MUST rasterize cleanly (zero collision)
+        let redSnap = try XCTUnwrap(memoizer.shape(forSeed: 103) { cursorRed })
+        XCTAssertNotEqual(redSnap.shapeHash, first.shapeHash)
+        XCTAssertEqual(memoizer.cursorFetchCount, 4)
+        XCTAssertEqual(memoizer.rasterizeCount, 3)
+    }
+
+    func testStylusHidGateDoesNotMutateStateOnBlockedEntryAndStillReleasesActiveStroke() {
+        final class HidClock: @unchecked Sendable {
+            private let lock = NSLock()
+            var idleSec: TimeInterval = 0.1
+            func read() -> TimeInterval { lock.withLock { idleSec } }
+            func set(_ v: TimeInterval) { lock.withLock { idleSec = v } }
+        }
+
+        let clock = HidClock()
+        let engine = InputAndAXEngine(hidIdleProvider: { clock.read() })
+        let bounds = CGRect(x: 1920, y: 0, width: 1000, height: 800)
+
+        // 1. Approaching/touching while physical HID is active MUST be blocked without mutating internal stylus state
+        XCTAssertFalse(engine.handleStylus(xNorm: 0.5, yNorm: 0.5, pressure: 0.0, tiltX: 0, tiltY: 0, flags: VelaStylusFlags.hover, displayBounds: bounds))
+        XCTAssertFalse(engine.handleStylus(xNorm: 0.5, yNorm: 0.5, pressure: 0.8, tiltX: 0, tiltY: 0, flags: VelaStylusFlags.down, displayBounds: bounds))
+        let blockedState = engine.stylusDebugState
+        XCTAssertFalse(blockedState.down)
+        XCTAssertFalse(blockedState.inProximity)
+
+        // 2. Once physical HID idles, pen-down succeeds cleanly and enters proximity + contact
+        clock.set(3.0)
+        XCTAssertTrue(engine.handleStylus(xNorm: 0.5, yNorm: 0.5, pressure: 0.7, tiltX: 0.1, tiltY: -0.1, flags: VelaStylusFlags.down, displayBounds: bounds))
+        let activeState = engine.stylusDebugState
+        XCTAssertTrue(activeState.down)
+        XCTAssertTrue(activeState.inProximity)
+
+        // 3. If physical HID becomes active mid-stroke, further drag is blocked,
+        //    but lifting the stylus MUST still release contact & exit proximity (preventing stuck drag)!
+        clock.set(0.1)
+        XCTAssertFalse(engine.handleStylus(xNorm: 0.6, yNorm: 0.6, pressure: 0.7, tiltX: 0.1, tiltY: -0.1, flags: VelaStylusFlags.down, displayBounds: bounds))
+        XCTAssertTrue(engine.stylusDebugState.down)
+
+        XCTAssertTrue(engine.handleStylus(xNorm: 0.6, yNorm: 0.6, pressure: 0.0, tiltX: 0, tiltY: 0, flags: 0, displayBounds: bounds))
+        let releasedState = engine.stylusDebugState
+        XCTAssertFalse(releasedState.down)
+        XCTAssertFalse(releasedState.inProximity)
+    }
+
+    func testForceBorrowMouseUpNeverSuppressedByPriorRejectedMouseDown() {
+        let engine = InputAndAXEngine(hidIdleProvider: { 0.1 }) // Physical HID active
+        let bounds = CGRect(x: 1920, y: 0, width: 1000, height: 800)
+
+        // Simulate a prior rejected right mouse-down whose mouse-up was lost
+        XCTAssertFalse(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: false))
+
+        // Now confirmFocusBorrow fires forceBorrow down + up for the same button: BOTH must succeed,
+        // and the Focus-Borrow snapshot captured on down must be consumed on up!
+        XCTAssertTrue(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true))
+        XCTAssertTrue(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true))
+        XCTAssertNil(engine.consumeFocusBorrowSnapshot())
+    }
+
+    func testHostSessionControllerStopIsIdempotentAndFlushesQueuesCleanly() {
+        let controller = HostSessionController()
+        controller.stop()
+        controller.stop()
+        controller.inputEngine.returnAllPulledWindows(synchronous: true)
     }
 
     func testVirtualDisplayAspectAccurateSizeInMillimeters() {

@@ -309,16 +309,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
             stateLock.unlock()
         }
 
-        // If mouse-up belongs to a mouse-down that was rejected (or already handled semantically),
+        // If mouse-up belongs to a non-forceBorrow mouse-down that was rejected (or already handled semantically),
         // handle it cleanly without posting a stray CGEvent or triggering focus probes.
+        // Never let stale `rejectedMouseButtons` suppress an explicit `forceBorrow && !down` release/restore.
         if !down {
-            let disposition: Int = stateLock.withLock {
-                if rejectedMouseButtons.remove(button) != nil { return -1 }
-                if semanticHandledButtons.remove(button) != nil { return 1 }
-                return 0
+            if forceBorrow {
+                stateLock.withLock {
+                    _ = rejectedMouseButtons.remove(button)
+                    _ = semanticHandledButtons.remove(button)
+                }
+            } else {
+                let disposition: Int = stateLock.withLock {
+                    if rejectedMouseButtons.remove(button) != nil { return -1 }
+                    if semanticHandledButtons.remove(button) != nil { return 1 }
+                    return 0
+                }
+                if disposition == -1 { return false }
+                if disposition == 1 { return true }
             }
-            if disposition == -1 { return false }
-            if disposition == 1 { return true }
         }
 
         // If Mac physical HID is active and caller didn't explicitly confirm Focus-Borrow:
@@ -326,15 +334,30 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if !forceBorrow && isMacPhysicalHidActive() {
             if down {
                 if button == .left && trySemanticPressSync(at: pt) {
-                    stateLock.withLock { _ = semanticHandledButtons.insert(button) }
+                    stateLock.withLock {
+                        _ = rejectedMouseButtons.remove(button)
+                        _ = semanticHandledButtons.insert(button)
+                    }
                     return true
                 }
-                stateLock.withLock { _ = rejectedMouseButtons.insert(button) }
+                stateLock.withLock {
+                    _ = semanticHandledButtons.remove(button)
+                    _ = rejectedMouseButtons.insert(button)
+                }
                 return false
             }
             let wasHeld: Bool = stateLock.withLock { pressedMouseButton == button }
             if !wasHeld {
                 return false
+            }
+        }
+
+        // Clear any stale prior rejection/semantic flags whenever a real mouse-down is accepted
+        // (including `confirmFocusBorrow` with `forceBorrow: true`).
+        if down {
+            stateLock.withLock {
+                _ = rejectedMouseButtons.remove(button)
+                _ = semanticHandledButtons.remove(button)
             }
         }
 
@@ -557,8 +580,36 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (.mouseMoved, .left, false, false)
     }
 
+    /// Pure HID gate policy for stylus packets:
+    /// - When Mac physical HID is idle, all stylus packets proceed.
+    /// - When Mac physical HID is active, NEVER start a new proximity enter, hover, or pen-down
+    ///   (nor mutate internal stylus state); ONLY allow releasing an already-active stroke or exiting
+    ///   already-active proximity so macOS is never left with a stuck drag or stuck proximity state.
+    public static func shouldProcessStylusPacket(
+        hidActive: Bool,
+        wasDown: Bool,
+        wasBarrel: Bool,
+        wasInProximity: Bool,
+        nowDown: Bool,
+        nowBarrel: Bool,
+        nowInProximity: Bool
+    ) -> Bool {
+        if !hidActive {
+            return true
+        }
+        let releasingContact = (wasDown && !nowDown) || (wasBarrel && !nowBarrel)
+        let exitingProximity = wasInProximity && !nowInProximity
+        return releasingContact || exitingProximity
+    }
+
+    /// Snapshot of internal stylus tracking state for deterministic unit testing.
+    public var stylusDebugState: (down: Bool, barrel: Bool, inProximity: Bool, isEraser: Bool) {
+        stateLock.withLock { (isStylusDown, isStylusBarrelDown, isStylusInProximity, isStylusEraser) }
+    }
+
     /// Posts native macOS `CGEvent` tablet-proximity and tablet-point stylus events with pressure,
     /// tilt, hover, barrel button, and eraser metadata while strictly obeying the macOS physical HID idle gate.
+    @discardableResult
     public func handleStylus(
         xNorm: Double,
         yNorm: Double,
@@ -567,23 +618,46 @@ public final class InputAndAXEngine: @unchecked Sendable {
         tiltY: Float,
         flags: UInt8,
         displayBounds: CGRect
-    ) {
+    ) -> Bool {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
-        stateLock.lock()
-        virtualCursorPos = pt
-        let wasDown = isStylusDown
-        let wasBarrel = isStylusBarrelDown
-        let wasInProx = isStylusInProximity
-        let wasEraser = isStylusEraser
-        let transition = Self.stylusEventTransition(wasDown: wasDown, wasBarrel: wasBarrel, flags: flags)
-        let proxTransition = Self.stylusProximityTransition(wasInProximity: wasInProx, wasEraser: wasEraser, flags: flags)
-        isStylusDown = transition.nowDown
-        isStylusBarrelDown = transition.nowBarrel
-        isStylusInProximity = proxTransition.nowInProximity
-        isStylusEraser = proxTransition.nowIsEraser
-        stateLock.unlock()
+        let hidActive = isMacPhysicalHidActive()
 
-        guard !isMacPhysicalHidActive() else { return }
+        let decision: (
+            proceed: Bool,
+            transition: (eventType: CGEventType, button: CGMouseButton, nowDown: Bool, nowBarrel: Bool),
+            proxTransition: StylusProximityTransition
+        ) = stateLock.withLock {
+            let wasDown = isStylusDown
+            let wasBarrel = isStylusBarrelDown
+            let wasInProx = isStylusInProximity
+            let wasEraser = isStylusEraser
+            let transition = Self.stylusEventTransition(wasDown: wasDown, wasBarrel: wasBarrel, flags: flags)
+            let proxTransition = Self.stylusProximityTransition(wasInProximity: wasInProx, wasEraser: wasEraser, flags: flags)
+
+            let proceed = Self.shouldProcessStylusPacket(
+                hidActive: hidActive,
+                wasDown: wasDown,
+                wasBarrel: wasBarrel,
+                wasInProximity: wasInProx,
+                nowDown: transition.nowDown,
+                nowBarrel: transition.nowBarrel,
+                nowInProximity: proxTransition.nowInProximity
+            )
+            guard proceed else {
+                return (false, transition, proxTransition)
+            }
+
+            virtualCursorPos = pt
+            isStylusDown = transition.nowDown
+            isStylusBarrelDown = transition.nowBarrel
+            isStylusInProximity = proxTransition.nowInProximity
+            isStylusEraser = proxTransition.nowIsEraser
+            return (true, transition, proxTransition)
+        }
+
+        guard decision.proceed else { return false }
+        let transition = decision.transition
+        let proxTransition = decision.proxTransition
 
         if proxTransition.emitExitFirst {
             postStylusProximityEvent(at: pt, entering: false, pointerType: proxTransition.exitPointerType)
@@ -617,6 +691,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if proxTransition.emitExitAfter {
             postStylusProximityEvent(at: pt, entering: false, pointerType: proxTransition.exitPointerType)
         }
+        return true
     }
 
     @discardableResult
@@ -1691,11 +1766,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
         restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
     }
 
-    public func returnAllPulledWindows() {
+    public func returnAllPulledWindows(synchronous: Bool = false) {
         stateLock.lock()
         let all = pulledWindowOriginalFrames
         pulledWindowOriginalFrames.removeAll()
         stateLock.unlock()
+        guard !all.isEmpty else { return }
+        if synchronous {
+            guard AXIsProcessTrusted() else {
+                for (windowId, _) in all {
+                    _ = nextWindowGeneration(for: windowId)
+                }
+                return
+            }
+            let gens = all.keys.map { ($0, nextWindowGeneration(for: $0)) }
+            let genMap = Dictionary(uniqueKeysWithValues: gens)
+            axQueue.sync {
+                for (windowId, saved) in all {
+                    guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
+                    let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win = self.findAXWindow(pid: saved.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                    if let cur = currentFrame,
+                       cur.width > saved.frame.width + 2 || cur.height > saved.frame.height + 2 {
+                        self.setAXSize(win, CGSize(
+                            width: min(cur.width, saved.frame.width),
+                            height: min(cur.height, saved.frame.height)
+                        ))
+                    }
+                    self.setAXPosition(win, saved.frame.origin)
+                    self.setAXSize(win, saved.frame.size)
+                    self.setAXPosition(win, saved.frame.origin)
+                }
+            }
+            return
+        }
         for (windowId, saved) in all {
             restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
         }
