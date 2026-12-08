@@ -92,6 +92,35 @@ def read_inno_version(iss_path: Path) -> str:
     raise RuntimeError(f"Could not find MyAppVersion in {iss_path}")
 
 
+def read_macos_updater_version(swift_path: Path) -> str:
+    text = swift_path.read_text(encoding="utf-8")
+    m = re.search(r'\bstatic\s+let\s+defaultVersion\s*=\s*"([^"]+)"', text)
+    if m:
+        return m.group(1).strip()
+    raise RuntimeError(f"Could not find VelaUpdater.defaultVersion in {swift_path}")
+
+
+def read_windows_updater_user_agent(rs_path: Path, windows_cargo_version: str) -> tuple[str, bool]:
+    """Return (version_string, is_dynamic_cargo_env) from windows/src/updater.rs."""
+    text = rs_path.read_text(encoding="utf-8")
+    if re.search(
+        r'VelaHost-Windows/[^"\n]*env!\(\s*"CARGO_PKG_VERSION"\s*\)|'
+        r'concat!\(\s*"VelaHost-Windows/"\s*,\s*env!\(\s*"CARGO_PKG_VERSION"\s*\)\s*\)|'
+        r'format!\(\s*"VelaHost-Windows/\{\}"\s*,\s*env!\(\s*"CARGO_PKG_VERSION"\s*\)\s*\)',
+        text,
+    ):
+        return windows_cargo_version, True
+    m = re.search(r'VelaHost-Windows/([0-9]+\.[0-9]+(?:\.[0-9]+(?:-[0-9A-Za-z.-]+)?)?)', text)
+    if m:
+        return m.group(1).strip(), False
+    raise RuntimeError(f"Could not find VelaHost-Windows/<version> User-Agent in {rs_path}")
+
+
+def base_semver(version: str) -> str | None:
+    m = SEMVER_RE.fullmatch(version)
+    return m.group(1) if m else None
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Verify Vela cross-platform version sync.")
     parser.add_argument(
@@ -99,12 +128,18 @@ def main(argv: list[str]) -> int:
         default="",
         help="Optional release tag (e.g. v0.3.0 or v0.3.0-rc.1) to validate against manifests.",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Require exact full-semver match in updater defaults and User-Agent strings.",
+    )
     args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parent.parent
+    win_cargo_ver = read_windows_version(root / "windows/Cargo.toml")
     versions = {
         "core/Cargo.toml": read_rust_version(root / "core/Cargo.toml"),
-        "windows/Cargo.toml": read_windows_version(root / "windows/Cargo.toml"),
+        "windows/Cargo.toml": win_cargo_ver,
         "windows/installer/vela.iss": read_inno_version(root / "windows/installer/vela.iss"),
         "scripts/build-macos-app.sh": read_macos_version(root / "scripts/build-macos-app.sh"),
         "android/app/build.gradle.kts": read_android_version(root / "android/app/build.gradle.kts"),
@@ -118,7 +153,68 @@ def main(argv: list[str]) -> int:
         return 1
 
     manifest_version = next(iter(unique))
-    print(f"[vela] Manifests synchronized at version {manifest_version}")
+
+    # Validate macOS VelaUpdater.defaultVersion (allow matching base X.Y.Z for RC unless --strict)
+    macos_updater_path = root / "macos/Sources/VelaHostCore/VelaUpdater.swift"
+    macos_updater_ver = read_macos_updater_version(macos_updater_path)
+    macos_updater_base = base_semver(macos_updater_ver)
+    if macos_updater_base is None:
+        print(
+            f"ERROR: macos/Sources/VelaHostCore/VelaUpdater.swift defaultVersion '{macos_updater_ver}' is not valid semver.",
+            file=sys.stderr,
+        )
+        return 1
+    if args.strict:
+        if macos_updater_ver != manifest_version:
+            print(
+                f"ERROR: VelaUpdater.defaultVersion '{macos_updater_ver}' != manifest '{manifest_version}'.",
+                file=sys.stderr,
+            )
+            return 1
+    elif macos_updater_base != manifest_version:
+        print(
+            f"ERROR: VelaUpdater.defaultVersion '{macos_updater_ver}' (base '{macos_updater_base}') "
+            f"does not match manifest version '{manifest_version}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Validate Windows updater User-Agent version string
+    win_updater_path = root / "windows/src/updater.rs"
+    win_ua_ver, win_ua_dynamic = read_windows_updater_user_agent(win_updater_path, win_cargo_ver)
+    if not win_ua_dynamic:
+        win_ua_base = base_semver(win_ua_ver)
+        if win_ua_base is not None:
+            if win_ua_base != manifest_version:
+                print(
+                    f"ERROR: windows/src/updater.rs User-Agent 'VelaHost-Windows/{win_ua_ver}' "
+                    f"does not match manifest version '{manifest_version}'.",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            # Legacy 2-segment UA (e.g. "0.1") tolerated only on the 0.3.0 baseline without --strict
+            major_minor = ".".join(manifest_version.split(".")[:2])
+            if args.strict or manifest_version != "0.3.0":
+                if win_ua_ver != major_minor:
+                    print(
+                        f"ERROR: windows/src/updater.rs User-Agent 'VelaHost-Windows/{win_ua_ver}' "
+                        f"is out of sync with manifest version '{manifest_version}'. "
+                        f"Use concat!(\"VelaHost-Windows/\", env!(\"CARGO_PKG_VERSION\")) or '{manifest_version}'.",
+                        file=sys.stderr,
+                    )
+                    return 1
+            elif win_ua_ver != major_minor:
+                print(
+                    f"[vela] NOTE: windows/src/updater.rs still uses legacy User-Agent 'VelaHost-Windows/{win_ua_ver}' "
+                    f"(will be enforced strictly after v0.3.0).",
+                    file=sys.stderr,
+                )
+
+    print(
+        f"[vela] Manifests synchronized at version {manifest_version} "
+        f"(macOS updater: {macos_updater_ver}, Windows UA: {win_ua_ver})"
+    )
 
     if args.tag:
         tag_version = args.tag[1:] if args.tag.startswith("v") else args.tag
