@@ -61,6 +61,77 @@ pub fn map_stylus_to_pen_params(
     }
 }
 
+/// Returns `true` when screen pixel point `pt` lies strictly inside `monitor_bounds`
+/// `(left, top, width, height)`.
+pub fn is_point_in_monitor(pt: (i32, i32), monitor_bounds: (i32, i32, i32, i32)) -> bool {
+    let (ml, mt, mw, mh) = monitor_bounds;
+    mw > 0
+        && mh > 0
+        && pt.0 >= ml
+        && pt.0 < ml.saturating_add(mw)
+        && pt.1 >= mt
+        && pt.1 < mt.saturating_add(mh)
+}
+
+/// Applies a relative trackpad delta `(dx, dy)` while clamping strictly inside `monitor_bounds`
+/// `(left, top, width, height)`.
+///
+/// If `cur_pos` is `Some((cx, cy))` and inside `monitor_bounds`, adds `(dx.round(), dy.round())`
+/// to `(cx, cy)`. Otherwise (cursor is unknown or stranded on another monitor such as primary
+/// `DISPLAY1` after login/unlock), teleports to the center of `monitor_bounds` first, applies
+/// the delta, and clamps strictly inside `[left, left+width-1] x [top, top+height-1]`.
+pub fn apply_clamped_delta_in_monitor(
+    cur_pos: Option<(i32, i32)>,
+    dx: f32,
+    dy: f32,
+    monitor_bounds: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (ml, mt, mw, mh) = monitor_bounds;
+    let w = mw.max(1);
+    let h = mh.max(1);
+    let max_x = ml.saturating_add(w - 1);
+    let max_y = mt.saturating_add(h - 1);
+
+    let (base_x, base_y) = match cur_pos {
+        Some(pos) if is_point_in_monitor(pos, (ml, mt, w, h)) => pos,
+        _ => (ml.saturating_add(w / 2), mt.saturating_add(h / 2)),
+    };
+
+    let step_x = if dx.is_finite() {
+        dx.round().clamp(-100_000.0, 100_000.0) as i32
+    } else {
+        0
+    };
+    let step_y = if dy.is_finite() {
+        dy.round().clamp(-100_000.0, 100_000.0) as i32
+    } else {
+        0
+    };
+
+    (
+        base_x.saturating_add(step_x).clamp(ml, max_x),
+        base_y.saturating_add(step_y).clamp(mt, max_y),
+    )
+}
+
+/// Maps an absolute desktop pixel coordinate `(abs_x, abs_y)` into the Windows virtual desktop
+/// `[0..=65535]` coordinate space for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`, targeting
+/// the pixel center so every single-pixel step survives Win32 coordinate scaling cleanly.
+pub fn map_screen_px_to_virtual_desktop(
+    abs_x: i32,
+    abs_y: i32,
+    virtual_desktop: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (vl, vt, vw, vh) = virtual_desktop;
+    let vx = (((f64::from(abs_x) - f64::from(vl) + 0.5) * 65536.0) / f64::from(vw.max(1)))
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    let vy = (((f64::from(abs_y) - f64::from(vt) + 0.5) * 65536.0) / f64::from(vh.max(1)))
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    (vx, vy)
+}
+
 /// Maps normalized display coordinates `[0.0, 1.0]` inside `monitor_rect` `(left, top, w, h)`
 /// onto the Windows virtual desktop `[0..=65535]` coordinate space for `MOUSEEVENTF_VIRTUALDESK`.
 pub fn map_norm_to_virtual_desktop(
@@ -82,6 +153,34 @@ pub fn map_norm_to_virtual_desktop(
         .round()
         .clamp(0.0, 65535.0) as i32;
     (vx, vy)
+}
+
+/// Returns `true` when `ch` should be typed on Windows LogonUI using hardware `VkKeyScanW` +
+/// `MapVirtualKeyW(MAPVK_VK_TO_VSC)` scancodes instead of `KEYEVENTF_UNICODE` fallback.
+///
+/// Printable ASCII characters (`' '..='~'`) use hardware VK + scancode injection so Windows 11
+/// LogonUI / Windows Hello PIN boxes never drop characters; non-ASCII characters fall back to
+/// `KEYEVENTF_UNICODE`.
+pub fn classify_unlock_char_vk(ch: char) -> bool {
+    ch.is_ascii() && !ch.is_ascii_control()
+}
+
+/// Types an unlock PIN/password onto Windows `Winlogon` / LogonUI using hardware virtual-key +
+/// scancode `SendInput` events with deliberate pacing so Windows 11 LogonUI never drops input.
+///
+/// When `wake_curtain_first` is `true`, invokes `SendSAS` + hardware `VK_SPACE` and waits `700ms`
+/// for the lock-screen wallpaper curtain to slide up and focus the credential field, then clears
+/// any stale text with hardware `Ctrl+A` + `Backspace` before typing and optionally submitting
+/// hardware `VK_RETURN`.
+pub fn dispatch_winlogon_unlock_text(text: &str, wake_curtain_first: bool, press_enter: bool) {
+    #[cfg(windows)]
+    {
+        windows_impl::dispatch_winlogon_unlock_text_win32(text, wake_curtain_first, press_enter);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, wake_curtain_first, press_enter);
+    }
 }
 
 /// Encodes a UTF-8 string into UTF-16 code units suitable for Win32 `KEYEVENTF_UNICODE`.
@@ -219,9 +318,14 @@ pub fn translate_input_key(mac_keycode: u16, modifiers: u32) -> Option<Translate
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{encode_unicode_units, map_norm_to_virtual_desktop, map_stylus_to_pen_params};
-    use crate::keymap::{TranslatedKeyChord, is_extended_vk, translate_key_chord};
+    use super::{
+        apply_clamped_delta_in_monitor, classify_unlock_char_vk, encode_unicode_units,
+        is_point_in_monitor, map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop,
+        map_stylus_to_pen_params,
+    };
+    use crate::keymap::{TranslatedKeyChord, is_extended_vk, translate_key_chord, vk};
     use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::Controls::{
@@ -230,11 +334,11 @@ mod windows_impl {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-        VIRTUAL_KEY,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanW,
     };
     use windows::Win32::UI::Input::Pointer::{
         InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -348,6 +452,115 @@ mod windows_impl {
                     dwExtraInfo: 0,
                 },
             },
+        }
+    }
+
+    fn hw_vk_input(vk_code: u16, key_up: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk_code), MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if is_extended_vk(vk_code) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk_code),
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn dispatch_winlogon_unlock_text_win32(
+        text: &str,
+        wake_curtain_first: bool,
+        press_enter: bool,
+    ) {
+        ensure_input_desktop_if_system();
+
+        if wake_curtain_first {
+            let _ = crate::lock_screen::trigger_secure_attention_sequence();
+            send_inputs(&[hw_vk_input(vk::SPACE, false), hw_vk_input(vk::SPACE, true)]);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+
+        ensure_input_desktop_if_system();
+
+        // Clear any stale characters left in LogonUI's PIN/Password box with hardware Ctrl+A + Backspace.
+        send_inputs(&[hw_vk_input(vk::CONTROL, false)]);
+        std::thread::sleep(Duration::from_millis(25));
+        send_inputs(&[
+            hw_vk_input(b'A' as u16, false),
+            hw_vk_input(b'A' as u16, true),
+        ]);
+        std::thread::sleep(Duration::from_millis(25));
+        send_inputs(&[hw_vk_input(vk::CONTROL, true)]);
+        std::thread::sleep(Duration::from_millis(25));
+        send_inputs(&[hw_vk_input(vk::BACK, false), hw_vk_input(vk::BACK, true)]);
+        std::thread::sleep(Duration::from_millis(80));
+
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if classify_unlock_char_vk(ch) {
+                let scan_res = unsafe { VkKeyScanW(ch as u16) };
+                if scan_res != -1 && (scan_res & 0xFF) != 0xFF {
+                    let vk_code = (scan_res & 0xFF) as u16;
+                    let need_shift = (scan_res & 0x0100) != 0;
+                    let need_ctrl = (scan_res & 0x0200) != 0;
+                    let need_alt = (scan_res & 0x0400) != 0;
+                    let mut seq = Vec::with_capacity(8);
+                    if need_ctrl {
+                        seq.push(hw_vk_input(vk::CONTROL, false));
+                    }
+                    if need_alt {
+                        seq.push(hw_vk_input(vk::MENU, false));
+                    }
+                    if need_shift {
+                        seq.push(hw_vk_input(vk::SHIFT, false));
+                    }
+                    seq.push(hw_vk_input(vk_code, false));
+                    seq.push(hw_vk_input(vk_code, true));
+                    if need_shift {
+                        seq.push(hw_vk_input(vk::SHIFT, true));
+                    }
+                    if need_alt {
+                        seq.push(hw_vk_input(vk::MENU, true));
+                    }
+                    if need_ctrl {
+                        seq.push(hw_vk_input(vk::CONTROL, true));
+                    }
+                    send_inputs(&seq);
+                    std::thread::sleep(Duration::from_millis(22));
+                    continue;
+                }
+            }
+
+            let mut utf16 = [0u16; 2];
+            let units = ch.encode_utf16(&mut utf16);
+            let mut seq = Vec::with_capacity(units.len() * 2);
+            for &unit in units.iter() {
+                seq.push(unicode_input(unit, false));
+                seq.push(unicode_input(unit, true));
+            }
+            send_inputs(&seq);
+            std::thread::sleep(Duration::from_millis(22));
+        }
+
+        if press_enter {
+            std::thread::sleep(Duration::from_millis(100));
+            send_inputs(&[
+                hw_vk_input(vk::RETURN, false),
+                hw_vk_input(vk::RETURN, true),
+            ]);
         }
     }
 
@@ -487,10 +700,17 @@ mod windows_impl {
                 )]);
             }
             InputEvent::PointerDelta { dx, dy } => {
-                let ix = dx.round().clamp(-2000.0, 2000.0) as i32;
-                let iy = dy.round().clamp(-2000.0, 2000.0) as i32;
-                if ix != 0 || iy != 0 {
-                    send_inputs(&[mouse_input(ix, iy, 0, MOUSEEVENTF_MOVE)]);
+                let cur = current_cursor_pos();
+                let inside = cur.is_some_and(|p| is_point_in_monitor(p, monitor_bounds));
+                let (nx, ny) = apply_clamped_delta_in_monitor(cur, *dx, *dy, monitor_bounds);
+                if !inside || cur != Some((nx, ny)) {
+                    let (vx, vy) = map_screen_px_to_virtual_desktop(nx, ny, virtual_desktop_rect());
+                    send_inputs(&[mouse_input(
+                        vx,
+                        vy,
+                        0,
+                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    )]);
                 }
             }
             InputEvent::PointerButton {
@@ -514,6 +734,20 @@ mod windows_impl {
                         0,
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     ));
+                } else {
+                    let cur = current_cursor_pos();
+                    if !cur.is_some_and(|p| is_point_in_monitor(p, monitor_bounds)) {
+                        let (cx, cy) =
+                            apply_clamped_delta_in_monitor(None, 0.0, 0.0, monitor_bounds);
+                        let (vx, vy) =
+                            map_screen_px_to_virtual_desktop(cx, cy, virtual_desktop_rect());
+                        seq.push(mouse_input(
+                            vx,
+                            vy,
+                            0,
+                            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        ));
+                    }
                 }
                 let btn_flag = match (button, *down) {
                     (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
@@ -697,5 +931,67 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn clamped_delta_teleports_off_primary_monitor_and_stays_inside_virtual_display() {
+        // Corner-placed virtual display at (2560, 1440), size 1600x2560
+        let vdd = (2560, 1440, 1600, 2560);
+
+        // Cursor stranded on primary monitor (500, 500) -> warps to center (3360, 2720) + delta
+        assert_eq!(
+            apply_clamped_delta_in_monitor(Some((500, 500)), 12.4, -7.6, vdd),
+            (3360 + 12, 2720 - 8)
+        );
+        // Unknown cursor pos -> also starts from center
+        assert_eq!(
+            apply_clamped_delta_in_monitor(None, 0.0, 0.0, vdd),
+            (3360, 2720)
+        );
+        // Cursor already inside virtual display -> applies relative delta and clamps to edges
+        assert_eq!(
+            apply_clamped_delta_in_monitor(Some((2570, 1450)), -50.0, -50.0, vdd),
+            (2560, 1440)
+        );
+        assert_eq!(
+            apply_clamped_delta_in_monitor(Some((4150, 3990)), 100.0, 100.0, vdd),
+            (2560 + 1600 - 1, 1440 + 2560 - 1)
+        );
+        // Non-finite delta does not corrupt cursor position
+        assert_eq!(
+            apply_clamped_delta_in_monitor(Some((3000, 2000)), f32::NAN, f32::INFINITY, vdd),
+            (3000, 2000)
+        );
+    }
+
+    #[test]
+    fn maps_screen_pixels_to_virtual_desktop_without_single_pixel_stalling() {
+        let vdesk = (0, 0, 3840, 2160);
+        let (x0, y0) = map_screen_px_to_virtual_desktop(0, 0, vdesk);
+        let (x1, y1) = map_screen_px_to_virtual_desktop(1, 1, vdesk);
+        assert_eq!((x0 as u64 * 3840) / 65536, 0);
+        assert_eq!((y0 as u64 * 2160) / 65536, 0);
+        assert_eq!((x1 as u64 * 3840) / 65536, 1);
+        assert_eq!((y1 as u64 * 2160) / 65536, 1);
+
+        let (xm, ym) = map_screen_px_to_virtual_desktop(3839, 2159, vdesk);
+        assert_eq!((xm as u64 * 3840) / 65536, 3839);
+        assert_eq!((ym as u64 * 2160) / 65536, 2159);
+    }
+
+    #[test]
+    fn classifies_unlock_chars_between_hardware_vk_and_unicode_fallback() {
+        for ch in ['a', 'Z', '0', '9', '!', '@', '#', ' ', '~', '-', '_'] {
+            assert!(
+                classify_unlock_char_vk(ch),
+                "expected printable ASCII '{ch}' to use hardware VK"
+            );
+        }
+        for ch in ['你', 'é', '🚀', '\n', '\r', '\t', '\0'] {
+            assert!(
+                !classify_unlock_char_vk(ch),
+                "expected '{ch:?}' to NOT use hardware VK"
+            );
+        }
     }
 }

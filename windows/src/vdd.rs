@@ -410,7 +410,9 @@ pub fn compute_relative_dpi_scale_step(
 /// 1. Same orientation (portrait vs landscape) strongly preferred over flipped orientation.
 /// 2. Exact `(width, height)` match prioritized; otherwise minimizes aspect-ratio distortion
 ///    and Manhattan pixel distance.
-/// 3. Among equivalent geometry matches, prefers exact refresh rate match, then closest rate
+/// 3. Strongly prefers native unrotated (`DMDO_DEFAULT_RAW`) modes over rotated (`DMDO_90`/`180`/`270`)
+///    modes when matching target width/height so DWM avoids slow rotation passes.
+/// 4. Among equivalent geometry matches, prefers exact refresh rate match, then closest rate
 ///    (breaking ties in favor of `>= target_refresh_hz`).
 pub fn choose_best_display_mode(
     modes: &[DisplayModeCandidate],
@@ -441,6 +443,11 @@ pub fn choose_best_display_mode(
             let aspect_diff_milli = ((cand_aspect - target_aspect).abs() * 1000.0).round() as u64;
             let pixel_distance = u64::from(m.width.abs_diff(target_width))
                 + u64::from(m.height.abs_diff(target_height));
+            let native_unrotated_penalty: u64 = if m.orientation_raw == DMDO_DEFAULT_RAW {
+                0
+            } else {
+                1
+            };
             let hz_diff = u64::from(m.refresh_hz.abs_diff(want_hz));
             let hz_under_penalty: u64 = if m.refresh_hz < want_hz { 1 } else { 0 };
             let default_orient_tiebreak: u64 = u64::from(m.orientation_raw);
@@ -450,6 +457,7 @@ pub fn choose_best_display_mode(
                 exact_res_penalty,
                 aspect_diff_milli,
                 pixel_distance,
+                native_unrotated_penalty,
                 hz_diff,
                 hz_under_penalty,
                 default_orient_tiebreak,
@@ -1202,6 +1210,41 @@ mod windows_impl {
             | DM_POSITION
             | DM_DISPLAYORIENTATION;
 
+        // 1. Try dynamic mode-set FIRST (without CDS_UPDATEREGISTRY) to avoid full Explorer/Shell
+        //    registry reload stalls on every portrait <-> landscape rotation.
+        let dyn_staged = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                Some(&raw const dm),
+                None,
+                CDS_NORESET,
+                None,
+            )
+        };
+        if dyn_staged == DISP_CHANGE_SUCCESSFUL {
+            let dyn_committed =
+                unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+            if dyn_committed == DISP_CHANGE_SUCCESSFUL {
+                return Ok(());
+            }
+        }
+
+        // Direct dynamic mode-set (CDS_TYPE(0) without registry write) in case the driver/OS
+        // rejects standalone CDS_NORESET without CDS_UPDATEREGISTRY.
+        let dyn_direct = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR::from_raw(dev_w.as_ptr()),
+                Some(&raw const dm),
+                None,
+                CDS_TYPE(0),
+                None,
+            )
+        };
+        if dyn_direct == DISP_CHANGE_SUCCESSFUL {
+            return Ok(());
+        }
+
+        // 2. Fallback to registry-backed staged commit if dynamic mode-set fails.
         let staged = unsafe {
             ChangeDisplaySettingsExW(
                 PCWSTR::from_raw(dev_w.as_ptr()),
@@ -1554,6 +1597,52 @@ mod tests {
         assert_eq!(best_port.width, 1200);
         assert_eq!(best_port.height, 2400);
         assert_eq!(best_port.orientation_raw, DMDO_90_RAW);
+
+        // When both native unrotated (orient=0) and rotated (orient=1) portrait modes match,
+        // strongly prefer native unrotated DMDO_DEFAULT_RAW to avoid slow DWM rotation passes.
+        let portrait_both = vec![
+            DisplayModeCandidate {
+                width: 1600,
+                height: 2560,
+                refresh_hz: 120,
+                orientation_raw: DMDO_90_RAW,
+            },
+            DisplayModeCandidate {
+                width: 1600,
+                height: 2560,
+                refresh_hz: 120,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+            DisplayModeCandidate {
+                width: 1600,
+                height: 2560,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+        ];
+        let best_native = choose_best_display_mode(&portrait_both, 1600, 2560, 120).unwrap();
+        assert_eq!(best_native.orientation_raw, DMDO_DEFAULT_RAW);
+        assert_eq!(best_native.refresh_hz, 120);
+
+        // Even when rotated mode has higher Hz, native unrotated exact geometry wins over rotated.
+        let portrait_native_60 = vec![
+            DisplayModeCandidate {
+                width: 1600,
+                height: 2560,
+                refresh_hz: 120,
+                orientation_raw: DMDO_90_RAW,
+            },
+            DisplayModeCandidate {
+                width: 1600,
+                height: 2560,
+                refresh_hz: 60,
+                orientation_raw: DMDO_DEFAULT_RAW,
+            },
+        ];
+        let best_native_60 =
+            choose_best_display_mode(&portrait_native_60, 1600, 2560, 120).unwrap();
+        assert_eq!(best_native_60.orientation_raw, DMDO_DEFAULT_RAW);
+        assert_eq!(best_native_60.refresh_hz, 60);
     }
 
     #[test]

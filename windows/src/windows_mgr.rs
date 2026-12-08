@@ -18,6 +18,9 @@ use vela_protocol::{WindowInfo, WindowThumbnailEntry};
 pub const APP_ICON_SIZE: u16 = 32;
 /// Hard batch cap on captured window thumbnails per request.
 pub const MAX_WINDOW_THUMBNAILS: usize = 16;
+/// Minimum top-level window dimensions (pixels) eligible for auto-follow onto the virtual display.
+pub const AUTO_FOLLOW_MIN_WIDTH: i32 = 200;
+pub const AUTO_FOLLOW_MIN_HEIGHT: i32 = 120;
 
 /// Saved original window rectangle before pulling onto the target Vela monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +200,89 @@ where
 pub fn is_center_in_monitor(cx: i32, cy: i32, monitor_rect: (i32, i32, i32, i32)) -> bool {
     let (l, t, w, h) = monitor_rect;
     cx >= l && cx < l + w && cy >= t && cy < t + h
+}
+
+/// Returns `true` when window dimensions `(width, height)` meet the minimum size (`>= 200x120` px)
+/// to be auto-followed onto the virtual display (excluding tiny popups and tooltips).
+pub fn is_auto_follow_window_size(width: i32, height: i32) -> bool {
+    width >= AUTO_FOLLOW_MIN_WIDTH && height >= AUTO_FOLLOW_MIN_HEIGHT
+}
+
+fn is_auto_follow_excluded_window(win: &WindowInfo) -> bool {
+    let bundle = win.bundle_id.trim().to_ascii_lowercase();
+    if matches!(
+        bundle.as_str(),
+        "vela-win.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+    ) {
+        return true;
+    }
+    let title = win.title.trim().to_ascii_lowercase();
+    if title.is_empty() {
+        return true;
+    }
+    if bundle == "explorer.exe"
+        && matches!(
+            title.as_str(),
+            "program manager"
+                | "start"
+                | "taskbar"
+                | "task switching"
+                | "desktop"
+                | "notification center"
+                | "system tray overflow window."
+                | "shell_traywnd"
+                | "shell_secondarytraywnd"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Selects IDs of brand-new visible top-level windows spawned on a physical monitor that should
+/// automatically follow the user onto the active virtual display.
+///
+/// Never steals windows unless `remote_active && local_hid_idle && has_multi_monitor_vdd` all hold,
+/// and excludes already-known windows, windows already on the virtual display, `vela-win.exe`, and
+/// `explorer.exe` / Windows shell trays.
+pub fn select_auto_follow_window_ids(
+    windows: &[WindowInfo],
+    known_ids: &HashSet<u32>,
+    remote_active: bool,
+    local_hid_idle: bool,
+    has_multi_monitor_vdd: bool,
+) -> Vec<u32> {
+    if !remote_active || !local_hid_idle || !has_multi_monitor_vdd {
+        return Vec::new();
+    }
+    windows
+        .iter()
+        .filter(|w| {
+            !known_ids.contains(&w.window_id)
+                && !w.is_on_virtual_display
+                && !is_auto_follow_excluded_window(w)
+        })
+        .map(|w| w.window_id)
+        .collect()
+}
+
+/// Checks on Windows whether a live `HWND` is eligible for auto-follow onto the virtual display
+/// (visible, non-minimized, non-shell/tool window, and at least `200x120` px).
+pub fn should_auto_follow_hwnd(window_id: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::should_auto_follow_hwnd_win32(window_id)
+    }
+    #[cfg(not(windows))]
+    {
+        window_id != 0
+    }
 }
 
 /// Computes a centered, clamped rectangle on `target_monitor` when pulling a window.
@@ -413,8 +499,8 @@ fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 mod windows_impl {
     use super::{
         APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, SavedWindowRect, bgra_to_rgba, compute_pulled_rect,
-        compute_thumbnail_dimensions, encode_rgba_png_base64, is_center_in_monitor,
-        scale_rgba_bilinear,
+        compute_thumbnail_dimensions, encode_rgba_png_base64, is_auto_follow_window_size,
+        is_center_in_monitor, scale_rgba_bilinear,
     };
     use std::ffi::c_void;
     use std::path::Path;
@@ -730,6 +816,49 @@ mod windows_impl {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+    }
+
+    pub fn should_auto_follow_hwnd_win32(window_id: u32) -> bool {
+        let hwnd = HWND(window_id as usize as *mut c_void);
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+            return false;
+        }
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            return false;
+        }
+        let mut class_buf = [0u16; 128];
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "TaskListThumbnailWnd"
+                    | "Xaml_WindowedPopupClass"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "#32768"
+                    | "tooltips_class32"
+            ) {
+                return false;
+            }
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return false;
+        }
+        is_auto_follow_window_size(rect.right - rect.left, rect.bottom - rect.top)
     }
 
     pub fn focus_window_win32(window_id: u32) {
@@ -1248,5 +1377,48 @@ mod tests {
             icons2,
             vec![("failed.exe".to_string(), "retry-failed.exe".to_string())]
         );
+    }
+
+    #[test]
+    fn select_auto_follow_filters_known_virtual_shell_and_guards_local_hid() {
+        let mk = |id: u32, bundle: &str, title: &str, on_vdd: bool| WindowInfo {
+            window_id: id,
+            pid: id as i32,
+            app_name: bundle.to_string(),
+            bundle_id: bundle.to_string(),
+            title: title.to_string(),
+            display_index: u8::from(!on_vdd),
+            is_on_virtual_display: on_vdd,
+        };
+
+        let windows = vec![
+            mk(1, "code.exe", "Existing VS Code", false), // already known
+            mk(2, "notepad.exe", "Already on VDD", true), // already on virtual display
+            mk(3, "vela-win.exe", "Vela Host", false),    // Vela host excluded
+            mk(4, "explorer.exe", "Program Manager", false), // shell desktop excluded
+            mk(5, "explorer.exe", "Taskbar", false),      // shell tray excluded
+            mk(6, "ShellExperienceHost.exe", "Jump List", false), // shell host excluded
+            mk(7, "chrome.exe", "New Browser Window", false), // brand-new user window!
+            mk(8, "explorer.exe", "Downloads - File Explorer", false), // real Explorer folder!
+        ];
+        let mut known = HashSet::new();
+        known.insert(1);
+
+        // Must never pull if remote is inactive, human HID is active, or no multi-monitor VDD
+        assert!(select_auto_follow_window_ids(&windows, &known, false, true, true).is_empty());
+        assert!(select_auto_follow_window_ids(&windows, &known, true, false, true).is_empty());
+        assert!(select_auto_follow_window_ids(&windows, &known, true, true, false).is_empty());
+
+        // When all 3 guards hold, pulls only brand-new physical-monitor user windows (7 and 8)
+        assert_eq!(
+            select_auto_follow_window_ids(&windows, &known, true, true, true),
+            vec![7, 8]
+        );
+
+        // Popup size filter rejects < 200x120 px
+        assert!(!is_auto_follow_window_size(199, 120));
+        assert!(!is_auto_follow_window_size(200, 119));
+        assert!(is_auto_follow_window_size(200, 120));
+        assert!(is_auto_follow_window_size(1280, 720));
     }
 }

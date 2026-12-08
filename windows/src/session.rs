@@ -14,9 +14,11 @@ use crate::capture::{
 };
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::{DisplayPlacement, VirtualDisplayResult, VirtualDisplaySpec};
-use crate::lock_screen::LockStateSnapshot;
+use crate::input::{apply_clamped_delta_in_monitor, is_point_in_monitor};
+use crate::lock_screen::{LockStateSnapshot, is_sas_key_chord};
 use crate::updater::sha256_hex_bytes;
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
+use crate::windows_mgr::{select_auto_follow_window_ids, should_auto_follow_hwnd};
 use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
@@ -24,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
@@ -43,6 +45,15 @@ pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CLICK_DRAG_DISTANCE_PX: i64 = 8;
 /// Target frame cadence for the Winlogon GDI lock-screen still fallback (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
+/// Cooldown (ms) after SAS / lock wake within which the Winlogon curtain is already dismissed.
+pub const LOCK_WAKE_COOLDOWN_MS: u64 = 3_500;
+/// Window (ms) after remote input during which newly opened physical-monitor windows auto-follow.
+pub const AUTO_FOLLOW_REMOTE_WINDOW_MS: u64 = 4_000;
+/// Debounce delay after a remote click/key/shortcut before checking for newly opened windows.
+pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(300);
+
+const MAC_KEYCODE_RETURN: u16 = 36;
+const MAC_KEYCODE_KP_ENTER: u16 = 76;
 
 /// Live snapshot of the Windows host session status pushed to Tray & WebView2 UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -108,11 +119,17 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn display_status(&self) -> DisplayModeStatus;
     fn clipboard_sync_enabled(&self) -> bool;
     fn inject_input(&self, event: &InputEvent);
+    fn inject_winlogon_unlock_text(&self, text: &str, wake_curtain_first: bool, press_enter: bool) {
+        crate::input::dispatch_winlogon_unlock_text(text, wake_curtain_first, press_enter);
+    }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
     fn switch_space(&self, direction: i8);
     fn pinch_zoom(&self, scale_delta: f32, x_norm: f32, y_norm: f32);
     fn list_windows(&self) -> Vec<WindowInfo>;
     fn pull_window(&self, window_id: u32);
+    fn should_auto_follow_window(&self, window_id: u32) -> bool {
+        should_auto_follow_hwnd(window_id)
+    }
     fn return_window(&self, window_id: u32);
     fn return_all_windows(&self);
     fn focus_window(&self, window_id: u32);
@@ -289,6 +306,35 @@ pub fn is_non_drag_click(down_px: (i32, i32), up_px: (i32, i32)) -> bool {
     let dx = i64::from(up_px.0) - i64::from(down_px.0);
     let dy = i64::from(up_px.1) - i64::from(down_px.1);
     dx * dx + dy * dy <= MAX_CLICK_DRAG_DISTANCE_PX * MAX_CLICK_DRAG_DISTANCE_PX
+}
+
+/// Returns `true` when the Winlogon wallpaper curtain should be woken before typing unlock text
+/// (`last_wake_ms == 0` meaning never woken, or more than `LOCK_WAKE_COOLDOWN_MS` has elapsed).
+pub fn should_wake_lock_curtain(last_wake_ms: u64, now_ms: u64) -> bool {
+    last_wake_ms == 0 || now_ms.saturating_sub(last_wake_ms) > LOCK_WAKE_COOLDOWN_MS
+}
+
+/// Returns `true` when remote input occurred within `AUTO_FOLLOW_REMOTE_WINDOW_MS` (`< 4000ms`).
+pub fn is_remote_input_recent(last_input_ms: u64, now_ms: u64) -> bool {
+    last_input_ms != 0 && now_ms.saturating_sub(last_input_ms) < AUTO_FOLLOW_REMOTE_WINDOW_MS
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+struct ResetAtomicBoolOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetAtomicBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AutoFollowTrigger {
+    Immediate,
+    AfterInputDelay,
 }
 
 /// Converts a `LockStateSnapshot` into the wire `ControlMessage::ScreenLockState`.
@@ -468,12 +514,20 @@ async fn push_window_list_and_icons(
     session: &Arc<VelaSession>,
     platform: &Arc<dyn HostPlatform>,
     sent_icon_bundles: &Arc<Mutex<HashSet<String>>>,
+    known_window_ids: Option<&Arc<Mutex<HashSet<u32>>>>,
     skip_if_empty: bool,
 ) -> Result<()> {
     let plat_list = Arc::clone(platform);
     let windows = tokio::task::spawn_blocking(move || plat_list.list_windows())
         .await
         .unwrap_or_default();
+    if let Some(known_ref) = known_window_ids
+        && let Ok(mut known) = known_ref.lock()
+    {
+        for w in &windows {
+            known.insert(w.window_id);
+        }
+    }
     if skip_if_empty && windows.is_empty() {
         return Ok(());
     }
@@ -630,6 +684,13 @@ pub async fn handle_session(
     let mut abr = AbrController::with_caps(initial_bitrate_kbps, ABR_HARD_MAX_KBPS, 60);
     let mut pending_offers: HashMap<u64, (String, String)> = HashMap::new();
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let session_start = Instant::now();
+    let is_locked_flag = Arc::new(AtomicBool::new(false));
+    let last_lock_wake_ms = Arc::new(AtomicU64::new(0));
+    let unlock_typing_active = Arc::new(AtomicBool::new(false));
+    let last_remote_input_ms = Arc::new(AtomicU64::new(0));
+    let known_window_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
+    let has_vdd_flag = Arc::new(AtomicBool::new(false));
     let mut status = SessionStatusSnapshot {
         connected: true,
         client_name: String::new(),
@@ -644,10 +705,102 @@ pub async fn handle_session(
     let fast_input_task = {
         let sess = Arc::clone(&session);
         let plat = Arc::clone(&platform);
+        let last_remote = Arc::clone(&last_remote_input_ms);
         tokio::spawn(async move {
             while let Ok(pkt) = sess.recv_fast_input().await {
+                last_remote.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                 plat.record_remote_input();
                 plat.inject_fast_input(&pkt);
+            }
+        })
+    };
+
+    // Serialized auto-follow watcher pulling newly opened physical-monitor windows onto the active
+    // virtual display when remote input was recent (<4s) and physical HID is idle (>=1.5s).
+    let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
+    let auto_follow_task = {
+        let sess_af = Arc::clone(&session);
+        let plat_af = Arc::clone(&platform);
+        let sent_icons_af = Arc::clone(&sent_icon_bundles);
+        let known_af = Arc::clone(&known_window_ids);
+        let last_remote_af = Arc::clone(&last_remote_input_ms);
+        let locked_af = Arc::clone(&is_locked_flag);
+        let vdd_af = Arc::clone(&has_vdd_flag);
+        tokio::spawn(async move {
+            while let Some(trigger) = auto_follow_rx.recv().await {
+                if matches!(trigger, AutoFollowTrigger::AfterInputDelay) {
+                    let sleep = tokio::time::sleep(AUTO_FOLLOW_INPUT_DELAY);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            next = auto_follow_rx.recv() => match next {
+                                Some(AutoFollowTrigger::Immediate) => break,
+                                Some(AutoFollowTrigger::AfterInputDelay) => {}
+                                None => return,
+                            }
+                        }
+                    }
+                }
+                while auto_follow_rx.try_recv().is_ok() {}
+
+                if locked_af.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let has_vdd = vdd_af.load(Ordering::Relaxed);
+                if !has_vdd {
+                    continue;
+                }
+                let now_ms = elapsed_ms(session_start);
+                let remote_active =
+                    is_remote_input_recent(last_remote_af.load(Ordering::Relaxed), now_ms);
+                let local_hid_idle = plat_af.check_focus_click(false) == FocusDecision::Allow;
+
+                let plat_scan = Arc::clone(&plat_af);
+                let known_scan = Arc::clone(&known_af);
+                let pulled_any = tokio::task::spawn_blocking(move || {
+                    let windows = plat_scan.list_windows();
+                    let candidates = {
+                        let Ok(mut known) = known_scan.lock() else {
+                            return false;
+                        };
+                        let ids = select_auto_follow_window_ids(
+                            &windows,
+                            &known,
+                            remote_active,
+                            local_hid_idle,
+                            has_vdd,
+                        );
+                        for w in &windows {
+                            known.insert(w.window_id);
+                        }
+                        ids
+                    };
+                    let mut pulled = false;
+                    for wid in candidates {
+                        if plat_scan.should_auto_follow_window(wid) {
+                            plat_scan.pull_window(wid);
+                            pulled = true;
+                        }
+                    }
+                    pulled
+                })
+                .await
+                .unwrap_or(false);
+
+                if pulled_any
+                    && push_window_list_and_icons(
+                        &sess_af,
+                        &plat_af,
+                        &sent_icons_af,
+                        Some(&known_af),
+                        false,
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
     };
@@ -770,6 +923,12 @@ pub async fn handle_session(
                     current_enc_width = enc_w;
                     current_enc_height = enc_h;
                     active_device_name = resolved_dev;
+                    has_vdd_flag.store(
+                        active_device_name.is_some()
+                            && (vdd_res.as_ref().is_some_and(|r| r.is_virtual())
+                                || disp.has_virtual_display),
+                        Ordering::Relaxed,
+                    );
 
                     status.client_name = client_name.clone();
                     let _ = status_tx.send(status.clone());
@@ -799,9 +958,35 @@ pub async fn handle_session(
                     // knows host_os == "windows" before evaluating WindowsLockUnlockPolicy) and
                     // launch the background LockStateMonitor + Winlogon GDI fallback pump.
                     let initial_lock = platform.probe_lock_state();
+                    is_locked_flag.store(initial_lock.locked, Ordering::Relaxed);
                     session
                         .send_control(&lock_snapshot_to_control_message(&initial_lock))
                         .await?;
+
+                    // Immediately warp cursor to the center of the active display when unlocked so
+                    // CursorTrackerController sees the cursor inside monitor_bounds on millisecond 0.
+                    if !initial_lock.locked {
+                        platform.inject_input(&InputEvent::PointerMove {
+                            x_norm: 0.5,
+                            y_norm: 0.5,
+                        });
+                    }
+
+                    // Seed known_window_ids before starting ActiveAppWatcher so pre-existing
+                    // physical-monitor windows are never auto-pulled.
+                    {
+                        let plat_seed = Arc::clone(&platform);
+                        let known_seed = Arc::clone(&known_window_ids);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let windows = plat_seed.list_windows();
+                            if let Ok(mut known) = known_seed.lock() {
+                                for w in windows {
+                                    known.insert(w.window_id);
+                                }
+                            }
+                        })
+                        .await;
+                    }
 
                     if lock_pump_task.is_none() {
                         let (l_tx, mut l_rx) = mpsc::channel::<LockStateSnapshot>(16);
@@ -810,6 +995,7 @@ pub async fn handle_session(
                         let plat_l = Arc::clone(&platform);
                         let ctrl_l = Arc::clone(&video_handles.shared_ctrl);
                         let ids_l = Arc::clone(&video_handles.latest_video_ids);
+                        let locked_l = Arc::clone(&is_locked_flag);
                         let seed_lock = initial_lock;
                         lock_pump_task = Some(tokio::spawn(async move {
                             let mut last_lock = seed_lock;
@@ -825,6 +1011,7 @@ pub async fn handle_session(
                                 };
 
                             while let Some(snap) = l_rx.recv().await {
+                                locked_l.store(snap.locked, Ordering::Relaxed);
                                 if snap == last_lock {
                                     continue;
                                 }
@@ -849,12 +1036,18 @@ pub async fn handle_session(
                                     if let Some(pump) = gdi_pump.take() {
                                         pump.stop_async().await;
                                     }
-                                    if !snap.locked
-                                        && was_locked
-                                        && let Ok(guard) = ctrl_l.lock()
-                                        && let Some(ctrl) = guard.as_ref()
-                                    {
-                                        ctrl.request_keyframe();
+                                    if !snap.locked && was_locked {
+                                        // Warp cursor off Primary Monitor 1 onto active virtual display
+                                        // immediately after unlock so trackpad + cursor overlay work at 0ms.
+                                        plat_l.inject_input(&InputEvent::PointerMove {
+                                            x_norm: 0.5,
+                                            y_norm: 0.5,
+                                        });
+                                        if let Ok(guard) = ctrl_l.lock()
+                                            && let Some(ctrl) = guard.as_ref()
+                                        {
+                                            ctrl.request_keyframe();
+                                        }
                                     }
                                 }
                             }
@@ -874,6 +1067,7 @@ pub async fn handle_session(
                         let (app_tx, mut app_rx) = mpsc::channel::<ActiveAppInfo>(16);
                         platform.start_active_app_watcher(app_tx);
                         let sess_app = Arc::clone(&session);
+                        let af_tx_app = auto_follow_tx.clone();
                         let mut last_app = initial_app;
                         active_app_pump_task = Some(tokio::spawn(async move {
                             while let Some(info) = app_rx.recv().await {
@@ -888,6 +1082,7 @@ pub async fn handle_session(
                                 {
                                     break;
                                 }
+                                let _ = af_tx_app.try_send(AutoFollowTrigger::Immediate);
                             }
                         }));
                     }
@@ -991,6 +1186,10 @@ pub async fn handle_session(
                         && (active_device_name.is_some()
                             || platform.active_display_device_name().is_some())
                     {
+                        // Stop active capture FIRST so DXGI Desktop Duplication releases the output
+                        // before ChangeDisplaySettingsExW runs (prevents 2-5s DWM mode-set stall).
+                        video_handles.stop().await;
+
                         let spec = VirtualDisplaySpec {
                             width: current_req_width,
                             height: current_req_height,
@@ -1019,6 +1218,11 @@ pub async fn handle_session(
                                     current_req_height,
                                 );
                             active_device_name = resolved_dev;
+                            has_vdd_flag.store(
+                                active_device_name.is_some()
+                                    && (res.is_virtual() || disp.has_virtual_display),
+                                Ordering::Relaxed,
+                            );
                             if enc_w != current_enc_width || enc_h != current_enc_height {
                                 current_enc_width = enc_w;
                                 current_enc_height = enc_h;
@@ -1030,19 +1234,20 @@ pub async fn handle_session(
                                         orientation: resolved_orientation,
                                     })
                                     .await?;
-                                let req = VideoSessionRequest {
-                                    width: enc_w,
-                                    height: enc_h,
-                                    fps: cap_fps,
-                                    bitrate_kbps: status.bitrate_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: current_color_mode,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles.restart(&session, &platform, req).await;
                             }
                         }
+
+                        let req = VideoSessionRequest {
+                            width: current_enc_width,
+                            height: current_enc_height,
+                            fps: cap_fps,
+                            bitrate_kbps: status.bitrate_kbps,
+                            codec: current_codec,
+                            hide_cursor: client_cursor_enabled,
+                            color_mode: current_color_mode,
+                            target_device_name: active_device_name.clone(),
+                        };
+                        video_handles.restart(&session, &platform, req).await;
                     }
 
                     if let Some(ctrl) = video_handles.control() {
@@ -1104,14 +1309,20 @@ pub async fn handle_session(
                             suppressed_button_mask &= !mouse_button_bit(button);
                             if button == MouseButton::Left {
                                 let down_px = if use_current_pos {
-                                    platform
-                                        .current_cursor_screen_pos()
-                                        .unwrap_or_else(|| norm_to_screen_px(x_norm, y_norm, bounds))
+                                    match platform.current_cursor_screen_pos() {
+                                        Some(pos) if is_point_in_monitor(pos, bounds) => pos,
+                                        Some(_) => {
+                                            apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds)
+                                        }
+                                        None => norm_to_screen_px(x_norm, y_norm, bounds),
+                                    }
                                 } else {
                                     norm_to_screen_px(x_norm, y_norm, bounds)
                                 };
                                 left_down_px = Some(down_px);
                             }
+                            last_remote_input_ms
+                                .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                             platform.record_remote_input();
                             platform.inject_input(&InputEvent::PointerButton {
                                 x_norm,
@@ -1136,6 +1347,8 @@ pub async fn handle_session(
                                 left_down_px = None;
                             }
                         } else {
+                            last_remote_input_ms
+                                .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                             platform.record_remote_input();
                             platform.inject_input(&InputEvent::PointerButton {
                                 x_norm,
@@ -1149,9 +1362,13 @@ pub async fn handle_session(
                             {
                                 let bounds = platform.target_monitor_bounds();
                                 let up_px = if use_current_pos {
-                                    platform
-                                        .current_cursor_screen_pos()
-                                        .unwrap_or_else(|| norm_to_screen_px(x_norm, y_norm, bounds))
+                                    match platform.current_cursor_screen_pos() {
+                                        Some(pos) if is_point_in_monitor(pos, bounds) => pos,
+                                        Some(_) => {
+                                            apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds)
+                                        }
+                                        None => norm_to_screen_px(x_norm, y_norm, bounds),
+                                    }
                                 } else {
                                     norm_to_screen_px(x_norm, y_norm, bounds)
                                 };
@@ -1160,6 +1377,9 @@ pub async fn handle_session(
                                         up_px.0, up_px.1, bounds,
                                     );
                                 }
+                            }
+                            if !is_locked_flag.load(Ordering::Relaxed) {
+                                let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
                             }
                         }
                     }
@@ -1170,6 +1390,8 @@ pub async fn handle_session(
                     } => {
                         suppressed_button_mask &= !mouse_button_bit(button);
                         left_down_px = None;
+                        last_remote_input_ms
+                            .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                         platform.confirm_focus_borrow();
                         platform.record_remote_input();
                         platform.inject_input(&InputEvent::ConfirmFocusBorrow {
@@ -1182,6 +1404,9 @@ pub async fn handle_session(
                             let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
                             platform.probe_editable_focus_after_click(sx, sy, bounds);
                         }
+                        if !is_locked_flag.load(Ordering::Relaxed) {
+                            let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
+                        }
                     }
                     InputEvent::SemanticTap { x_norm, y_norm } => {
                         if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
@@ -1193,33 +1418,112 @@ pub async fn handle_session(
                                 })
                                 .await?;
                         } else {
+                            last_remote_input_ms
+                                .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                             platform.record_remote_input();
                             platform.inject_input(&InputEvent::SemanticTap { x_norm, y_norm });
                             let bounds = platform.target_monitor_bounds();
                             let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
                             platform.probe_editable_focus_after_click(sx, sy, bounds);
+                            if !is_locked_flag.load(Ordering::Relaxed) {
+                                let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
+                            }
+                        }
+                    }
+                    InputEvent::Key {
+                        mac_keycode,
+                        modifiers,
+                        down,
+                    } => {
+                        // Suppress Android's trailing Return key while hardware Winlogon unlock
+                        // typing is actively submitting credentials so Enter is never double-sent.
+                        if unlock_typing_active.load(Ordering::Relaxed)
+                            && modifiers == 0
+                            && matches!(mac_keycode, MAC_KEYCODE_RETURN | MAC_KEYCODE_KP_ENTER)
+                        {
+                            continue;
+                        }
+                        let now_ms = elapsed_ms(session_start).max(1);
+                        let sas = is_sas_key_chord(mac_keycode, modifiers);
+                        if sas && down {
+                            last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+                        }
+                        last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+                        platform.record_remote_input();
+                        platform.inject_input(&InputEvent::Key {
+                            mac_keycode,
+                            modifiers,
+                            down,
+                        });
+                        if down && !sas && !is_locked_flag.load(Ordering::Relaxed) {
+                            let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
+                        }
+                    }
+                    InputEvent::TextCommit {
+                        text,
+                        bracketed_paste_if_multiline,
+                    } => {
+                        let now_ms = elapsed_ms(session_start).max(1);
+                        last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+                        if is_locked_flag.load(Ordering::Relaxed) {
+                            if !text.is_empty() && !unlock_typing_active.swap(true, Ordering::SeqCst)
+                            {
+                                let prev_wake = last_lock_wake_ms.load(Ordering::Relaxed);
+                                let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
+                                last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+                                let plat_u = Arc::clone(&platform);
+                                let typing_flag = Arc::clone(&unlock_typing_active);
+                                let wake_ref = Arc::clone(&last_lock_wake_ms);
+                                tokio::task::spawn_blocking(move || {
+                                    let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
+                                    plat_u.inject_winlogon_unlock_text(&text, need_wake, true);
+                                    wake_ref.store(
+                                        elapsed_ms(session_start).max(1),
+                                        Ordering::Relaxed,
+                                    );
+                                });
+                            }
+                        } else {
+                            platform.record_remote_input();
+                            platform.inject_input(&InputEvent::TextCommit {
+                                text,
+                                bracketed_paste_if_multiline,
+                            });
                         }
                     }
                     other => {
+                        last_remote_input_ms
+                            .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                         platform.record_remote_input();
                         platform.inject_input(&other);
                     }
                 },
                 ControlMessage::SwitchSpace { direction } => {
+                    last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
                     platform.switch_space(direction);
+                    if !is_locked_flag.load(Ordering::Relaxed) {
+                        let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
+                    }
                 }
                 ControlMessage::PinchZoom {
                     scale_delta,
                     x_norm,
                     y_norm,
                 } => {
+                    last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
                     platform.pinch_zoom(scale_delta, x_norm, y_norm);
                 }
                 ControlMessage::WindowListRequest => {
-                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
-                        .await?;
+                    push_window_list_and_icons(
+                        &session,
+                        &platform,
+                        &sent_icon_bundles,
+                        Some(&known_window_ids),
+                        false,
+                    )
+                    .await?;
                 }
                 ControlMessage::WindowThumbnailsRequest {
                     max_width,
@@ -1241,28 +1545,52 @@ pub async fn handle_session(
                 ControlMessage::PullWindow { window_id } => {
                     let plat_w = Arc::clone(&platform);
                     let _ = tokio::task::spawn_blocking(move || plat_w.pull_window(window_id)).await;
-                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
-                        .await?;
+                    push_window_list_and_icons(
+                        &session,
+                        &platform,
+                        &sent_icon_bundles,
+                        Some(&known_window_ids),
+                        false,
+                    )
+                    .await?;
                 }
                 ControlMessage::ReturnWindow { window_id } => {
                     let plat_w = Arc::clone(&platform);
                     let _ =
                         tokio::task::spawn_blocking(move || plat_w.return_window(window_id)).await;
-                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
-                        .await?;
+                    push_window_list_and_icons(
+                        &session,
+                        &platform,
+                        &sent_icon_bundles,
+                        Some(&known_window_ids),
+                        false,
+                    )
+                    .await?;
                 }
                 ControlMessage::ReturnAllWindows => {
                     let plat_w = Arc::clone(&platform);
                     let _ = tokio::task::spawn_blocking(move || plat_w.return_all_windows()).await;
-                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
-                        .await?;
+                    push_window_list_and_icons(
+                        &session,
+                        &platform,
+                        &sent_icon_bundles,
+                        Some(&known_window_ids),
+                        false,
+                    )
+                    .await?;
                 }
                 ControlMessage::FocusWindow { window_id } => {
                     let plat_w = Arc::clone(&platform);
                     let _ =
                         tokio::task::spawn_blocking(move || plat_w.focus_window(window_id)).await;
-                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
-                        .await?;
+                    push_window_list_and_icons(
+                        &session,
+                        &platform,
+                        &sent_icon_bundles,
+                        Some(&known_window_ids),
+                        false,
+                    )
+                    .await?;
                 }
                 ControlMessage::ClipboardPush { text } => {
                     if platform.clipboard_sync_enabled() && !text.is_empty() {
@@ -1336,6 +1664,12 @@ pub async fn handle_session(
                     current_req_scale = scale.clamp(1, 3);
                     current_req_orientation = orientation;
 
+                    // Stop active capture FIRST so DXGI Desktop Duplication releases the output
+                    // before ChangeDisplaySettingsExW runs (prevents 2-5s DWM mode-set stall).
+                    if has_completed_hello {
+                        video_handles.stop().await;
+                    }
+
                     let spec = VirtualDisplaySpec {
                         width,
                         height,
@@ -1365,6 +1699,12 @@ pub async fn handle_session(
                     current_enc_width = enc_w;
                     current_enc_height = enc_h;
                     active_device_name = resolved_dev;
+                    has_vdd_flag.store(
+                        active_device_name.is_some()
+                            && (vdd_res.as_ref().is_some_and(|r| r.is_virtual())
+                                || disp.has_virtual_display),
+                        Ordering::Relaxed,
+                    );
 
                     session
                         .send_control(&ControlMessage::DisplayChanged {
@@ -1374,6 +1714,13 @@ pub async fn handle_session(
                             orientation: resolved_orientation,
                         })
                         .await?;
+
+                    if !is_locked_flag.load(Ordering::Relaxed) {
+                        platform.inject_input(&InputEvent::PointerMove {
+                            x_norm: 0.5,
+                            y_norm: 0.5,
+                        });
+                    }
 
                     if has_completed_hello {
                         let req = VideoSessionRequest {
@@ -1506,6 +1853,7 @@ pub async fn handle_session(
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
     // 1. Stop every background pump & monitor.
     fast_input_task.abort();
+    auto_follow_task.abort();
     if let Some(task) = host_clip_task {
         task.abort();
     }
@@ -1560,9 +1908,12 @@ mod tests {
     use vela_transport::{ReceivedMedia, connect_race};
 
     type FocusProbeRecord = (i32, i32, (i32, i32, i32, i32));
+    type UnlockTextRecord = (String, bool, bool);
 
     struct MockPlatform {
         inputs: Mutex<Vec<InputEvent>>,
+        unlock_texts: Mutex<Vec<UnlockTextRecord>>,
+        unlock_typing_delay_ms: AtomicU64,
         fast_inputs: Mutex<Vec<FastInputPacket>>,
         spaces: Mutex<Vec<i8>>,
         zooms: Mutex<Vec<f32>>,
@@ -1570,10 +1921,13 @@ mod tests {
         clip_images: Mutex<Vec<(String, Vec<u8>)>>,
         audio_on: AtomicBool,
         cursor_on: AtomicBool,
+        windows_list: Mutex<Vec<WindowInfo>>,
+        blocked_auto_follow_ids: Mutex<HashSet<u32>>,
         pulled: Mutex<Vec<u32>>,
         returned_all_count: AtomicUsize,
         vdd_restored_count: AtomicUsize,
         vdd_specs: Mutex<Vec<VirtualDisplaySpec>>,
+        vdd_video_stopped_before_call: Mutex<Vec<Option<bool>>>,
         placements: Mutex<Vec<DisplayPlacement>>,
         video_requests: Mutex<Vec<VideoSessionRequest>>,
         downloads: PathBuf,
@@ -1597,6 +1951,8 @@ mod tests {
             let (host_clip_tx, _) = broadcast::channel(16);
             Self {
                 inputs: Mutex::new(Vec::new()),
+                unlock_texts: Mutex::new(Vec::new()),
+                unlock_typing_delay_ms: AtomicU64::new(0),
                 fast_inputs: Mutex::new(Vec::new()),
                 spaces: Mutex::new(Vec::new()),
                 zooms: Mutex::new(Vec::new()),
@@ -1604,10 +1960,21 @@ mod tests {
                 clip_images: Mutex::new(Vec::new()),
                 audio_on: AtomicBool::new(false),
                 cursor_on: AtomicBool::new(false),
+                windows_list: Mutex::new(vec![WindowInfo {
+                    window_id: 101,
+                    pid: 4242,
+                    app_name: "Code".into(),
+                    bundle_id: "code.exe".into(),
+                    title: "Vela - Visual Studio Code".into(),
+                    display_index: 0,
+                    is_on_virtual_display: true,
+                }]),
+                blocked_auto_follow_ids: Mutex::new(HashSet::new()),
                 pulled: Mutex::new(Vec::new()),
                 returned_all_count: AtomicUsize::new(0),
                 vdd_restored_count: AtomicUsize::new(0),
                 vdd_specs: Mutex::new(Vec::new()),
+                vdd_video_stopped_before_call: Mutex::new(Vec::new()),
                 placements: Mutex::new(Vec::new()),
                 video_requests: Mutex::new(Vec::new()),
                 downloads: std::env::temp_dir().join("vela-win-mock-downloads"),
@@ -1653,6 +2020,22 @@ mod tests {
         fn inject_input(&self, event: &InputEvent) {
             self.inputs.lock().unwrap().push(event.clone());
         }
+        fn inject_winlogon_unlock_text(
+            &self,
+            text: &str,
+            wake_curtain_first: bool,
+            press_enter: bool,
+        ) {
+            let delay_ms = self.unlock_typing_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            self.unlock_texts.lock().unwrap().push((
+                text.to_string(),
+                wake_curtain_first,
+                press_enter,
+            ));
+        }
         fn inject_fast_input(&self, pkt: &FastInputPacket) {
             self.fast_inputs.lock().unwrap().push(*pkt);
         }
@@ -1663,18 +2046,24 @@ mod tests {
             self.zooms.lock().unwrap().push(scale_delta);
         }
         fn list_windows(&self) -> Vec<WindowInfo> {
-            vec![WindowInfo {
-                window_id: 101,
-                pid: 4242,
-                app_name: "Code".into(),
-                bundle_id: "code.exe".into(),
-                title: "Vela - Visual Studio Code".into(),
-                display_index: 0,
-                is_on_virtual_display: true,
-            }]
+            self.windows_list.lock().unwrap().clone()
         }
         fn pull_window(&self, window_id: u32) {
             self.pulled.lock().unwrap().push(window_id);
+            for w in self.windows_list.lock().unwrap().iter_mut() {
+                if w.window_id == window_id {
+                    w.is_on_virtual_display = true;
+                    w.display_index = 0;
+                }
+            }
+        }
+        fn should_auto_follow_window(&self, window_id: u32) -> bool {
+            window_id != 0
+                && !self
+                    .blocked_auto_follow_ids
+                    .lock()
+                    .unwrap()
+                    .contains(&window_id)
         }
         fn return_window(&self, _window_id: u32) {}
         fn return_all_windows(&self) {
@@ -1768,6 +2157,16 @@ mod tests {
         }
         fn ensure_virtual_display(&self, spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
             let norm = spec.normalized();
+            let stopped_before = self
+                .video_control
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.is_stopped());
+            self.vdd_video_stopped_before_call
+                .lock()
+                .unwrap()
+                .push(stopped_before);
             self.vdd_specs.lock().unwrap().push(norm);
             Some(VirtualDisplayResult::VirtualActive(ActiveVirtualDisplay {
                 driver: VddDriverKind::SudoVda,
@@ -2294,7 +2693,17 @@ mod tests {
             ControlMessage::FocusRequiredNotice { x_norm, y_norm, .. }
                 if (x_norm - 0.5).abs() < 1e-4 && (y_norm - 0.4).abs() < 1e-4
         ));
-        assert!(platform.inputs.lock().unwrap().is_empty());
+        {
+            let inputs = platform.inputs.lock().unwrap();
+            // Only the 2 automatic center cursor warps (Hello + SetOrientation) were injected;
+            // the suppressed PointerButton click must NOT have been dispatched.
+            assert!(
+                inputs
+                    .iter()
+                    .all(|ev| matches!(ev, InputEvent::PointerMove { x_norm, y_norm } if (*x_norm - 0.5).abs() < 1e-4 && (*y_norm - 0.5).abs() < 1e-4))
+            );
+            assert_eq!(inputs.len(), 2);
+        }
 
         client
             .send_control(&ControlMessage::Input(InputEvent::ConfirmFocusBorrow {
@@ -2408,6 +2817,12 @@ mod tests {
             .unwrap()
             .keyframe_generation();
         assert!(kf_after_unlock > kf_before_unlock);
+        // Unlock transition also warps cursor to center (0.5, 0.5) of active display.
+        assert!(matches!(
+            platform.inputs.lock().unwrap().last(),
+            Some(InputEvent::PointerMove { x_norm, y_norm })
+                if (*x_norm - 0.5).abs() < 1e-4 && (*y_norm - 0.5).abs() < 1e-4
+        ));
 
         client
             .send_control(&ControlMessage::Disconnect)
@@ -2420,6 +2835,293 @@ mod tests {
             *platform.placements.lock().unwrap(),
             vec![DisplayPlacement::Left]
         );
+        // SetOrientation stopped active capture BEFORE calling ensure_virtual_display.
+        assert_eq!(
+            *platform.vdd_video_stopped_before_call.lock().unwrap(),
+            vec![None, Some(true)]
+        );
+        server.close();
+    }
+
+    #[test]
+    fn wake_cooldown_and_remote_input_window_helpers_enforce_bounds() {
+        assert!(should_wake_lock_curtain(0, 100));
+        assert!(!should_wake_lock_curtain(100, 3_600));
+        assert!(should_wake_lock_curtain(100, 3_601));
+
+        assert!(!is_remote_input_recent(0, 500));
+        assert!(is_remote_input_recent(100, 4_099));
+        assert!(!is_remote_input_recent(100, 4_100));
+    }
+
+    #[tokio::test]
+    async fn winlogon_unlock_routes_hardware_typing_suppresses_trailing_return_and_warps_on_unlock()
+    {
+        use crate::keymap::mac_modifiers;
+        use crate::lock_screen::MAC_KEYCODE_FORWARD_DELETE;
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        *platform.initial_lock.lock().unwrap() = LockStateSnapshot {
+            locked: true,
+            secure_desktop: true,
+            desktop_name: "Winlogon".into(),
+            service_unlock_available: true,
+            suggested_username: "DemoUser".into(),
+        };
+        platform.unlock_typing_delay_ms.store(120, Ordering::SeqCst);
+
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Phone".into(),
+                width: 1600,
+                height: 2560,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_control().await.unwrap(); // HelloAck
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState { locked: true, .. }
+        ));
+        // When initially locked, Hello must NOT warp cursor onto desktop.
+        assert!(platform.inputs.lock().unwrap().is_empty());
+
+        // 1. TextCommit while locked (never woken) -> wake_curtain_first=true, press_enter=true.
+        //    Immediate trailing Return key (mac_keycode=36) must be suppressed while typing is active.
+        client
+            .send_control(&ControlMessage::Input(InputEvent::TextCommit {
+                text: "123456".into(),
+                bracketed_paste_if_multiline: false,
+            }))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Input(InputEvent::Key {
+                mac_keycode: MAC_KEYCODE_RETURN,
+                modifiers: 0,
+                down: true,
+            }))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Input(InputEvent::Key {
+                mac_keycode: MAC_KEYCODE_RETURN,
+                modifiers: 0,
+                down: false,
+            }))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        {
+            let unlocks = platform.unlock_texts.lock().unwrap();
+            assert_eq!(unlocks.len(), 1);
+            assert_eq!(unlocks[0], ("123456".to_string(), true, true));
+        }
+        // Trailing Return must NOT have been forwarded to inject_input.
+        assert!(platform.inputs.lock().unwrap().is_empty());
+
+        // 2. Explicit SAS chord updates last_lock_wake_ms -> immediate retry uses wake_curtain_first=false.
+        platform.unlock_typing_delay_ms.store(0, Ordering::SeqCst);
+        client
+            .send_control(&ControlMessage::Input(InputEvent::Key {
+                mac_keycode: MAC_KEYCODE_FORWARD_DELETE,
+                modifiers: mac_modifiers::CONTROL | mac_modifiers::OPTION,
+                down: true,
+            }))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Input(InputEvent::TextCommit {
+                text: "Pass!9".into(),
+                bracketed_paste_if_multiline: false,
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let unlocks = platform.unlock_texts.lock().unwrap();
+            assert_eq!(unlocks.len(), 2);
+            assert_eq!(unlocks[1], ("Pass!9".to_string(), false, true));
+        }
+
+        // 3. Unlock transition warps cursor to (0.5, 0.5).
+        {
+            let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+            lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+        }
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState { locked: false, .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(matches!(
+            platform.inputs.lock().unwrap().last(),
+            Some(InputEvent::PointerMove { x_norm, y_norm })
+                if (*x_norm - 0.5).abs() < 1e-4 && (*y_norm - 0.5).abs() < 1e-4
+        ));
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn refresh_rate_stops_capture_before_vdd_and_auto_follow_pulls_new_windows_safely() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Tablet".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_control().await.unwrap(); // HelloAck
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let _ = client.recv_control().await.unwrap(); // ScreenLockState
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. RefreshRateControl must stop capture BEFORE calling ensure_virtual_display, then restart.
+        client
+            .send_control(&ControlMessage::RefreshRateControl { target_hz: 120 })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *platform.vdd_video_stopped_before_call.lock().unwrap(),
+            vec![None, Some(true)]
+        );
+
+        // 2. When physical human HID is active (require_borrow=true), a newly opened physical window
+        //    must NOT be stolen when ActiveAppChanged fires.
+        platform.require_borrow.store(true, Ordering::SeqCst);
+        platform.windows_list.lock().unwrap().push(WindowInfo {
+            window_id: 202,
+            pid: 5000,
+            app_name: "Notepad".into(),
+            bundle_id: "notepad.exe".into(),
+            title: "Local User Note".into(),
+            display_index: 1,
+            is_on_virtual_display: false,
+        });
+        {
+            let app_tx = platform.active_app_tx.lock().unwrap().clone().unwrap();
+            app_tx
+                .send(ActiveAppInfo {
+                    bundle_id: "notepad.exe".into(),
+                    app_name: "Notepad".into(),
+                    is_terminal: false,
+                })
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ActiveAppChanged { bundle_id, .. } if bundle_id == "notepad.exe"
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(platform.pulled.lock().unwrap().is_empty());
+
+        // 3. When physical HID is idle and remote clicks, a brand-new window (>=200x120) spawned on
+        //    the primary monitor auto-follows after 300ms (while tiny popup 304 is ignored).
+        platform.require_borrow.store(false, Ordering::SeqCst);
+        platform.blocked_auto_follow_ids.lock().unwrap().insert(304);
+        platform.windows_list.lock().unwrap().push(WindowInfo {
+            window_id: 303,
+            pid: 6000,
+            app_name: "Chrome".into(),
+            bundle_id: "chrome.exe".into(),
+            title: "Docs - Google Chrome".into(),
+            display_index: 1,
+            is_on_virtual_display: false,
+        });
+        platform.windows_list.lock().unwrap().push(WindowInfo {
+            window_id: 304,
+            pid: 6001,
+            app_name: "Popup".into(),
+            bundle_id: "popup.exe".into(),
+            title: "Tiny Toast".into(),
+            display_index: 1,
+            is_on_virtual_display: false,
+        });
+        client
+            .send_control(&ControlMessage::Input(InputEvent::Key {
+                mac_keycode: 0,
+                modifiers: 0,
+                down: true,
+            }))
+            .await
+            .unwrap();
+
+        let pushed_list = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("auto-follow WindowListResponse timeout")
+            .expect("auto-follow WindowListResponse");
+        assert!(matches!(
+            pushed_list,
+            ControlMessage::WindowListResponse { ref windows }
+                if windows.iter().any(|w| w.window_id == 303 && w.is_on_virtual_display)
+        ));
+        // Only 303 was auto-pulled (not 202 opened by physical human, and not tiny popup 304).
+        assert_eq!(*platform.pulled.lock().unwrap(), vec![303]);
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
         server.close();
     }
 }

@@ -568,7 +568,12 @@ impl CapturePipeline {
     }
 }
 
-/// Delay before retrying WGC/Media Foundation pipeline startup after failure (e.g. locked desktop).
+/// Fast initial delay before retrying capture startup during mode-set / rotation settle.
+pub const CAPTURE_START_FAST_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(80);
+/// Number of initial capture-start retries that use [`CAPTURE_START_FAST_RETRY_DELAY`].
+pub const CAPTURE_START_FAST_RETRY_ATTEMPTS: u32 = 6;
+/// Delay before retrying WGC/Media Foundation pipeline startup after initial fast retries (e.g. locked desktop).
 pub const CAPTURE_START_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 /// Delay before recreating the capture pipeline after consecutive frame errors (e.g. desktop switch / monitor lost).
 pub const CAPTURE_RECOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
@@ -576,6 +581,16 @@ pub const CAPTURE_RECOVER_DELAY: std::time::Duration = std::time::Duration::from
 pub const CAPTURE_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
 /// Number of consecutive `poll_encoded_frame` errors that triggers dropping and restarting the pipeline.
 pub const CAPTURE_CONSECUTIVE_ERROR_THRESHOLD: u32 = 3;
+
+/// Returns the backoff delay before the next capture-start attempt: fast `80ms` for the first 6
+/// attempts (`attempt <= 6`) so virtual display mode-sets recover rapidly, then `500ms` thereafter.
+pub fn capture_start_retry_delay(attempt: u32) -> std::time::Duration {
+    if attempt > 0 && attempt <= CAPTURE_START_FAST_RETRY_ATTEMPTS {
+        CAPTURE_START_FAST_RETRY_DELAY
+    } else {
+        CAPTURE_START_RETRY_DELAY
+    }
+}
 
 /// Returns `true` on the first failed start attempt and every 10th retry so lock-screen retry loops do not spam logs.
 pub fn should_log_capture_retry(attempt: u32) -> bool {
@@ -649,17 +664,16 @@ pub fn spawn_capture_loop_with_still(
                         }
                         Err(err) => {
                             start_failures = start_failures.saturating_add(1);
+                            let retry_delay = capture_start_retry_delay(start_failures);
                             if should_log_capture_retry(start_failures) {
                                 tracing::warn!(
                                     "[vela-win-capture] failed to start capture pipeline (attempt {start_failures}); retrying in {}ms: {err:#}",
-                                    CAPTURE_START_RETRY_DELAY.as_millis()
+                                    retry_delay.as_millis()
                                 );
                             }
-                            sleep_interruptible(
-                                CAPTURE_START_RETRY_DELAY,
-                                CAPTURE_RETRY_SLICE,
-                                || control.is_stopped() || video_tx.is_closed(),
-                            );
+                            sleep_interruptible(retry_delay, CAPTURE_RETRY_SLICE, || {
+                                control.is_stopped() || video_tx.is_closed()
+                            });
                             continue;
                         }
                     };
@@ -3246,6 +3260,22 @@ mod tests {
         assert!(!should_restart_pipeline_after_error(2));
         assert!(should_restart_pipeline_after_error(3));
         assert!(should_restart_pipeline_after_error(4));
+
+        // Fast 80ms retry for first 6 start attempts, then 500ms thereafter.
+        for attempt in 1..=6 {
+            assert_eq!(
+                capture_start_retry_delay(attempt),
+                std::time::Duration::from_millis(80)
+            );
+        }
+        assert_eq!(
+            capture_start_retry_delay(7),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            capture_start_retry_delay(20),
+            std::time::Duration::from_millis(500)
+        );
 
         // Interruptible sleep must return immediately when already cancelled.
         let started = std::time::Instant::now();

@@ -387,6 +387,12 @@ impl HostPlatform for LiveWindowsPlatform {
         self.focus_arbitrator.record_remote_input_now();
     }
 
+    fn inject_winlogon_unlock_text(&self, text: &str, wake_curtain_first: bool, press_enter: bool) {
+        self.focus_arbitrator.record_remote_input_now();
+        input::dispatch_winlogon_unlock_text(text, wake_curtain_first, press_enter);
+        self.focus_arbitrator.record_remote_input_now();
+    }
+
     fn inject_fast_input(&self, pkt: &FastInputPacket) {
         let bounds = self.resolved_monitor_bounds();
         self.focus_arbitrator.record_remote_input_now();
@@ -414,6 +420,10 @@ impl HostPlatform for LiveWindowsPlatform {
     fn pull_window(&self, window_id: u32) {
         let bounds = self.resolved_monitor_bounds();
         self.windows_mgr.pull_window(window_id, bounds);
+    }
+
+    fn should_auto_follow_window(&self, window_id: u32) -> bool {
+        vela_win::windows_mgr::should_auto_follow_hwnd(window_id)
     }
 
     fn return_window(&self, window_id: u32) {
