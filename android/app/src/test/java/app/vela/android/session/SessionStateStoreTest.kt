@@ -173,4 +173,36 @@ class SessionStateStoreTest {
         store.clearIncomingFileOffer(transferId = 42L)
         assertNull(store.current.pendingIncomingFileOffer)
     }
+
+    @Test
+    fun negotiatedHdrColorSpaceResetsOnSdrDisplayChangedAndLifecycleTransitions() {
+        val store = SessionStateStore()
+        store.onConnected("192.168.1.42:47890", "已连接")
+        store.onDisplayColorSpaceChanged("bt2020", "pq")
+        assertEquals("bt2020", store.current.negotiatedColorPrimaries)
+        assertEquals("pq", store.current.negotiatedColorTransfer)
+
+        // Switching to an SDR / legacy display (null/null) clears HDR state cleanly
+        store.onDisplayColorSpaceChanged(null, null)
+        assertNull(store.current.negotiatedColorPrimaries)
+        assertNull(store.current.negotiatedColorTransfer)
+
+        // Disconnect clears HDR state
+        store.onDisplayColorSpaceChanged("bt2020", "hlg")
+        store.onDisconnected()
+        assertNull(store.current.negotiatedColorPrimaries)
+        assertNull(store.current.negotiatedColorTransfer)
+
+        // Connection error clears HDR state
+        store.onDisplayColorSpaceChanged("bt2020", "pq")
+        store.onConnectionError("timeout")
+        assertNull(store.current.negotiatedColorPrimaries)
+        assertNull(store.current.negotiatedColorTransfer)
+
+        // Fresh onConnected starts with clean SDR default (no stale HDR from prior session)
+        store.onDisplayColorSpaceChanged("display_p3", "pq")
+        store.onConnected("192.168.1.50:47890", "已连接")
+        assertNull(store.current.negotiatedColorPrimaries)
+        assertNull(store.current.negotiatedColorTransfer)
+    }
 }

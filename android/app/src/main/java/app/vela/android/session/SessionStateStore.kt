@@ -127,6 +127,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 lastError = "",
                 connectedAddr = remoteAddr,
                 statusText = connectedLabel,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
                 telemetry = it.telemetry.copy(
                     rttMs = 0f,
                     p95RttMs = 0f,
@@ -161,6 +163,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isConnected = false,
                 hasFirstFrame = false,
                 micStreamingEnabled = false,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
                 fileTransferBanner = null,
                 axInspectSnapshot = null
             )
@@ -172,6 +176,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isConnected = false,
                 micStreamingEnabled = false,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
                 lastError = error,
                 fileTransferBanner = null,
                 statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText

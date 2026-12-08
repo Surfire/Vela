@@ -2942,13 +2942,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val o = root.getJSONObject("DisplayChanged")
                         val dc = SessionControlParser.parseDisplayChanged(o)
                         updateRemoteVideoSize(dc.width, dc.height)
-                        if (dc.colorPrimaries != null || dc.colorTransfer != null) {
-                            sessionStore.onDisplayColorSpaceChanged(dc.colorPrimaries, dc.colorTransfer)
-                            syncNdkVideoConfig(
-                                colorPrimaries = dc.colorPrimaries,
-                                colorTransfer = dc.colorTransfer
-                            )
-                        }
+                        // Always apply color primaries/transfer (including null -> SDR reset) so switching
+                        // from an HDR monitor to an SDR/legacy display never leaves MediaCodec stuck in PQ/HLG.
+                        sessionStore.onDisplayColorSpaceChanged(dc.colorPrimaries, dc.colorTransfer)
+                        syncNdkVideoConfig(
+                            colorPrimaries = dc.colorPrimaries,
+                            colorTransfer = dc.colorTransfer
+                        )
                     }
                     root.has("FocusRequiredNotice") -> {
                         val o = root.getJSONObject("FocusRequiredNotice")

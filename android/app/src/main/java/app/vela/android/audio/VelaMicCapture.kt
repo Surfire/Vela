@@ -158,6 +158,7 @@ class VelaMicCapture(
     }
 
     private fun createOpusEncoder(sampleRate: Int, channels: Int): MediaCodec? {
+        var codec: MediaCodec? = null
         return try {
             val format = MediaFormat.createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_OPUS,
@@ -168,11 +169,12 @@ class VelaMicCapture(
                 setInteger(MediaFormat.KEY_COMPLEXITY, 5)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
             }
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
             codec
         } catch (_: Throwable) {
+            runCatching { codec?.release() }
             null
         }
     }

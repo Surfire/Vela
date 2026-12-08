@@ -343,6 +343,39 @@ object VelaUpdateChecker {
     }
 
     /**
+     * Deterministic canonical signing payload for embedded Ed25519 manifest signatures.
+     * Deliberately excludes the `"signature"` field itself so signing and verification operate
+     * over the exact same canonical bytes.
+     */
+    fun canonicalManifestSigningPayload(release: VelaAndroidRelease): ByteArray {
+        val canonical = buildString {
+            append("vela-android-manifest:v1\n")
+            append(release.version.trim()).append('\n')
+            append(release.versionCode).append('\n')
+            append(release.url.trim()).append('\n')
+            append(release.sha256.trim().lowercase()).append('\n')
+            append(release.minSdk).append('\n')
+        }
+        return canonical.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Fail-closed policy gate: whenever a pinned Ed25519 public key is configured, ONLY
+     * [ManifestSignatureResult.VERIFIED] is allowed (rejecting `INVALID`, `MISSING_SIGNATURE`,
+     * and `SKIPPED_NATIVE_UNAVAILABLE`).
+     */
+    fun isManifestSignatureAccepted(
+        result: ManifestSignatureResult,
+        publicKeyUtf8: String = pinnedManifestPublicKey
+    ): Boolean {
+        if (publicKeyUtf8.trim().isEmpty()) {
+            return result == ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE ||
+                result == ManifestSignatureResult.VERIFIED
+        }
+        return result == ManifestSignatureResult.VERIFIED
+    }
+
+    /**
      * Verifies an optional Ed25519 detached signature over a release manifest using Rust
      * `vela-domain` (`VelaNativeClient.verifyManifestEd25519`).
      *
@@ -417,14 +450,14 @@ object VelaUpdateChecker {
             val release = parseReleaseManifest(manifestBody)
                 ?: return@withContext Result.failure(IOException("更新清单格式无效"))
 
+            val pinnedKey = pinnedManifestPublicKey
             val sigResult = verifyReleaseManifestSignature(
-                manifestBytes = manifestBody.toByteArray(Charsets.UTF_8),
-                signatureUtf8 = release.signature
+                manifestBytes = canonicalManifestSigningPayload(release),
+                signatureUtf8 = release.signature,
+                publicKeyUtf8 = pinnedKey
             )
-            if (sigResult == ManifestSignatureResult.INVALID ||
-                sigResult == ManifestSignatureResult.MISSING_SIGNATURE
-            ) {
-                return@withContext Result.failure(SecurityException("更新清单 Ed25519 签名验证失败"))
+            if (!isManifestSignatureAccepted(sigResult, pinnedKey)) {
+                return@withContext Result.failure(SecurityException("更新清单 Ed25519 签名验证失败 ($sigResult)"))
             }
 
             val update = if (isUpdateAvailable(currentVersion, currentVersionCode, release, deviceSdk)) {
