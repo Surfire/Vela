@@ -1193,11 +1193,9 @@ mod windows_impl {
         dm.dmPelsWidth = u32::from(width);
         dm.dmPelsHeight = u32::from(height);
         dm.dmDisplayFrequency = u32::from(refresh_hz);
-        unsafe {
-            dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: pos_x, y: pos_y };
-            dm.Anonymous1.Anonymous2.dmDisplayOrientation =
-                DEVMODE_DISPLAY_ORIENTATION(orientation_raw);
-        }
+        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: pos_x, y: pos_y };
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+            DEVMODE_DISPLAY_ORIENTATION(orientation_raw);
         dm.dmFields = DM_PELSWIDTH
             | DM_PELSHEIGHT
             | DM_DISPLAYFREQUENCY

@@ -1045,7 +1045,7 @@ mod tests {
             "putty.exe",
             "tabby.exe",
             "hyper.exe",
-            r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Users\user\AppData\Local\Programs\Microsoft VS Code\Code.exe",
             "cursor.exe",
             "windsurf.exe",
             "idea64.exe",

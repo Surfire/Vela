@@ -82,27 +82,56 @@
       if (rttBadge) rttBadge.textContent = "-- ms";
     }
 
+    const svcPill = document.getElementById("service-mode-pill");
+    if (svcPill) {
+      if (s.service_mode_active) {
+        svcPill.className = "service-meta active";
+        svcPill.textContent = zh ? "SYSTEM 服务模式 · 支持锁屏/UAC" : "SYSTEM Service · Lock & UAC Ready";
+      } else {
+        svcPill.className = "service-meta";
+        svcPill.textContent = zh ? "用户模式" : "User Mode";
+      }
+    }
+
     const vddBadge = document.getElementById("vdd-badge");
     const dispName = document.getElementById("display-name");
     const dispRes = document.getElementById("display-res");
+    const dispDriver = document.getElementById("display-driver");
     const vddHint = document.getElementById("vdd-hint");
+    const driverLabel = s.vdd_driver || "None (Mirror Mode)";
+    const hasDriver = driverLabel !== "None (Mirror Mode)";
+    if (dispDriver) {
+      dispDriver.textContent = driverLabel;
+      dispDriver.className = hasDriver ? "badge green" : "badge subtle";
+    }
     if (s.display) {
       if (dispName) dispName.textContent = s.display.active_monitor_name;
       if (dispRes) dispRes.textContent = `${s.display.width} × ${s.display.height} · ${s.display.scale}×`;
       if (s.display.has_virtual_display) {
         if (vddBadge) {
           vddBadge.className = "badge green";
-          vddBadge.textContent = zh ? "虚拟显示器已就绪" : "Virtual Display Active";
+          vddBadge.textContent = zh
+            ? `虚拟显示器 · ${driverLabel}`
+            : `Virtual Display · ${driverLabel}`;
         }
         if (vddHint) {
           vddHint.textContent = zh
-            ? "已检测到 IddCx 虚拟显示器驱动，Android 端将使用独立画布。"
-            : "IddCx virtual display driver detected; Android streams an isolated canvas.";
+            ? `已检测到 ${driverLabel} 虚拟显示器驱动，Android 端将使用独立手机/平板画布并自动同步分辨率与横竖屏。`
+            : `${driverLabel} virtual display detected; Android streams an isolated canvas with dynamic resolution and orientation.`;
         }
       } else {
         if (vddBadge) {
           vddBadge.className = "badge amber";
           vddBadge.textContent = zh ? "物理显示器" : "Physical Monitor";
+        }
+        if (vddHint) {
+          vddHint.textContent = hasDriver
+            ? (zh
+              ? `已检测到 ${driverLabel} 驱动，但当前未附加虚拟屏幕；将无缝镜像主物理显示器。`
+              : `${driverLabel} driver detected, but no virtual display is currently attached; mirroring active physical monitor.`)
+            : (zh
+              ? "未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。"
+              : "No virtual display driver detected; streaming your active physical monitor seamlessly. Install an open-source IddCx virtual display driver for a dedicated phone canvas.");
         }
       }
     }

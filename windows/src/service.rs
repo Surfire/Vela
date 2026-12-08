@@ -247,8 +247,8 @@ mod windows_impl {
     };
     use windows::Win32::Security::{
         CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation, PSID,
-        SECURITY_MAX_SID_SIZE, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TOKEN_USER,
-        TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
+        SECURITY_MAX_SID_SIZE, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
+        TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
@@ -322,6 +322,11 @@ mod windows_impl {
     }
 
     pub fn is_running_as_system_win32() -> bool {
+        static IS_SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_SYSTEM.get_or_init(query_is_running_as_system_win32)
+    }
+
+    fn query_is_running_as_system_win32() -> bool {
         let mut token = HANDLE::default();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
             return false;

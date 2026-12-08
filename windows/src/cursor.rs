@@ -198,10 +198,24 @@ impl CursorTrackerController {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Starts polling the Win32 cursor at ~120Hz, calling `on_update` ONLY when visibility,
-    /// position, or cursor shape changes.
+    /// Starts polling the Win32 cursor at ~120Hz using `prefer_virtual` monitor selection,
+    /// calling `on_update` ONLY when visibility, position, or cursor shape changes.
     pub fn start<F>(&self, prefer_virtual: Arc<AtomicBool>, on_update: F)
     where
+        F: Fn(CursorUpdateHeader, Bytes) + Send + 'static,
+    {
+        self.start_with_bounds(
+            move || crate::display::target_monitor_bounds(prefer_virtual.load(Ordering::Relaxed)),
+            on_update,
+        );
+    }
+
+    /// Starts polling the Win32 cursor at ~120Hz using a caller-provided monitor bounds resolver
+    /// (e.g. bound to `VirtualDisplayManager::active_device_name()` with fallback),
+    /// calling `on_update` ONLY when visibility, position, or cursor shape changes.
+    pub fn start_with_bounds<B, F>(&self, get_bounds: B, on_update: F)
+    where
+        B: Fn() -> (i32, i32, i32, i32) + Send + 'static,
         F: Fn(CursorUpdateHeader, Bytes) + Send + 'static,
     {
         if self.running.swap(true, Ordering::SeqCst) {
@@ -213,13 +227,13 @@ impl CursorTrackerController {
             let _ = std::thread::Builder::new()
                 .name("vela-win-cursor".to_string())
                 .spawn(move || {
-                    windows_impl::run_cursor_loop(&flag, &prefer_virtual, on_update);
+                    windows_impl::run_cursor_loop(&flag, get_bounds, on_update);
                     flag.store(false, Ordering::SeqCst);
                 });
         }
         #[cfg(not(windows))]
         {
-            let _ = (flag, prefer_virtual, on_update);
+            let _ = (flag, get_bounds, on_update);
         }
     }
 
@@ -233,7 +247,6 @@ mod windows_impl {
     use super::{
         MAX_CURSOR_DIMENSION, encode_rgba_png, fnv1a64, normalize_cursor_pos, scale_rgba_cursor,
     };
-    use crate::display::target_monitor_bounds;
     use bytes::Bytes;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -448,11 +461,12 @@ mod windows_impl {
         })
     }
 
-    pub fn run_cursor_loop<F>(running: &AtomicBool, prefer_virtual: &AtomicBool, on_update: F)
+    pub fn run_cursor_loop<B, F>(running: &AtomicBool, get_bounds: B, on_update: F)
     where
+        B: Fn() -> (i32, i32, i32, i32) + Send + 'static,
         F: Fn(CursorUpdateHeader, Bytes) + Send + 'static,
     {
-        let mut bounds = target_monitor_bounds(prefer_virtual.load(Ordering::Relaxed));
+        let mut bounds = get_bounds();
         let mut last_bounds_refresh = Instant::now();
         let mut cached_shape: Option<CachedCursorShape> = None;
         let mut last_visible: Option<bool> = None;
@@ -462,7 +476,7 @@ mod windows_impl {
 
         while running.load(Ordering::Relaxed) {
             if last_bounds_refresh.elapsed() >= Duration::from_millis(250) {
-                bounds = target_monitor_bounds(prefer_virtual.load(Ordering::Relaxed));
+                bounds = get_bounds();
                 last_bounds_refresh = Instant::now();
             }
 

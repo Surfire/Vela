@@ -58,6 +58,7 @@
           <span class="status-dot"></span>
           <span id="status-pill-text" data-zh="等待连接" data-en="Ready to Pair">等待连接</span>
         </div>
+        <div id="service-mode-pill" class="service-meta" data-zh="用户模式" data-en="User Mode">用户模式</div>
         <div id="version-meta" class="version-meta">v0.3.0 · MIT</div>
       </div>
     </aside>
@@ -117,7 +118,10 @@
               </div>
               <div class="display-summary">
                 <div id="display-name" class="display-name">Primary Display</div>
-                <div id="display-res" class="display-res">1920 × 1080 · 1×</div>
+                <div class="display-meta-row">
+                  <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
+                  <span id="display-driver" class="badge subtle">None (Mirror Mode)</span>
+                </div>
               </div>
               <p id="vdd-hint" class="card-desc" data-zh="未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。" data-en="No virtual display driver detected; streaming your active physical monitor seamlessly. Install an open-source IddCx virtual display driver for a dedicated phone canvas.">未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。</p>
               <div class="inline-actions">

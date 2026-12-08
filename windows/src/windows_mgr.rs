@@ -250,7 +250,7 @@ pub fn compute_thumbnail_dimensions(
 pub fn bgra_to_rgba(bgra: &[u8], and_mask_bgra: Option<&[u8]>, force_opaque: bool) -> Vec<u8> {
     let pixel_count = bgra.len() / 4;
     let mut rgba = vec![0u8; pixel_count * 4];
-    let has_native_alpha = !force_opaque && bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let has_native_alpha = !force_opaque && bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     let usable_mask = if !force_opaque && !has_native_alpha {
         and_mask_bgra.filter(|m| m.len() >= pixel_count * 4)
     } else {
@@ -1152,7 +1152,7 @@ mod tests {
     #[test]
     fn encodes_compressed_zlib_png_with_valid_signature_chunks_and_payload() {
         let mut rgba = vec![0u8; 32 * 32 * 4];
-        for (idx, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (idx % 256) as u8;
             px[1] = ((idx / 32) * 8) as u8;
             px[2] = 200;

@@ -5,6 +5,7 @@
 
 use crate::config::HostConfig;
 use crate::display::DisplayModeStatus;
+use crate::display::vdd::VddDriverKind;
 use crate::session::SessionStatusSnapshot;
 use crate::updater::UpdateCheckOutcome;
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,21 @@ const INDEX_HTML: &[u8] = include_bytes!("../ui/index.html");
 const STYLES_CSS: &[u8] = include_bytes!("../ui/styles.css");
 const APP_JS: &[u8] = include_bytes!("../ui/app.js");
 
+/// Formats the concise VDD driver badge label shown in the WebView2 Host UI.
+pub fn format_vdd_driver_label(kind: VddDriverKind) -> &'static str {
+    match kind {
+        VddDriverKind::SudoVda => "SudoVDA",
+        VddDriverKind::MttVdd => "MTT VDD",
+        VddDriverKind::ParsecVdd => "Parsec VDD",
+        VddDriverKind::GenericIdd => "Indirect Display (IddCx)",
+        VddDriverKind::None => "None (Mirror Mode)",
+    }
+}
+
 /// Host -> WebView2 JSON bridge messages.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum HostToUi {
     StateSnapshot {
         version: String,
@@ -35,6 +48,8 @@ pub enum HostToUi {
         display: DisplayModeStatus,
         session: SessionStatusSnapshot,
         virtual_display_guide_url: String,
+        vdd_driver: String,
+        service_mode_active: bool,
     },
     UpdateResult {
         outcome: UpdateCheckOutcome,
@@ -75,6 +90,7 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.starts_with("https://github.com/Surfire/Vela")
         || trimmed.starts_with("https://github.com/VirtualDrivers/Virtual-Display-Driver")
+        || trimmed.starts_with("https://github.com/SudoMaker/SudoVDA")
 }
 
 /// Resolves an embedded UI asset by path under `UI_ORIGIN`.
@@ -824,7 +840,43 @@ mod tests {
         assert!(is_allowed_external_url(
             "https://github.com/VirtualDrivers/Virtual-Display-Driver"
         ));
+        assert!(is_allowed_external_url(
+            "https://github.com/SudoMaker/SudoVDA/releases"
+        ));
         assert!(!is_allowed_external_url("https://evil.example/"));
+    }
+
+    #[test]
+    fn formats_vdd_driver_labels_and_serializes_service_mode_snapshot() {
+        assert_eq!(format_vdd_driver_label(VddDriverKind::SudoVda), "SudoVDA");
+        assert_eq!(format_vdd_driver_label(VddDriverKind::MttVdd), "MTT VDD");
+        assert_eq!(
+            format_vdd_driver_label(VddDriverKind::ParsecVdd),
+            "Parsec VDD"
+        );
+        assert_eq!(
+            format_vdd_driver_label(VddDriverKind::None),
+            "None (Mirror Mode)"
+        );
+
+        let snap = HostToUi::StateSnapshot {
+            version: "0.3.0".into(),
+            host_name: "WIN".into(),
+            lan_ip: "192.168.1.2".into(),
+            tailscale_ip: String::new(),
+            fingerprint: "abc".into(),
+            pairing_json: "{}".into(),
+            qr_svg: String::new(),
+            config: HostConfig::default(),
+            display: DisplayModeStatus::default(),
+            session: SessionStatusSnapshot::default(),
+            virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
+            vdd_driver: format_vdd_driver_label(VddDriverKind::SudoVda).into(),
+            service_mode_active: true,
+        };
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
+        assert!(json.contains("\"service_mode_active\":true"));
     }
 
     #[test]

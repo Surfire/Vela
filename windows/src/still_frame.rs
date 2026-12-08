@@ -134,7 +134,12 @@ fn encode_bgra_to_png_inner(
         let mut prev_a = 0u8;
 
         let dst = &mut filtered_row[1..];
-        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             let b = src_px[0];
             let g = src_px[1];
             let r = src_px[2];
@@ -546,7 +551,7 @@ mod tests {
         let src_h = 1800u32;
         let stride = (src_w as usize) * 4;
         let mut bgra = vec![0u8; stride * (src_h as usize)];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = 10; // B
             px[1] = 20; // G
             px[2] = 30; // R

@@ -91,8 +91,41 @@ pub fn encode_unicode_units(text: &str) -> Vec<u16> {
     normalized.encode_utf16().collect()
 }
 
+/// Returns `Some(is_key_down)` when `event` is a Windows Secure Attention Sequence
+/// (`Ctrl+Alt+Del` / `Ctrl+Alt+Backspace`) key chord that must invoke `SendSAS` instead of
+/// injecting a raw Delete key event.
+pub fn intercept_sas_key(event: &InputEvent) -> Option<bool> {
+    match event {
+        InputEvent::Key {
+            mac_keycode,
+            modifiers,
+            down,
+        } if crate::lock_screen::is_sas_key_chord(*mac_keycode, *modifiers) => Some(*down),
+        _ => None,
+    }
+}
+
+/// Returns the current Win32 desktop cursor position `(x, y)` in pixels (`None` on non-Windows).
+pub fn current_cursor_screen_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        windows_impl::current_cursor_pos()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Dispatches one Vela `InputEvent` using Win32 `SendInput` (no-op on non-Windows).
+/// Intercepts `Ctrl+Alt+Del` SAS chords on `down == true` via `lock_screen::trigger_secure_attention_sequence`.
 pub fn dispatch_input_event(event: &InputEvent, monitor_bounds: (i32, i32, i32, i32)) {
+    if let Some(down) = intercept_sas_key(event) {
+        if down && let Err(err) = crate::lock_screen::trigger_secure_attention_sequence() {
+            tracing::warn!("Windows SendSAS trigger failed: {err:#}");
+        }
+        return;
+    }
     #[cfg(windows)]
     {
         windows_impl::dispatch_win32(event, monitor_bounds);
@@ -209,9 +242,9 @@ mod windows_impl {
         POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE,
-        PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetCursorPos, GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
+        PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
     struct SyntheticPenState {
@@ -234,10 +267,27 @@ mod windows_impl {
         }
     }
 
+    fn ensure_input_desktop_if_system() {
+        if crate::service::is_running_as_system() {
+            let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
+        }
+    }
+
+    pub fn current_cursor_pos() -> Option<(i32, i32)> {
+        ensure_input_desktop_if_system();
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
     fn send_inputs(inputs: &[INPUT]) {
         if inputs.is_empty() {
             return;
         }
+        ensure_input_desktop_if_system();
         unsafe {
             let _ = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
         }
@@ -315,6 +365,7 @@ mod windows_impl {
     }
 
     pub fn dispatch_stylus_win32(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32, i32)) {
+        ensure_input_desktop_if_system();
         let params = map_stylus_to_pen_params(pkt, monitor_bounds);
         let state_mutex = PEN_STATE.get_or_init(|| {
             Mutex::new(SyntheticPenState {
@@ -608,5 +659,43 @@ mod tests {
         assert!(p.in_contact);
         assert!(p.barrel);
         assert!(!p.eraser);
+    }
+
+    #[test]
+    fn intercepts_ctrl_alt_del_sas_chord_without_touching_normal_keys() {
+        use crate::keymap::mac_modifiers;
+        let ctrl_alt = mac_modifiers::CONTROL | mac_modifiers::OPTION;
+        assert_eq!(
+            intercept_sas_key(&InputEvent::Key {
+                mac_keycode: 117,
+                modifiers: ctrl_alt,
+                down: true,
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            intercept_sas_key(&InputEvent::Key {
+                mac_keycode: 117,
+                modifiers: ctrl_alt,
+                down: false,
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            intercept_sas_key(&InputEvent::Key {
+                mac_keycode: 51,
+                modifiers: ctrl_alt,
+                down: true,
+            }),
+            Some(true)
+        );
+        assert_eq!(
+            intercept_sas_key(&InputEvent::Key {
+                mac_keycode: 117,
+                modifiers: 0,
+                down: true,
+            }),
+            None
+        );
     }
 }

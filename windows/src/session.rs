@@ -1,26 +1,36 @@
 //! Async QUIC session controller over `vela_transport::VelaServer`.
 //!
-//! Handles `Hello` -> `HelloAck` + `HostCapabilities`, live WGC/MF video streaming,
-//! WASAPI loopback audio streaming, 120Hz cursor separation (`0x06`), binary `FastInputPacket`
-//! (`0x05`) + stylus input, `ClientCapabilities` / `RefreshRateControl` / `VideoQualityControl`,
-//! `SwitchSpace`, `PinchZoom`, window management, SHA-256 loop-free bidirectional clipboard sync,
-//! `FileOffer`/`FileResponse` streaming reception, and 120fps / 50Mbps ABR telemetry.
+//! Handles `Hello` -> `HelloAck` + `HostCapabilities` + initial `ScreenLockState`/`ActiveAppChanged`,
+//! dynamic IddCx virtual display lifecycle (`VirtualDisplayManager`), live WGC/MF video streaming
+//! (NV12 & 10-bit P010 HEVC + 250ms idle lossless PNG `StillFrame`), WASAPI loopback audio,
+//! 120Hz cursor separation (`0x06`), binary `FastInputPacket` (`0x05`) + stylus input,
+//! focus-borrow protection (`FocusArbitrator`), auto-IME editable focus probing (`EditableFocusProber`),
+//! foreground terminal detection (`ActiveAppWatcher`), window drawer icons/thumbnails/auto-refresh,
+//! Winlogon lock-screen monitoring + ~6 FPS GDI fallback streaming, SHA-256 loop-free bidirectional
+//! clipboard sync, `FileOffer`/`FileResponse` streaming reception, and 120fps / 50Mbps ABR telemetry.
 
-use crate::capture::{CaptureControl, EncodedVideoFrame, compute_encode_dimensions};
+use crate::capture::{
+    CaptureControl, EncodedStillFrame, EncodedVideoFrame, VideoColorMode, compute_encode_dimensions,
+};
 use crate::display::DisplayModeStatus;
+use crate::display::vdd::{DisplayPlacement, VirtualDisplayResult, VirtualDisplaySpec};
+use crate::lock_screen::LockStateSnapshot;
 use crate::updater::sha256_hex_bytes;
+use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, InputEvent, Orientation,
-    PROTOCOL_VERSION, VideoCodec, WindowInfo,
+    AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket,
+    InputEvent, MouseButton, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo,
+    WindowThumbnailEntry,
 };
 use vela_transport::abr::ABR_HARD_MAX_KBPS;
 use vela_transport::{AbrController, VelaServer, VelaSession};
@@ -29,6 +39,10 @@ use vela_transport::{AbrController, VelaServer, VelaSession};
 pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum pointer travel distance (pixels) between left button down & up to qualify as a non-drag click.
+pub const MAX_CLICK_DRAG_DISTANCE_PX: i64 = 8;
+/// Target frame cadence for the Winlogon GDI lock-screen still fallback (~6 FPS).
+pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
 
 /// Live snapshot of the Windows host session status pushed to Tray & WebView2 UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -41,7 +55,8 @@ pub struct SessionStatusSnapshot {
     pub audio_streaming: bool,
 }
 
-/// Parameters negotiated from `Hello` / `ClientCapabilities` to launch a session capture worker.
+/// Parameters negotiated from `Hello` / `ClientCapabilities` / `SetOrientation` / `VideoQualityControl`
+/// to launch or restart a session capture worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoSessionRequest {
     pub width: u16,
@@ -50,6 +65,8 @@ pub struct VideoSessionRequest {
     pub bitrate_kbps: u32,
     pub codec: VideoCodec,
     pub hide_cursor: bool,
+    pub color_mode: VideoColorMode,
+    pub target_device_name: Option<String>,
 }
 
 /// Owned handle to a running session video capture thread; stops automatically on drop.
@@ -107,7 +124,8 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn start_video_session(
         &self,
         _req: VideoSessionRequest,
-        _tx: mpsc::Sender<EncodedVideoFrame>,
+        _video_tx: mpsc::Sender<EncodedVideoFrame>,
+        _still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
     ) -> Option<StartedVideoSession> {
         None
     }
@@ -115,6 +133,70 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn stop_audio_stream(&self) {}
     fn start_cursor_tracker(&self, _tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {}
     fn stop_cursor_tracker(&self) {}
+
+    // --- T2 Dynamic Virtual Display ---
+    fn target_monitor_bounds(&self) -> (i32, i32, i32, i32) {
+        let disp = self.display_status();
+        (0, 0, i32::from(disp.width), i32::from(disp.height))
+    }
+    fn current_cursor_screen_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
+    fn ensure_virtual_display(&self, _spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
+        None
+    }
+    fn set_display_placement(&self, _placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
+        None
+    }
+    fn active_display_device_name(&self) -> Option<String> {
+        None
+    }
+    fn restore_virtual_display(&self) {}
+
+    // --- T1-B Desktop Interaction Parity ---
+    fn query_foreground_app(&self) -> Option<ActiveAppInfo> {
+        None
+    }
+    fn start_active_app_watcher(&self, _tx: mpsc::Sender<ActiveAppInfo>) {}
+    fn stop_active_app_watcher(&self) {}
+    fn start_focus_prober(&self, _tx: mpsc::Sender<EditableFocusResult>) {}
+    fn probe_editable_focus_after_click(
+        &self,
+        _screen_x: i32,
+        _screen_y: i32,
+        _monitor_bounds: (i32, i32, i32, i32),
+    ) {
+    }
+    fn stop_focus_prober(&self) {}
+    fn record_remote_input(&self) {}
+    fn check_focus_click(&self, _force_borrow: bool) -> FocusDecision {
+        FocusDecision::Allow
+    }
+    fn confirm_focus_borrow(&self) {}
+    fn collect_missing_app_icons(
+        &self,
+        _windows: &[WindowInfo],
+        _sent_bundle_ids: &mut HashSet<String>,
+    ) -> Vec<AppIconEntry> {
+        Vec::new()
+    }
+    fn capture_window_thumbnails(
+        &self,
+        _max_width: u16,
+        _max_height: u16,
+    ) -> Vec<WindowThumbnailEntry> {
+        Vec::new()
+    }
+
+    // --- T3 Lock-Screen Monitor & Winlogon GDI Fallback ---
+    fn probe_lock_state(&self) -> LockStateSnapshot {
+        LockStateSnapshot::default()
+    }
+    fn start_lock_monitor(&self, _tx: mpsc::Sender<LockStateSnapshot>) {}
+    fn stop_lock_monitor(&self) {}
+    fn capture_lock_screen_frame(&self, _gop_id: u32, _frame_id: u32) -> Option<EncodedStillFrame> {
+        None
+    }
 }
 
 /// SHA-256 content-hash deduplicator preventing bidirectional clipboard echo loops.
@@ -175,6 +257,342 @@ pub fn sanitize_offer_filename(raw: &str) -> Option<String> {
     }
 }
 
+/// Maps normalized `[0.0, 1.0]` pointer coordinates into desktop pixel coordinates inside `bounds`
+/// `(left, top, width, height)`.
+pub fn norm_to_screen_px(x_norm: f32, y_norm: f32, bounds: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (left, top, width, height) = bounds;
+    let sx =
+        left + ((f64::from(x_norm.clamp(0.0, 1.0)) * f64::from((width - 1).max(0))).round() as i32);
+    let sy =
+        top + ((f64::from(y_norm.clamp(0.0, 1.0)) * f64::from((height - 1).max(0))).round() as i32);
+    (sx, sy)
+}
+
+/// Converts desktop pixel coordinates `(sx, sy)` into normalized `[0.0, 1.0]` coordinates inside `bounds`.
+pub fn screen_px_to_norm(sx: i32, sy: i32, bounds: (i32, i32, i32, i32)) -> (f32, f32) {
+    let (left, top, width, height) = bounds;
+    let xn = if width > 1 {
+        ((sx - left) as f32 / (width - 1) as f32).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let yn = if height > 1 {
+        ((sy - top) as f32 / (height - 1) as f32).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (xn, yn)
+}
+
+/// Returns `true` when pointer movement between button down & up is `<= 8px` (non-drag click).
+pub fn is_non_drag_click(down_px: (i32, i32), up_px: (i32, i32)) -> bool {
+    let dx = i64::from(up_px.0) - i64::from(down_px.0);
+    let dy = i64::from(up_px.1) - i64::from(down_px.1);
+    dx * dx + dy * dy <= MAX_CLICK_DRAG_DISTANCE_PX * MAX_CLICK_DRAG_DISTANCE_PX
+}
+
+/// Converts a `LockStateSnapshot` into the wire `ControlMessage::ScreenLockState`.
+pub fn lock_snapshot_to_control_message(snap: &LockStateSnapshot) -> ControlMessage {
+    ControlMessage::ScreenLockState {
+        locked: snap.locked,
+        screen_sharing_available: snap.service_unlock_available,
+        suggested_username: snap.suggested_username.clone(),
+    }
+}
+
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+    }
+}
+
+#[inline]
+fn pack_video_ids(gop_id: u32, frame_id: u32) -> u64 {
+    (u64::from(gop_id) << 32) | u64::from(frame_id)
+}
+
+#[inline]
+fn unpack_video_ids(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+}
+
+/// Dedicated ~6 FPS OS-thread GDI fallback pump for `WinSta0\Winlogon` lock-screen streaming.
+/// Runs on its own OS thread (never on Tokio's blocking pool) so `SetThreadDesktop` stays isolated.
+struct LockGdiPump {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pump_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LockGdiPump {
+    fn start(
+        session: Arc<VelaSession>,
+        platform: Arc<dyn HostPlatform>,
+        latest_video_ids: Arc<AtomicU64>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (tx, mut rx) = mpsc::channel::<EncodedStillFrame>(2);
+
+        let pump_task = tokio::spawn(async move {
+            while let Some(still) = rx.recv().await {
+                if session
+                    .send_still_frame(still.header, still.payload)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let thread = std::thread::Builder::new()
+            .name("vela-win-lock-gdi".to_string())
+            .spawn(move || {
+                let mut gdi_seq: u32 = 0;
+                let sleep_slice = Duration::from_millis(20);
+                while !stop_bg.load(Ordering::Relaxed) && !tx.is_closed() {
+                    let tick_start = std::time::Instant::now();
+                    gdi_seq = gdi_seq.wrapping_add(1).max(1);
+                    let (last_gop, last_frame) =
+                        unpack_video_ids(latest_video_ids.load(Ordering::Relaxed));
+                    let gop_id = last_gop.max(1);
+                    let frame_id = last_frame.saturating_add(gdi_seq);
+                    if let Some(frame) = platform.capture_lock_screen_frame(gop_id, frame_id) {
+                        let _ = tx.try_send(frame);
+                    }
+
+                    while tick_start.elapsed() < LOCK_GDI_FALLBACK_INTERVAL
+                        && !stop_bg.load(Ordering::Relaxed)
+                        && !tx.is_closed()
+                    {
+                        let remain = LOCK_GDI_FALLBACK_INTERVAL
+                            .saturating_sub(tick_start.elapsed())
+                            .min(sleep_slice);
+                        std::thread::sleep(remain);
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            stop,
+            thread,
+            pump_task: Some(pump_task),
+        }
+    }
+
+    async fn stop_async(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(task) = self.pump_task.take() {
+            task.abort();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for LockGdiPump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(task) = self.pump_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Resolves real encode dimensions, scale, orientation, and target display device name
+/// from an optional `VirtualDisplayResult` with clean fallback to `DisplayModeStatus`.
+fn resolve_display_geometry(
+    vdd_result: Option<&VirtualDisplayResult>,
+    fallback_disp: &DisplayModeStatus,
+    fallback_device: Option<String>,
+    req_w: u16,
+    req_h: u16,
+) -> (u16, u16, u8, Orientation, Option<String>) {
+    let (mon_w, mon_h, scale, device_name) = match vdd_result {
+        Some(VirtualDisplayResult::VirtualActive(active)) => (
+            active.monitor.width,
+            active.monitor.height,
+            active.applied_spec.scale.clamp(1, 3),
+            (!active.monitor.device_name.trim().is_empty())
+                .then(|| active.monitor.device_name.clone())
+                .or(fallback_device),
+        ),
+        Some(VirtualDisplayResult::PhysicalConfigured {
+            monitor,
+            applied_spec,
+            ..
+        }) => (
+            monitor.width,
+            monitor.height,
+            applied_spec.scale.clamp(1, 3),
+            (!monitor.device_name.trim().is_empty())
+                .then(|| monitor.device_name.clone())
+                .or(fallback_device),
+        ),
+        Some(VirtualDisplayResult::FallbackPhysical {
+            monitor: Some(m), ..
+        }) => (
+            m.width,
+            m.height,
+            m.scale.clamp(1, 3),
+            (!m.device_name.trim().is_empty())
+                .then(|| m.device_name.clone())
+                .or(fallback_device),
+        ),
+        _ => (
+            fallback_disp.width,
+            fallback_disp.height,
+            fallback_disp.scale.clamp(1, 3),
+            fallback_device,
+        ),
+    };
+
+    let (enc_w, enc_h) = compute_encode_dimensions(mon_w, mon_h, req_w, req_h);
+    let orientation = if enc_w >= enc_h {
+        Orientation::Landscape
+    } else {
+        Orientation::Portrait
+    };
+    (enc_w, enc_h, scale, orientation, device_name)
+}
+
+async fn push_window_list_and_icons(
+    session: &Arc<VelaSession>,
+    platform: &Arc<dyn HostPlatform>,
+    sent_icon_bundles: &Arc<Mutex<HashSet<String>>>,
+    skip_if_empty: bool,
+) -> Result<()> {
+    let plat_list = Arc::clone(platform);
+    let windows = tokio::task::spawn_blocking(move || plat_list.list_windows())
+        .await
+        .unwrap_or_default();
+    if skip_if_empty && windows.is_empty() {
+        return Ok(());
+    }
+    session
+        .send_control(&ControlMessage::WindowListResponse {
+            windows: windows.clone(),
+        })
+        .await?;
+
+    if !windows.is_empty() {
+        let plat_icons = Arc::clone(platform);
+        let sent_ref = Arc::clone(sent_icon_bundles);
+        let icons = tokio::task::spawn_blocking(move || {
+            let Ok(mut guard) = sent_ref.lock() else {
+                return Vec::new();
+            };
+            plat_icons.collect_missing_app_icons(&windows, &mut guard)
+        })
+        .await
+        .unwrap_or_default();
+        if !icons.is_empty() {
+            session
+                .send_control(&ControlMessage::AppIconsResponse { icons })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+struct ActiveVideoHandles {
+    started: Option<StartedVideoSession>,
+    video_pump: Option<tokio::task::JoinHandle<()>>,
+    still_pump: Option<tokio::task::JoinHandle<()>>,
+    shared_ctrl: Arc<Mutex<Option<Arc<CaptureControl>>>>,
+    latest_video_ids: Arc<AtomicU64>,
+}
+
+impl ActiveVideoHandles {
+    fn new() -> Self {
+        Self {
+            started: None,
+            video_pump: None,
+            still_pump: None,
+            shared_ctrl: Arc::new(Mutex::new(None)),
+            latest_video_ids: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    async fn stop(&mut self) {
+        if let Ok(mut guard) = self.shared_ctrl.lock() {
+            *guard = None;
+        }
+        if let Some(task) = self.still_pump.take() {
+            task.abort();
+        }
+        if let Some(task) = self.video_pump.take() {
+            task.abort();
+        }
+        if let Some(prev) = self.started.take() {
+            let _ = tokio::task::spawn_blocking(move || prev.stop_and_join()).await;
+        }
+    }
+
+    async fn restart(
+        &mut self,
+        session: &Arc<VelaSession>,
+        platform: &Arc<dyn HostPlatform>,
+        req: VideoSessionRequest,
+    ) {
+        self.stop().await;
+
+        let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
+        let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+        if let Some(started) = platform.start_video_session(req, v_tx, Some(s_tx)) {
+            if let Ok(mut guard) = self.shared_ctrl.lock() {
+                *guard = Some(Arc::clone(&started.control));
+            }
+            let sess_v = Arc::clone(session);
+            let ctrl_v = Arc::clone(&started.control);
+            let ids_v = Arc::clone(&self.latest_video_ids);
+            self.video_pump = Some(tokio::spawn(async move {
+                while let Some(frame) = v_rx.recv().await {
+                    ids_v.store(
+                        pack_video_ids(frame.header.gop_id, frame.header.frame_id),
+                        Ordering::Relaxed,
+                    );
+                    match sess_v.send_video_frame(frame.header, frame.payload).await {
+                        Ok(true) => {
+                            // QUIC stalled on a reference frame: request immediate IDR.
+                            ctrl_v.request_keyframe();
+                        }
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+            }));
+
+            let sess_s = Arc::clone(session);
+            self.still_pump = Some(tokio::spawn(async move {
+                while let Some(still) = s_rx.recv().await {
+                    if sess_s
+                        .send_still_frame(still.header, still.payload)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+
+            self.started = Some(started);
+        }
+    }
+
+    fn control(&self) -> Option<&Arc<CaptureControl>> {
+        self.started.as_ref().map(|v| &v.control)
+    }
+}
+
 /// Runs the QUIC accept loop for `server`, serving one active Android client session at a time.
 pub async fn run_server_loop(
     server: Arc<VelaServer>,
@@ -193,6 +611,8 @@ pub async fn run_server_loop(
 }
 
 /// Drives one connected `VelaSession` until disconnect or transport close.
+/// Guarantees structured teardown (stopping all pumps/monitors, returning pulled windows, and
+/// restoring any virtual display changes) even when control I/O returns an error mid-session.
 pub async fn handle_session(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -209,6 +629,7 @@ pub async fn handle_session(
     };
     let mut abr = AbrController::with_caps(initial_bitrate_kbps, ABR_HARD_MAX_KBPS, 60);
     let mut pending_offers: HashMap<u64, (String, String)> = HashMap::new();
+    let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let mut status = SessionStatusSnapshot {
         connected: true,
         client_name: String::new(),
@@ -225,6 +646,7 @@ pub async fn handle_session(
         let plat = Arc::clone(&platform);
         tokio::spawn(async move {
             while let Ok(pkt) = sess.recv_fast_input().await {
+                plat.record_remote_input();
                 plat.inject_fast_input(&pkt);
             }
         })
@@ -256,376 +678,852 @@ pub async fn handle_session(
         })
     });
 
-    let mut active_video: Option<StartedVideoSession> = None;
-    let mut video_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Editable focus prober (auto-summon Android keyboard on non-drag left click).
+    let focus_pump_task = {
+        let (f_tx, mut f_rx) = mpsc::channel::<EditableFocusResult>(16);
+        platform.start_focus_prober(f_tx);
+        let sess_f = Arc::clone(&session);
+        tokio::spawn(async move {
+            while let Some(res) = f_rx.recv().await {
+                if sess_f
+                    .send_control(&res.to_control_message())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut video_handles = ActiveVideoHandles::new();
     let mut audio_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut lock_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+
     let mut client_cursor_enabled = false;
+    let mut has_completed_hello = false;
+    let mut current_placement = DisplayPlacement::Corner;
+    let mut current_color_mode = VideoColorMode::Auto;
+    let mut current_codec = VideoCodec::Hevc;
+    let mut current_req_width: u16 = 0;
+    let mut current_req_height: u16 = 0;
+    let mut current_req_scale: u8 = 1;
+    let mut current_req_orientation = Orientation::Landscape;
+    let mut current_enc_width: u16 = 1920;
+    let mut current_enc_height: u16 = 1080;
+    let mut current_target_hz: u16 = 60;
+    let mut active_device_name: Option<String> = None;
+    let mut left_down_px: Option<(i32, i32)> = None;
+    let mut suppressed_button_mask: u8 = 0;
 
-    loop {
-        let msg = match session.recv_control().await {
-            Ok(m) => m,
-            Err(_) => break,
-        };
+    let session_result: Result<()> = async {
+        loop {
+            let msg = match session.recv_control().await {
+                Ok(m) => m,
+                Err(_) => break,
+            };
 
-        match msg {
-            ControlMessage::Hello {
-                protocol_version: _,
-                client_name,
-                width,
-                height,
-                prefer_codec,
-                ..
-            } => {
-                let disp = platform.display_status();
-                let (enc_w, enc_h) =
-                    compute_encode_dimensions(disp.width, disp.height, width, height);
-                let orientation = if enc_w >= enc_h {
-                    Orientation::Landscape
-                } else {
-                    Orientation::Portrait
-                };
-                status.client_name = client_name.clone();
-                let _ = status_tx.send(status.clone());
+            match msg {
+                ControlMessage::Hello {
+                    protocol_version: _,
+                    client_name,
+                    width,
+                    height,
+                    scale,
+                    orientation,
+                    prefer_codec,
+                } => {
+                    current_req_width = width;
+                    current_req_height = height;
+                    current_req_scale = scale.clamp(1, 3);
+                    current_req_orientation = orientation;
+                    current_codec = prefer_codec;
 
-                session
-                    .send_control(&ControlMessage::HelloAck {
-                        protocol_version: PROTOCOL_VERSION,
-                        host_name: platform.host_name(),
-                        display_width: enc_w,
-                        display_height: enc_h,
-                        scale: disp.scale,
+                    let spec = VirtualDisplaySpec {
+                        width,
+                        height,
+                        refresh_hz: current_target_hz,
+                        scale: current_req_scale,
                         orientation,
-                        active_codec: prefer_codec,
+                        placement: current_placement,
+                    };
+                    let plat_vdd = Arc::clone(&platform);
+                    let vdd_res = tokio::task::spawn_blocking(move || {
+                        plat_vdd.ensure_virtual_display(spec)
                     })
-                    .await?;
+                    .await
+                    .ok()
+                    .flatten();
 
-                session
-                    .send_control(&ControlMessage::HostCapabilities {
-                        host_os: "windows".to_string(),
-                        audio_supported: true,
-                        p2p_endpoint_id: platform.p2p_endpoint_id(),
-                        file_transfer_supported: true,
-                    })
-                    .await?;
+                    let disp = platform.display_status();
+                    let fallback_dev = platform.active_display_device_name();
+                    let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
+                        resolve_display_geometry(
+                            vdd_res.as_ref(),
+                            &disp,
+                            fallback_dev,
+                            width,
+                            height,
+                        );
+                    current_enc_width = enc_w;
+                    current_enc_height = enc_h;
+                    active_device_name = resolved_dev;
 
-                // Stop any prior capture worker before launching fresh session video pump.
-                if let Some(task) = video_pump_task.take() {
-                    task.abort();
-                }
-                if let Some(prev) = active_video.take() {
-                    let _ = tokio::task::spawn_blocking(move || prev.stop_and_join()).await;
-                }
+                    status.client_name = client_name.clone();
+                    let _ = status_tx.send(status.clone());
 
-                let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
-                let req = VideoSessionRequest {
-                    width: enc_w,
-                    height: enc_h,
-                    fps: abr.max_fps(),
-                    bitrate_kbps: initial_bitrate_kbps,
-                    codec: prefer_codec,
-                    hide_cursor: client_cursor_enabled,
-                };
-                if let Some(started) = platform.start_video_session(req, v_tx) {
-                    let sess_v = Arc::clone(&session);
-                    let ctrl_v = Arc::clone(&started.control);
-                    video_pump_task = Some(tokio::spawn(async move {
-                        while let Some(frame) = v_rx.recv().await {
-                            match sess_v.send_video_frame(frame.header, frame.payload).await {
-                                Ok(true) => {
-                                    // QUIC stalled on a reference frame: request immediate IDR.
-                                    ctrl_v.request_keyframe();
+                    session
+                        .send_control(&ControlMessage::HelloAck {
+                            protocol_version: PROTOCOL_VERSION,
+                            host_name: platform.host_name(),
+                            display_width: enc_w,
+                            display_height: enc_h,
+                            scale: resolved_scale,
+                            orientation: resolved_orientation,
+                            active_codec: prefer_codec,
+                        })
+                        .await?;
+
+                    session
+                        .send_control(&ControlMessage::HostCapabilities {
+                            host_os: "windows".to_string(),
+                            audio_supported: true,
+                            p2p_endpoint_id: platform.p2p_endpoint_id(),
+                            file_transfer_supported: true,
+                        })
+                        .await?;
+
+                    // Emit initial ScreenLockState right after HostCapabilities (so Android already
+                    // knows host_os == "windows" before evaluating WindowsLockUnlockPolicy) and
+                    // launch the background LockStateMonitor + Winlogon GDI fallback pump.
+                    let initial_lock = platform.probe_lock_state();
+                    session
+                        .send_control(&lock_snapshot_to_control_message(&initial_lock))
+                        .await?;
+
+                    if lock_pump_task.is_none() {
+                        let (l_tx, mut l_rx) = mpsc::channel::<LockStateSnapshot>(16);
+                        platform.start_lock_monitor(l_tx);
+                        let sess_l = Arc::clone(&session);
+                        let plat_l = Arc::clone(&platform);
+                        let ctrl_l = Arc::clone(&video_handles.shared_ctrl);
+                        let ids_l = Arc::clone(&video_handles.latest_video_ids);
+                        let seed_lock = initial_lock;
+                        lock_pump_task = Some(tokio::spawn(async move {
+                            let mut last_lock = seed_lock;
+                            let mut gdi_pump: Option<LockGdiPump> =
+                                if last_lock.locked && last_lock.service_unlock_available {
+                                    Some(LockGdiPump::start(
+                                        Arc::clone(&sess_l),
+                                        Arc::clone(&plat_l),
+                                        Arc::clone(&ids_l),
+                                    ))
+                                } else {
+                                    None
+                                };
+
+                            while let Some(snap) = l_rx.recv().await {
+                                if snap == last_lock {
+                                    continue;
                                 }
-                                Ok(false) => {}
-                                Err(_) => break,
+                                let was_locked = last_lock.locked;
+                                last_lock = snap.clone();
+                                if sess_l
+                                    .send_control(&lock_snapshot_to_control_message(&snap))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                if snap.locked && snap.service_unlock_available {
+                                    if gdi_pump.is_none() {
+                                        gdi_pump = Some(LockGdiPump::start(
+                                            Arc::clone(&sess_l),
+                                            Arc::clone(&plat_l),
+                                            Arc::clone(&ids_l),
+                                        ));
+                                    }
+                                } else {
+                                    if let Some(pump) = gdi_pump.take() {
+                                        pump.stop_async().await;
+                                    }
+                                    if !snap.locked
+                                        && was_locked
+                                        && let Ok(guard) = ctrl_l.lock()
+                                        && let Some(ctrl) = guard.as_ref()
+                                    {
+                                        ctrl.request_keyframe();
+                                    }
+                                }
                             }
-                        }
-                    }));
-                    active_video = Some(started);
-                }
 
-                info!(
-                    "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, usb={})",
-                    client_name, enc_w, enc_h, prefer_codec, is_usb_loopback
-                );
-            }
-            ControlMessage::ClientCapabilities {
-                max_refresh_hz,
-                supports_client_cursor,
-                ..
-            } => {
-                let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
-                abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
-                client_cursor_enabled = supports_client_cursor;
-                if let Some(video) = active_video.as_ref() {
-                    video.control.set_target_fps(cap_fps);
-                    video.control.set_hide_cursor(supports_client_cursor);
-                }
+                            if let Some(pump) = gdi_pump.take() {
+                                pump.stop_async().await;
+                            }
+                        }));
+                    }
 
-                if supports_client_cursor {
-                    if cursor_pump_task.is_none() {
-                        let (c_tx, mut c_rx) = mpsc::channel::<(CursorUpdateHeader, Bytes)>(32);
-                        platform.start_cursor_tracker(c_tx);
-                        let sess_c = Arc::clone(&session);
-                        cursor_pump_task = Some(tokio::spawn(async move {
-                            while let Some((hdr, png)) = c_rx.recv().await {
-                                if sess_c.send_cursor_update(hdr, png).await.is_err() {
+                    // Emit initial foreground app (if known) and start deduplicated ActiveAppWatcher.
+                    let initial_app = platform.query_foreground_app();
+                    if let Some(ref app) = initial_app {
+                        session.send_control(&app.to_control_message()).await?;
+                    }
+                    if active_app_pump_task.is_none() {
+                        let (app_tx, mut app_rx) = mpsc::channel::<ActiveAppInfo>(16);
+                        platform.start_active_app_watcher(app_tx);
+                        let sess_app = Arc::clone(&session);
+                        let mut last_app = initial_app;
+                        active_app_pump_task = Some(tokio::spawn(async move {
+                            while let Some(info) = app_rx.recv().await {
+                                if last_app.as_ref() == Some(&info) {
+                                    continue;
+                                }
+                                last_app = Some(info.clone());
+                                if sess_app
+                                    .send_control(&info.to_control_message())
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
                         }));
                     }
-                } else {
-                    platform.stop_cursor_tracker();
-                    if let Some(task) = cursor_pump_task.take() {
-                        task.abort();
-                    }
-                }
-            }
-            ControlMessage::RefreshRateControl { target_hz } => {
-                let cap_fps = target_hz.clamp(30, 120) as u8;
-                abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
-                if let Some(video) = active_video.as_ref() {
-                    video.control.set_target_fps(cap_fps);
-                }
-            }
-            ControlMessage::VideoQualityControl { color_mode } => {
-                let target_max_kbps = match color_mode.trim() {
-                    "444" | "10bit_420" => ABR_HARD_MAX_KBPS,
-                    _ => ABR_HARD_MAX_KBPS,
-                };
-                abr.set_caps(target_max_kbps, abr.max_fps());
-                if let Some(video) = active_video.as_ref() {
-                    video.control.request_keyframe();
-                }
-            }
-            ControlMessage::Input(event) => {
-                platform.inject_input(&event);
-            }
-            ControlMessage::SwitchSpace { direction } => {
-                platform.switch_space(direction);
-            }
-            ControlMessage::PinchZoom {
-                scale_delta,
-                x_norm,
-                y_norm,
-            } => {
-                platform.pinch_zoom(scale_delta, x_norm, y_norm);
-            }
-            ControlMessage::WindowListRequest => {
-                let windows = platform.list_windows();
-                session
-                    .send_control(&ControlMessage::WindowListResponse { windows })
-                    .await?;
-            }
-            ControlMessage::PullWindow { window_id } => {
-                platform.pull_window(window_id);
-            }
-            ControlMessage::ReturnWindow { window_id } => {
-                platform.return_window(window_id);
-            }
-            ControlMessage::ReturnAllWindows => {
-                platform.return_all_windows();
-            }
-            ControlMessage::FocusWindow { window_id } => {
-                platform.focus_window(window_id);
-            }
-            ControlMessage::ClipboardPush { text } => {
-                if platform.clipboard_sync_enabled() && !text.is_empty() {
-                    let should_apply = dedup
-                        .lock()
-                        .map(|mut d| d.record_text(&text))
-                        .unwrap_or(false);
-                    if should_apply {
-                        platform.set_clipboard_text(&text);
-                    }
-                }
-            }
-            ControlMessage::ClipboardImage {
-                mime,
-                data_base64,
-                content_hash,
-            } => {
-                if platform.clipboard_sync_enabled()
-                    && let Ok(bytes) =
-                        base64::engine::general_purpose::STANDARD.decode(&data_base64)
-                    && !bytes.is_empty()
-                    && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
-                {
-                    let should_apply = dedup
-                        .lock()
-                        .map(|mut d| d.record_image(&content_hash, &bytes))
-                        .unwrap_or(false);
-                    if should_apply {
-                        platform.set_clipboard_image(&mime, &bytes);
-                    }
-                }
-            }
-            ControlMessage::AudioControl { enabled } => {
-                if enabled {
-                    if let Some(task) = audio_pump_task.take() {
-                        task.abort();
-                    }
-                    platform.stop_audio_stream();
-                    let (a_tx, mut a_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(32);
-                    platform.start_audio_stream(a_tx);
-                    let sess_a = Arc::clone(&session);
-                    audio_pump_task = Some(tokio::spawn(async move {
-                        while let Some((hdr, payload)) = a_rx.recv().await {
-                            if sess_a.send_audio_frame(hdr, payload).await.is_err() {
-                                break;
-                            }
-                        }
-                    }));
-                } else {
-                    platform.stop_audio_stream();
-                    if let Some(task) = audio_pump_task.take() {
-                        task.abort();
-                    }
-                }
-                status.audio_streaming = enabled;
-                let _ = status_tx.send(status.clone());
-            }
-            ControlMessage::RequestKeyframe => {
-                if let Some(video) = active_video.as_ref() {
-                    video.control.request_keyframe();
-                }
-            }
-            ControlMessage::SetOrientation { width, height, .. } => {
-                let disp = platform.display_status();
-                let (enc_w, enc_h) =
-                    compute_encode_dimensions(disp.width, disp.height, width, height);
-                let orientation = if enc_w >= enc_h {
-                    Orientation::Landscape
-                } else {
-                    Orientation::Portrait
-                };
-                session
-                    .send_control(&ControlMessage::DisplayChanged {
+
+                    let req = VideoSessionRequest {
                         width: enc_w,
                         height: enc_h,
-                        scale: disp.scale,
-                        orientation,
-                    })
-                    .await?;
-            }
-            ControlMessage::FileOffer {
-                transfer_id,
-                filename,
-                size_bytes,
-                sha256_hex,
-            } => {
-                let Some(safe_name) = sanitize_offer_filename(&filename) else {
-                    session
-                        .send_control(&ControlMessage::FileResponse {
-                            transfer_id,
-                            accepted: false,
-                            reason: "invalid filename".to_string(),
-                        })
-                        .await?;
-                    continue;
-                };
-                if size_bytes > MAX_INCOMING_FILE_BYTES {
-                    session
-                        .send_control(&ControlMessage::FileResponse {
-                            transfer_id,
-                            accepted: false,
-                            reason: "file exceeds 512 MiB safety limit".to_string(),
-                        })
-                        .await?;
-                    continue;
-                }
-                pending_offers.insert(transfer_id, (safe_name.clone(), sha256_hex.clone()));
-                session
-                    .send_control(&ControlMessage::FileResponse {
-                        transfer_id,
-                        accepted: true,
-                        reason: String::new(),
-                    })
-                    .await?;
+                        fps: abr.max_fps(),
+                        bitrate_kbps: initial_bitrate_kbps,
+                        codec: prefer_codec,
+                        hide_cursor: client_cursor_enabled,
+                        color_mode: current_color_mode,
+                        target_device_name: active_device_name.clone(),
+                    };
+                    video_handles.restart(&session, &platform, req).await;
+                    has_completed_hello = true;
 
-                let session_xfer = Arc::clone(&session);
-                let dest_dir = platform.downloads_dir();
-                let expected_sha = sha256_hex.trim().to_ascii_lowercase();
-                tokio::spawn(async move {
-                    match session_xfer.accept_file_stream(&dest_dir).await {
-                        Ok((rx_id, temp_path, received, actual_sha)) => {
-                            let hash_ok = expected_sha.is_empty() || actual_sha == expected_sha;
-                            let final_err = if !hash_ok {
-                                let _ = std::fs::remove_file(&temp_path);
-                                format!(
-                                    "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
-                                )
-                            } else {
-                                let final_path = dest_dir.join(&safe_name);
-                                if let Err(e) = std::fs::rename(&temp_path, &final_path) {
-                                    let _ = std::fs::remove_file(&temp_path);
-                                    format!("failed to save file: {e}")
-                                } else {
-                                    String::new()
-                                }
-                            };
-                            let _ = session_xfer
-                                .send_control(&ControlMessage::FileProgress {
-                                    transfer_id: rx_id,
-                                    bytes_done: received,
-                                    total_bytes: size_bytes,
-                                    done: final_err.is_empty(),
-                                    error: final_err,
-                                })
-                                .await;
-                        }
-                        Err(err) => {
-                            let _ = session_xfer
-                                .send_control(&ControlMessage::FileProgress {
-                                    transfer_id,
-                                    bytes_done: 0,
-                                    total_bytes: size_bytes,
-                                    done: false,
-                                    error: err.to_string(),
-                                })
-                                .await;
+                    info!(
+                        "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, device={:?}, usb={})",
+                        client_name,
+                        enc_w,
+                        enc_h,
+                        prefer_codec,
+                        active_device_name,
+                        is_usb_loopback
+                    );
+                }
+                ControlMessage::ClientCapabilities {
+                    max_refresh_hz,
+                    display_placement,
+                    supports_client_cursor,
+                    ..
+                } => {
+                    let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
+                    current_target_hz = u16::from(cap_fps);
+                    abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+                    client_cursor_enabled = supports_client_cursor;
+                    if let Some(ctrl) = video_handles.control() {
+                        ctrl.set_target_fps(cap_fps);
+                        ctrl.set_hide_cursor(supports_client_cursor);
+                    }
+
+                    if !display_placement.trim().is_empty() {
+                        let parsed = DisplayPlacement::from_wire(&display_placement);
+                        if parsed != current_placement {
+                            current_placement = parsed;
+                            let plat_pl = Arc::clone(&platform);
+                            if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
+                                plat_pl.set_display_placement(parsed)
+                            })
+                            .await
+                                && let Some(dev) = res.device_name()
+                                && !dev.trim().is_empty()
+                            {
+                                active_device_name = Some(dev.to_string());
+                            }
                         }
                     }
-                });
-            }
-            ControlMessage::FileResponse { transfer_id, .. } => {
-                pending_offers.remove(&transfer_id);
-            }
-            ControlMessage::Ping { ts_us } => {
-                let rtt = session.rtt();
-                let rtt_us = rtt.as_micros().min(u32::MAX as u128) as u32;
-                let action = abr.on_sample(rtt, false);
-                status.rtt_ms = (rtt_us / 1000).max(1);
-                status.bitrate_kbps = action.target_bitrate_kbps;
-                let _ = status_tx.send(status.clone());
-                if let Some(video) = active_video.as_ref() {
-                    video
-                        .control
-                        .set_target_bitrate_kbps(action.target_bitrate_kbps);
-                    video.control.set_target_fps(action.target_fps);
-                }
-                session
-                    .send_control(&ControlMessage::Pong {
-                        ts_us,
-                        rtt_us,
-                        fps: action.target_fps,
-                        bitrate_kbps: action.target_bitrate_kbps,
-                    })
-                    .await?;
-            }
-            ControlMessage::Disconnect => {
-                session.close();
-                break;
-            }
-            _ => {}
-        }
-    }
 
-    // Structured session teardown: stop every background worker before returning.
+                    if supports_client_cursor {
+                        if cursor_pump_task.is_none() {
+                            let (c_tx, mut c_rx) =
+                                mpsc::channel::<(CursorUpdateHeader, Bytes)>(32);
+                            platform.start_cursor_tracker(c_tx);
+                            let sess_c = Arc::clone(&session);
+                            cursor_pump_task = Some(tokio::spawn(async move {
+                                while let Some((hdr, png)) = c_rx.recv().await {
+                                    if sess_c.send_cursor_update(hdr, png).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                    } else {
+                        platform.stop_cursor_tracker();
+                        if let Some(task) = cursor_pump_task.take() {
+                            task.abort();
+                        }
+                    }
+                }
+                ControlMessage::DisplayPlacementControl { placement } => {
+                    let parsed = DisplayPlacement::from_wire(&placement);
+                    current_placement = parsed;
+                    let plat_pl = Arc::clone(&platform);
+                    if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
+                        plat_pl.set_display_placement(parsed)
+                    })
+                    .await
+                        && let Some(dev) = res.device_name()
+                        && !dev.trim().is_empty()
+                    {
+                        active_device_name = Some(dev.to_string());
+                    }
+                }
+                ControlMessage::RefreshRateControl { target_hz } => {
+                    let cap_fps = target_hz.clamp(30, 120) as u8;
+                    current_target_hz = u16::from(cap_fps);
+                    abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+
+                    if has_completed_hello
+                        && (active_device_name.is_some()
+                            || platform.active_display_device_name().is_some())
+                    {
+                        let spec = VirtualDisplaySpec {
+                            width: current_req_width,
+                            height: current_req_height,
+                            refresh_hz: current_target_hz,
+                            scale: current_req_scale,
+                            orientation: current_req_orientation,
+                            placement: current_placement,
+                        };
+                        let plat_vdd = Arc::clone(&platform);
+                        let vdd_res = tokio::task::spawn_blocking(move || {
+                            plat_vdd.ensure_virtual_display(spec)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some(res) = vdd_res.as_ref() {
+                            let disp = platform.display_status();
+                            let fallback_dev = platform.active_display_device_name();
+                            let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
+                                resolve_display_geometry(
+                                    Some(res),
+                                    &disp,
+                                    fallback_dev,
+                                    current_req_width,
+                                    current_req_height,
+                                );
+                            active_device_name = resolved_dev;
+                            if enc_w != current_enc_width || enc_h != current_enc_height {
+                                current_enc_width = enc_w;
+                                current_enc_height = enc_h;
+                                session
+                                    .send_control(&ControlMessage::DisplayChanged {
+                                        width: enc_w,
+                                        height: enc_h,
+                                        scale: resolved_scale,
+                                        orientation: resolved_orientation,
+                                    })
+                                    .await?;
+                                let req = VideoSessionRequest {
+                                    width: enc_w,
+                                    height: enc_h,
+                                    fps: cap_fps,
+                                    bitrate_kbps: status.bitrate_kbps,
+                                    codec: current_codec,
+                                    hide_cursor: client_cursor_enabled,
+                                    color_mode: current_color_mode,
+                                    target_device_name: active_device_name.clone(),
+                                };
+                                video_handles.restart(&session, &platform, req).await;
+                            }
+                        }
+                    }
+
+                    if let Some(ctrl) = video_handles.control() {
+                        ctrl.set_target_fps(cap_fps);
+                    }
+                }
+                ControlMessage::VideoQualityControl { color_mode } => {
+                    let parsed = VideoColorMode::from_wire(&color_mode);
+                    abr.set_caps(ABR_HARD_MAX_KBPS, abr.max_fps());
+                    if parsed != current_color_mode {
+                        current_color_mode = parsed;
+                        if has_completed_hello {
+                            let req = VideoSessionRequest {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                fps: abr.max_fps(),
+                                bitrate_kbps: status.bitrate_kbps,
+                                codec: current_codec,
+                                hide_cursor: client_cursor_enabled,
+                                color_mode: current_color_mode,
+                                target_device_name: active_device_name.clone(),
+                            };
+                            video_handles.restart(&session, &platform, req).await;
+                        }
+                    } else if let Some(ctrl) = video_handles.control() {
+                        ctrl.request_keyframe();
+                    }
+                }
+                ControlMessage::Input(event) => match event {
+                    InputEvent::PointerButton {
+                        x_norm,
+                        y_norm,
+                        button,
+                        down: true,
+                        use_current_pos,
+                    } => {
+                        let bounds = platform.target_monitor_bounds();
+                        if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                            suppressed_button_mask |= mouse_button_bit(button);
+                            if button == MouseButton::Left {
+                                left_down_px = None;
+                            }
+                            let (notice_x, notice_y) = if use_current_pos {
+                                platform
+                                    .current_cursor_screen_pos()
+                                    .map(|(sx, sy)| screen_px_to_norm(sx, sy, bounds))
+                                    .unwrap_or((x_norm, y_norm))
+                            } else {
+                                (x_norm, y_norm)
+                            };
+                            session
+                                .send_control(&ControlMessage::FocusRequiredNotice {
+                                    reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
+                                    x_norm: notice_x,
+                                    y_norm: notice_y,
+                                })
+                                .await?;
+                        } else {
+                            suppressed_button_mask &= !mouse_button_bit(button);
+                            if button == MouseButton::Left {
+                                let down_px = if use_current_pos {
+                                    platform
+                                        .current_cursor_screen_pos()
+                                        .unwrap_or_else(|| norm_to_screen_px(x_norm, y_norm, bounds))
+                                } else {
+                                    norm_to_screen_px(x_norm, y_norm, bounds)
+                                };
+                                left_down_px = Some(down_px);
+                            }
+                            platform.record_remote_input();
+                            platform.inject_input(&InputEvent::PointerButton {
+                                x_norm,
+                                y_norm,
+                                button,
+                                down: true,
+                                use_current_pos,
+                            });
+                        }
+                    }
+                    InputEvent::PointerButton {
+                        x_norm,
+                        y_norm,
+                        button,
+                        down: false,
+                        use_current_pos,
+                    } => {
+                        let bit = mouse_button_bit(button);
+                        if (suppressed_button_mask & bit) != 0 {
+                            suppressed_button_mask &= !bit;
+                            if button == MouseButton::Left {
+                                left_down_px = None;
+                            }
+                        } else {
+                            platform.record_remote_input();
+                            platform.inject_input(&InputEvent::PointerButton {
+                                x_norm,
+                                y_norm,
+                                button,
+                                down: false,
+                                use_current_pos,
+                            });
+                            if button == MouseButton::Left
+                                && let Some(down_px) = left_down_px.take()
+                            {
+                                let bounds = platform.target_monitor_bounds();
+                                let up_px = if use_current_pos {
+                                    platform
+                                        .current_cursor_screen_pos()
+                                        .unwrap_or_else(|| norm_to_screen_px(x_norm, y_norm, bounds))
+                                } else {
+                                    norm_to_screen_px(x_norm, y_norm, bounds)
+                                };
+                                if is_non_drag_click(down_px, up_px) {
+                                    platform.probe_editable_focus_after_click(
+                                        up_px.0, up_px.1, bounds,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    InputEvent::ConfirmFocusBorrow {
+                        x_norm,
+                        y_norm,
+                        button,
+                    } => {
+                        suppressed_button_mask &= !mouse_button_bit(button);
+                        left_down_px = None;
+                        platform.confirm_focus_borrow();
+                        platform.record_remote_input();
+                        platform.inject_input(&InputEvent::ConfirmFocusBorrow {
+                            x_norm,
+                            y_norm,
+                            button,
+                        });
+                        if button == MouseButton::Left {
+                            let bounds = platform.target_monitor_bounds();
+                            let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                            platform.probe_editable_focus_after_click(sx, sy, bounds);
+                        }
+                    }
+                    InputEvent::SemanticTap { x_norm, y_norm } => {
+                        if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                            session
+                                .send_control(&ControlMessage::FocusRequiredNotice {
+                                    reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
+                                    x_norm,
+                                    y_norm,
+                                })
+                                .await?;
+                        } else {
+                            platform.record_remote_input();
+                            platform.inject_input(&InputEvent::SemanticTap { x_norm, y_norm });
+                            let bounds = platform.target_monitor_bounds();
+                            let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                            platform.probe_editable_focus_after_click(sx, sy, bounds);
+                        }
+                    }
+                    other => {
+                        platform.record_remote_input();
+                        platform.inject_input(&other);
+                    }
+                },
+                ControlMessage::SwitchSpace { direction } => {
+                    platform.record_remote_input();
+                    platform.switch_space(direction);
+                }
+                ControlMessage::PinchZoom {
+                    scale_delta,
+                    x_norm,
+                    y_norm,
+                } => {
+                    platform.record_remote_input();
+                    platform.pinch_zoom(scale_delta, x_norm, y_norm);
+                }
+                ControlMessage::WindowListRequest => {
+                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
+                        .await?;
+                }
+                ControlMessage::WindowThumbnailsRequest {
+                    max_width,
+                    max_height,
+                } => {
+                    let sess_t = Arc::clone(&session);
+                    let plat_t = Arc::clone(&platform);
+                    tokio::spawn(async move {
+                        let thumbnails = tokio::task::spawn_blocking(move || {
+                            plat_t.capture_window_thumbnails(max_width, max_height)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = sess_t
+                            .send_control(&ControlMessage::WindowThumbnailsResponse { thumbnails })
+                            .await;
+                    });
+                }
+                ControlMessage::PullWindow { window_id } => {
+                    let plat_w = Arc::clone(&platform);
+                    let _ = tokio::task::spawn_blocking(move || plat_w.pull_window(window_id)).await;
+                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
+                        .await?;
+                }
+                ControlMessage::ReturnWindow { window_id } => {
+                    let plat_w = Arc::clone(&platform);
+                    let _ =
+                        tokio::task::spawn_blocking(move || plat_w.return_window(window_id)).await;
+                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
+                        .await?;
+                }
+                ControlMessage::ReturnAllWindows => {
+                    let plat_w = Arc::clone(&platform);
+                    let _ = tokio::task::spawn_blocking(move || plat_w.return_all_windows()).await;
+                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
+                        .await?;
+                }
+                ControlMessage::FocusWindow { window_id } => {
+                    let plat_w = Arc::clone(&platform);
+                    let _ =
+                        tokio::task::spawn_blocking(move || plat_w.focus_window(window_id)).await;
+                    push_window_list_and_icons(&session, &platform, &sent_icon_bundles, false)
+                        .await?;
+                }
+                ControlMessage::ClipboardPush { text } => {
+                    if platform.clipboard_sync_enabled() && !text.is_empty() {
+                        let should_apply = dedup
+                            .lock()
+                            .map(|mut d| d.record_text(&text))
+                            .unwrap_or(false);
+                        if should_apply {
+                            platform.set_clipboard_text(&text);
+                        }
+                    }
+                }
+                ControlMessage::ClipboardImage {
+                    mime,
+                    data_base64,
+                    content_hash,
+                } => {
+                    if platform.clipboard_sync_enabled()
+                        && let Ok(bytes) =
+                            base64::engine::general_purpose::STANDARD.decode(&data_base64)
+                        && !bytes.is_empty()
+                        && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+                    {
+                        let should_apply = dedup
+                            .lock()
+                            .map(|mut d| d.record_image(&content_hash, &bytes))
+                            .unwrap_or(false);
+                        if should_apply {
+                            platform.set_clipboard_image(&mime, &bytes);
+                        }
+                    }
+                }
+                ControlMessage::AudioControl { enabled } => {
+                    if enabled {
+                        if let Some(task) = audio_pump_task.take() {
+                            task.abort();
+                        }
+                        platform.stop_audio_stream();
+                        let (a_tx, mut a_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(32);
+                        platform.start_audio_stream(a_tx);
+                        let sess_a = Arc::clone(&session);
+                        audio_pump_task = Some(tokio::spawn(async move {
+                            while let Some((hdr, payload)) = a_rx.recv().await {
+                                if sess_a.send_audio_frame(hdr, payload).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    } else {
+                        platform.stop_audio_stream();
+                        if let Some(task) = audio_pump_task.take() {
+                            task.abort();
+                        }
+                    }
+                    status.audio_streaming = enabled;
+                    let _ = status_tx.send(status.clone());
+                }
+                ControlMessage::RequestKeyframe => {
+                    if let Some(ctrl) = video_handles.control() {
+                        ctrl.request_keyframe();
+                    }
+                }
+                ControlMessage::SetOrientation {
+                    orientation,
+                    width,
+                    height,
+                    scale,
+                } => {
+                    current_req_width = width;
+                    current_req_height = height;
+                    current_req_scale = scale.clamp(1, 3);
+                    current_req_orientation = orientation;
+
+                    let spec = VirtualDisplaySpec {
+                        width,
+                        height,
+                        refresh_hz: current_target_hz,
+                        scale: current_req_scale,
+                        orientation,
+                        placement: current_placement,
+                    };
+                    let plat_vdd = Arc::clone(&platform);
+                    let vdd_res = tokio::task::spawn_blocking(move || {
+                        plat_vdd.ensure_virtual_display(spec)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    let disp = platform.display_status();
+                    let fallback_dev = platform.active_display_device_name();
+                    let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
+                        resolve_display_geometry(
+                            vdd_res.as_ref(),
+                            &disp,
+                            fallback_dev,
+                            width,
+                            height,
+                        );
+                    current_enc_width = enc_w;
+                    current_enc_height = enc_h;
+                    active_device_name = resolved_dev;
+
+                    session
+                        .send_control(&ControlMessage::DisplayChanged {
+                            width: enc_w,
+                            height: enc_h,
+                            scale: resolved_scale,
+                            orientation: resolved_orientation,
+                        })
+                        .await?;
+
+                    if has_completed_hello {
+                        let req = VideoSessionRequest {
+                            width: enc_w,
+                            height: enc_h,
+                            fps: abr.max_fps(),
+                            bitrate_kbps: status.bitrate_kbps,
+                            codec: current_codec,
+                            hide_cursor: client_cursor_enabled,
+                            color_mode: current_color_mode,
+                            target_device_name: active_device_name.clone(),
+                        };
+                        video_handles.restart(&session, &platform, req).await;
+                    }
+                }
+                ControlMessage::FileOffer {
+                    transfer_id,
+                    filename,
+                    size_bytes,
+                    sha256_hex,
+                } => {
+                    let Some(safe_name) = sanitize_offer_filename(&filename) else {
+                        session
+                            .send_control(&ControlMessage::FileResponse {
+                                transfer_id,
+                                accepted: false,
+                                reason: "invalid filename".to_string(),
+                            })
+                            .await?;
+                        continue;
+                    };
+                    if size_bytes > MAX_INCOMING_FILE_BYTES {
+                        session
+                            .send_control(&ControlMessage::FileResponse {
+                                transfer_id,
+                                accepted: false,
+                                reason: "file exceeds 512 MiB safety limit".to_string(),
+                            })
+                            .await?;
+                        continue;
+                    }
+                    pending_offers.insert(transfer_id, (safe_name.clone(), sha256_hex.clone()));
+                    session
+                        .send_control(&ControlMessage::FileResponse {
+                            transfer_id,
+                            accepted: true,
+                            reason: String::new(),
+                        })
+                        .await?;
+
+                    let session_xfer = Arc::clone(&session);
+                    let dest_dir = platform.downloads_dir();
+                    let expected_sha = sha256_hex.trim().to_ascii_lowercase();
+                    tokio::spawn(async move {
+                        match session_xfer.accept_file_stream(&dest_dir).await {
+                            Ok((rx_id, temp_path, received, actual_sha)) => {
+                                let hash_ok = expected_sha.is_empty() || actual_sha == expected_sha;
+                                let final_err = if !hash_ok {
+                                    let _ = std::fs::remove_file(&temp_path);
+                                    format!(
+                                        "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+                                    )
+                                } else {
+                                    let final_path = dest_dir.join(&safe_name);
+                                    if let Err(e) = std::fs::rename(&temp_path, &final_path) {
+                                        let _ = std::fs::remove_file(&temp_path);
+                                        format!("failed to save file: {e}")
+                                    } else {
+                                        String::new()
+                                    }
+                                };
+                                let _ = session_xfer
+                                    .send_control(&ControlMessage::FileProgress {
+                                        transfer_id: rx_id,
+                                        bytes_done: received,
+                                        total_bytes: size_bytes,
+                                        done: final_err.is_empty(),
+                                        error: final_err,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = session_xfer
+                                    .send_control(&ControlMessage::FileProgress {
+                                        transfer_id,
+                                        bytes_done: 0,
+                                        total_bytes: size_bytes,
+                                        done: false,
+                                        error: err.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                ControlMessage::FileResponse { transfer_id, .. } => {
+                    pending_offers.remove(&transfer_id);
+                }
+                ControlMessage::Ping { ts_us } => {
+                    let rtt = session.rtt();
+                    let rtt_us = rtt.as_micros().min(u32::MAX as u128) as u32;
+                    let action = abr.on_sample(rtt, false);
+                    status.rtt_ms = (rtt_us / 1000).max(1);
+                    status.bitrate_kbps = action.target_bitrate_kbps;
+                    let _ = status_tx.send(status.clone());
+                    if let Some(ctrl) = video_handles.control() {
+                        ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
+                        ctrl.set_target_fps(action.target_fps);
+                    }
+                    session
+                        .send_control(&ControlMessage::Pong {
+                            ts_us,
+                            rtt_us,
+                            fps: action.target_fps,
+                            bitrate_kbps: action.target_bitrate_kbps,
+                        })
+                        .await?;
+                }
+                ControlMessage::Disconnect => {
+                    session.close();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Guaranteed structured session teardown (always runs on disconnect OR control error):
+    // 1. Stop every background pump & monitor.
     fast_input_task.abort();
     if let Some(task) = host_clip_task {
         task.abort();
+    }
+    platform.stop_focus_prober();
+    focus_pump_task.abort();
+    platform.stop_active_app_watcher();
+    if let Some(task) = active_app_pump_task {
+        task.abort();
+    }
+    platform.stop_lock_monitor();
+    if let Some(task) = lock_pump_task {
+        let abort_handle = task.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
+        }
     }
     platform.stop_audio_stream();
     if let Some(task) = audio_pump_task {
@@ -635,23 +1533,33 @@ pub async fn handle_session(
     if let Some(task) = cursor_pump_task {
         task.abort();
     }
-    if let Some(task) = video_pump_task {
-        task.abort();
-    }
-    if let Some(video) = active_video {
-        let _ = tokio::task::spawn_blocking(move || video.stop_and_join()).await;
-    }
+    video_handles.stop().await;
+
+    // 2. Always return pulled windows first, then restore & release any virtual display changes.
+    let plat_cleanup = Arc::clone(&platform);
+    let _ = tokio::task::spawn_blocking(move || {
+        plat_cleanup.return_all_windows();
+        plat_cleanup.restore_virtual_display();
+    })
+    .await;
 
     tokio::time::sleep(Duration::from_millis(10)).await;
-    Ok(())
+    session_result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use vela_protocol::{AudioCodec, FastInputOp, VIDEO_FLAG_KEYFRAME, VideoFrameHeader};
+    use crate::display::MonitorDescriptor;
+    use crate::display::vdd::{ActiveVirtualDisplay, VddDriverKind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vela_protocol::{
+        AudioCodec, FastInputOp, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME,
+        VideoFrameHeader,
+    };
     use vela_transport::{ReceivedMedia, connect_race};
+
+    type FocusProbeRecord = (i32, i32, (i32, i32, i32, i32));
 
     struct MockPlatform {
         inputs: Mutex<Vec<InputEvent>>,
@@ -663,9 +1571,25 @@ mod tests {
         audio_on: AtomicBool,
         cursor_on: AtomicBool,
         pulled: Mutex<Vec<u32>>,
+        returned_all_count: AtomicUsize,
+        vdd_restored_count: AtomicUsize,
+        vdd_specs: Mutex<Vec<VirtualDisplaySpec>>,
+        placements: Mutex<Vec<DisplayPlacement>>,
+        video_requests: Mutex<Vec<VideoSessionRequest>>,
         downloads: PathBuf,
         host_clip_tx: broadcast::Sender<String>,
         video_control: Mutex<Option<Arc<CaptureControl>>>,
+        focus_probes: Mutex<Vec<FocusProbeRecord>>,
+        focus_tx: Mutex<Option<mpsc::Sender<EditableFocusResult>>>,
+        require_borrow: AtomicBool,
+        borrow_confirmed_count: AtomicUsize,
+        remote_input_count: AtomicUsize,
+        active_app_tx: Mutex<Option<mpsc::Sender<ActiveAppInfo>>>,
+        initial_app: Mutex<Option<ActiveAppInfo>>,
+        lock_tx: Mutex<Option<mpsc::Sender<LockStateSnapshot>>>,
+        initial_lock: Mutex<LockStateSnapshot>,
+        gdi_lock_captures: AtomicUsize,
+        emit_synthetic_still: AtomicBool,
     }
 
     impl MockPlatform {
@@ -681,9 +1605,25 @@ mod tests {
                 audio_on: AtomicBool::new(false),
                 cursor_on: AtomicBool::new(false),
                 pulled: Mutex::new(Vec::new()),
+                returned_all_count: AtomicUsize::new(0),
+                vdd_restored_count: AtomicUsize::new(0),
+                vdd_specs: Mutex::new(Vec::new()),
+                placements: Mutex::new(Vec::new()),
+                video_requests: Mutex::new(Vec::new()),
                 downloads: std::env::temp_dir().join("vela-win-mock-downloads"),
                 host_clip_tx,
                 video_control: Mutex::new(None),
+                focus_probes: Mutex::new(Vec::new()),
+                focus_tx: Mutex::new(None),
+                require_borrow: AtomicBool::new(false),
+                borrow_confirmed_count: AtomicUsize::new(0),
+                remote_input_count: AtomicUsize::new(0),
+                active_app_tx: Mutex::new(None),
+                initial_app: Mutex::new(None),
+                lock_tx: Mutex::new(None),
+                initial_lock: Mutex::new(LockStateSnapshot::default()),
+                gdi_lock_captures: AtomicUsize::new(0),
+                emit_synthetic_still: AtomicBool::new(false),
             }
         }
     }
@@ -737,7 +1677,9 @@ mod tests {
             self.pulled.lock().unwrap().push(window_id);
         }
         fn return_window(&self, _window_id: u32) {}
-        fn return_all_windows(&self) {}
+        fn return_all_windows(&self) {
+            self.returned_all_count.fetch_add(1, Ordering::SeqCst);
+        }
         fn focus_window(&self, _window_id: u32) {}
         fn set_clipboard_text(&self, text: &str) {
             self.clip_texts.lock().unwrap().push(text.to_string());
@@ -754,11 +1696,13 @@ mod tests {
         fn start_video_session(
             &self,
             req: VideoSessionRequest,
-            tx: mpsc::Sender<EncodedVideoFrame>,
+            video_tx: mpsc::Sender<EncodedVideoFrame>,
+            still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
         ) -> Option<StartedVideoSession> {
+            self.video_requests.lock().unwrap().push(req.clone());
             let ctrl = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
             *self.video_control.lock().unwrap() = Some(Arc::clone(&ctrl));
-            let _ = tx.try_send(EncodedVideoFrame {
+            let _ = video_tx.try_send(EncodedVideoFrame {
                 header: VideoFrameHeader {
                     gop_id: 1,
                     frame_id: 1,
@@ -770,6 +1714,20 @@ mod tests {
                 },
                 payload: Bytes::from_static(b"\x00\x00\x00\x01\x65mock-idr"),
             });
+            if self.emit_synthetic_still.load(Ordering::SeqCst)
+                && let Some(stx) = still_tx
+            {
+                let _ = stx.try_send(EncodedStillFrame {
+                    header: StillFrameHeader {
+                        gop_id: 1,
+                        frame_id: 1,
+                        width: req.width,
+                        height: req.height,
+                        format: StillFormat::Png,
+                    },
+                    payload: Bytes::from_static(b"\x89PNGmock-still"),
+                });
+            }
             Some(StartedVideoSession::new(ctrl, None))
         }
         fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
@@ -808,6 +1766,140 @@ mod tests {
         fn stop_cursor_tracker(&self) {
             self.cursor_on.store(false, Ordering::SeqCst);
         }
+        fn ensure_virtual_display(&self, spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
+            let norm = spec.normalized();
+            self.vdd_specs.lock().unwrap().push(norm);
+            Some(VirtualDisplayResult::VirtualActive(ActiveVirtualDisplay {
+                driver: VddDriverKind::SudoVda,
+                monitor: MonitorDescriptor {
+                    device_name: r"\\.\DISPLAY2".into(),
+                    adapter_string: "SudoMaker Virtual Display".into(),
+                    is_primary: false,
+                    is_virtual: true,
+                    left: 1920,
+                    top: 1080,
+                    width: norm.width,
+                    height: norm.height,
+                    scale: norm.scale,
+                    refresh_hz: norm.refresh_hz,
+                },
+                applied_spec: norm,
+                dpi_applied: true,
+            }))
+        }
+        fn set_display_placement(
+            &self,
+            placement: DisplayPlacement,
+        ) -> Option<VirtualDisplayResult> {
+            self.placements.lock().unwrap().push(placement);
+            None
+        }
+        fn active_display_device_name(&self) -> Option<String> {
+            Some(r"\\.\DISPLAY2".into())
+        }
+        fn restore_virtual_display(&self) {
+            self.vdd_restored_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn query_foreground_app(&self) -> Option<ActiveAppInfo> {
+            self.initial_app.lock().unwrap().clone()
+        }
+        fn start_active_app_watcher(&self, tx: mpsc::Sender<ActiveAppInfo>) {
+            *self.active_app_tx.lock().unwrap() = Some(tx);
+        }
+        fn stop_active_app_watcher(&self) {
+            *self.active_app_tx.lock().unwrap() = None;
+        }
+        fn start_focus_prober(&self, tx: mpsc::Sender<EditableFocusResult>) {
+            *self.focus_tx.lock().unwrap() = Some(tx);
+        }
+        fn probe_editable_focus_after_click(
+            &self,
+            screen_x: i32,
+            screen_y: i32,
+            monitor_bounds: (i32, i32, i32, i32),
+        ) {
+            self.focus_probes
+                .lock()
+                .unwrap()
+                .push((screen_x, screen_y, monitor_bounds));
+            if let Some(tx) = self.focus_tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(EditableFocusResult {
+                    active: true,
+                    y_norm: screen_px_to_norm(screen_x, screen_y, monitor_bounds).1,
+                });
+            }
+        }
+        fn stop_focus_prober(&self) {
+            *self.focus_tx.lock().unwrap() = None;
+        }
+        fn record_remote_input(&self) {
+            self.remote_input_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn check_focus_click(&self, force_borrow: bool) -> FocusDecision {
+            if !force_borrow && self.require_borrow.load(Ordering::SeqCst) {
+                FocusDecision::RequireBorrow
+            } else {
+                FocusDecision::Allow
+            }
+        }
+        fn confirm_focus_borrow(&self) {
+            self.require_borrow.store(false, Ordering::SeqCst);
+            self.borrow_confirmed_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn collect_missing_app_icons(
+            &self,
+            windows: &[WindowInfo],
+            sent_bundle_ids: &mut HashSet<String>,
+        ) -> Vec<AppIconEntry> {
+            let mut out = Vec::new();
+            for w in windows {
+                if sent_bundle_ids.insert(w.bundle_id.clone()) {
+                    out.push(AppIconEntry {
+                        bundle_id: w.bundle_id.clone(),
+                        png_base64: "iVBORw0KGgo=".into(),
+                    });
+                }
+            }
+            out
+        }
+        fn capture_window_thumbnails(
+            &self,
+            max_width: u16,
+            max_height: u16,
+        ) -> Vec<WindowThumbnailEntry> {
+            vec![WindowThumbnailEntry {
+                window_id: 101,
+                width: max_width.min(320),
+                height: max_height.min(200),
+                jpeg_base64: "iVBORw0KGgo=".into(),
+            }]
+        }
+        fn probe_lock_state(&self) -> LockStateSnapshot {
+            self.initial_lock.lock().unwrap().clone()
+        }
+        fn start_lock_monitor(&self, tx: mpsc::Sender<LockStateSnapshot>) {
+            *self.lock_tx.lock().unwrap() = Some(tx);
+        }
+        fn stop_lock_monitor(&self) {
+            *self.lock_tx.lock().unwrap() = None;
+        }
+        fn capture_lock_screen_frame(
+            &self,
+            gop_id: u32,
+            frame_id: u32,
+        ) -> Option<EncodedStillFrame> {
+            self.gdi_lock_captures.fetch_add(1, Ordering::SeqCst);
+            Some(EncodedStillFrame {
+                header: StillFrameHeader {
+                    gop_id,
+                    frame_id,
+                    width: 1920,
+                    height: 1080,
+                    format: StillFormat::Png,
+                },
+                payload: Bytes::from_static(b"\x89PNGwinlogon"),
+            })
+        }
     }
 
     #[test]
@@ -836,6 +1928,14 @@ mod tests {
         assert!(!dedup.record_image("", png));
     }
 
+    #[test]
+    fn non_drag_click_threshold_enforces_8px_radius() {
+        assert!(is_non_drag_click((100, 100), (108, 100)));
+        assert!(is_non_drag_click((100, 100), (105, 106))); // sqrt(25+36) = 7.81 <= 8
+        assert!(!is_non_drag_click((100, 100), (109, 100)));
+        assert!(!is_non_drag_click((100, 100), (106, 106))); // sqrt(72) = 8.48 > 8
+    }
+
     #[tokio::test]
     async fn full_quic_windows_session_streams_video_audio_cursor_fast_input_and_clipboard() {
         let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
@@ -843,6 +1943,7 @@ mod tests {
         let fp = server.fingerprint_hex();
 
         let platform = Arc::new(MockPlatform::new());
+        platform.emit_synthetic_still.store(true, Ordering::SeqCst);
         let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
 
         let server_ref = Arc::clone(&server);
@@ -874,8 +1975,9 @@ mod tests {
             ack,
             ControlMessage::HelloAck {
                 host_name,
-                display_width: 1920,
-                display_height: 1080,
+                display_width: 2560,
+                display_height: 1600,
+                scale: 2,
                 ..
             } if host_name == "WIN-TEST"
         ));
@@ -891,17 +1993,41 @@ mod tests {
             }
         );
 
-        // Video stream started immediately on Hello -> receive synthetic IDR frame
-        let media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
-            .await
-            .expect("video timeout")
-            .expect("video frame");
-        assert!(matches!(
-            media,
-            ReceivedMedia::Video { header, .. } if header.is_keyframe() && header.width == 1920
-        ));
+        let initial_lock = client.recv_control().await.unwrap();
+        assert_eq!(
+            initial_lock,
+            ControlMessage::ScreenLockState {
+                locked: false,
+                screen_sharing_available: false,
+                suggested_username: String::new(),
+            }
+        );
 
-        // ClientCapabilities -> enables 120Hz cap + hides video cursor + streams cursor update
+        // Video + StillFrame streams started immediately on Hello
+        let mut saw_video = false;
+        let mut saw_still = false;
+        for _ in 0..2 {
+            let media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+                .await
+                .expect("media timeout")
+                .expect("media frame");
+            match media {
+                ReceivedMedia::Video { header, .. } => {
+                    assert!(header.is_keyframe());
+                    assert_eq!(header.width, 2560);
+                    saw_video = true;
+                }
+                ReceivedMedia::Still { header, .. } => {
+                    assert_eq!(header.format, StillFormat::Png);
+                    assert_eq!(header.width, 2560);
+                    saw_still = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_video && saw_still);
+
+        // ClientCapabilities -> enables 120Hz cap + placement + hides video cursor + streams cursor update
         client
             .send_control(&ControlMessage::ClientCapabilities {
                 max_refresh_hz: 120,
@@ -991,6 +2117,7 @@ mod tests {
             .keyframe_generation();
         assert!(kf_after > kf_before);
         assert_eq!(platform.fast_inputs.lock().unwrap().len(), 1);
+        assert!(platform.remote_input_count.load(Ordering::SeqCst) >= 1);
 
         client
             .send_control(&ControlMessage::Disconnect)
@@ -999,6 +2126,8 @@ mod tests {
         srv_task.await.unwrap();
         assert!(!platform.audio_on.load(Ordering::SeqCst));
         assert!(!platform.cursor_on.load(Ordering::SeqCst));
+        assert_eq!(platform.returned_all_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.vdd_restored_count.load(Ordering::SeqCst), 1);
         assert!(
             platform
                 .video_control
@@ -1007,6 +2136,289 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .is_stopped()
+        );
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn t1_t2_t3_integration_vdd_color_mode_ux_icons_thumbnails_and_winlogon_lock() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        *platform.initial_app.lock().unwrap() = Some(ActiveAppInfo {
+            bundle_id: "windowsterminal.exe".into(),
+            app_name: "WindowsTerminal".into(),
+            is_terminal: true,
+        });
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        // 1. Handshake -> HelloAck, HostCapabilities, ScreenLockState, ActiveAppChanged
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Phone".into(),
+                width: 1260,
+                height: 2800,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::HelloAck {
+                display_width: 1260,
+                display_height: 2800,
+                orientation: Orientation::Portrait,
+                ..
+            }
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::HostCapabilities { .. }
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState { locked: false, .. }
+        ));
+        assert_eq!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ActiveAppChanged {
+                bundle_id: "windowsterminal.exe".into(),
+                app_name: "WindowsTerminal".into(),
+                is_terminal: true,
+            }
+        );
+
+        // Drain initial IDR
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Orientation change + DisplayPlacementControl + VideoQualityControl (10-bit P010)
+        client
+            .send_control(&ControlMessage::DisplayPlacementControl {
+                placement: "left".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::SetOrientation {
+                orientation: Orientation::Landscape,
+                width: 2800,
+                height: 1260,
+                scale: 2,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                width: 2800,
+                height: 1260,
+                orientation: Orientation::Landscape,
+                ..
+            }
+        ));
+        // Restarted capture emits fresh IDR with rotated dimensions
+        let rotated_video = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rotated_video,
+            ReceivedMedia::Video { header, .. } if header.width == 2800 && header.height == 1260
+        ));
+
+        client
+            .send_control(&ControlMessage::VideoQualityControl {
+                color_mode: "10bit_420".into(),
+            })
+            .await
+            .unwrap();
+        let ten_bit_video = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ten_bit_video, ReceivedMedia::Video { .. }));
+        {
+            let reqs = platform.video_requests.lock().unwrap();
+            assert_eq!(reqs.last().unwrap().color_mode, VideoColorMode::Hdr10Bit420);
+            assert_eq!(
+                reqs.last().unwrap().target_device_name.as_deref(),
+                Some(r"\\.\DISPLAY2")
+            );
+        }
+
+        // 3. Focus-borrow protection + ConfirmFocusBorrow -> triggers editable focus probe -> TextInputFocus
+        platform.require_borrow.store(true, Ordering::SeqCst);
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.5,
+                y_norm: 0.4,
+                button: MouseButton::Left,
+                down: true,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        // Matching release must be suppressed while borrow was required
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.5,
+                y_norm: 0.4,
+                button: MouseButton::Left,
+                down: false,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FocusRequiredNotice { x_norm, y_norm, .. }
+                if (x_norm - 0.5).abs() < 1e-4 && (y_norm - 0.4).abs() < 1e-4
+        ));
+        assert!(platform.inputs.lock().unwrap().is_empty());
+
+        client
+            .send_control(&ControlMessage::Input(InputEvent::ConfirmFocusBorrow {
+                x_norm: 0.5,
+                y_norm: 0.4,
+                button: MouseButton::Left,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::TextInputFocus { active: true, .. }
+        ));
+        assert_eq!(platform.borrow_confirmed_count.load(Ordering::SeqCst), 1);
+
+        // 4. WindowListRequest -> WindowListResponse + AppIconsResponse (deduplicated on second pull)
+        client
+            .send_control(&ControlMessage::WindowListRequest)
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::WindowListResponse { windows } if windows.len() == 1
+        ));
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::AppIconsResponse { icons } if icons.len() == 1 && icons[0].bundle_id == "code.exe"
+        ));
+
+        // PullWindow automatically pushes refreshed WindowListResponse without duplicating icon
+        client
+            .send_control(&ControlMessage::PullWindow { window_id: 101 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::WindowListResponse { windows } if windows.len() == 1
+        ));
+        assert_eq!(*platform.pulled.lock().unwrap(), vec![101]);
+
+        // WindowThumbnailsRequest -> WindowThumbnailsResponse
+        client
+            .send_control(&ControlMessage::WindowThumbnailsRequest {
+                max_width: 360,
+                max_height: 260,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::WindowThumbnailsResponse { thumbnails } if thumbnails.len() == 1
+        ));
+
+        // 5. Lock-screen transition (SYSTEM mode) -> ScreenLockState + live GDI StillFrame + unlock IDR
+        {
+            let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+            lock_tx
+                .send(LockStateSnapshot {
+                    locked: true,
+                    secure_desktop: true,
+                    desktop_name: "Winlogon".into(),
+                    service_unlock_available: true,
+                    suggested_username: "DemoUser".into(),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: "DemoUser".into(),
+            }
+        );
+        let gdi_still = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("winlogon GDI still timeout")
+            .expect("winlogon GDI still");
+        assert!(matches!(
+            gdi_still,
+            ReceivedMedia::Still { header, payload }
+                if header.format == StillFormat::Png && &payload[..] == b"\x89PNGwinlogon"
+        ));
+
+        let kf_before_unlock = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .keyframe_generation();
+        {
+            let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+            lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+        }
+        assert_eq!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState {
+                locked: false,
+                screen_sharing_available: false,
+                suggested_username: String::new(),
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let kf_after_unlock = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .keyframe_generation();
+        assert!(kf_after_unlock > kf_before_unlock);
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        assert_eq!(platform.returned_all_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.vdd_restored_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *platform.placements.lock().unwrap(),
+            vec![DisplayPlacement::Left]
         );
         server.close();
     }

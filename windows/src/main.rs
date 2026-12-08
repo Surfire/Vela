@@ -1,36 +1,48 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Native Windows 10/11 Host entrypoint (`vela-win`).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AudioFrameHeader, CursorUpdateHeader, FastInputPacket, InputEvent, VideoCodec, WindowInfo,
+    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, FastInputPacket, InputEvent, VideoCodec,
+    WindowInfo, WindowThumbnailEntry,
 };
 use vela_transport::VelaServer;
 use vela_win::audio::WasapiLoopbackController;
 use vela_win::capture::{
-    CaptureConfig, CaptureControl, CapturePipeline, EncodedVideoFrame, probe_capture_backend,
-    probe_gpu_encoder_pipeline, spawn_capture_loop,
+    CaptureConfig, CaptureControl, CaptureExtras, CapturePipeline, EncodedStillFrame,
+    EncodedVideoFrame, capture_gdi_still_frame, probe_capture_backend, probe_gpu_encoder_pipeline,
+    spawn_capture_loop_with_still,
 };
 use vela_win::clipboard;
 use vela_win::config::{self, HostConfig};
 use vela_win::cursor::CursorTrackerController;
+use vela_win::display::vdd::{
+    DisplayPlacement, VirtualDisplayManager, VirtualDisplayResult, VirtualDisplaySpec,
+};
 use vela_win::display::{self, DisplayModeStatus};
 use vela_win::input;
+use vela_win::lock_screen::{self, LockStateMonitor, LockStateSnapshot};
 use vela_win::mdns::MdnsAdvertiser;
 use vela_win::pairing::{self, PairingPayload};
+use vela_win::service;
 use vela_win::session::{
     self, HostPlatform, SessionStatusSnapshot, StartedVideoSession, VideoSessionRequest,
 };
 use vela_win::usb_bridge::{DEFAULT_USB_BRIDGE_PORT, UsbAdbBridgeWatcher};
 use vela_win::windows_mgr::WindowManager;
+use vela_win::windows_mgr::interaction::{
+    ActiveAppInfo, ActiveAppWatcher, EditableFocusProber, EditableFocusResult, FocusArbitrator,
+    FocusDecision, query_foreground_app,
+};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,6 +53,10 @@ struct CliOptions {
     probe_encoder: bool,
     headless: bool,
     start_hidden: bool,
+    service: bool,
+    install_service: bool,
+    uninstall_service: bool,
+    session_agent: bool,
     port_override: Option<u16>,
 }
 
@@ -61,6 +77,14 @@ where
             opts.headless = true;
         } else if arg == "--background" || arg == "--hidden" {
             opts.start_hidden = true;
+        } else if arg == "--service" {
+            opts.service = true;
+        } else if arg == "--install-service" {
+            opts.install_service = true;
+        } else if arg == "--uninstall-service" {
+            opts.uninstall_service = true;
+        } else if arg == "--session-agent" {
+            opts.session_agent = true;
         } else if arg == "--port" {
             let val = iter
                 .next()
@@ -77,13 +101,69 @@ where
     Ok(opts)
 }
 
-/// Live OS-backed `HostPlatform` bridging `SessionController` to Win32/WGC/MF/WASAPI backends.
+/// Named Win32 mutex guard coordinating single-instance `--session-agent` execution.
+struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Acquires a Windows named mutex for single-instance coordination, retrying briefly during
+/// rapid session switches while a departing instance exits. Returns `Ok(None)` if another
+/// instance remains active after the grace window.
+fn acquire_single_instance_guard(mutex_name: &str) -> Result<Option<SingleInstanceGuard>> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::core::HSTRING;
+
+        let wide = HSTRING::from(mutex_name);
+        for attempt in 0..10 {
+            let handle = unsafe { CreateMutexW(None, false, &wide) }
+                .with_context(|| format!("CreateMutexW({mutex_name}) failed"))?;
+            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if !already_exists {
+                return Ok(Some(SingleInstanceGuard { handle }));
+            }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mutex_name;
+        Ok(Some(SingleInstanceGuard {}))
+    }
+}
+
+/// Live OS-backed `HostPlatform` bridging `SessionController` to Win32/WGC/MF/WASAPI/VDD/UIA backends.
 struct LiveWindowsPlatform {
     host_name: String,
     p2p_endpoint_id: String,
     config: Arc<RwLock<HostConfig>>,
     prefer_virtual_flag: Arc<AtomicBool>,
+    vdd: Arc<VirtualDisplayManager>,
     windows_mgr: WindowManager,
+    active_app_watcher: ActiveAppWatcher,
+    focus_prober: Mutex<Option<EditableFocusProber>>,
+    focus_arbitrator: FocusArbitrator,
+    lock_monitor: Mutex<Option<LockStateMonitor>>,
     audio: WasapiLoopbackController,
     cursor: CursorTrackerController,
     host_clip_tx: broadcast::Sender<String>,
@@ -95,6 +175,7 @@ impl LiveWindowsPlatform {
         p2p_endpoint_id: String,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
+        vdd: Arc<VirtualDisplayManager>,
         host_clip_tx: broadcast::Sender<String>,
     ) -> Self {
         Self {
@@ -102,7 +183,12 @@ impl LiveWindowsPlatform {
             p2p_endpoint_id,
             config,
             prefer_virtual_flag,
+            vdd,
             windows_mgr: WindowManager::new(),
+            active_app_watcher: ActiveAppWatcher::new(),
+            focus_prober: Mutex::new(None),
+            focus_arbitrator: FocusArbitrator::new(),
+            lock_monitor: Mutex::new(None),
             audio: WasapiLoopbackController::new(),
             cursor: CursorTrackerController::new(),
             host_clip_tx,
@@ -111,6 +197,13 @@ impl LiveWindowsPlatform {
 
     fn prefer_virtual(&self) -> bool {
         self.prefer_virtual_flag.load(Ordering::Relaxed)
+    }
+
+    fn resolved_monitor_bounds(&self) -> (i32, i32, i32, i32) {
+        self.vdd
+            .active_device_name()
+            .and_then(|dev| display::monitor_bounds_for_device(&dev))
+            .unwrap_or_else(|| display::target_monitor_bounds(self.prefer_virtual()))
     }
 }
 
@@ -135,31 +228,67 @@ impl HostPlatform for LiveWindowsPlatform {
         self.config.read().map(|c| c.clipboard_sync).unwrap_or(true)
     }
 
+    fn target_monitor_bounds(&self) -> (i32, i32, i32, i32) {
+        self.resolved_monitor_bounds()
+    }
+
+    fn current_cursor_screen_pos(&self) -> Option<(i32, i32)> {
+        input::current_cursor_screen_pos()
+    }
+
+    fn ensure_virtual_display(&self, spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
+        if !self.prefer_virtual() {
+            let _ = self.vdd.restore_and_release();
+            return None;
+        }
+        Some(self.vdd.ensure_display(spec))
+    }
+
+    fn set_display_placement(&self, placement: DisplayPlacement) -> Option<VirtualDisplayResult> {
+        self.vdd.set_placement(placement)
+    }
+
+    fn active_display_device_name(&self) -> Option<String> {
+        self.vdd.active_device_name()
+    }
+
+    fn restore_virtual_display(&self) {
+        let _ = self.vdd.restore_and_release();
+    }
+
     fn inject_input(&self, event: &InputEvent) {
-        let bounds = display::target_monitor_bounds(self.prefer_virtual());
+        let bounds = self.resolved_monitor_bounds();
+        self.focus_arbitrator.record_remote_input_now();
         input::dispatch_input_event(event, bounds);
+        self.focus_arbitrator.record_remote_input_now();
     }
 
     fn inject_fast_input(&self, pkt: &FastInputPacket) {
-        let bounds = display::target_monitor_bounds(self.prefer_virtual());
+        let bounds = self.resolved_monitor_bounds();
+        self.focus_arbitrator.record_remote_input_now();
         input::dispatch_fast_input(pkt, bounds);
+        self.focus_arbitrator.record_remote_input_now();
     }
 
     fn switch_space(&self, direction: i8) {
+        self.focus_arbitrator.record_remote_input_now();
         input::dispatch_switch_space(direction);
+        self.focus_arbitrator.record_remote_input_now();
     }
 
     fn pinch_zoom(&self, scale_delta: f32, _x_norm: f32, _y_norm: f32) {
+        self.focus_arbitrator.record_remote_input_now();
         input::dispatch_pinch_zoom(scale_delta);
+        self.focus_arbitrator.record_remote_input_now();
     }
 
     fn list_windows(&self) -> Vec<WindowInfo> {
-        let bounds = display::target_monitor_bounds(self.prefer_virtual());
+        let bounds = self.resolved_monitor_bounds();
         self.windows_mgr.list_windows(bounds)
     }
 
     fn pull_window(&self, window_id: u32) {
-        let bounds = display::target_monitor_bounds(self.prefer_virtual());
+        let bounds = self.resolved_monitor_bounds();
         self.windows_mgr.pull_window(window_id, bounds);
     }
 
@@ -173,6 +302,109 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn focus_window(&self, window_id: u32) {
         self.windows_mgr.focus_window(window_id);
+    }
+
+    fn collect_missing_app_icons(
+        &self,
+        windows: &[WindowInfo],
+        sent_bundle_ids: &mut HashSet<String>,
+    ) -> Vec<AppIconEntry> {
+        self.windows_mgr
+            .collect_missing_app_icons(windows, sent_bundle_ids)
+            .into_iter()
+            .map(|(bundle_id, png_base64)| AppIconEntry {
+                bundle_id,
+                png_base64,
+            })
+            .collect()
+    }
+
+    fn capture_window_thumbnails(
+        &self,
+        max_width: u16,
+        max_height: u16,
+    ) -> Vec<WindowThumbnailEntry> {
+        self.windows_mgr
+            .capture_window_thumbnails(max_width, max_height)
+    }
+
+    fn query_foreground_app(&self) -> Option<ActiveAppInfo> {
+        query_foreground_app()
+    }
+
+    fn start_active_app_watcher(&self, tx: mpsc::Sender<ActiveAppInfo>) {
+        self.active_app_watcher.stop();
+        self.active_app_watcher.start(move |info| {
+            let _ = tx.try_send(info);
+        });
+    }
+
+    fn stop_active_app_watcher(&self) {
+        self.active_app_watcher.stop();
+    }
+
+    fn start_focus_prober(&self, tx: mpsc::Sender<EditableFocusResult>) {
+        let prober = EditableFocusProber::start(move |res| {
+            let _ = tx.try_send(res);
+        });
+        if let Ok(mut guard) = self.focus_prober.lock() {
+            *guard = Some(prober);
+        }
+    }
+
+    fn probe_editable_focus_after_click(
+        &self,
+        screen_x: i32,
+        screen_y: i32,
+        monitor_bounds: (i32, i32, i32, i32),
+    ) {
+        if let Ok(guard) = self.focus_prober.lock()
+            && let Some(prober) = guard.as_ref()
+        {
+            prober.probe_after_click(screen_x, screen_y, monitor_bounds);
+        }
+    }
+
+    fn stop_focus_prober(&self) {
+        if let Ok(mut guard) = self.focus_prober.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    fn record_remote_input(&self) {
+        self.focus_arbitrator.record_remote_input_now();
+    }
+
+    fn check_focus_click(&self, force_borrow: bool) -> FocusDecision {
+        self.focus_arbitrator.check_click(force_borrow)
+    }
+
+    fn confirm_focus_borrow(&self) {
+        self.focus_arbitrator.confirm_borrow_now();
+    }
+
+    fn probe_lock_state(&self) -> LockStateSnapshot {
+        lock_screen::probe_lock_state()
+    }
+
+    fn start_lock_monitor(&self, tx: mpsc::Sender<LockStateSnapshot>) {
+        let monitor = LockStateMonitor::start(move |snap| {
+            let _ = tx.try_send(snap);
+        });
+        if let Ok(mut guard) = self.lock_monitor.lock() {
+            *guard = Some(monitor);
+        }
+    }
+
+    fn stop_lock_monitor(&self) {
+        if let Ok(mut guard) = self.lock_monitor.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    fn capture_lock_screen_frame(&self, gop_id: u32, frame_id: u32) -> Option<EncodedStillFrame> {
+        let _ = lock_screen::switch_current_thread_to_input_desktop();
+        capture_gdi_still_frame(gop_id, frame_id).ok()
     }
 
     fn set_clipboard_text(&self, text: &str) {
@@ -194,7 +426,8 @@ impl HostPlatform for LiveWindowsPlatform {
     fn start_video_session(
         &self,
         req: VideoSessionRequest,
-        tx: mpsc::Sender<EncodedVideoFrame>,
+        video_tx: mpsc::Sender<EncodedVideoFrame>,
+        still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
     ) -> Option<StartedVideoSession> {
         let cfg = CaptureConfig {
             width: req.width,
@@ -205,8 +438,15 @@ impl HostPlatform for LiveWindowsPlatform {
             prefer_virtual_display: self.prefer_virtual(),
             hide_cursor: req.hide_cursor,
         };
+        let extras = CaptureExtras {
+            color_mode: req.color_mode,
+            target_device_name: req
+                .target_device_name
+                .or_else(|| self.vdd.active_device_name()),
+        };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
-        let handle = spawn_capture_loop(cfg, Arc::clone(&control), tx);
+        let handle =
+            spawn_capture_loop_with_still(cfg, extras, Arc::clone(&control), video_tx, still_tx);
         Some(StartedVideoSession::new(control, Some(handle)))
     }
 
@@ -223,10 +463,20 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
-        self.cursor
-            .start(Arc::clone(&self.prefer_virtual_flag), move |hdr, png| {
+        let vdd = Arc::clone(&self.vdd);
+        let prefer_virtual = Arc::clone(&self.prefer_virtual_flag);
+        self.cursor.start_with_bounds(
+            move || {
+                vdd.active_device_name()
+                    .and_then(|dev| display::monitor_bounds_for_device(&dev))
+                    .unwrap_or_else(|| {
+                        display::target_monitor_bounds(prefer_virtual.load(Ordering::Relaxed))
+                    })
+            },
+            move |hdr, png| {
                 let _ = tx.try_send((hdr, png));
-            });
+            },
+        );
     }
 
     fn stop_cursor_tracker(&self) {
@@ -338,6 +588,18 @@ fn main() -> Result<()> {
         .init();
 
     let opts = parse_cli_args(std::env::args_os().skip(1))?;
+
+    if opts.service {
+        return service::run_windows_service();
+    }
+    if opts.install_service {
+        let exe = std::env::current_exe().context("failed to resolve current executable path")?;
+        return service::install_service(&exe);
+    }
+    if opts.uninstall_service {
+        return service::uninstall_service();
+    }
+
     let mut cfg = HostConfig::load_default().unwrap_or_default();
     if let Some(p) = opts.port_override {
         cfg.port = p;
@@ -369,8 +631,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Single-instance coordination for `--session-agent` (prevents duplicate SYSTEM agents during
+    // rapid console/RDP session transitions).
+    let _instance_guard = if opts.session_agent {
+        match acquire_single_instance_guard(r"Global\VelaWinSessionAgent")? {
+            Some(guard) => Some(guard),
+            None => {
+                info!("Another Vela --session-agent instance is already active; exiting cleanly.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
+    let vdd = Arc::new(VirtualDisplayManager::new());
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
@@ -409,13 +686,14 @@ fn main() -> Result<()> {
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
     let actual_port = server.local_addr()?.port();
     info!(
-        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={})",
+        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={})",
         &fp[..16],
         if p2p_endpoint_id.is_empty() {
             "off"
         } else {
             &p2p_endpoint_id[..p2p_endpoint_id.len().min(12)]
-        }
+        },
+        service::is_running_as_system()
     );
 
     let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
@@ -435,6 +713,7 @@ fn main() -> Result<()> {
         p2p_endpoint_id.clone(),
         Arc::clone(&config_arc),
         Arc::clone(&prefer_virtual_flag),
+        Arc::clone(&vdd),
         host_clip_tx.clone(),
     ));
 
@@ -444,7 +723,7 @@ fn main() -> Result<()> {
         session::run_server_loop(server_bg, platform_bg, status_tx).await;
     });
 
-    if opts.headless {
+    if opts.headless || opts.session_agent {
         let pairing = PairingPayload::new(
             &host_name,
             &lan_ip,
@@ -453,11 +732,22 @@ fn main() -> Result<()> {
             &fp,
             &p2p_endpoint_id,
         );
-        println!("PAIRING_JSON={}", pairing.to_json());
-        info!("Running Vela Windows Host in --headless mode; press Ctrl+C to exit.");
+        if opts.headless {
+            println!("PAIRING_JSON={}", pairing.to_json());
+        }
+        info!(
+            "Running Vela Windows Host in {} mode (system={}); awaiting termination signal.",
+            if opts.session_agent {
+                "--session-agent"
+            } else {
+                "--headless"
+            },
+            service::is_running_as_system()
+        );
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
+        let _ = vdd.restore_and_release();
         server.close();
         return Ok(());
     }
@@ -478,6 +768,7 @@ fn main() -> Result<()> {
             status_rx,
             opts.start_hidden,
         )?;
+        let _ = vdd.restore_and_release();
         server.close();
     }
 
@@ -488,6 +779,7 @@ fn main() -> Result<()> {
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
+        let _ = vdd.restore_and_release();
         server.close();
     }
 
@@ -505,14 +797,18 @@ mod windows_shell {
     use tokio::sync::{broadcast, watch};
     use vela_win::clipboard;
     use vela_win::config::{self, HostConfig};
-    use vela_win::display::{self, VIRTUAL_DISPLAY_GUIDE_URL};
+    use vela_win::display;
+    use vela_win::display::vdd::detect_installed_vdd_driver;
     use vela_win::pairing::PairingPayload;
+    use vela_win::service;
     use vela_win::session::SessionStatusSnapshot;
     use vela_win::tray::{
         CMD_TRAY_CHECK_UPDATES, CMD_TRAY_COPY_PAIRING, CMD_TRAY_QUIT, CMD_TRAY_SHOW,
         TrayController, TrayMenuState,
     };
-    use vela_win::ui_window::{HostToUi, UiToHost, VelaUiWindow, open_external_url};
+    use vela_win::ui_window::{
+        HostToUi, UiToHost, VelaUiWindow, format_vdd_driver_label, open_external_url,
+    };
     use vela_win::updater;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -561,6 +857,7 @@ mod windows_shell {
             let qr_svg = pairing.to_qr_svg().unwrap_or_default();
             let disp = display::probe_displays(cfg.prefer_virtual_display);
             let session = self.status_rx.borrow().clone();
+            let vdd_kind = detect_installed_vdd_driver();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
                 host_name: self.host_name.clone(),
@@ -572,7 +869,9 @@ mod windows_shell {
                 config: cfg,
                 display: disp,
                 session,
-                virtual_display_guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+                virtual_display_guide_url: vdd_kind.guide_url().to_string(),
+                vdd_driver: format_vdd_driver_label(vdd_kind).to_string(),
+                service_mode_active: service::is_running_as_system(),
             }
         }
 
@@ -894,45 +1193,58 @@ mod tests {
         assert_eq!(
             parse_cli_args(args(&["--background", "--port", "47891"])).unwrap(),
             CliOptions {
-                smoke: false,
-                probe_capture: false,
-                probe_encoder: false,
-                headless: false,
                 start_hidden: true,
                 port_override: Some(47891),
+                ..CliOptions::default()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--probe-capture"])).unwrap(),
             CliOptions {
-                smoke: false,
                 probe_capture: true,
-                probe_encoder: false,
-                headless: false,
-                start_hidden: false,
-                port_override: None,
+                ..CliOptions::default()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--headless"])).unwrap(),
             CliOptions {
-                smoke: false,
-                probe_capture: false,
-                probe_encoder: false,
                 headless: true,
-                start_hidden: false,
-                port_override: None,
+                ..CliOptions::default()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
-                probe_capture: false,
-                probe_encoder: false,
-                headless: false,
-                start_hidden: false,
-                port_override: None,
+                ..CliOptions::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--service"])).unwrap(),
+            CliOptions {
+                service: true,
+                ..CliOptions::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--install-service"])).unwrap(),
+            CliOptions {
+                install_service: true,
+                ..CliOptions::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--uninstall-service"])).unwrap(),
+            CliOptions {
+                uninstall_service: true,
+                ..CliOptions::default()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--session-agent"])).unwrap(),
+            CliOptions {
+                session_agent: true,
+                ..CliOptions::default()
             }
         );
         assert!(parse_cli_args(args(&["--unknown"])).is_err());
