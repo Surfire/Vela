@@ -61,4 +61,33 @@ class ReconnectBackoffTest {
         assertNull(backoff.nextDelayMs())
         assertEquals(1, backoff.attemptCount)
     }
+
+    @Test
+    fun jitterAppliesSymmetricBoundsAndNetworkRecoveryResetsExhaustion() {
+        val lowJitter = ReconnectBackoff(
+            delaysMs = listOf(1000L, 2000L),
+            jitterFraction = 0.2,
+            randomUnit = { 0.0 }
+        )
+        assertEquals(800L, lowJitter.nextDelayMs())
+        assertEquals(1600L, lowJitter.nextDelayMs())
+        assertNull(lowJitter.nextDelayMs())
+
+        // Network change re-arms exhausted backoff!
+        assertTrue(lowJitter.onNetworkAvailable())
+        assertEquals(0, lowJitter.attemptCount)
+        assertEquals(800L, lowJitter.nextDelayMs())
+
+        // Cancelled backoff must NOT re-arm on network change
+        lowJitter.cancel()
+        assertFalse(lowJitter.onNetworkAvailable())
+        assertNull(lowJitter.nextDelayMs())
+
+        val highJitter = ReconnectBackoff(
+            delaysMs = listOf(1000L),
+            jitterFraction = 0.2,
+            randomUnit = { 1.0 }
+        )
+        assertEquals(1200L, highJitter.nextDelayMs())
+    }
 }

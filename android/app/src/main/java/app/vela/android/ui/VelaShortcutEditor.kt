@@ -91,7 +91,7 @@ fun VelaShortcutEditorSheetContent(
                     singleLine = true,
                     placeholder = {
                         Text(
-                            text = "自定义名称（留空自动生成：$autoLabel，如 Lumen）",
+                            text = "自定义名称（留空自动生成：$autoLabel，如 聚焦搜索）",
                             fontSize = 12.sp,
                             color = VelaColors.TextTertiary,
                             maxLines = 1,
@@ -154,11 +154,11 @@ fun VelaShortcutEditorSheetContent(
                             onAddShortcut(newShortcut)
                             customLabel = ""
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentBlue),
+                        colors = ButtonDefaults.buttonColors(containerColor = VelaColors.AccentCyan),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Text("添加", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("添加", color = VelaColors.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
@@ -186,8 +186,8 @@ fun VelaShortcutEditorSheetContent(
                             Text(
                                 text = spec.label,
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (selected) Color.White else VelaColors.TextPrimary,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) VelaColors.OnAccent else VelaColors.TextPrimary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }

@@ -129,4 +129,20 @@ class StillFrameGuardTest {
         org.junit.Assert.assertEquals(0, w3)
         org.junit.Assert.assertEquals(0, h3)
     }
+
+    @Test
+    fun videoCodecConfigKeyTracksTenBitAndChroma444Changes() {
+        val base = VideoCodecConfigKey.fromFrame(1920, 1080, codecId = 2, flags = 0x01)
+        val tenBit = VideoCodecConfigKey.fromFrame(1920, 1080, codecId = 2, flags = 0x01 or 0x04)
+        val chroma444 = VideoCodecConfigKey.fromFrame(1920, 1080, codecId = 2, flags = 0x01 or 0x08)
+
+        assertFalse(base.isTenBit)
+        assertFalse(base.isChroma444)
+        assertTrue(tenBit.isTenBit)
+        assertFalse(tenBit.isChroma444)
+        assertTrue(chroma444.isChroma444)
+        org.junit.Assert.assertNotEquals(base, tenBit)
+        org.junit.Assert.assertNotEquals(base, chroma444)
+        org.junit.Assert.assertNotEquals(tenBit, chroma444)
+    }
 }

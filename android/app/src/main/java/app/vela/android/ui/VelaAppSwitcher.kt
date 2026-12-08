@@ -43,8 +43,8 @@ import app.vela.android.MacWindowItem
 import kotlin.math.abs
 
 private val MonogramPalette = listOf(
-    Color(0xFF0A84FF) to Color(0xFF0056CC),
-    Color(0xFF5E5CE6) to Color(0xFF3634A3),
+    Color(0xFF2AD1E3) to Color(0xFF0E7C91),
+    Color(0xFF149EB8) to Color(0xFF085970),
     Color(0xFF30D158) to Color(0xFF1A8E38),
     Color(0xFFFF9F0A) to Color(0xFFC86F00),
     Color(0xFFFF375F) to Color(0xFFC1193F),
@@ -146,7 +146,7 @@ fun CapsuleAppSwitcherButton(
                     ) {
                         Text(
                             text = pulledWindows.size.coerceAtMost(9).toString(),
-                            color = Color.White,
+                            color = VelaColors.OnAccent,
                             fontSize = 8.sp,
                             fontWeight = FontWeight.Bold,
                             lineHeight = 8.sp
@@ -298,16 +298,24 @@ fun VelaAppSwitcherSheetContent(
         base.sortedWith(compareByDescending<MacWindowItem> { it.onVirtual }.thenBy { it.displayIndex })
     }
 
-    val shimmerTransition = rememberInfiniteTransition(label = "thumbShimmer")
-    val shimmerAlpha by shimmerTransition.animateFloat(
-        initialValue = 0.06f,
-        targetValue = 0.16f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "thumbShimmerAlpha"
-    )
+    val needsShimmer = remember(filteredWindows, windowThumbnails) {
+        filteredWindows.any { windowThumbnails[it.windowId] == null }
+    }
+    val shimmerAlpha = if (needsShimmer) {
+        val shimmerTransition = rememberInfiniteTransition(label = "thumbShimmer")
+        val animated by shimmerTransition.animateFloat(
+            initialValue = 0.06f,
+            targetValue = 0.16f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "thumbShimmerAlpha"
+        )
+        animated
+    } else {
+        0.08f
+    }
 
     Column(
         modifier = Modifier
@@ -392,7 +400,9 @@ fun VelaAppSwitcherSheetContent(
         }
 
         // Responsive Visual Card Grid (2 cols Phone Portrait / 3 cols Landscape & Foldable / 4 cols Tablet)
-        val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
+        val config = LocalConfiguration.current
+        val screenWidthDp = config.screenWidthDp.dp
+        val dynamicGridMaxHeight = (config.screenHeightDp * 0.68f).dp.coerceIn(220.dp, 640.dp)
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val layoutWidth = maxOf(maxWidth, screenWidthDp)
             val columns = when {
@@ -415,7 +425,7 @@ fun VelaAppSwitcherSheetContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 520.dp)
+                        .heightIn(max = dynamicGridMaxHeight)
                 ) {
                     items(filteredWindows, key = { it.windowId }) { w ->
                         MissionControlWindowCard(

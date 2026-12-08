@@ -1,0 +1,306 @@
+package app.vela.android.transport
+
+import android.view.Surface
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class VelaNativeClientLockTest {
+
+    private class FakeNativeBridge : VelaNativeBridge {
+        private val nextHandle = AtomicLong(100L)
+        private val liveHandles = ConcurrentHashMap.newKeySet<Long>()
+        val useAfterFreeViolations = AtomicInteger(0)
+        val totalControlWrites = AtomicInteger(0)
+        val totalFastInputs = AtomicInteger(0)
+        val totalDisconnects = AtomicInteger(0)
+        @Volatile
+        var lastControlJson: String = ""
+        @Volatile
+        var connectHook: (() -> Unit)? = null
+
+        override fun connect(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            callback: VelaNativeCallback
+        ): Long {
+            connectHook?.invoke()
+            val h = nextHandle.incrementAndGet()
+            liveHandles.add(h)
+            callback.onConnected("192.168.1.10:47890", "a".repeat(64))
+            return h
+        }
+
+        private fun checkLive(handle: Long): Boolean {
+            if (!liveHandles.contains(handle)) {
+                useAfterFreeViolations.incrementAndGet()
+                return false
+            }
+            return true
+        }
+
+        override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean {
+            if (!checkLive(handle)) return false
+            lastControlJson = String(jsonBytes, Charsets.UTF_8)
+            totalControlWrites.incrementAndGet()
+            return true
+        }
+
+        override fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean = checkLive(handle)
+
+        override fun setDownloadDir(handle: Long, dirPath: String): Boolean = checkLive(handle)
+
+        override fun attachVideoSurface(handle: Long, surface: Surface): Boolean = checkLive(handle)
+
+        override fun detachVideoSurface(handle: Long) {
+            checkLive(handle)
+        }
+
+        override fun sendFastInput(
+            handle: Long,
+            op: Int,
+            flags: Int,
+            aux: Int,
+            f0: Float,
+            f1: Float,
+            f2: Float,
+            f3: Float,
+            f4: Float
+        ): Boolean {
+            if (!checkLive(handle)) return false
+            totalFastInputs.incrementAndGet()
+            return true
+        }
+
+        override fun rebindNetwork(handle: Long): Boolean = checkLive(handle)
+
+        override fun pollNdkTelemetry(handle: Long): LongArray? {
+            checkLive(handle)
+            return null
+        }
+
+        override fun disconnect(handle: Long) {
+            if (!liveHandles.remove(handle)) {
+                useAfterFreeViolations.incrementAndGet()
+            }
+            totalDisconnects.incrementAndGet()
+        }
+
+        fun liveCount(): Int = liveHandles.size
+    }
+
+    private class FakeRfbBridge : VelaRfbBridge {
+        private val nextHandle = AtomicLong(500L)
+        private val liveHandles = ConcurrentHashMap.newKeySet<Long>()
+        val useAfterFreeViolations = AtomicInteger(0)
+        val totalOps = AtomicInteger(0)
+        val totalDisconnects = AtomicInteger(0)
+
+        override fun connect(
+            endpoints: Array<String>,
+            username: String,
+            password: String,
+            autoTypeUnlock: Boolean,
+            callback: VelaRfbCallback
+        ): Long {
+            val h = nextHandle.incrementAndGet()
+            liveHandles.add(h)
+            return h
+        }
+
+        private fun checkLive(handle: Long) {
+            if (!liveHandles.contains(handle)) {
+                useAfterFreeViolations.incrementAndGet()
+            } else {
+                totalOps.incrementAndGet()
+            }
+        }
+
+        override fun typePasswordUnlock(handle: Long, password: String) = checkLive(handle)
+        override fun sendPointer(handle: Long, xNorm: Float, yNorm: Float, buttonMask: Int) = checkLive(handle)
+        override fun sendKey(handle: Long, keysym: Int, down: Boolean) = checkLive(handle)
+        override fun setPaused(handle: Long, paused: Boolean) = checkLive(handle)
+
+        override fun disconnect(handle: Long) {
+            if (!liveHandles.remove(handle)) {
+                useAfterFreeViolations.incrementAndGet()
+            }
+            totalDisconnects.incrementAndGet()
+        }
+
+        fun liveCount(): Int = liveHandles.size
+    }
+
+    private val noopCallback = object : VelaNativeCallback {
+        override fun onConnected(remoteAddr: String, fingerprintHex: String) {}
+        override fun onDisconnected(reason: String) {}
+        override fun onError(error: String) {}
+        override fun onControlJson(json: String) {}
+        override fun onVideoFrame(gopId: Int, frameId: Int, ptsUs: Long, width: Int, height: Int, codec: Int, flags: Int, payload: ByteArray) {}
+        override fun onStillFrame(gopId: Int, frameId: Int, width: Int, height: Int, format: Int, payload: ByteArray) {}
+    }
+
+    private val noopRfbCallback = object : VelaRfbCallback {
+        override fun onRfbConnected(width: Int, height: Int, serverName: String) {}
+        override fun onRfbFrame(width: Int, height: Int, rgba: ByteArray) {}
+        override fun onRfbError(message: String) {}
+        override fun onRfbDisconnected(reason: String) {}
+    }
+
+    @Test
+    fun nativeClientReadWriteLockPreventsUseAfterFreeUnderConcurrentTeardown() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        val stop = AtomicBoolean(false)
+        val pool = Executors.newFixedThreadPool(5)
+        val ready = CountDownLatch(4)
+        val done = CountDownLatch(5)
+
+        repeat(4) { idx ->
+            pool.execute {
+                ready.countDown()
+                while (!stop.get()) {
+                    if (idx % 2 == 0) {
+                        client.sendFastPointerDelta(1.5f, -0.5f)
+                    } else {
+                        client.requestKeyframe()
+                    }
+                }
+                done.countDown()
+            }
+        }
+
+        pool.execute {
+            ready.await(2, TimeUnit.SECONDS)
+            repeat(80) {
+                client.disconnect()
+                client.connect(listOf("192.168.1.10:47890"), "", noopCallback)
+            }
+            client.disconnect()
+            stop.set(true)
+            done.countDown()
+        }
+
+        assertTrue(done.await(10, TimeUnit.SECONDS))
+        pool.shutdownNow()
+
+        assertEquals("Zero native UAF violations permitted", 0, bridge.useAfterFreeViolations.get())
+        assertEquals("All native handles cleanly released", 0, bridge.liveCount())
+        assertTrue(bridge.totalDisconnects.get() >= 81)
+        assertTrue(bridge.totalControlWrites.get() + bridge.totalFastInputs.get() > 0)
+    }
+
+    @Test
+    fun concurrentDisconnectDuringInFlightConnectCleansUpStaleHandle() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        val enteredConnect = CountDownLatch(1)
+        val releaseConnect = CountDownLatch(1)
+        bridge.connectHook = {
+            enteredConnect.countDown()
+            releaseConnect.await(3, TimeUnit.SECONDS)
+        }
+
+        val connectResult = AtomicBoolean(true)
+        val t = Thread {
+            connectResult.set(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+        }
+        t.start()
+        assertTrue(enteredConnect.await(2, TimeUnit.SECONDS))
+
+        // User exits session while nativeConnectEx is still dialing
+        client.disconnect()
+        releaseConnect.countDown()
+        t.join(3000L)
+
+        assertFalse("In-flight connect superseded by disconnect must return false", connectResult.get())
+        assertEquals("Stale handle must be immediately freed", 0, bridge.liveCount())
+        assertEquals(0, bridge.useAfterFreeViolations.get())
+    }
+
+    @Test
+    fun rfbClientReadWriteLockPreventsUseAfterFreeUnderConcurrentTeardown() {
+        val bridge = FakeRfbBridge()
+        val rfb = VelaRfbClient(bridge)
+        assertTrue(rfb.connect(listOf("192.168.1.10:5900"), "user", "pass", false, noopRfbCallback))
+
+        val stop = AtomicBoolean(false)
+        val pool = Executors.newFixedThreadPool(4)
+        val ready = CountDownLatch(3)
+        val done = CountDownLatch(4)
+
+        repeat(3) { idx ->
+            pool.execute {
+                ready.countDown()
+                while (!stop.get()) {
+                    when (idx) {
+                        0 -> rfb.sendPointer(0.5f, 0.5f, 1)
+                        1 -> rfb.sendKeyTap(VelaRfbClient.KEYSYM_RETURN)
+                        else -> rfb.setPaused(false)
+                    }
+                }
+                done.countDown()
+            }
+        }
+
+        pool.execute {
+            ready.await(2, TimeUnit.SECONDS)
+            repeat(60) {
+                rfb.disconnect()
+                rfb.connect(listOf("192.168.1.10:5900"), "user", "pass", false, noopRfbCallback)
+            }
+            rfb.disconnect()
+            stop.set(true)
+            done.countDown()
+        }
+
+        assertTrue(done.await(10, TimeUnit.SECONDS))
+        pool.shutdownNow()
+
+        assertEquals(0, bridge.useAfterFreeViolations.get())
+        assertEquals(0, bridge.liveCount())
+        assertTrue(bridge.totalOps.get() > 0)
+    }
+
+    @Test
+    fun sendHelloIncludesOptionalPairingTokenAndClientIdOnlyWhenPresent() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", noopCallback))
+
+        assertTrue(client.sendHello("TestPhone", 1080, 2400, 2, portrait = true))
+        val plain = JSONObject(bridge.lastControlJson).getJSONObject("Hello")
+        assertFalse(plain.has("pairing_token"))
+        assertFalse(plain.has("client_id"))
+
+        assertTrue(
+            client.sendHello(
+                "TestPhone",
+                1080,
+                2400,
+                2,
+                portrait = true,
+                pairingToken = "tok-1234",
+                clientId = "cid-99"
+            )
+        )
+        val authed = JSONObject(bridge.lastControlJson).getJSONObject("Hello")
+        assertEquals("tok-1234", authed.getString("pairing_token"))
+        assertEquals("cid-99", authed.getString("client_id"))
+        client.disconnect()
+    }
+}

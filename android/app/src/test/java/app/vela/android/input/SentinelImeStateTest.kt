@@ -131,4 +131,32 @@ class SentinelImeStateTest {
         assertEquals("", state.currentComposing)
         assertEquals(3, resets)
     }
+
+    @Test
+    fun focusLossCancelNeverLeaksRawUncommittedPinyin() {
+        val composingEvents = mutableListOf<String>()
+        val committed = mutableListOf<String>()
+        var resets = 0
+
+        val state = SentinelImeState(
+            onComposingChanged = { composingEvents.add(it) },
+            onCommitText = { committed.add(it) },
+            onBackspace = {},
+            onEnter = {},
+            onResetBuffer = { resets++ }
+        )
+
+        state.onSetComposingText("nihaoshijie")
+        state.onFinishComposing(allowCommit = false)
+        assertTrue("Focus loss must NOT commit raw Pinyin", committed.isEmpty())
+        assertEquals("", state.currentComposing)
+        assertEquals(listOf("nihaoshijie", ""), composingEvents)
+        assertEquals(1, resets)
+
+        state.onSetComposingText("ceshi")
+        state.onCancelComposing()
+        assertTrue(committed.isEmpty())
+        assertEquals("", state.currentComposing)
+        assertEquals(2, resets)
+    }
 }

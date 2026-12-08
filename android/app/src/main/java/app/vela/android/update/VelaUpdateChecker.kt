@@ -15,11 +15,14 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 
 /**
- * SemVer 2.0 version model with full prerelease precedence (`0.1.0-rc.1 < 0.1.0-rc.2 < 0.1.0`).
+ * Strict SemVer 2.0 version model (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`) with full
+ * prerelease precedence (`0.1.0-rc.1 < 0.1.0-rc.2 < 0.1.0`) and rejection of malformed forms
+ * such as `"0.3"` or leading-zero identifiers like `"01.0.0"`.
  */
 data class VelaSemVer(
     val major: Int,
@@ -64,6 +67,25 @@ data class VelaSemVer(
     }
 
     companion object {
+        private fun parseStrictNonNegativeInt(token: String): Int? {
+            if (token.isEmpty()) return null
+            if (token.length > 1 && token[0] == '0') return null
+            if (!token.all { it in '0'..'9' }) return null
+            return token.toIntOrNull()?.takeIf { it >= 0 }
+        }
+
+        private fun isValidPrereleaseIdentifier(token: String): Boolean {
+            if (token.isEmpty()) return false
+            if (!token.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' || it == '-' }) {
+                return false
+            }
+            val isNumericOnly = token.all { it in '0'..'9' }
+            if (isNumericOnly && token.length > 1 && token[0] == '0') {
+                return false
+            }
+            return true
+        }
+
         fun parse(raw: String): VelaSemVer? {
             var s = raw.trim()
             if (s.startsWith("v", ignoreCase = true)) {
@@ -71,6 +93,8 @@ data class VelaSemVer(
             }
             val plusIdx = s.indexOf('+')
             if (plusIdx >= 0) {
+                val buildMeta = s.substring(plusIdx + 1)
+                if (buildMeta.isEmpty()) return null
                 s = s.substring(0, plusIdx)
             }
             if (s.isEmpty()) return null
@@ -80,19 +104,15 @@ data class VelaSemVer(
             val prePart = if (dashIdx >= 0) s.substring(dashIdx + 1) else ""
 
             val nums = corePart.split('.')
-            if (nums.size !in 2..3) return null
-            val major = nums[0].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-            val minor = nums[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-            val patch = if (nums.size == 3) {
-                nums[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-            } else {
-                0
-            }
+            if (nums.size != 3) return null
+            val major = parseStrictNonNegativeInt(nums[0]) ?: return null
+            val minor = parseStrictNonNegativeInt(nums[1]) ?: return null
+            val patch = parseStrictNonNegativeInt(nums[2]) ?: return null
 
             val prerelease = if (dashIdx >= 0) {
                 if (prePart.isEmpty()) return null
                 val parts = prePart.split('.')
-                if (parts.any { it.isEmpty() }) return null
+                if (parts.any { !isValidPrereleaseIdentifier(it) }) return null
                 parts
             } else {
                 emptyList()
@@ -125,6 +145,8 @@ data class VelaAndroidRelease(
 
 /**
  * Self-contained Android update checker & verified APK downloader/installer backed by GitHub Releases.
+ * Enforces an explicit HTTPS host allowlist (`github.com`, `objects.githubusercontent.com`) across
+ * manifests, APK downloads, and every HTTP redirect hop.
  */
 object VelaUpdateChecker {
     const val STABLE_MANIFEST_URL =
@@ -133,8 +155,37 @@ object VelaUpdateChecker {
         "https://api.github.com/repos/Surfire/Vela/releases?per_page=10"
     const val ANDROID_MANIFEST_ASSET_NAME = "vela-update-android.json"
 
+    private val ALLOWED_DOWNLOAD_HOSTS: Set<String> = setOf(
+        "github.com",
+        "objects.githubusercontent.com"
+    )
+    private val ALLOWED_METADATA_HOSTS: Set<String> = ALLOWED_DOWNLOAD_HOSTS + "api.github.com"
+
+    private const val MAX_REDIRECT_HOPS = 5
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
+
+    /**
+     * Pure JVM-testable allowlist check pinning release downloads strictly to HTTPS on
+     * `github.com` or `objects.githubusercontent.com` (rejecting HTTP, userinfo, and lookalike hosts).
+     */
+    fun isAllowedDownloadUrl(rawUrl: String): Boolean =
+        isAllowedHostUrl(rawUrl, ALLOWED_DOWNLOAD_HOSTS)
+
+    private fun isAllowedHostUrl(rawUrl: String, allowedHosts: Set<String>): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val uri = URI(trimmed)
+            if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+            if (!uri.rawUserInfo.isNullOrEmpty()) return false
+            if (uri.port != -1 && uri.port != 443) return false
+            val host = uri.host?.lowercase() ?: return false
+            host in allowedHosts
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     /**
      * Pure JVM-testable parser for `vela-update-android.json`.
@@ -147,13 +198,13 @@ object VelaUpdateChecker {
 
             val versionCode = obj.optInt("version_code", 0)
             val url = obj.optString("url", "").trim()
-            if (!url.startsWith("https://")) return null
+            if (!isAllowedDownloadUrl(url)) return null
 
             val sha256 = obj.optString("sha256", "").trim().lowercase()
             if (!isValidSha256Hex(sha256)) return null
 
             val notes = obj.optString("notes", "").trim()
-            val minSdk = obj.optInt("min_sdk", 30).coerceAtLeast(1)
+            val minSdk = obj.optInt("min_sdk", 29).coerceAtLeast(1)
 
             VelaAndroidRelease(
                 version = version.removePrefix("v").removePrefix("V"),
@@ -170,7 +221,7 @@ object VelaUpdateChecker {
 
     /**
      * Pure JVM-testable selector over GitHub Releases API JSON array: picks the highest SemVer
-     * non-draft release containing a `vela-update-android.json` asset.
+     * non-draft release containing a `vela-update-android.json` asset from an allowlisted host.
      */
     fun findLatestManifestUrlFromGitHubReleases(
         releasesJson: String,
@@ -195,7 +246,7 @@ object VelaUpdateChecker {
                     val assetName = asset.optString("name", "").trim()
                     if (assetName == ANDROID_MANIFEST_ASSET_NAME) {
                         val dl = asset.optString("browser_download_url", "").trim()
-                        if (dl.startsWith("https://")) {
+                        if (isAllowedDownloadUrl(dl)) {
                             manifestUrl = dl
                             break
                         }
@@ -256,7 +307,6 @@ object VelaUpdateChecker {
 
     /**
      * Queries GitHub Releases for a newer Android release on the requested [channel].
-     * Returns `Result.success(null)` when already up to date (or no release published yet).
      */
     suspend fun checkForUpdate(
         channel: VelaUpdateChannel,
@@ -272,7 +322,8 @@ object VelaUpdateChecker {
                         url = RELEASES_API_URL,
                         userAgent = "Vela-Android/$currentVersion",
                         accept = "application/vnd.github+json",
-                        allowNotFoundAsNull = true
+                        allowNotFoundAsNull = true,
+                        allowedHosts = ALLOWED_METADATA_HOSTS
                     ) ?: return@withContext Result.success(null)
                     findLatestManifestUrlFromGitHubReleases(
                         releasesJson = releasesBody,
@@ -285,7 +336,8 @@ object VelaUpdateChecker {
                 url = manifestUrl,
                 userAgent = "Vela-Android/$currentVersion",
                 accept = "application/json",
-                allowNotFoundAsNull = true
+                allowNotFoundAsNull = true,
+                allowedHosts = ALLOWED_DOWNLOAD_HOSTS
             ) ?: return@withContext Result.success(null)
 
             val release = parseReleaseManifest(manifestBody)
@@ -303,16 +355,17 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Streams the APK into `cacheDir/updates/vela-<version>.apk` while computing SHA-256.
-     * Deletes the downloaded file and throws [SecurityException] on any digest mismatch.
+     * Streams the APK into `cacheDir/updates/vela-<version>.apk` while verifying allowed hosts on
+     * every redirect hop and computing SHA-256. Deletes the file and throws [SecurityException]
+     * on any host or digest violation.
      */
     suspend fun downloadAndVerifyApk(
         context: Context,
         release: VelaAndroidRelease,
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.IO) {
-        if (!release.url.startsWith("https://")) {
-            throw SecurityException("仅允许通过 HTTPS 下载更新包")
+        if (!isAllowedDownloadUrl(release.url)) {
+            throw SecurityException("仅允许从 GitHub 官方发布源下载更新包")
         }
         val expectedHash = release.sha256.trim().lowercase()
         if (!isValidSha256Hex(expectedHash)) {
@@ -320,7 +373,6 @@ object VelaUpdateChecker {
         }
 
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // Clean up any stale APKs or partial downloads
         updatesDir.listFiles()?.forEach { old ->
             if (old.isFile && (old.name.endsWith(".apk") || old.name.endsWith(".part"))) {
                 old.delete()
@@ -331,12 +383,12 @@ object VelaUpdateChecker {
         val targetFile = File(updatesDir, "vela-$safeVersion.apk")
         val partFile = File(updatesDir, "vela-$safeVersion.apk.part")
 
-        val conn = (URL(release.url).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            setRequestProperty("User-Agent", "Vela-Android/${release.version}")
-        }
+        val conn = openPinnedHttpsConnection(
+            initialUrl = release.url,
+            userAgent = "Vela-Android/${release.version}",
+            accept = null,
+            allowedHosts = ALLOWED_DOWNLOAD_HOSTS
+        )
 
         try {
             val code = conn.responseCode
@@ -416,20 +468,64 @@ object VelaUpdateChecker {
         }
     }
 
+    private fun openPinnedHttpsConnection(
+        initialUrl: String,
+        userAgent: String,
+        accept: String?,
+        allowedHosts: Set<String>
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECT_HOPS) {
+            if (!isAllowedHostUrl(currentUrl, allowedHosts)) {
+                throw SecurityException("已拦截不受信任的更新下载地址")
+            }
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("User-Agent", userAgent)
+                if (accept != null) {
+                    setRequestProperty("Accept", accept)
+                }
+            }
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            ) {
+                val location = conn.getHeaderField("Location")?.trim()
+                conn.disconnect()
+                if (location.isNullOrEmpty() || hop == MAX_REDIRECT_HOPS) {
+                    throw IOException("更新地址重定向异常")
+                }
+                val resolved = URI(currentUrl).resolve(location).toString()
+                if (!isAllowedHostUrl(resolved, ALLOWED_DOWNLOAD_HOSTS)) {
+                    throw SecurityException("已拦截跳转到非官方域名的下载链接")
+                }
+                currentUrl = resolved
+                continue
+            }
+            return conn
+        }
+        throw IOException("更新地址重定向次数过多")
+    }
+
     private fun httpGetText(
         url: String,
         userAgent: String,
         accept: String,
-        allowNotFoundAsNull: Boolean
+        allowNotFoundAsNull: Boolean,
+        allowedHosts: Set<String>
     ): String? {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            setRequestProperty("User-Agent", userAgent)
-            setRequestProperty("Accept", accept)
-        }
+        val conn = openPinnedHttpsConnection(
+            initialUrl = url,
+            userAgent = userAgent,
+            accept = accept,
+            allowedHosts = allowedHosts
+        )
         return try {
             val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_NOT_FOUND && allowNotFoundAsNull) {

@@ -3,6 +3,8 @@ package app.vela.android.transport
 import android.content.Context
 import android.view.Surface
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 interface VelaNativeCallback {
     fun onConnected(remoteAddr: String, fingerprintHex: String)
@@ -52,15 +54,83 @@ interface VelaNativeCallback {
         shapeHash: Long,
         pngBytes: ByteArray?
     ) {}
+    /** Additive Wave 1 NDK Zero-GC first-frame notification. */
+    fun onNdkFirstFrame(width: Int, height: Int) {}
+    /** Additive Wave 1 NDK Zero-GC decoded video frame telemetry for StillFrameGuard & live FPS. */
+    fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {}
+    /** Additive Wave 1 NDK Zero-GC per-frame/periodic metadata update. */
+    fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) {}
+}
+
+/**
+ * Internal abstraction over JNI static methods so pure JVM concurrency tests can exercise
+ * `VelaNativeClient`'s `ReentrantReadWriteLock` handle lifecycle without loading `libvela_ffi.so`.
+ */
+internal interface VelaNativeBridge {
+    fun connect(
+        endpoints: Array<String>,
+        pinnedFingerprint: String,
+        p2pEndpointId: String,
+        p2pEnabled: Boolean,
+        customRelayUrl: String,
+        callback: VelaNativeCallback
+    ): Long
+
+    fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean
+    fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean
+    fun setDownloadDir(handle: Long, dirPath: String): Boolean
+    fun attachVideoSurface(handle: Long, surface: Surface): Boolean
+    fun detachVideoSurface(handle: Long)
+    fun sendFastInput(
+        handle: Long,
+        op: Int,
+        flags: Int,
+        aux: Int,
+        f0: Float,
+        f1: Float,
+        f2: Float,
+        f3: Float,
+        f4: Float
+    ): Boolean
+
+    fun rebindNetwork(handle: Long): Boolean
+    fun pollNdkTelemetry(handle: Long): LongArray?
+    fun disconnect(handle: Long)
 }
 
 /**
  * JNI bridge to shared Rust `libvela_ffi.so` (QUIC Stream-per-Frame, 1120B MTU,
  * TLS 1.3 SHA-256 pinning, Happy Eyeballs LAN/Tailscale concurrent connect).
+ *
+ * Handle safety:
+ * - Every `native*` invocation holds the shared `handleLock.readLock()` while checking `handle != 0L`.
+ * - `disconnect()` sets `closing = true` (preventing Tokio JNI callback re-entry deadlocks) and
+ *   acquires the exclusive `handleLock.writeLock()` to zero `handle = 0L` and tear down native state.
  */
-class VelaNativeClient {
+class VelaNativeClient internal constructor(
+    private val bridge: VelaNativeBridge
+) {
+    constructor() : this(JniNativeBridge)
+
+    private val handleLock = ReentrantReadWriteLock()
+    private val closing = AtomicBoolean(false)
+
     @Volatile
     private var handle: Long = 0L
+
+    private var disconnectEpoch: Long = 0L
+
+    private inline fun <T> withHandleReadLock(defaultValue: T, block: (Long) -> T): T {
+        if (closing.get() || handle == 0L) return defaultValue
+        val readLock = handleLock.readLock()
+        readLock.lock()
+        return try {
+            val h = handle
+            if (h == 0L || closing.get()) defaultValue else block(h)
+        } finally {
+            readLock.unlock()
+        }
+    }
 
     fun connect(endpoints: List<String>, pinnedFingerprint: String, callback: VelaNativeCallback): Boolean {
         return connectEx(
@@ -82,6 +152,14 @@ class VelaNativeClient {
         callback: VelaNativeCallback
     ): Boolean {
         disconnect()
+        val epochBeforeConnect = handleLock.readLock().let { rl ->
+            rl.lock()
+            try {
+                disconnectEpoch
+            } finally {
+                rl.unlock()
+            }
+        }
         var pendingConnected: Pair<String, String>? = null
         val wrapped = object : VelaNativeCallback {
             override fun onConnected(remoteAddr: String, fingerprintHex: String) {
@@ -145,65 +223,77 @@ class VelaNativeClient {
                 shapeHash,
                 pngBytes
             )
+            override fun onNdkFirstFrame(width: Int, height: Int) =
+                callback.onNdkFirstFrame(width, height)
+            override fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) =
+                callback.onNdkVideoStats(fps, gopId, frameId, width, height)
+            override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) =
+                callback.onNdkVideoFrameMeta(gopId, frameId, width, height)
         }
         val endpointArray = endpoints.toTypedArray()
-        val h = try {
-            nativeConnectEx(
-                endpointArray,
-                pinnedFingerprint,
-                p2pEndpointId,
-                p2pEnabled,
-                customRelayUrl,
-                wrapped
-            )
-        } catch (_: UnsatisfiedLinkError) {
-            nativeConnect(endpointArray, pinnedFingerprint, wrapped)
+        val h = bridge.connect(
+            endpoints = endpointArray,
+            pinnedFingerprint = pinnedFingerprint,
+            p2pEndpointId = p2pEndpointId,
+            p2pEnabled = p2pEnabled,
+            customRelayUrl = customRelayUrl,
+            callback = wrapped
+        )
+        if (h == 0L) return false
+
+        var staleDisconnectHandle = 0L
+        val writeLock = handleLock.writeLock()
+        writeLock.lock()
+        try {
+            if (disconnectEpoch != epochBeforeConnect || closing.get()) {
+                // `disconnect()` was invoked concurrently while `connect()` was in flight.
+                staleDisconnectHandle = h
+            } else {
+                val previous = handle
+                handle = h
+                staleDisconnectHandle = previous
+            }
+        } finally {
+            writeLock.unlock()
         }
-        handle = h
-        if (h != 0L) {
-            pendingConnected?.let { (addr, fp) -> callback.onConnected(addr, fp) }
+
+        if (staleDisconnectHandle != 0L) {
+            bridge.disconnect(staleDisconnectHandle)
+            if (staleDisconnectHandle == h) return false
         }
-        return h != 0L
+
+        pendingConnected?.let { (addr, fp) -> callback.onConnected(addr, fp) }
+        return true
     }
 
     fun sendFile(transferId: Long, filePath: String): Boolean {
-        val h = handle
-        if (h == 0L || filePath.isBlank()) return false
-        return try {
-            nativeSendFile(h, transferId, filePath)
-        } catch (_: UnsatisfiedLinkError) {
-            false
-        }
+        if (filePath.isBlank()) return false
+        return withHandleReadLock(false) { h -> bridge.sendFile(h, transferId, filePath) }
     }
 
     fun setDownloadDir(dirPath: String): Boolean {
-        val h = handle
-        if (h == 0L || dirPath.isBlank()) return false
-        return try {
-            nativeSetDownloadDir(h, dirPath)
-        } catch (_: UnsatisfiedLinkError) {
-            false
-        }
+        if (dirPath.isBlank()) return false
+        return withHandleReadLock(false) { h -> bridge.setDownloadDir(h, dirPath) }
     }
 
     fun attachVideoSurface(surface: Surface): Boolean {
-        val h = handle
-        if (h == 0L || !surface.isValid) return false
-        return try {
-            nativeAttachVideoSurface(h, surface)
-        } catch (_: UnsatisfiedLinkError) {
-            false
-        }
+        if (!surface.isValid) return false
+        return withHandleReadLock(false) { h -> bridge.attachVideoSurface(h, surface) }
     }
 
     fun detachVideoSurface() {
-        val h = handle
-        if (h == 0L) return
-        try {
-            nativeDetachVideoSurface(h)
-        } catch (_: UnsatisfiedLinkError) {
-        }
+        withHandleReadLock(Unit) { h -> bridge.detachVideoSurface(h) }
     }
+
+    fun rebindNetwork(): Boolean =
+        withHandleReadLock(false) { h -> bridge.rebindNetwork(h) }
+
+    /**
+     * Additive Wave 1 NDK telemetry poll returning `[decodedFrames, latestGopId, latestFrameId, firstFrameRendered, width, height]`
+     * when supported by `libvela_ffi.so`, or `null` otherwise.
+     */
+    fun pollNdkTelemetry(): LongArray? =
+        withHandleReadLock(null) { h -> bridge.pollNdkTelemetry(h) }
 
     fun sendFastInput(
         op: Int,
@@ -214,14 +304,8 @@ class VelaNativeClient {
         f2: Float,
         f3: Float,
         f4: Float
-    ): Boolean {
-        val h = handle
-        if (h == 0L) return false
-        return try {
-            nativeSendFastInput(h, op, flags, aux, f0, f1, f2, f3, f4)
-        } catch (_: UnsatisfiedLinkError) {
-            false
-        }
+    ): Boolean = withHandleReadLock(false) { h ->
+        bridge.sendFastInput(h, op, flags, aux, f0, f1, f2, f3, f4)
     }
 
     fun sendFastPointerMove(xNorm: Float, yNorm: Float) {
@@ -262,16 +346,24 @@ class VelaNativeClient {
     }
 
     fun sendControlJson(json: String): Boolean {
-        val h = handle
-        if (h == 0L) return false
-        return nativeSendControlJson(h, json.toByteArray(Charsets.UTF_8))
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        return withHandleReadLock(false) { h -> bridge.sendControlJson(h, bytes) }
     }
 
     fun disconnect() {
-        val h = handle
-        handle = 0L
-        if (h != 0L) {
-            nativeDisconnect(h)
+        closing.set(true)
+        val writeLock = handleLock.writeLock()
+        writeLock.lock()
+        try {
+            disconnectEpoch += 1L
+            val h = handle
+            handle = 0L
+            if (h != 0L) {
+                bridge.disconnect(h)
+            }
+        } finally {
+            closing.set(false)
+            writeLock.unlock()
         }
     }
 
@@ -281,7 +373,9 @@ class VelaNativeClient {
         height: Int,
         scale: Int,
         portrait: Boolean,
-        hevc: Boolean = true
+        hevc: Boolean = true,
+        pairingToken: String? = null,
+        clientId: String? = null
     ): Boolean {
         val body = JSONObject().apply {
             put("protocol_version", 1)
@@ -291,6 +385,12 @@ class VelaNativeClient {
             put("scale", scale)
             put("orientation", if (portrait) "Portrait" else "Landscape")
             put("prefer_codec", if (hevc) "Hevc" else "H264")
+            if (!pairingToken.isNullOrBlank()) {
+                put("pairing_token", pairingToken.trim())
+            }
+            if (!clientId.isNullOrBlank()) {
+                put("client_id", clientId.trim())
+            }
         }
         return sendControlJson(JSONObject().put("Hello", body).toString())
     }
@@ -548,25 +648,126 @@ class VelaNativeClient {
 
     fun sendDisconnect() = sendControlJson("\"Disconnect\"")
 
+    private object JniNativeBridge : VelaNativeBridge {
+        override fun connect(
+            endpoints: Array<String>,
+            pinnedFingerprint: String,
+            p2pEndpointId: String,
+            p2pEnabled: Boolean,
+            customRelayUrl: String,
+            callback: VelaNativeCallback
+        ): Long {
+            ensureNativeLoaded()
+            return try {
+                nativeConnectEx(
+                    endpoints,
+                    pinnedFingerprint,
+                    p2pEndpointId,
+                    p2pEnabled,
+                    customRelayUrl,
+                    callback
+                )
+            } catch (_: UnsatisfiedLinkError) {
+                nativeConnect(endpoints, pinnedFingerprint, callback)
+            }
+        }
+
+        override fun sendControlJson(handle: Long, jsonBytes: ByteArray): Boolean =
+            nativeSendControlJson(handle, jsonBytes)
+
+        override fun sendFile(handle: Long, transferId: Long, filePath: String): Boolean = try {
+            nativeSendFile(handle, transferId, filePath)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun setDownloadDir(handle: Long, dirPath: String): Boolean = try {
+            nativeSetDownloadDir(handle, dirPath)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun attachVideoSurface(handle: Long, surface: Surface): Boolean = try {
+            nativeAttachVideoSurface(handle, surface)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun detachVideoSurface(handle: Long) {
+            try {
+                nativeDetachVideoSurface(handle)
+            } catch (_: UnsatisfiedLinkError) {
+            }
+        }
+
+        override fun sendFastInput(
+            handle: Long,
+            op: Int,
+            flags: Int,
+            aux: Int,
+            f0: Float,
+            f1: Float,
+            f2: Float,
+            f3: Float,
+            f4: Float
+        ): Boolean = try {
+            nativeSendFastInput(handle, op, flags, aux, f0, f1, f2, f3, f4)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun rebindNetwork(handle: Long): Boolean = try {
+            nativeRebindNetwork(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        override fun pollNdkTelemetry(handle: Long): LongArray? = try {
+            nativeGetNdkTelemetry(handle)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
+
+        override fun disconnect(handle: Long) {
+            nativeDisconnect(handle)
+        }
+    }
+
     companion object {
         const val FAST_INPUT_OP_POINTER_MOVE = 1
         const val FAST_INPUT_OP_POINTER_DELTA = 2
         const val FAST_INPUT_OP_SCROLL = 3
         const val FAST_INPUT_OP_STYLUS = 4
 
-        init {
+        private val nativeLoaded: Boolean by lazy {
             System.loadLibrary("vela_ffi")
+            true
+        }
+
+        private fun ensureNativeLoaded() {
+            check(nativeLoaded)
         }
 
         fun initAndroidContext(context: Context) {
             try {
-                nativeInitContext(context.applicationContext)
+                ensureNativeLoaded()
+                val appCtx = context.applicationContext
+                nativeInitContext(appCtx)
+                try {
+                    val identityDir = java.io.File(appCtx.filesDir, "identity").apply { mkdirs() }
+                    nativeSetIdentityDir(identityDir.absolutePath)
+                } catch (_: UnsatisfiedLinkError) {
+                } catch (_: Throwable) {
+                }
             } catch (_: UnsatisfiedLinkError) {
             }
         }
 
         @JvmStatic
         private external fun nativeInitContext(appContext: Context)
+
+        @JvmStatic
+        private external fun nativeSetIdentityDir(dirPath: String)
 
         @JvmStatic
         private external fun nativeConnect(
@@ -612,6 +813,12 @@ class VelaNativeClient {
             f3: Float,
             f4: Float
         ): Boolean
+
+        @JvmStatic
+        private external fun nativeRebindNetwork(handle: Long): Boolean
+
+        @JvmStatic
+        private external fun nativeGetNdkTelemetry(handle: Long): LongArray?
 
         @JvmStatic
         private external fun nativeDisconnect(handle: Long)

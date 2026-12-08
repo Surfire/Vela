@@ -1,7 +1,9 @@
 package app.vela.android.security
 
+import android.content.SharedPreferences
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -82,5 +84,59 @@ class VelaCredentialVaultTest {
 
         VelaCredentialVault.wipeChars(restored)
         assertTrue(restored.all { it == '\u0000' })
+    }
+
+    @Test
+    fun migratesLanVaultKeyToPinnedFingerprintWithoutOverwritingExisting() {
+        val prefs = VaultTestPrefs()
+        val lanKey = "lan:192.168.1.42"
+        val fpKey = "a".repeat(64)
+        val oldAlias = VelaCredentialVault.keyAliasForHost(lanKey)
+        val newAlias = VelaCredentialVault.keyAliasForHost(fpKey)
+
+        prefs.edit()
+            .putString("blob_$oldAlias", "v1:fakeiv:fakect")
+            .putString("user_$oldAlias", "alice")
+            .apply()
+
+        assertTrue(VelaCredentialVault.migrateHostKey(prefs, lanKey, fpKey))
+        assertEquals("v1:fakeiv:fakect", prefs.getString("blob_$newAlias", null))
+        assertEquals("alice", prefs.getString("user_$newAlias", null))
+        assertEquals(oldAlias, VelaCredentialVault.resolveKeyStoreAlias(prefs, fpKey))
+        assertNull(prefs.getString("blob_$oldAlias", null))
+
+        // Second migration does not clobber existing fingerprint entry
+        assertFalse(VelaCredentialVault.migrateHostKey(prefs, "lan:192.168.1.99", fpKey))
+    }
+
+    private class VaultTestPrefs : SharedPreferences {
+        private val map = LinkedHashMap<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = HashMap(map)
+        override fun getString(key: String?, defValue: String?): String? = map[key] as? String ?: defValue
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+        override fun getInt(key: String?, defValue: Int): Int = defValue
+        override fun getLong(key: String?, defValue: Long): Long = defValue
+        override fun getFloat(key: String?, defValue: Float): Float = defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val updates = LinkedHashMap<String, Any?>()
+            override fun putString(key: String?, value: String?) = apply { if (key != null) updates[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = this
+            override fun putInt(key: String?, value: Int) = this
+            override fun putLong(key: String?, value: Long) = this
+            override fun putFloat(key: String?, value: Float) = this
+            override fun putBoolean(key: String?, value: Boolean) = this
+            override fun remove(key: String?) = apply { if (key != null) updates[key] = null }
+            override fun clear() = apply { map.clear() }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                for ((k, v) in updates) {
+                    if (v == null) map.remove(k) else map[k] = v
+                }
+            }
+        }
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
     }
 }

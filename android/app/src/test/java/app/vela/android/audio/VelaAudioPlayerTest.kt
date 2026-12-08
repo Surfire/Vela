@@ -67,4 +67,15 @@ class VelaAudioPlayerTest {
         assertTrue("Buffer must be at least 2x minBufferSize", size >= minBuf * 2)
         assertEquals("Stereo PCM16 buffer must align to 4-byte frame", 0, size % 4)
     }
+
+    @Test
+    fun setMutedToggleIsLockFreeAndUpdatesStateImmediately() {
+        val player = VelaAudioPlayer(initialMuted = false)
+        assertEquals(false, player.isMuted())
+        player.setMuted(true)
+        assertEquals(true, player.isMuted())
+        player.setMuted(false)
+        assertEquals(false, player.isMuted())
+        player.release()
+    }
 }

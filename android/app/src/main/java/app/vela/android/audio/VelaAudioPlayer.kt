@@ -19,6 +19,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Uses `AudioTrack.PERFORMANCE_MODE_LOW_LATENCY` with `USAGE_MEDIA` so physical phone Volume +/-
  * buttons control playback smoothly via `SessionActivity.volumeControlStream = STREAM_MUSIC`.
+ *
+ * Threading invariant:
+ * - `setMuted()` NEVER acquires `hwLock` on the UI thread; it flips lock-free `AtomicBoolean` flags
+ *   and wakes `runAudioLoop`, which pauses/flushes `AudioTrack` & `MediaCodec` off the UI thread.
  */
 class VelaAudioPlayer(initialMuted: Boolean = false) {
 
@@ -28,14 +32,15 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         val sampleRate: Int,
         val channels: Int,
         val codec: Int,
-        val payload: ByteArray
+        val payload: ByteArray,
+        val isControlWake: Boolean = false
     )
 
     private val queue = ArrayBlockingQueue<AudioPacket>(MAX_QUEUE_PACKETS)
     private val released = AtomicBoolean(false)
+    private val muted = AtomicBoolean(initialMuted)
     private val flushRequested = AtomicBoolean(false)
-    @Volatile
-    private var muted: Boolean = initialMuted
+    private val pauseAndFlushTrackRequested = AtomicBoolean(false)
 
     private val hwLock = Any()
     private var workerThread: Thread? = null
@@ -46,25 +51,19 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
     private var activeChannels: Int = 0
     private var pcmScratch: ByteArray = ByteArray(0)
 
-    fun isMuted(): Boolean = muted
+    fun isMuted(): Boolean = muted.get()
 
+    /**
+     * Lock-free UI-safe mute toggle. Never blocks on `hwLock` or `AudioTrack.write(...)`.
+     */
     fun setMuted(muted: Boolean) {
-        val prev = this.muted
-        this.muted = muted
+        val prev = this.muted.getAndSet(muted)
         if (muted && !prev) {
             queue.clear()
             flushRequested.set(true)
-            synchronized(hwLock) {
-                try {
-                    audioTrack?.let { track ->
-                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                            track.pause()
-                        }
-                        track.flush()
-                    }
-                } catch (_: Throwable) {
-                }
-            }
+            pauseAndFlushTrackRequested.set(true)
+            // Wake the audio thread promptly if it is parked in `queue.poll(...)`.
+            queue.offer(CONTROL_WAKE_PACKET)
         }
     }
 
@@ -76,7 +75,7 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         codec: Int,
         payload: ByteArray
     ) {
-        if (released.get() || muted || payload.isEmpty()) return
+        if (released.get() || muted.get() || payload.isEmpty()) return
         if (codec != CODEC_OPUS && codec != CODEC_PCM16) return
         val normalizedRate = if (sampleRate in 8_000..192_000) sampleRate else DEFAULT_SAMPLE_RATE
         val normalizedChannels = channels.coerceIn(1, 2)
@@ -99,6 +98,7 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
     fun release() {
         if (!released.compareAndSet(false, true)) return
         queue.clear()
+        queue.offer(CONTROL_WAKE_PACKET)
         val thread = synchronized(hwLock) {
             val t = workerThread
             workerThread = null
@@ -127,6 +127,25 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         }
     }
 
+    private fun handlePendingPauseAndFlushLocked() {
+        if (!pauseAndFlushTrackRequested.getAndSet(false)) return
+        try {
+            audioTrack?.let { track ->
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                }
+                track.flush()
+            }
+        } catch (_: Throwable) {
+        }
+        if (flushRequested.getAndSet(false)) {
+            try {
+                opusDecoder?.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun runAudioLoop() {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -136,16 +155,30 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         val bufferInfo = MediaCodec.BufferInfo()
         try {
             while (!released.get() && !Thread.currentThread().isInterrupted) {
+                if (pauseAndFlushTrackRequested.get()) {
+                    synchronized(hwLock) {
+                        handlePendingPauseAndFlushLocked()
+                    }
+                }
+
                 val packet = try {
                     queue.poll(100L, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     break
-                } ?: continue
+                }
 
-                if (released.get() || muted) continue
+                if (pauseAndFlushTrackRequested.get()) {
+                    synchronized(hwLock) {
+                        handlePendingPauseAndFlushLocked()
+                    }
+                }
+
+                if (packet == null || packet.isControlWake) continue
+                if (released.get() || muted.get()) continue
 
                 synchronized(hwLock) {
-                    if (released.get() || muted) return@synchronized
+                    handlePendingPauseAndFlushLocked()
+                    if (released.get() || muted.get()) return@synchronized
                     if (flushRequested.getAndSet(false)) {
                         try {
                             opusDecoder?.flush()
@@ -271,7 +304,7 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
             }
 
             var timeoutUs = CODEC_OUTPUT_TIMEOUT_US
-            while (!released.get() && !muted) {
+            while (!released.get() && !muted.get()) {
                 val outputIndex = decoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
                 timeoutUs = 0L
                 when {
@@ -301,7 +334,7 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
     }
 
     private fun writePcmLocked(track: AudioTrack, pcmBytes: ByteArray, size: Int) {
-        if (size <= 0 || released.get() || muted) return
+        if (size <= 0 || released.get() || muted.get()) return
         try {
             track.write(pcmBytes, 0, size, AudioTrack.WRITE_BLOCKING)
         } catch (_: Throwable) {
@@ -349,16 +382,18 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
         private const val CODEC_INPUT_TIMEOUT_US: Long = 5_000L
         private const val CODEC_OUTPUT_TIMEOUT_US: Long = 4_000L
 
+        private val CONTROL_WAKE_PACKET = AudioPacket(
+            seq = 0,
+            ptsUs = 0L,
+            sampleRate = DEFAULT_SAMPLE_RATE,
+            channels = DEFAULT_CHANNELS,
+            codec = 0,
+            payload = ByteArray(0),
+            isControlWake = true
+        )
+
         /**
          * Builds an RFC 7845 19-byte `OpusHead` identification header (`csd-0`) for Android `MediaCodec`.
-         * Layout (little-endian):
-         * - 0..7:   "OpusHead" magic ASCII
-         * - 8:      version = 1
-         * - 9:      output channel count (1 or 2)
-         * - 10..11: pre-skip samples at 48kHz (uint16 LE)
-         * - 12..15: input sample rate in Hz (uint32 LE, e.g. 48000)
-         * - 16..17: output gain in Q7.8 dB (int16 LE)
-         * - 18:     channel mapping family = 0
          */
         fun buildOpusHeadCsd0(
             sampleRate: Int = DEFAULT_SAMPLE_RATE,
@@ -379,32 +414,22 @@ class VelaAudioPlayer(initialMuted: Boolean = false) {
             return buf.array()
         }
 
-        /**
-         * Builds the 8-byte little-endian `csd-1` codec delay (pre-skip) in nanoseconds.
-         */
         fun buildOpusPreSkipCsd1(preSkipSamples: Int = DEFAULT_OPUS_PRE_SKIP_SAMPLES): ByteArray {
             val delayNs = (preSkipSamples.coerceAtLeast(0).toLong() * 1_000_000_000L) / 48_000L
             return buildLittleEndianLongCsd(delayNs)
         }
 
-        /**
-         * Builds the 8-byte little-endian `csd-2` seek pre-roll in nanoseconds (default 80ms).
-         */
         fun buildOpusSeekPrerollCsd2(prerollNs: Long = DEFAULT_OPUS_SEEK_PREROLL_NS): ByteArray =
             buildLittleEndianLongCsd(prerollNs.coerceAtLeast(0L))
 
         fun buildLittleEndianLongCsd(value: Long): ByteArray =
             ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array()
 
-        /**
-         * Computes a minimal low-jitter `AudioTrack` buffer (~2x `minBufferSize`, at least 40ms PCM16).
-         */
         fun computeLowLatencyBufferSize(minBufferBytes: Int, sampleRate: Int, channels: Int): Int {
             val frameBytes = channels.coerceIn(1, 2) * 2
             val fortyMsBytes = ((sampleRate.coerceAtLeast(8_000) * 40) / 1000) * frameBytes
             val doubledMin = (minBufferBytes.coerceAtLeast(frameBytes)) * 2
             val raw = maxOf(doubledMin, fortyMsBytes)
-            // Align up to whole PCM frame boundary
             val rem = raw % frameBytes
             return if (rem == 0) raw else raw + (frameBytes - rem)
         }

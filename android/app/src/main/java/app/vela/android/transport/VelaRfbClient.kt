@@ -1,5 +1,8 @@
 package app.vela.android.transport
 
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
+
 interface VelaRfbCallback {
     fun onRfbConnected(width: Int, height: Int, serverName: String)
     fun onRfbFrame(width: Int, height: Int, rgba: ByteArray)
@@ -7,16 +10,58 @@ interface VelaRfbCallback {
     fun onRfbDisconnected(reason: String)
 }
 
+internal interface VelaRfbBridge {
+    fun connect(
+        endpoints: Array<String>,
+        username: String,
+        password: String,
+        autoTypeUnlock: Boolean,
+        callback: VelaRfbCallback
+    ): Long
+
+    fun typePasswordUnlock(handle: Long, password: String)
+    fun sendPointer(handle: Long, xNorm: Float, yNorm: Float, buttonMask: Int)
+    fun sendKey(handle: Long, keysym: Int, down: Boolean)
+    fun setPaused(handle: Long, paused: Boolean)
+    fun disconnect(handle: Long)
+}
+
 /**
  * JNI bridge to shared Rust `vela-rfb` inside `libvela_ffi.so`:
  * Apple Screen Sharing (RFB 3.8 / 3.889, Security Type 30 4096-bit DH + AES-128)
  * for remote Mac Lock-Screen unlock and emergency hostless fallback.
  *
- * Security invariant: passwords are NEVER logged or persisted to disk.
+ * Security & memory-safety invariants:
+ * - Passwords are NEVER logged or persisted to disk.
+ * - `handle` is guarded by a `ReentrantReadWriteLock`: shared read lock around every `nativeRfb*`
+ *   call and exclusive write lock around `handle = 0L` + `nativeRfbDisconnect`.
  */
-class VelaRfbClient {
+class VelaRfbClient internal constructor(
+    private val bridge: VelaRfbBridge
+) {
+    constructor() : this(JniRfbBridge)
+
+    private val handleLock = ReentrantReadWriteLock()
+    private val closing = AtomicBoolean(false)
+
     @Volatile
     private var handle: Long = 0L
+
+    private var disconnectEpoch: Long = 0L
+
+    private inline fun withHandleReadLock(block: (Long) -> Unit) {
+        if (closing.get() || handle == 0L) return
+        val readLock = handleLock.readLock()
+        readLock.lock()
+        try {
+            val h = handle
+            if (h != 0L && !closing.get()) {
+                block(h)
+            }
+        } finally {
+            readLock.unlock()
+        }
+    }
 
     fun connect(
         endpoints: List<String>,
@@ -25,29 +70,52 @@ class VelaRfbClient {
         autoTypeUnlock: Boolean,
         callback: VelaRfbCallback
     ): Boolean {
-        ensureNativeLoaded()
         disconnect()
-        val h = nativeRfbConnect(
-            endpoints.toTypedArray(),
-            username,
-            password,
-            autoTypeUnlock,
-            callback
+        val epochBeforeConnect = handleLock.readLock().let { rl ->
+            rl.lock()
+            try {
+                disconnectEpoch
+            } finally {
+                rl.unlock()
+            }
+        }
+        val h = bridge.connect(
+            endpoints = endpoints.toTypedArray(),
+            username = username,
+            password = password,
+            autoTypeUnlock = autoTypeUnlock,
+            callback = callback
         )
-        handle = h
-        return h != 0L
+        if (h == 0L) return false
+
+        var staleHandle = 0L
+        val writeLock = handleLock.writeLock()
+        writeLock.lock()
+        try {
+            if (disconnectEpoch != epochBeforeConnect || closing.get()) {
+                staleHandle = h
+            } else {
+                staleHandle = handle
+                handle = h
+            }
+        } finally {
+            writeLock.unlock()
+        }
+
+        if (staleHandle != 0L) {
+            bridge.disconnect(staleHandle)
+            if (staleHandle == h) return false
+        }
+        return true
     }
 
     fun typePasswordUnlock(password: String) {
-        val h = handle
-        if (h == 0L || password.isEmpty()) return
-        nativeRfbTypePasswordUnlock(h, password)
+        if (password.isEmpty()) return
+        withHandleReadLock { h -> bridge.typePasswordUnlock(h, password) }
     }
 
     fun sendPointer(xNorm: Float, yNorm: Float, buttonMask: Int) {
-        val h = handle
-        if (h == 0L) return
-        nativeRfbSendPointer(h, xNorm, yNorm, buttonMask)
+        withHandleReadLock { h -> bridge.sendPointer(h, xNorm, yNorm, buttonMask) }
     }
 
     fun sendClick(xNorm: Float, yNorm: Float) {
@@ -56,9 +124,7 @@ class VelaRfbClient {
     }
 
     fun sendKey(keysym: Int, down: Boolean) {
-        val h = handle
-        if (h == 0L) return
-        nativeRfbSendKey(h, keysym, down)
+        withHandleReadLock { h -> bridge.sendKey(h, keysym, down) }
     }
 
     fun sendKeyTap(keysym: Int) {
@@ -74,17 +140,52 @@ class VelaRfbClient {
     }
 
     fun setPaused(paused: Boolean) {
-        val h = handle
-        if (h == 0L) return
-        nativeRfbSetPaused(h, paused)
+        withHandleReadLock { h -> bridge.setPaused(h, paused) }
     }
 
     fun disconnect() {
-        val h = handle
-        handle = 0L
-        if (h != 0L) {
-            nativeRfbDisconnect(h)
+        closing.set(true)
+        val writeLock = handleLock.writeLock()
+        writeLock.lock()
+        try {
+            disconnectEpoch += 1L
+            val h = handle
+            handle = 0L
+            if (h != 0L) {
+                bridge.disconnect(h)
+            }
+        } finally {
+            closing.set(false)
+            writeLock.unlock()
         }
+    }
+
+    private object JniRfbBridge : VelaRfbBridge {
+        override fun connect(
+            endpoints: Array<String>,
+            username: String,
+            password: String,
+            autoTypeUnlock: Boolean,
+            callback: VelaRfbCallback
+        ): Long {
+            ensureNativeLoaded()
+            return nativeRfbConnect(endpoints, username, password, autoTypeUnlock, callback)
+        }
+
+        override fun typePasswordUnlock(handle: Long, password: String) =
+            nativeRfbTypePasswordUnlock(handle, password)
+
+        override fun sendPointer(handle: Long, xNorm: Float, yNorm: Float, buttonMask: Int) =
+            nativeRfbSendPointer(handle, xNorm, yNorm, buttonMask)
+
+        override fun sendKey(handle: Long, keysym: Int, down: Boolean) =
+            nativeRfbSendKey(handle, keysym, down)
+
+        override fun setPaused(handle: Long, paused: Boolean) =
+            nativeRfbSetPaused(handle, paused)
+
+        override fun disconnect(handle: Long) =
+            nativeRfbDisconnect(handle)
     }
 
     companion object {
