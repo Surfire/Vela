@@ -1200,9 +1200,9 @@ enum VelaUIPreviewRenderer {
 
         // 2. Popover Dark (Connected client, QR collapsed, 1 missing permission with warm amber CTA)
         let sampleUpdate = VelaReleaseManifest(
-            version: "0.3.1",
-            build: "4",
-            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.3.1/Vela-0.3.1.zip")!,
+            version: "0.5.1",
+            build: "6",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.5.1/Vela-0.5.1.zip")!,
             sha256: String(repeating: "0", count: 64),
             notes: "Stable release"
         )
@@ -1213,7 +1213,7 @@ enum VelaUIPreviewRenderer {
             hasScreenSharing: true,
             isQRExpanded: false,
             availableRelease: sampleUpdate,
-            statusMessage: "发现新版本 v0.3.1"
+            statusMessage: "发现新版本 v0.5.1"
         )
         try renderSnapshot(
             view: VelaMenuBarPopoverView(model: popoverDarkModel)

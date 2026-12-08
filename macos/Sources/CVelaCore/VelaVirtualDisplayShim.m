@@ -73,88 +73,90 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
     self = [super init];
     if (!self) return nil;
 
-    Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
-    Class dispCls = NSClassFromString(@"CGVirtualDisplay");
-    Class setCls  = NSClassFromString(@"CGVirtualDisplaySettings");
-    if (!descCls || !dispCls || !setCls) {
-        return nil;
+    @autoreleasepool {
+        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+        Class setCls  = NSClassFromString(@"CGVirtualDisplaySettings");
+        if (!descCls || !dispCls || !setCls) {
+            return nil;
+        }
+
+        uint32_t s = (scale >= 2) ? 2 : 1;
+        double targetHz = normalizeRefreshRate(refreshRate);
+        // Allow up to 1920x1200 @2x (3840px) in-place upgrades if a Tablet connects during lazy cooldown.
+        uint32_t requestedMax = logicalLong * s;
+        uint32_t maxPixels = (requestedMax > 3840) ? requestedMax : 3840;
+
+        uint32_t initLogW = startPortrait ? logicalShort : logicalLong;
+        uint32_t initLogH = startPortrait ? logicalLong : logicalShort;
+        double nominalLogicalDpi = (s >= 2) ? 110.0 : 96.0;
+        double mmPerPt = 25.4 / nominalLogicalDpi;
+
+        id desc = [[descCls alloc] init];
+        [desc setValue:name forKey:@"name"];
+        [desc setValue:@(maxPixels) forKey:@"maxPixelsWide"];
+        [desc setValue:@(maxPixels) forKey:@"maxPixelsHigh"];
+        CGSize sizeMM = CGSizeMake(
+            fmax(50.0, (double)initLogW * mmPerPt),
+            fmax(50.0, (double)initLogH * mmPerPt)
+        );
+        [desc setValue:[NSValue valueWithSize:sizeMM] forKey:@"sizeInMillimeters"];
+        [desc setValue:@(0x5645) forKey:@"vendorID"];  // "VE"
+        [desc setValue:@(0x4C41) forKey:@"productID"]; // "LA"
+        [desc setValue:@(1) forKey:@"serialNum"];
+        [desc setValue:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) forKey:@"queue"];
+
+        SEL initDispSel = sel_registerName("initWithDescriptor:");
+        // Transfer exact +1 ownership from alloc/initWithDescriptor: to ARC so clearing
+        // _virtualDisplay invokes -[CGVirtualDisplay dealloc] synchronously on teardown.
+        void *rawAllocDisp = ((void *(*)(Class, SEL))objc_msgSend)(dispCls, sel_registerName("alloc"));
+        void *rawDisplay = rawAllocDisp
+            ? ((void *(*)(void *, SEL, id))objc_msgSend)(rawAllocDisp, initDispSel, desc)
+            : NULL;
+        id display = rawDisplay ? (__bridge_transfer id)rawDisplay : nil;
+        if (!display) {
+            NSLog(@"[vela-vdisplay] initWithDescriptor returned nil (maxPixels=%u)", maxPixels);
+            return nil;
+        }
+
+        _virtualDisplay = display;
+        NSNumber *did = [_virtualDisplay valueForKey:@"displayID"];
+        self.displayID = (CGDirectDisplayID)[did unsignedIntValue];
+
+        id settings = [[setCls alloc] init];
+        [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
+        [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
+        NSArray *modes = buildTargetModes(initLogW, initLogH, (uint8_t)s, targetHz);
+        [settings setValue:modes forKey:@"modes"];
+
+        SEL applySel = sel_registerName("applySettings:");
+        BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(_virtualDisplay, applySel, settings);
+        if (!applied) {
+            NSLog(@"[vela-vdisplay] initial applySettings returned NO (displayID=%u)", self.displayID);
+            _virtualDisplay = nil;
+            return nil;
+        }
+
+        self.currentWidth = initLogW * s;
+        self.currentHeight = initLogH * s;
+        self.currentLogicalWidth = initLogW;
+        self.currentLogicalHeight = initLogH;
+        self.currentScale = (uint8_t)s;
+        self.currentRefreshRate = targetHz;
+        self.currentPlacement = placement;
+
+        // Select exact starting HiDPI mode (retrying briefly if WindowServer is still synthesizing
+        // the 2x HiDPI mode list right after lock-screen unlock) and apply placement.
+        BOOL modeLocked = [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s refreshRate:targetHz];
+        for (int attempt = 0; !modeLocked && attempt < 4; attempt++) {
+            usleep(40000); // 40ms bounded wait for WindowServer HiDPI mode publication
+            modeLocked = [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s refreshRate:targetHz];
+        }
+        if (!modeLocked) {
+            [self refreshCurrentModeFromDisplay];
+        }
+        [self applyPlacement:placement];
     }
-
-    uint32_t s = (scale >= 2) ? 2 : 1;
-    double targetHz = normalizeRefreshRate(refreshRate);
-    // Allow up to 1920x1200 @2x (3840px) in-place upgrades if a Tablet connects during lazy cooldown.
-    uint32_t requestedMax = logicalLong * s;
-    uint32_t maxPixels = (requestedMax > 3840) ? requestedMax : 3840;
-
-    uint32_t initLogW = startPortrait ? logicalShort : logicalLong;
-    uint32_t initLogH = startPortrait ? logicalLong : logicalShort;
-    double nominalLogicalDpi = (s >= 2) ? 110.0 : 96.0;
-    double mmPerPt = 25.4 / nominalLogicalDpi;
-
-    id desc = [[descCls alloc] init];
-    [desc setValue:name forKey:@"name"];
-    [desc setValue:@(maxPixels) forKey:@"maxPixelsWide"];
-    [desc setValue:@(maxPixels) forKey:@"maxPixelsHigh"];
-    CGSize sizeMM = CGSizeMake(
-        fmax(50.0, (double)initLogW * mmPerPt),
-        fmax(50.0, (double)initLogH * mmPerPt)
-    );
-    [desc setValue:[NSValue valueWithSize:sizeMM] forKey:@"sizeInMillimeters"];
-    [desc setValue:@(0x5645) forKey:@"vendorID"];  // "VE"
-    [desc setValue:@(0x4C41) forKey:@"productID"]; // "LA"
-    [desc setValue:@(1) forKey:@"serialNum"];
-    [desc setValue:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) forKey:@"queue"];
-
-    SEL initDispSel = sel_registerName("initWithDescriptor:");
-    // Transfer exact +1 ownership from alloc/initWithDescriptor: to ARC so setting
-    // self.virtualDisplay = nil invokes -[CGVirtualDisplay dealloc] and removes the display cleanly.
-    void *rawAllocDisp = ((void *(*)(Class, SEL))objc_msgSend)(dispCls, sel_registerName("alloc"));
-    void *rawDisplay = rawAllocDisp
-        ? ((void *(*)(void *, SEL, id))objc_msgSend)(rawAllocDisp, initDispSel, desc)
-        : NULL;
-    id display = rawDisplay ? (__bridge_transfer id)rawDisplay : nil;
-    if (!display) {
-        NSLog(@"[vela-vdisplay] initWithDescriptor returned nil (maxPixels=%u)", maxPixels);
-        return nil;
-    }
-
-    self.virtualDisplay = display;
-    NSNumber *did = [display valueForKey:@"displayID"];
-    self.displayID = (CGDirectDisplayID)[did unsignedIntValue];
-
-    id settings = [[setCls alloc] init];
-    [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
-    [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
-    NSArray *modes = buildTargetModes(initLogW, initLogH, (uint8_t)s, targetHz);
-    [settings setValue:modes forKey:@"modes"];
-
-    SEL applySel = sel_registerName("applySettings:");
-    BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(display, applySel, settings);
-    if (!applied) {
-        NSLog(@"[vela-vdisplay] initial applySettings returned NO (displayID=%u)", self.displayID);
-        self.virtualDisplay = nil;
-        return nil;
-    }
-
-    self.currentWidth = initLogW * s;
-    self.currentHeight = initLogH * s;
-    self.currentLogicalWidth = initLogW;
-    self.currentLogicalHeight = initLogH;
-    self.currentScale = (uint8_t)s;
-    self.currentRefreshRate = targetHz;
-    self.currentPlacement = placement;
-
-    // Select exact starting HiDPI mode (retrying briefly if WindowServer is still synthesizing
-    // the 2x HiDPI mode list right after lock-screen unlock) and apply placement.
-    BOOL modeLocked = [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s refreshRate:targetHz];
-    for (int attempt = 0; !modeLocked && attempt < 4; attempt++) {
-        usleep(40000); // 40ms bounded wait for WindowServer HiDPI mode publication
-        modeLocked = [self selectDisplayModeLogicalWidth:initLogW logicalHeight:initLogH scale:(uint8_t)s refreshRate:targetHz];
-    }
-    if (!modeLocked) {
-        [self refreshCurrentModeFromDisplay];
-    }
-    [self applyPlacement:placement];
     return self;
 }
 
@@ -181,91 +183,93 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
 }
 
 - (BOOL)selectDisplayModeLogicalWidth:(uint32_t)logW logicalHeight:(uint32_t)logH scale:(uint8_t)scale refreshRate:(double)refreshRate {
-    if (self.displayID == kCGNullDirectDisplay) return NO;
-    uint32_t targetScale = (scale >= 2) ? 2 : 1;
-    uint32_t targetPixW = logW * targetScale;
-    uint32_t targetPixH = logH * targetScale;
-    double targetHz = normalizeRefreshRate(refreshRate);
+    @autoreleasepool {
+        if (self.displayID == kCGNullDirectDisplay) return NO;
+        uint32_t targetScale = (scale >= 2) ? 2 : 1;
+        uint32_t targetPixW = logW * targetScale;
+        uint32_t targetPixH = logH * targetScale;
+        double targetHz = normalizeRefreshRate(refreshRate);
 
-    // Fast path: if WindowServer already selected the exact target HiDPI mode after applySettings:,
-    // avoid creating an unnecessary CGDisplaySetDisplayMode override.
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.displayID);
-    if (cur) {
-        size_t cmw = CGDisplayModeGetWidth(cur);
-        size_t cmh = CGDisplayModeGetHeight(cur);
-        size_t cpw = CGDisplayModeGetPixelWidth(cur);
-        size_t cph = CGDisplayModeGetPixelHeight(cur);
-        double chz = CGDisplayModeGetRefreshRate(cur);
-        CGDisplayModeRelease(cur);
-        BOOL hzOk = (chz <= 0.0) || (fabs(chz - targetHz) < 1.5);
-        if (cmw == logW && cmh == logH && cpw == targetPixW && cph == targetPixH && hzOk) {
-            self.currentWidth = (uint32_t)cpw;
-            self.currentHeight = (uint32_t)cph;
-            self.currentLogicalWidth = (uint32_t)cmw;
-            self.currentLogicalHeight = (uint32_t)cmh;
-            self.currentScale = (cmw > 0 && cpw > cmw) ? 2 : 1;
-            self.currentRefreshRate = (chz > 0.0) ? chz : targetHz;
-            return YES;
-        }
-    }
-
-    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(self.displayID, (__bridge CFDictionaryRef)opts);
-    if (!allModes) return NO;
-
-    CGDisplayModeRef exactHzMatch = NULL;
-    CGDisplayModeRef exactMatch = NULL;
-    CGDisplayModeRef logicalFallback = NULL;
-
-    CFIndex count = CFArrayGetCount(allModes);
-    for (CFIndex i = 0; i < count; i++) {
-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
-        size_t mw = CGDisplayModeGetWidth(m);
-        size_t mh = CGDisplayModeGetHeight(m);
-        size_t pw = CGDisplayModeGetPixelWidth(m);
-        size_t ph = CGDisplayModeGetPixelHeight(m);
-        double mhz = CGDisplayModeGetRefreshRate(m);
-        if (mw == logW && mh == logH && pw == targetPixW && ph == targetPixH) {
-            if (!exactMatch) {
-                exactMatch = m;
-            }
-            if (mhz > 0.0 && fabs(mhz - targetHz) < 1.5) {
-                exactHzMatch = m;
-                break;
+        // Fast path: if WindowServer already selected the exact target HiDPI mode after applySettings:,
+        // avoid creating an unnecessary CGDisplaySetDisplayMode override.
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.displayID);
+        if (cur) {
+            size_t cmw = CGDisplayModeGetWidth(cur);
+            size_t cmh = CGDisplayModeGetHeight(cur);
+            size_t cpw = CGDisplayModeGetPixelWidth(cur);
+            size_t cph = CGDisplayModeGetPixelHeight(cur);
+            double chz = CGDisplayModeGetRefreshRate(cur);
+            CGDisplayModeRelease(cur);
+            BOOL hzOk = (chz <= 0.0) || (fabs(chz - targetHz) < 1.5);
+            if (cmw == logW && cmh == logH && cpw == targetPixW && cph == targetPixH && hzOk) {
+                self.currentWidth = (uint32_t)cpw;
+                self.currentHeight = (uint32_t)cph;
+                self.currentLogicalWidth = (uint32_t)cmw;
+                self.currentLogicalHeight = (uint32_t)cmh;
+                self.currentScale = (cmw > 0 && cpw > cmw) ? 2 : 1;
+                self.currentRefreshRate = (chz > 0.0) ? chz : targetHz;
+                return YES;
             }
         }
-        if (!logicalFallback && targetScale == 1 && mw == logW && mh == logH) {
-            logicalFallback = m;
-        }
-    }
 
-    CGDisplayModeRef best = exactHzMatch ? exactHzMatch : (exactMatch ? exactMatch : logicalFallback);
-    BOOL ok = NO;
-    if (best) {
-        CGDisplayConfigRef cfg = NULL;
-        CGError err = CGBeginDisplayConfiguration(&cfg);
-        if (err == kCGErrorSuccess && cfg != NULL) {
-            CGConfigureDisplayWithDisplayMode(cfg, self.displayID, best, NULL);
-            err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+        CFArrayRef allModes = CGDisplayCopyAllDisplayModes(self.displayID, (__bridge CFDictionaryRef)opts);
+        if (!allModes) return NO;
+
+        CGDisplayModeRef exactHzMatch = NULL;
+        CGDisplayModeRef exactMatch = NULL;
+        CGDisplayModeRef logicalFallback = NULL;
+
+        CFIndex count = CFArrayGetCount(allModes);
+        for (CFIndex i = 0; i < count; i++) {
+            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+            size_t mw = CGDisplayModeGetWidth(m);
+            size_t mh = CGDisplayModeGetHeight(m);
+            size_t pw = CGDisplayModeGetPixelWidth(m);
+            size_t ph = CGDisplayModeGetPixelHeight(m);
+            double mhz = CGDisplayModeGetRefreshRate(m);
+            if (mw == logW && mh == logH && pw == targetPixW && ph == targetPixH) {
+                if (!exactMatch) {
+                    exactMatch = m;
+                }
+                if (mhz > 0.0 && fabs(mhz - targetHz) < 1.5) {
+                    exactHzMatch = m;
+                    break;
+                }
+            }
+            if (!logicalFallback && targetScale == 1 && mw == logW && mh == logH) {
+                logicalFallback = m;
+            }
         }
-        if (err == kCGErrorSuccess) {
-            self.hasDisplayModeOverride = YES;
-            size_t bw = CGDisplayModeGetWidth(best);
-            size_t bh = CGDisplayModeGetHeight(best);
-            size_t bpw = CGDisplayModeGetPixelWidth(best);
-            size_t bph = CGDisplayModeGetPixelHeight(best);
-            double bhz = CGDisplayModeGetRefreshRate(best);
-            self.currentWidth = (uint32_t)bpw;
-            self.currentHeight = (uint32_t)bph;
-            self.currentLogicalWidth = (uint32_t)bw;
-            self.currentLogicalHeight = (uint32_t)bh;
-            self.currentScale = (bw > 0 && bpw > bw) ? 2 : 1;
-            self.currentRefreshRate = (bhz > 0.0) ? bhz : targetHz;
-            ok = YES;
+
+        CGDisplayModeRef best = exactHzMatch ? exactHzMatch : (exactMatch ? exactMatch : logicalFallback);
+        BOOL ok = NO;
+        if (best) {
+            CGDisplayConfigRef cfg = NULL;
+            CGError err = CGBeginDisplayConfiguration(&cfg);
+            if (err == kCGErrorSuccess && cfg != NULL) {
+                CGConfigureDisplayWithDisplayMode(cfg, self.displayID, best, NULL);
+                err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            }
+            if (err == kCGErrorSuccess) {
+                self.hasDisplayModeOverride = YES;
+                size_t bw = CGDisplayModeGetWidth(best);
+                size_t bh = CGDisplayModeGetHeight(best);
+                size_t bpw = CGDisplayModeGetPixelWidth(best);
+                size_t bph = CGDisplayModeGetPixelHeight(best);
+                double bhz = CGDisplayModeGetRefreshRate(best);
+                self.currentWidth = (uint32_t)bpw;
+                self.currentHeight = (uint32_t)bph;
+                self.currentLogicalWidth = (uint32_t)bw;
+                self.currentLogicalHeight = (uint32_t)bh;
+                self.currentScale = (bw > 0 && bpw > bw) ? 2 : 1;
+                self.currentRefreshRate = (bhz > 0.0) ? bhz : targetHz;
+                ok = YES;
+            }
         }
+        CFRelease(allModes);
+        return ok;
     }
-    CFRelease(allModes);
-    return ok;
 }
 
 - (BOOL)applyOrientationPortrait:(BOOL)portrait
@@ -284,41 +288,45 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
                     logicalShort:(uint32_t)logicalShort
                            scale:(uint8_t)scale
                      refreshRate:(double)refreshRate {
-    if (!self.virtualDisplay || self.displayID == kCGNullDirectDisplay) return NO;
-    uint32_t s = (scale >= 2) ? 2 : 1;
-    uint32_t logW = portrait ? logicalShort : logicalLong;
-    uint32_t logH = portrait ? logicalLong : logicalShort;
-    double targetHz = normalizeRefreshRate(refreshRate);
-    BOOL hzChanged = fabs(self.currentRefreshRate - targetHz) >= 1.5;
+    @autoreleasepool {
+        if (!_virtualDisplay || self.displayID == kCGNullDirectDisplay) return NO;
+        uint32_t s = (scale >= 2) ? 2 : 1;
+        uint32_t logW = portrait ? logicalShort : logicalLong;
+        uint32_t logH = portrait ? logicalLong : logicalShort;
+        double targetHz = normalizeRefreshRate(refreshRate);
+        BOOL hzChanged = fabs(self.currentRefreshRate - targetHz) >= 1.5;
 
-    // 1. Try instant native CoreGraphics mode switch if the exact target HiDPI mode & refresh rate
-    //    is already exposed by WindowServer.
-    if (!hzChanged && [self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz]) {
-        [self applyPlacement:self.currentPlacement];
-        return YES;
-    }
-
-    // 2. Fallback: update CGVirtualDisplaySettings in-place on the SAME displayID.
-    //    Never invoke process-wide CGRestorePermanentDisplayConfiguration(), which would wipe out
-    //    user display overrides on physical monitors.
-    Class setCls = NSClassFromString(@"CGVirtualDisplaySettings");
-    if (!setCls) return NO;
-    self.hasDisplayModeOverride = NO;
-    id settings = [[setCls alloc] init];
-    [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
-    [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
-    NSArray *modes = buildTargetModes(logW, logH, (uint8_t)s, targetHz);
-    [settings setValue:modes forKey:@"modes"];
-    SEL applySel = sel_registerName("applySettings:");
-    BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(self.virtualDisplay, applySel, settings);
-    if (applied) {
-        self.currentRefreshRate = targetHz;
-        if (![self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz]) {
-            [self refreshCurrentModeFromDisplay];
+        // 1. Try instant native CoreGraphics mode switch if the exact target HiDPI mode & refresh rate
+        //    is already exposed by WindowServer.
+        if (!hzChanged && [self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz]) {
+            [self applyPlacement:self.currentPlacement];
+            return YES;
         }
-        [self applyPlacement:self.currentPlacement];
+
+        // 2. Fallback: update CGVirtualDisplaySettings in-place on the SAME displayID.
+        //    Access _virtualDisplay directly inside @autoreleasepool so ARC never places a retained
+        //    CGVirtualDisplay reference into an undrained caller autorelease pool.
+        //    Never invoke process-wide CGRestorePermanentDisplayConfiguration(), which would wipe out
+        //    user display overrides on physical monitors.
+        Class setCls = NSClassFromString(@"CGVirtualDisplaySettings");
+        if (!setCls) return NO;
+        self.hasDisplayModeOverride = NO;
+        id settings = [[setCls alloc] init];
+        [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
+        [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
+        NSArray *modes = buildTargetModes(logW, logH, (uint8_t)s, targetHz);
+        [settings setValue:modes forKey:@"modes"];
+        SEL applySel = sel_registerName("applySettings:");
+        BOOL applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(_virtualDisplay, applySel, settings);
+        if (applied) {
+            self.currentRefreshRate = targetHz;
+            if (![self selectDisplayModeLogicalWidth:logW logicalHeight:logH scale:(uint8_t)s refreshRate:targetHz]) {
+                [self refreshCurrentModeFromDisplay];
+            }
+            [self applyPlacement:self.currentPlacement];
+        }
+        return applied;
     }
-    return applied;
 }
 
 - (BOOL)applyPlacement:(NSInteger)placement {
@@ -357,11 +365,17 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
 }
 
 - (void)teardown {
-    // Release ONLY our CGVirtualDisplay instance (never call process-wide
-    // CGRestorePermanentDisplayConfiguration(), which resets physical monitor settings).
-    self.hasDisplayModeOverride = NO;
-    self.virtualDisplay = nil;
-    self.displayID = kCGNullDirectDisplay;
+    // Release ONLY our CGVirtualDisplay instance synchronously inside @autoreleasepool
+    // (never call process-wide CGRestorePermanentDisplayConfiguration(), which resets physical monitors).
+    @autoreleasepool {
+        self.hasDisplayModeOverride = NO;
+        _virtualDisplay = nil;
+        self.displayID = kCGNullDirectDisplay;
+    }
+}
+
+- (void)dealloc {
+    [self teardown];
 }
 
 @end

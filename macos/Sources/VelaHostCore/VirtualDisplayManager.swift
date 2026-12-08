@@ -137,80 +137,79 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         let dims = Self.computeLogicalDims(physWidth: physWidth, physHeight: physHeight, scale: scale)
         let normalizedHz = Self.normalizeRefreshHz(refreshHz)
 
-        if let existing = shim, existing.displayID != kCGNullDirectDisplay {
-            // Always query LIVE CoreGraphics mode: WindowServer can silently reset a virtual display
-            // from 2x HiDPI (e.g. 528x1120 @2x) down to 1x (1056x2240 @1x) after lock/unlock cycles!
-            existing.refreshCurrentModeFromDisplay()
-            let targetLogW = orientation == .portrait ? dims.short : dims.long
-            let targetLogH = orientation == .portrait ? dims.long : dims.short
-            let needsModeApply = (
-                dims.long != logicalLong
-                || dims.short != logicalShort
-                || dims.scale != currentScale
-                || dims.scale != existing.currentScale
-                || existing.currentLogicalWidth != targetLogW
-                || existing.currentLogicalHeight != targetLogH
-                || orientation != currentOrientation
-                || normalizedHz != currentRefreshHz
-            )
-            let placementChanged = (placement != currentPlacement || existing.currentPlacement != placement.rawValue)
-            currentPlacement = placement
-
-            if needsModeApply {
-                // Keep the underlying virtual display mode at 120Hz (refreshDeadline = 1/120s)
-                // so upgrading 60fps -> 120fps capture never drops WindowServer to 60Hz cadence.
-                let ok = existing.applyOrientationPortrait(
-                    orientation == .portrait,
-                    logicalLong: dims.long,
-                    logicalShort: dims.short,
-                    scale: dims.scale,
-                    refreshRate: 120.0
+        let result: (CGDirectDisplayID, UInt16, UInt16, UInt8)? = autoreleasepool {
+            if let existing = shim, existing.displayID != kCGNullDirectDisplay {
+                // Always query LIVE CoreGraphics mode: WindowServer can silently reset a virtual display
+                // from 2x HiDPI (e.g. 528x1120 @2x) down to 1x (1056x2240 @1x) after lock/unlock cycles!
+                existing.refreshCurrentModeFromDisplay()
+                let targetLogW = orientation == .portrait ? dims.short : dims.long
+                let targetLogH = orientation == .portrait ? dims.long : dims.short
+                let needsModeApply = (
+                    dims.long != logicalLong
+                    || dims.short != logicalShort
+                    || dims.scale != currentScale
+                    || dims.scale != existing.currentScale
+                    || existing.currentLogicalWidth != targetLogW
+                    || existing.currentLogicalHeight != targetLogH
+                    || orientation != currentOrientation
+                    || normalizedHz != currentRefreshHz
                 )
-                if ok {
-                    logicalLong = dims.long
-                    logicalShort = dims.short
-                    currentScale = existing.currentScale
-                    currentOrientation = orientation
-                    currentRefreshHz = normalizedHz
+                let placementChanged = (placement != currentPlacement || existing.currentPlacement != placement.rawValue)
+                currentPlacement = placement
+
+                if needsModeApply {
+                    // Keep the underlying virtual display mode at 120Hz (refreshDeadline = 1/120s)
+                    // so upgrading 60fps -> 120fps capture never drops WindowServer to 60Hz cadence.
+                    let ok = existing.applyOrientationPortrait(
+                        orientation == .portrait,
+                        logicalLong: dims.long,
+                        logicalShort: dims.short,
+                        scale: dims.scale,
+                        refreshRate: 120.0
+                    )
+                    if ok {
+                        logicalLong = dims.long
+                        logicalShort = dims.short
+                        currentScale = existing.currentScale
+                        currentOrientation = orientation
+                        currentRefreshHz = normalizedHz
+                        _ = existing.applyPlacement(placement.rawValue)
+                    }
+                } else if placementChanged {
                     _ = existing.applyPlacement(placement.rawValue)
                 }
-            } else if placementChanged {
-                _ = existing.applyPlacement(placement.rawValue)
+                return (existing.displayID, UInt16(existing.currentWidth), UInt16(existing.currentHeight), existing.currentScale)
             }
-            let res = (existing.displayID, UInt16(existing.currentWidth), UInt16(existing.currentHeight), existing.currentScale)
-            lock.unlock()
-            return res
-        }
 
-        // Always birth the CGVirtualDisplay at 120Hz (refreshDeadline = 1/120s): macOS WindowServer
-        // locks a virtual display's compositor cadence at creation time (later in-place applySettings:
-        // upgrades from 60Hz -> 120Hz advertise 120Hz but keep ScreenCaptureKit capped at 60fps!).
-        // A 120Hz-born virtual display captures cleanly at BOTH 120fps (1/120) and exact 60fps (1/60).
-        let creationHz: Double = 120.0
-        let created = VelaVirtualDisplayShim(
-            name: "Vela Display",
-            logicalLong: dims.long,
-            logicalShort: dims.short,
-            scale: dims.scale,
-            portrait: orientation == .portrait,
-            refreshRate: creationHz,
-            placement: placement.rawValue
-        )
-        guard let created, created.displayID != kCGNullDirectDisplay else {
-            lock.unlock()
-            return nil
-        }
+            // Always birth the CGVirtualDisplay at 120Hz (refreshDeadline = 1/120s): macOS WindowServer
+            // locks a virtual display's compositor cadence at creation time (later in-place applySettings:
+            // upgrades from 60Hz -> 120Hz advertise 120Hz but keep ScreenCaptureKit capped at 60fps!).
+            // A 120Hz-born virtual display captures cleanly at BOTH 120fps (1/120) and exact 60fps (1/60).
+            let creationHz: Double = 120.0
+            let created = VelaVirtualDisplayShim(
+                name: "Vela Display",
+                logicalLong: dims.long,
+                logicalShort: dims.short,
+                scale: dims.scale,
+                portrait: orientation == .portrait,
+                refreshRate: creationHz,
+                placement: placement.rawValue
+            )
+            guard let created, created.displayID != kCGNullDirectDisplay else {
+                return nil
+            }
 
-        self.shim = created
-        self.logicalLong = dims.long
-        self.logicalShort = dims.short
-        self.currentScale = created.currentScale
-        self.currentOrientation = orientation
-        self.currentRefreshHz = normalizedHz
-        self.currentPlacement = placement
-        let res = (created.displayID, UInt16(created.currentWidth), UInt16(created.currentHeight), created.currentScale)
+            self.shim = created
+            self.logicalLong = dims.long
+            self.logicalShort = dims.short
+            self.currentScale = created.currentScale
+            self.currentOrientation = orientation
+            self.currentRefreshHz = normalizedHz
+            self.currentPlacement = placement
+            return (created.displayID, UInt16(created.currentWidth), UInt16(created.currentHeight), created.currentScale)
+        }
         lock.unlock()
-        return res
+        return result
     }
 
     /// Updates virtual display placement live without tearing down or recreating the display.
@@ -291,11 +290,13 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     public func teardownNow() {
-        lock.lock()
-        teardownWorkItem?.cancel()
-        teardownWorkItem = nil
-        shim?.teardown()
-        shim = nil
-        lock.unlock()
+        autoreleasepool {
+            lock.lock()
+            teardownWorkItem?.cancel()
+            teardownWorkItem = nil
+            shim?.teardown()
+            shim = nil
+            lock.unlock()
+        }
     }
 }
