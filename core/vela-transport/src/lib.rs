@@ -40,9 +40,9 @@ pub use usb_bridge::{
 pub const REF_FRAME_STALL_MS: u64 = 200;
 /// Max time a disposable non-reference video frame may remain queued before being reset.
 pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
-/// Max out-of-order video frames buffered within a GOP to heal minor Wi-Fi stream reordering
-/// without ever feeding out-of-order IPPP frames to the hardware decoder.
-pub const MAX_VIDEO_REORDER_FRAMES: usize = 4;
+/// Max out-of-order video frames buffered within a GOP to heal minor Wi-Fi/120fps stream
+/// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
+pub const MAX_VIDEO_REORDER_FRAMES: usize = 16;
 /// Max bytes accepted for a single video/still stream payload (16 MiB safety bound).
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Max bytes accepted for a single audio packet payload (64 KiB safety bound).
@@ -256,6 +256,17 @@ impl QuicSendStream {
         }
     }
 
+    fn set_priority(&self, priority: i32) {
+        match self {
+            Self::Direct(s) => {
+                let _ = s.set_priority(priority);
+            }
+            Self::P2p(s) => {
+                let _ = s.set_priority(priority);
+            }
+        }
+    }
+
     fn finish(&mut self) {
         match self {
             Self::Direct(s) => {
@@ -345,11 +356,12 @@ fn build_transport_config() -> Arc<TransportConfig> {
     cfg.min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
     cfg.mtu_discovery_config(None);
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    cfg.initial_rtt(Duration::from_millis(15));
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(20)) {
         cfg.max_idle_timeout(Some(timeout));
     }
-    cfg.max_concurrent_uni_streams(256u32.into());
+    cfg.max_concurrent_uni_streams(512u32.into());
     cfg.max_concurrent_bidi_streams(16u32.into());
     Arc::new(cfg)
 }
@@ -676,9 +688,24 @@ pub async fn connect_race_with_p2p_and_usb(
 
     if let Some(port) = usb_bridge_port {
         let tx = tx.clone();
+        let has_direct = !candidates.is_empty();
+        let remaining_direct = remaining_direct.clone();
+        let direct_all_failed = direct_all_failed.clone();
         let usb_failed = usb_failed.clone();
         let usb_done = usb_done.clone();
         handles.push(tokio::spawn(async move {
+            // Prefer native UDP LAN / USB-NCM Ethernet at t=0ms (zero adbd TCP-over-TCP jitter;
+            // verified ~100fps vs ~64fps on USB 2.0 adb reverse). Start the adb USB-C bridge after
+            // +100ms (or immediately at t=0ms if no LAN candidates exist / all LAN candidates fail).
+            if has_direct && remaining_direct.load(Ordering::Acquire) > 0 {
+                let notified = direct_all_failed.notified();
+                if remaining_direct.load(Ordering::Acquire) > 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        _ = notified => {}
+                    }
+                }
+            }
             let res = connect_single_usb(port, pinned, connect_timeout).await;
             match res {
                 Ok(winner) => {
@@ -695,26 +722,12 @@ pub async fn connect_race_with_p2p_and_usb(
 
     for (idx, &addr) in candidates.iter().enumerate() {
         let tx = tx.clone();
-        let usb_failed = usb_failed.clone();
-        let usb_done = usb_done.clone();
         let remaining_direct = remaining_direct.clone();
         let direct_all_failed = direct_all_failed.clone();
         handles.push(tokio::spawn(async move {
-            if idx == 0 {
-                // Tier 1: LAN mDNS waits at most +60ms while USB-C probe is active,
-                // waking immediately if USB returns ECONNREFUSED.
-                if use_usb {
-                    let notified = usb_failed.notified();
-                    if !usb_done.load(Ordering::Acquire) {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
-                            _ = notified => {}
-                        }
-                    }
-                }
-            } else {
-                // Tier 2: Tailscale / secondary IPs start at +120ms (staggered slightly before P2P).
-                let delay_ms = (120 + 30 * (idx as u64 - 1)).min(240);
+            if idx > 0 {
+                // Tier 2: Tailscale / secondary IPs start at +140ms.
+                let delay_ms = (140 + 30 * (idx as u64 - 1)).min(260);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let res = connect_single(addr, pinned, connect_timeout).await;
@@ -1247,9 +1260,12 @@ impl VelaSession {
         header.encode(&mut head);
         let head = head.freeze();
 
-        // Open the QUIC unidirectional stream sequentially before spawning payload write
-        // so consecutive IPPP frames receive monotonic QUIC stream IDs on the wire.
+        // Open the QUIC unidirectional stream sequentially and assign strictly decreasing
+        // priority per frame_id so QUIC always finishes transmitting frame N before frame N+1
+        // instead of round-robinning small P-frames ahead of a larger IDR/P-frame at 120fps.
         let mut uni = self.conn.open_uni().await?;
+        let video_priority = -(header.frame_id.min(i32::MAX as u32) as i32);
+        uni.set_priority(video_priority);
         let handle = tokio::spawn(async move {
             if uni.write_all(&head).await.is_ok() && uni.write_all(&payload).await.is_ok() {
                 uni.finish();
@@ -1298,6 +1314,7 @@ impl VelaSession {
         let mut head = BytesMut::with_capacity(1 + AudioFrameHeader::WIRE_LEN);
         header.encode(&mut head);
         let mut uni = self.conn.open_uni().await?;
+        uni.set_priority(i32::MAX);
         uni.write_all(&head).await?;
         uni.write_all(&payload).await?;
         uni.finish();
@@ -1526,6 +1543,7 @@ impl VelaSession {
         let mut guard = self.fast_input_send.lock().await;
         if guard.is_none() {
             let mut uni = self.conn.open_uni().await?;
+            uni.set_priority(i32::MAX);
             uni.write_all(&[UniStreamKind::FastInput as u8]).await?;
             *guard = Some(uni);
         }
@@ -1568,6 +1586,7 @@ impl VelaSession {
         let mut guard = self.cursor_send.lock().await;
         if guard.is_none() {
             let mut uni = self.conn.open_uni().await?;
+            uni.set_priority(i32::MAX);
             uni.write_all(&[UniStreamKind::CursorUpdate as u8]).await?;
             *guard = Some(uni);
         }

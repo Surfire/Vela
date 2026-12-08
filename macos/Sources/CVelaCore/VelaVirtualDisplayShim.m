@@ -40,16 +40,11 @@ static id _Nullable createMode(uint32_t width, uint32_t height, double refreshRa
 static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, double refreshRate) {
     NSMutableArray *modes = [NSMutableArray array];
     double hz = normalizeRefreshRate(refreshRate);
-    // With CGVirtualDisplaySettings.hiDPI = 1, registering the logical mode (logW, logH) causes
-    // WindowServer to synthesize and default directly to true 2x HiDPI (logW*2 x logH*2 pixels)
-    // without a 1x native-pixel mode hijacking the default selection or blocking orientation switches.
+    // Register ONLY the target refresh rate mode: combining 120Hz with a 60Hz fallback alongside
+    // default refreshDeadline causes macOS WindowServer + ScreenCaptureKit to clamp virtual
+    // compositing to 60fps (16.67ms) even when the mode advertises 120Hz.
     id mPrimary = createMode(logW, logH, hz);
     if (mPrimary) [modes addObject:mPrimary];
-    if (hz > 60.0) {
-        // Also register 60Hz fallback so WindowServer always accepts the mode list cleanly.
-        id mFallback = createMode(logW, logH, 60.0);
-        if (mFallback) [modes addObject:mFallback];
-    }
     (void)scale;
     return modes;
 }
@@ -124,6 +119,7 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
 
     id settings = [[setCls alloc] init];
     [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
+    [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
     NSArray *modes = buildTargetModes(initLogW, initLogH, (uint8_t)s, targetHz);
     [settings setValue:modes forKey:@"modes"];
 
@@ -303,6 +299,7 @@ static NSArray *buildTargetModes(uint32_t logW, uint32_t logH, uint8_t scale, do
     }
     id settings = [[setCls alloc] init];
     [settings setValue:@(s >= 2 ? 1 : 0) forKey:@"hiDPI"];
+    [settings setValue:@(1.0 / targetHz) forKey:@"refreshDeadline"];
     NSArray *modes = buildTargetModes(logW, logH, (uint8_t)s, targetHz);
     [settings setValue:modes forKey:@"modes"];
     SEL applySel = sel_registerName("applySettings:");

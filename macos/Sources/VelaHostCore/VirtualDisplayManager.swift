@@ -139,12 +139,14 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             currentPlacement = placement
 
             if needsModeApply {
+                // Keep the underlying virtual display mode at 120Hz (refreshDeadline = 1/120s)
+                // so upgrading 60fps -> 120fps capture never drops WindowServer to 60Hz cadence.
                 let ok = existing.applyOrientationPortrait(
                     orientation == .portrait,
                     logicalLong: dims.long,
                     logicalShort: dims.short,
                     scale: dims.scale,
-                    refreshRate: Double(normalizedHz)
+                    refreshRate: 120.0
                 )
                 if ok {
                     logicalLong = dims.long
@@ -162,13 +164,18 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             return res
         }
 
+        // Always birth the CGVirtualDisplay at 120Hz (refreshDeadline = 1/120s): macOS WindowServer
+        // locks a virtual display's compositor cadence at creation time (later in-place applySettings:
+        // upgrades from 60Hz -> 120Hz advertise 120Hz but keep ScreenCaptureKit capped at 60fps!).
+        // A 120Hz-born virtual display captures cleanly at BOTH 120fps (1/120) and exact 60fps (1/60).
+        let creationHz: Double = 120.0
         let created = VelaVirtualDisplayShim(
             name: "Vela Display",
             logicalLong: dims.long,
             logicalShort: dims.short,
             scale: dims.scale,
             portrait: orientation == .portrait,
-            refreshRate: Double(normalizedHz),
+            refreshRate: creationHz,
             placement: placement.rawValue
         )
         guard let created, created.displayID != kCGNullDirectDisplay else {
@@ -199,33 +206,15 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return existing.applyPlacement(placement.rawValue)
     }
 
-    /// Updates virtual display refresh rate (`60` or `120` Hz) live on the same displayID.
+    /// Updates target capture refresh rate (`60` or `120` Hz) without downgrading the 120Hz-born
+    /// WindowServer virtual display compositor cadence.
     @discardableResult
     public func setRefreshHz(_ hz: UInt16) -> Bool {
         let normalizedHz = Self.normalizeRefreshHz(hz)
         lock.lock()
-        let changed = (normalizedHz != currentRefreshHz)
         currentRefreshHz = normalizedHz
-        guard let existing = shim, existing.displayID != kCGNullDirectDisplay else {
-            lock.unlock()
-            return true
-        }
-        guard changed else {
-            lock.unlock()
-            return true
-        }
-        let ok = existing.applyOrientationPortrait(
-            currentOrientation == .portrait,
-            logicalLong: logicalLong,
-            logicalShort: logicalShort,
-            scale: currentScale,
-            refreshRate: Double(normalizedHz)
-        )
-        if ok {
-            _ = existing.applyPlacement(currentPlacement.rawValue)
-        }
         lock.unlock()
-        return ok
+        return true
     }
 
     /// Verifies the live CoreGraphics mode of the active virtual display against the desired HiDPI

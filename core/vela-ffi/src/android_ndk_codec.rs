@@ -55,11 +55,18 @@ mod imp {
     use super::{DecoderConfigKey, compute_max_input_size};
 
     const RTLD_NOW: c_int = 2;
+    const CLOCK_MONOTONIC: c_int = 1;
     const AMEDIA_OK: i32 = 0;
     const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
     const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
     const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
     const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
+
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: c_long,
+        tv_nsec: c_long,
+    }
 
     #[repr(C)]
     struct ANativeWindow {
@@ -88,6 +95,26 @@ mod imp {
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
+    }
+
+    fn now_monotonic_ns() -> i64 {
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } == 0 {
+            (ts.tv_sec as i64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as i64)
+        } else {
+            0
+        }
+    }
+
+    fn now_monotonic_us() -> u64 {
+        let ns = now_monotonic_ns();
+        if ns > 0 { (ns / 1_000) as u64 } else { 0 }
     }
 
     type FnNativeWindowFromSurface =
@@ -124,6 +151,8 @@ mod imp {
     ) -> isize;
     type FnCodecReleaseOutputBuffer =
         unsafe extern "C" fn(codec: *mut AMediaCodec, idx: usize, render: bool) -> i32;
+    type FnCodecReleaseOutputBufferAtTime =
+        unsafe extern "C" fn(codec: *mut AMediaCodec, idx: usize, timestamp_ns: i64) -> i32;
 
     type FnFormatNew = unsafe extern "C" fn() -> *mut AMediaFormat;
     type FnFormatDelete = unsafe extern "C" fn(format: *mut AMediaFormat) -> i32;
@@ -146,6 +175,7 @@ mod imp {
         codec_queue_input_buffer: FnCodecQueueInputBuffer,
         codec_dequeue_output_buffer: FnCodecDequeueOutputBuffer,
         codec_release_output_buffer: FnCodecReleaseOutputBuffer,
+        codec_release_output_buffer_at_time: Option<FnCodecReleaseOutputBufferAtTime>,
         format_new: FnFormatNew,
         format_delete: FnFormatDelete,
         format_set_string: FnFormatSetString,
@@ -202,6 +232,10 @@ mod imp {
                             libmediandk,
                             b"AMediaCodec_releaseOutputBuffer\0",
                         )?,
+                        codec_release_output_buffer_at_time: load_sym(
+                            libmediandk,
+                            b"AMediaCodec_releaseOutputBufferAtTime\0",
+                        ),
                         format_new: load_sym(libmediandk, b"AMediaFormat_new\0")?,
                         format_delete: load_sym(libmediandk, b"AMediaFormat_delete\0")?,
                         format_set_string: load_sym(libmediandk, b"AMediaFormat_setString\0")?,
@@ -369,7 +403,17 @@ mod imp {
                         };
                         if idx >= 0 {
                             let _ = unsafe {
-                                (syms.codec_release_output_buffer)(codec_ptr, idx as usize, true)
+                                if let Some(release_at) = syms.codec_release_output_buffer_at_time {
+                                    // Present immediately on Android's CLOCK_MONOTONIC domain so
+                                    // SurfaceFlinger never stalls waiting for a cross-host macOS PTS.
+                                    release_at(codec_ptr, idx as usize, now_monotonic_ns())
+                                } else {
+                                    (syms.codec_release_output_buffer)(
+                                        codec_ptr,
+                                        idx as usize,
+                                        true,
+                                    )
+                                }
                             };
                         } else if idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER
                             || idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
@@ -421,6 +465,18 @@ mod imp {
                 (self.syms.format_set_int32)(fmt, c"height".as_ptr(), cfg.height as i32);
                 (self.syms.format_set_int32)(fmt, c"max-input-size".as_ptr(), max_input_size);
                 (self.syms.format_set_int32)(fmt, c"low-latency".as_ptr(), 1);
+                // Qualcomm OMX / MediaTek vendor low-latency keys required on Android 12/HarmonyOS
+                // where OMX.qcom ignores standard Codec2 "low-latency" and buffers 3-5 frames.
+                (self.syms.format_set_int32)(
+                    fmt,
+                    c"vendor.qti-ext-dec-low-latency.enable".as_ptr(),
+                    1,
+                );
+                (self.syms.format_set_int32)(
+                    fmt,
+                    c"vendor.rtc-ext-dec-low-latency.enable".as_ptr(),
+                    1,
+                );
                 (self.syms.format_set_int32)(fmt, c"frame-rate".as_ptr(), 120);
                 if include_operating_rate {
                     (self.syms.format_set_int32)(fmt, c"operating-rate".as_ptr(), 120);
@@ -541,7 +597,7 @@ mod imp {
                     in_idx as usize,
                     0,
                     payload.len(),
-                    header.pts_us,
+                    now_monotonic_us(),
                     flags,
                 )
             };

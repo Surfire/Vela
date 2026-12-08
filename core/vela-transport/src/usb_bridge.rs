@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, watch};
 
@@ -111,7 +111,8 @@ async fn run_server_bridge_conn(
     let udp = Arc::new(UdpSocket::bind(local_bind).await?);
     udp.connect(target_udp).await?;
 
-    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+    let (tcp_r, mut tcp_w) = tcp.into_split();
+    let mut tcp_r = BufReader::with_capacity(64 * 1024, tcp_r);
     let udp_send = udp.clone();
     let udp_recv = udp;
 
@@ -136,18 +137,28 @@ async fn run_server_bridge_conn(
     };
 
     let udp_to_tcp = async move {
-        let mut frame = [0u8; 2 + MAX_USB_BRIDGE_PACKET_BYTES];
+        let mut pkt = [0u8; MAX_USB_BRIDGE_PACKET_BYTES];
+        let mut batch = Vec::with_capacity(32 * 1024);
         loop {
-            let Ok(n) = udp_recv.recv(&mut frame[2..]).await else {
+            batch.clear();
+            let Ok(n) = udp_recv.recv(&mut pkt).await else {
                 break;
             };
-            if n == 0 || n > MAX_USB_BRIDGE_PACKET_BYTES {
-                continue;
+            if n > 0 && n <= MAX_USB_BRIDGE_PACKET_BYTES {
+                batch.extend_from_slice(&(n as u16).to_be_bytes());
+                batch.extend_from_slice(&pkt[..n]);
             }
-            let len_bytes = (n as u16).to_be_bytes();
-            frame[0] = len_bytes[0];
-            frame[1] = len_bytes[1];
-            if tcp_w.write_all(&frame[..2 + n]).await.is_err() {
+            // Drain any immediately queued UDP datagrams into one TCP write to slash adb syscalls.
+            while batch.len() + 2 + MAX_USB_BRIDGE_PACKET_BYTES <= 32 * 1024 {
+                match udp_recv.try_recv(&mut pkt) {
+                    Ok(m) if m > 0 && m <= MAX_USB_BRIDGE_PACKET_BYTES => {
+                        batch.extend_from_slice(&(m as u16).to_be_bytes());
+                        batch.extend_from_slice(&pkt[..m]);
+                    }
+                    _ => break,
+                }
+            }
+            if !batch.is_empty() && tcp_w.write_all(&batch).await.is_err() {
                 break;
             }
         }
@@ -197,31 +208,41 @@ impl UsbBridgeClient {
         let (peer_tx, peer_rx) = watch::channel::<Option<SocketAddr>>(None);
 
         let task = tokio::spawn(async move {
-            let (mut tcp_r, mut tcp_w) = tcp.into_split();
+            let (tcp_r, mut tcp_w) = tcp.into_split();
+            let mut tcp_r = BufReader::with_capacity(64 * 1024, tcp_r);
             let udp_recv = udp.clone();
             let udp_send = udp;
 
             let udp_to_tcp = async move {
-                let mut frame = [0u8; 2 + MAX_USB_BRIDGE_PACKET_BYTES];
+                let mut pkt = [0u8; MAX_USB_BRIDGE_PACKET_BYTES];
+                let mut batch = Vec::with_capacity(32 * 1024);
                 loop {
-                    let Ok((n, src)) = udp_recv.recv_from(&mut frame[2..]).await else {
+                    batch.clear();
+                    let Ok((n, src)) = udp_recv.recv_from(&mut pkt).await else {
                         break;
                     };
-                    if n == 0 || n > MAX_USB_BRIDGE_PACKET_BYTES {
-                        continue;
+                    if n > 0 && n <= MAX_USB_BRIDGE_PACKET_BYTES {
+                        peer_tx.send_if_modified(|p| {
+                            if *p != Some(src) {
+                                *p = Some(src);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        batch.extend_from_slice(&(n as u16).to_be_bytes());
+                        batch.extend_from_slice(&pkt[..n]);
                     }
-                    peer_tx.send_if_modified(|p| {
-                        if *p != Some(src) {
-                            *p = Some(src);
-                            true
-                        } else {
-                            false
+                    while batch.len() + 2 + MAX_USB_BRIDGE_PACKET_BYTES <= 32 * 1024 {
+                        match udp_recv.try_recv_from(&mut pkt) {
+                            Ok((m, _)) if m > 0 && m <= MAX_USB_BRIDGE_PACKET_BYTES => {
+                                batch.extend_from_slice(&(m as u16).to_be_bytes());
+                                batch.extend_from_slice(&pkt[..m]);
+                            }
+                            _ => break,
                         }
-                    });
-                    let len_bytes = (n as u16).to_be_bytes();
-                    frame[0] = len_bytes[0];
-                    frame[1] = len_bytes[1];
-                    if tcp_w.write_all(&frame[..2 + n]).await.is_err() {
+                    }
+                    if !batch.is_empty() && tcp_w.write_all(&batch).await.is_err() {
                         break;
                     }
                 }

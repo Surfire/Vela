@@ -377,6 +377,10 @@ public final class HostSessionController: @unchecked Sendable {
         case .chroma444:
             return .chroma444
         case .auto:
+            // At 120Hz, prefer 8-bit 4:2:0 by default so mobile hardware decoders (e.g. Snapdragon 865
+            // OMX.qcom) stay comfortably under the 8.33ms frame budget (~28% less memory bandwidth than
+            // 10-bit P010); explicit 10-bit / 4:4:4 selection in the More sheet is always honored.
+            if targetRefreshHz > 60 { return .sdr8Bit420 }
             if clientSupportsHevc10Bit { return .hdr10Bit420 }
             if clientSupportsHevc444 { return .chroma444 }
             return .sdr8Bit420

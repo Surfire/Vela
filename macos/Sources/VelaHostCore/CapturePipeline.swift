@@ -328,7 +328,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
                 config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
                 config.showsCursor = !hideCursor
-                config.queueDepth = 3
+                config.queueDepth = (clampedFps > 60) ? 6 : 4
                 // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
                 config.colorSpaceName = Self.preferredColorSpaceName
                 // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
