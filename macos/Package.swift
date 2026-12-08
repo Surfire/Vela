@@ -48,7 +48,10 @@ let package = Package(
         .executableTarget(
             name: "VelaHostApp",
             dependencies: ["VelaHostCore"],
-            path: "Sources/VelaHostApp"
+            path: "Sources/VelaHostApp",
+            linkerSettings: [
+                .linkedFramework("AVFoundation")
+            ]
         ),
         .testTarget(
             name: "VelaHostCoreTests",

@@ -695,11 +695,31 @@ private struct VelaNetworkSettingsTab: View {
                             }
                             .buttonStyle(.plain)
 
-                            if let fb = model.feedbackText {
-                                Text(fb)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(palette.green)
+                            Button {
+                                model.rotatePairingToken()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.system(size: 10))
+                                    Text("重置配对码")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundStyle(palette.inkPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(palette.wellBorder, lineWidth: 1)
+                                )
                             }
+                            .buttonStyle(.plain)
+                        }
+
+                        if let fb = model.feedbackText {
+                            Text(fb)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.green)
                         }
                     }
                 }

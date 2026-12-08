@@ -20,6 +20,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var lanIp: String = ""
     @Published var tailscaleIp: String = ""
     @Published var p2pEndpointId: String = ""
+    @Published var pairingToken: String = ""
     @Published var magicDNSSuffix: String?
     @Published var isBonjourPublished: Bool = false
     @Published var bonjourServiceName: String?
@@ -103,6 +104,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.p2pEnabled = defaults.object(forKey: Self.p2pEnabledKey) as? Bool ?? true
         self.customRelayURL = defaults.string(forKey: Self.customRelayURLKey) ?? ""
         self.p2pEndpointId = controller.p2pEndpointId
+        self.pairingToken = controller.pairingToken
 
         if self.isRunningFromAppBundle {
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -189,6 +191,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         self.p2pEnabled = true
         self.customRelayURL = ""
         self.p2pEndpointId = ""
+        self.pairingToken = "preview-token"
 
         let payload = pairingInfo.toQRJSONString()
         self.lastQRPayload = payload
@@ -241,7 +244,8 @@ final class VelaMenuBarViewModel: ObservableObject {
             tailscaleIp: tailscaleIp,
             port: port,
             fingerprint: fingerprint,
-            p2pEndpointId: p2pEndpointId.isEmpty ? nil : p2pEndpointId
+            p2pEndpointId: p2pEndpointId.isEmpty ? nil : p2pEndpointId,
+            pairingToken: pairingToken.isEmpty ? nil : pairingToken
         )
     }
 
@@ -273,6 +277,10 @@ final class VelaMenuBarViewModel: ObservableObject {
         magicDNSSuffix = network.magicDNSSuffix
         if let controller {
             p2pEndpointId = controller.p2pEndpointId
+            let liveToken = controller.pairingToken
+            if !liveToken.isEmpty {
+                pairingToken = liveToken
+            }
         }
 
         bonjour?.updateTXT(
@@ -374,6 +382,22 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func copyFingerprint() {
         copyToPasteboard(fingerprint, feedback: "已复制证书指纹")
+    }
+
+    func rotatePairingToken() {
+        guard let newToken = controller?.rotatePairingToken(), !newToken.isEmpty else {
+            showFeedback("重置配对码失败")
+            return
+        }
+        pairingToken = newToken
+        let payload = pairingInfo.toQRJSONString()
+        lastQRPayload = payload
+        qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
+        showFeedback("已重置配对码，已配对设备不受影响")
+    }
+
+    func openDesktopViewer() {
+        VelaDesktopViewerWindowController.shared.show()
     }
 
     func openScreenRecordingSettings() {
@@ -914,6 +938,32 @@ struct VelaMenuBarPopoverView: View {
                     model.teardownVirtualDisplay()
                 }
             }
+
+            Button {
+                model.openDesktopViewer()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "display.2")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    Text("连接其他电脑…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.inkPrimary)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.inkTertiary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .padding(.horizontal, 10)
+                .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(palette.cardBorder, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
         }
     }
 

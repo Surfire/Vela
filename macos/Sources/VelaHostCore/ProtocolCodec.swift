@@ -210,6 +210,8 @@ public enum IncomingControl: Sendable {
     case switchSpace(direction: Int8)
     case pinchZoom(scaleDelta: Double, xNorm: Double, yNorm: Double)
     case audioControl(enabled: Bool)
+    case audioMicControl(micEnabled: Bool)
+    case requestKeyframe
     case clipboardImage(mime: String, dataBase64: String, contentHash: String)
     case fileOffer(transferId: UInt64, filename: String, sizeBytes: UInt64, sha256Hex: String)
     case fileResponse(transferId: UInt64, accepted: Bool, reason: String)
@@ -235,6 +237,7 @@ public enum ProtocolCodec {
         guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
         if let str = raw as? String {
             switch str {
+            case "RequestKeyframe": return .requestKeyframe
             case "WindowListRequest": return .windowListRequest
             case "ReturnAllWindows": return .returnAllWindows
             case "Disconnect": return .disconnect
@@ -366,6 +369,10 @@ public enum ProtocolCodec {
             guard let o = val as? [String: Any] else { return nil }
             return .audioControl(enabled: (o["enabled"] as? Bool) ?? false)
 
+        case "AudioMicControl":
+            guard let o = val as? [String: Any] else { return nil }
+            return .audioMicControl(micEnabled: (o["mic_enabled"] as? Bool) ?? false)
+
         case "ClipboardImage":
             guard let o = val as? [String: Any] else { return nil }
             return .clipboardImage(
@@ -447,6 +454,93 @@ public enum ProtocolCodec {
         try? JSONSerialization.data(withJSONObject: obj, options: [])
     }
 
+    public static func hello(
+        clientName: String,
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation,
+        preferCodec: VelaVideoCodec,
+        pairingToken: String? = nil,
+        clientId: String? = nil
+    ) -> Data? {
+        var body: [String: Any] = [
+            "protocol_version": 1,
+            "client_name": clientName,
+            "width": width,
+            "height": height,
+            "scale": scale,
+            "orientation": orientation.rawValue,
+            "prefer_codec": preferCodec.rawValue,
+        ]
+        if let pairingToken, !pairingToken.isEmpty {
+            body["pairing_token"] = pairingToken
+        }
+        if let clientId, !clientId.isEmpty {
+            body["client_id"] = clientId
+        }
+        return encodeJSON(["Hello": body])
+    }
+
+    public static func pointerButton(
+        xNorm: Double,
+        yNorm: Double,
+        button: VelaMouseButton,
+        down: Bool,
+        useCurrentPos: Bool = false
+    ) -> Data? {
+        encodeJSON([
+            "Input": [
+                "PointerButton": [
+                    "x_norm": xNorm,
+                    "y_norm": yNorm,
+                    "button": button.rawValue,
+                    "down": down,
+                    "use_current_pos": useCurrentPos,
+                ]
+            ]
+        ])
+    }
+
+    public static func keyInput(macKeycode: UInt16, modifiers: UInt32, down: Bool) -> Data? {
+        encodeJSON([
+            "Input": [
+                "Key": [
+                    "mac_keycode": macKeycode,
+                    "modifiers": modifiers,
+                    "down": down,
+                ]
+            ]
+        ])
+    }
+
+    public static func textCommit(_ text: String, bracketedPasteIfMultiline: Bool = true) -> Data? {
+        encodeJSON([
+            "Input": [
+                "TextCommit": [
+                    "text": text,
+                    "bracketed_paste_if_multiline": bracketedPasteIfMultiline,
+                ]
+            ]
+        ])
+    }
+
+    public static func requestKeyframeJSON() -> Data? {
+        Data("\"RequestKeyframe\"".utf8)
+    }
+
+    public static func disconnectJSON() -> Data? {
+        Data("\"Disconnect\"".utf8)
+    }
+
+    public static func ping(tsUs: UInt64) -> Data? {
+        encodeJSON(["Ping": ["ts_us": tsUs]])
+    }
+
+    public static func audioMicControl(micEnabled: Bool) -> Data? {
+        encodeJSON(["AudioMicControl": ["mic_enabled": micEnabled]])
+    }
+
     public static func helloAck(
         hostName: String,
         width: UInt16,
@@ -472,16 +566,23 @@ public enum ProtocolCodec {
         width: UInt16,
         height: UInt16,
         scale: UInt8,
-        orientation: VelaOrientation
+        orientation: VelaOrientation,
+        colorPrimaries: String? = nil,
+        colorTransfer: String? = nil
     ) -> Data? {
-        encodeJSON([
-            "DisplayChanged": [
-                "width": width,
-                "height": height,
-                "scale": scale,
-                "orientation": orientation.rawValue,
-            ]
-        ])
+        var body: [String: Any] = [
+            "width": width,
+            "height": height,
+            "scale": scale,
+            "orientation": orientation.rawValue,
+        ]
+        if let colorPrimaries, !colorPrimaries.isEmpty {
+            body["color_primaries"] = colorPrimaries
+        }
+        if let colorTransfer, !colorTransfer.isEmpty {
+            body["color_transfer"] = colorTransfer
+        }
+        return encodeJSON(["DisplayChanged": body])
     }
 
     public static func focusRequiredNotice(reason: String, xNorm: Double, yNorm: Double) -> Data? {

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CryptoKit
+import CVelaCore
 import Darwin
 import Foundation
 import Security
@@ -155,6 +156,7 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
     public let sha256: String
     public let notes: String
     public let minMacos: String?
+    public let signature: String?
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -164,6 +166,8 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
         case notes
         case minMacos
         case minMacosSnake = "min_macos"
+        case signature
+        case ed25519Signature = "ed25519_signature"
     }
 
     public init(
@@ -172,7 +176,8 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
         url: URL,
         sha256: String,
         notes: String,
-        minMacos: String? = nil
+        minMacos: String? = nil,
+        signature: String? = nil
     ) {
         self.version = version
         self.build = build
@@ -180,6 +185,7 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
         self.sha256 = sha256
         self.notes = notes
         self.minMacos = minMacos
+        self.signature = signature
     }
 
     public init(from decoder: Decoder) throws {
@@ -197,6 +203,8 @@ public struct VelaReleaseManifest: Decodable, Equatable, Sendable {
         notes = (try? container.decode(String.self, forKey: .notes)) ?? ""
         minMacos = (try? container.decodeIfPresent(String.self, forKey: .minMacos))
             ?? (try? container.decodeIfPresent(String.self, forKey: .minMacosSnake))
+        signature = (try? container.decodeIfPresent(String.self, forKey: .signature))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .ed25519Signature))
     }
 }
 
@@ -246,12 +254,18 @@ public final class VelaUpdater: Sendable {
     public static let allowedDownloadHosts: Set<String> = [
         "github.com",
         "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
     ]
     public static let allowedMetadataHosts: Set<String> = [
         "github.com",
         "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
         "api.github.com",
     ]
+    /// Optional pinned Ed25519 release signing public key (hex or base64, 32 bytes decoded).
+    /// When configured (or passed to `parseAndCompareManifest`), manifests MUST carry a valid
+    /// Ed25519 signature verified by `core/vela-domain`'s `vela_domain_verify_manifest_ed25519`.
+    public static let pinnedManifestPublicKeyHex: String? = nil
     public static let stableFeedURL = URL(string: "https://github.com/Surfire/Vela/releases/latest/download/vela-update-macos.json")!
     public static let releasesAPIURL = URL(string: "https://api.github.com/repos/Surfire/Vela/releases?per_page=10")!
     public static let repositoryURL = URL(string: "https://github.com/Surfire/Vela")!
@@ -412,11 +426,46 @@ public final class VelaUpdater: Sendable {
         return best?.url
     }
 
+    /// Deterministic canonical signing payload for embedded manifest signatures
+    /// (`version|build|url|sha256_lowercase`).
+    public static func canonicalManifestSigningPayload(for manifest: VelaReleaseManifest) -> Data {
+        Data("\(manifest.version)|\(manifest.build)|\(manifest.url.absoluteString)|\(manifest.sha256.lowercased())".utf8)
+    }
+
+    /// Verifies an Ed25519 signature over `message` via shared Rust `vela-domain` (`vela_domain_verify_manifest_ed25519`).
+    /// Accepts raw 32B/64B or UTF-8 hex/base64 encoded key & signature bytes.
+    public static func verifyManifestEd25519(
+        publicKey: String,
+        message: Data,
+        signature: String
+    ) -> Bool {
+        let keyBytes = Array(publicKey.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        let sigBytes = Array(signature.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        guard !keyBytes.isEmpty, !sigBytes.isEmpty else { return false }
+        return keyBytes.withUnsafeBufferPointer { keyBuf in
+            sigBytes.withUnsafeBufferPointer { sigBuf in
+                message.withUnsafeBytes { msgBuf in
+                    let msgPtr = msgBuf.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                    return vela_domain_verify_manifest_ed25519(
+                        keyBuf.baseAddress,
+                        keyBuf.count,
+                        msgPtr,
+                        msgBuf.count,
+                        sigBuf.baseAddress,
+                        sigBuf.count
+                    )
+                }
+            }
+        }
+    }
+
     public static func parseAndCompareManifest(
         _ data: Data,
         channel: VelaUpdateChannel,
         currentVersion: String = currentAppVersion(),
-        currentBuild: String? = currentAppBuild()
+        currentBuild: String? = currentAppBuild(),
+        pinnedPublicKey: String? = VelaUpdater.pinnedManifestPublicKeyHex,
+        detachedSignature: String? = nil
     ) throws -> VelaReleaseManifest? {
         let manifest = try JSONDecoder().decode(VelaReleaseManifest.self, from: data)
         guard let candidateSemVer = VelaSemVer.parse(manifest.version),
@@ -429,6 +478,22 @@ public final class VelaUpdater: Sendable {
               manifest.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
               isAllowedDownloadURL(manifest.url) else {
             throw VelaUpdateError("更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。")
+        }
+
+        // Verify Ed25519 signature via `vela_domain_verify_manifest_ed25519` whenever a pinned key is present.
+        if let key = pinnedPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            if let detached = detachedSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !detached.isEmpty {
+                guard verifyManifestEd25519(publicKey: key, message: data, signature: detached) else {
+                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。")
+                }
+            } else if let embedded = manifest.signature?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty {
+                let canonical = canonicalManifestSigningPayload(for: manifest)
+                guard verifyManifestEd25519(publicKey: key, message: canonical, signature: embedded) else {
+                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。")
+                }
+            } else {
+                throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名。")
+            }
         }
 
         if channel == .stable && candidateSemVer.isPrerelease {
