@@ -1,29 +1,51 @@
 //! Async QUIC session controller over `vela_transport::VelaServer`.
 //!
-//! Handles `Hello` -> `HelloAck` + `HostCapabilities` + initial `ScreenLockState`/`ActiveAppChanged`,
-//! dynamic IddCx virtual display lifecycle (`VirtualDisplayManager`), live WGC/MF video streaming
-//! (NV12 & 10-bit P010 HEVC + 250ms idle lossless PNG `StillFrame`), WASAPI loopback audio,
-//! 120Hz cursor separation (`0x06`), binary `FastInputPacket` (`0x05`) + stylus input,
-//! focus-borrow protection (`FocusArbitrator`), auto-IME editable focus probing (`EditableFocusProber`),
-//! foreground terminal detection (`ActiveAppWatcher`), window drawer icons/thumbnails/auto-refresh,
-//! Winlogon lock-screen monitoring + ~6 FPS GDI fallback streaming, SHA-256 loop-free bidirectional
-//! clipboard sync, `FileOffer`/`FileResponse` streaming reception, and 120fps / 50Mbps ABR telemetry.
+//! Decomposed cleanly into cohesive submodules:
+//! - [`file_transfer`]: Serialized `FileOffer` correlation, size/SHA-256 verification, and
+//!   collision-safe atomic commits (`name (1).ext`).
+//! - [`input_worker`]: Coordinate transforms, focus-borrow suppression, Winlogon unlock thread
+//!   isolation, and binary `FastInputPacket` (`0x05`) streaming.
+//! - [`workspace_profile`]: Per-client adaptive workspace profiles (`workspace-profiles.json`).
+//! - [`telemetry`]: Opt-in zero-allocation Glass-to-Glass latency & encode/RTT ring buffers.
+
+pub mod file_transfer;
+pub mod input_worker;
+pub mod telemetry;
+pub mod workspace_profile;
+
+pub use file_transfer::{
+    MAX_INCOMING_FILE_BYTES, MAX_PENDING_FILE_OFFERS, PendingFileOffer, PendingFileOfferRegistry,
+    commit_received_file_unique, format_collision_safe_name, sanitize_offer_filename,
+};
+pub use input_worker::{
+    AUTO_FOLLOW_REMOTE_WINDOW_MS, LOCK_WAKE_COOLDOWN_MS, MAX_CLICK_DRAG_DISTANCE_PX,
+    is_non_drag_click, is_remote_input_recent, norm_to_screen_px, screen_px_to_norm,
+    should_wake_lock_curtain,
+};
+pub use telemetry::{
+    LATENCY_RING_CAPACITY, LatencyPercentiles, SessionTelemetry, TelemetrySnapshot,
+    ZeroAllocLatencyRing,
+};
+pub use workspace_profile::{
+    MAX_WORKSPACE_PROFILES, WorkspaceProfile, WorkspaceProfileStore,
+    default_workspace_profiles_path, normalize_client_key,
+};
 
 use crate::capture::{
     CaptureControl, EncodedStillFrame, EncodedVideoFrame, VideoColorMode, compute_encode_dimensions,
 };
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::{DisplayPlacement, VirtualDisplayResult, VirtualDisplaySpec};
-use crate::input::{apply_clamped_delta_in_monitor, is_point_in_monitor};
-use crate::lock_screen::{LockStateSnapshot, is_sas_key_chord};
+use crate::lock_screen::LockStateSnapshot;
 use crate::updater::sha256_hex_bytes;
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use crate::windows_mgr::{select_auto_follow_window_ids, should_auto_follow_hwnd};
 use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use input_worker::{SessionInputState, elapsed_ms, spawn_fast_input_task};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,31 +53,17 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
     AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket,
-    InputEvent, MouseButton, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo,
-    WindowThumbnailEntry,
+    InputEvent, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo, WindowThumbnailEntry,
 };
 use vela_transport::abr::ABR_HARD_MAX_KBPS;
 use vela_transport::{AbrController, VelaServer, VelaSession};
 
-/// Maximum incoming file transfer size accepted automatically (512 MiB).
-pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
-/// Maximum number of concurrent accepted-but-uncompleted incoming file offers per session.
-pub const MAX_PENDING_FILE_OFFERS: usize = 64;
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum pointer travel distance (pixels) between left button down & up to qualify as a non-drag click.
-pub const MAX_CLICK_DRAG_DISTANCE_PX: i64 = 8;
 /// Target frame cadence for the Winlogon GDI lock-screen still fallback (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
-/// Cooldown (ms) after SAS / lock wake within which the Winlogon curtain is already dismissed.
-pub const LOCK_WAKE_COOLDOWN_MS: u64 = 3_500;
-/// Window (ms) after remote input during which newly opened physical-monitor windows auto-follow.
-pub const AUTO_FOLLOW_REMOTE_WINDOW_MS: u64 = 4_000;
 /// Debounce delay after a remote click/key/shortcut before checking for newly opened windows.
 pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(300);
-
-const MAC_KEYCODE_RETURN: u16 = 36;
-const MAC_KEYCODE_KP_ENTER: u16 = 76;
 
 /// Shared handle allowing the desktop UI/tray to disconnect the active session cleanly.
 #[derive(Clone, Default)]
@@ -86,12 +94,6 @@ impl SessionControlHandle {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingFileOffer {
-    filename: String,
-    size_bytes: u64,
-    expected_sha256: String,
-}
 /// Live snapshot of the Windows host session status pushed to Tray & WebView2 UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SessionStatusSnapshot {
@@ -252,6 +254,14 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn capture_lock_screen_frame(&self, _gop_id: u32, _frame_id: u32) -> Option<EncodedStillFrame> {
         None
     }
+
+    // --- Wave 2 Adaptive Workspace Profiles & Opt-in Telemetry ---
+    fn workspace_profile_store(&self) -> Option<Arc<WorkspaceProfileStore>> {
+        None
+    }
+    fn telemetry(&self) -> Option<Arc<SessionTelemetry>> {
+        None
+    }
 }
 
 /// SHA-256 content-hash deduplicator preventing bidirectional clipboard echo loops.
@@ -262,7 +272,6 @@ pub struct ClipboardDedup {
 }
 
 impl ClipboardDedup {
-    /// Returns `true` if `text` is new and records its SHA-256 hash; `false` if duplicate.
     pub fn record_text(&mut self, text: &str) -> bool {
         let hash = sha256_hex_bytes(text.as_bytes());
         if self.last_text_hash.as_deref() == Some(hash.as_str()) {
@@ -272,7 +281,6 @@ impl ClipboardDedup {
         true
     }
 
-    /// Returns `true` if `content_hash` (or computed SHA-256 of `bytes`) is new and records it.
     pub fn record_image(&mut self, content_hash: &str, bytes: &[u8]) -> bool {
         let norm =
             if content_hash.len() == 64 && content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -285,144 +293,6 @@ impl ClipboardDedup {
         }
         self.last_image_hash = Some(norm);
         true
-    }
-}
-
-/// Sanitizes an incoming file offer filename to a safe leaf name without path traversal.
-pub fn sanitize_offer_filename(raw: &str) -> Option<String> {
-    let leaf = raw
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")?;
-    let cleaned: String = leaf
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f' => '_',
-            other => other,
-        })
-        .take(180)
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Splits a filename into `(stem, dot_ext)` suitable for collision-safe numbering (`name (1).ext`).
-fn split_filename_stem_ext(name: &str) -> (&str, &str) {
-    if let Some(dot) = name.rfind('.')
-        && dot > 0
-        && dot + 1 < name.len()
-    {
-        (&name[..dot], &name[dot..])
-    } else {
-        (name, "")
-    }
-}
-
-/// Formats a collision-safe candidate filename (`report.pdf`, `report (1).pdf`, `README (2)`).
-pub fn format_collision_safe_name(safe_name: &str, index: usize) -> String {
-    if index == 0 {
-        return safe_name.to_string();
-    }
-    let (stem, ext) = split_filename_stem_ext(safe_name);
-    format!("{stem} ({index}){ext}")
-}
-
-/// Atomically moves `temp_path` into `dest_dir` under `safe_name` without ever overwriting an
-/// existing file, falling back to `name (1).ext`, `name (2).ext`, etc.
-pub fn commit_received_file_unique(
-    temp_path: &Path,
-    dest_dir: &Path,
-    safe_name: &str,
-) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dest_dir)?;
-    for idx in 0..10_000usize {
-        let candidate = dest_dir.join(format_collision_safe_name(safe_name, idx));
-        match std::fs::hard_link(temp_path, &candidate) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(temp_path);
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                // Filesystem without hard-link support (e.g. FAT32/exFAT): check & rename.
-                if candidate.exists() {
-                    continue;
-                }
-                std::fs::rename(temp_path, &candidate)?;
-                return Ok(candidate);
-            }
-        }
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let (stem, ext) = split_filename_stem_ext(safe_name);
-    let fallback = dest_dir.join(format!("{stem} ({ts}){ext}"));
-    std::fs::rename(temp_path, &fallback)?;
-    Ok(fallback)
-}
-
-/// Maps normalized `[0.0, 1.0]` pointer coordinates into desktop pixel coordinates inside `bounds`
-/// `(left, top, width, height)`.
-pub fn norm_to_screen_px(x_norm: f32, y_norm: f32, bounds: (i32, i32, i32, i32)) -> (i32, i32) {
-    let (left, top, width, height) = bounds;
-    let sx =
-        left + ((f64::from(x_norm.clamp(0.0, 1.0)) * f64::from((width - 1).max(0))).round() as i32);
-    let sy =
-        top + ((f64::from(y_norm.clamp(0.0, 1.0)) * f64::from((height - 1).max(0))).round() as i32);
-    (sx, sy)
-}
-
-/// Converts desktop pixel coordinates `(sx, sy)` into normalized `[0.0, 1.0]` coordinates inside `bounds`.
-pub fn screen_px_to_norm(sx: i32, sy: i32, bounds: (i32, i32, i32, i32)) -> (f32, f32) {
-    let (left, top, width, height) = bounds;
-    let xn = if width > 1 {
-        ((sx - left) as f32 / (width - 1) as f32).clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let yn = if height > 1 {
-        ((sy - top) as f32 / (height - 1) as f32).clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    (xn, yn)
-}
-
-/// Returns `true` when pointer movement between button down & up is `<= 8px` (non-drag click).
-pub fn is_non_drag_click(down_px: (i32, i32), up_px: (i32, i32)) -> bool {
-    let dx = i64::from(up_px.0) - i64::from(down_px.0);
-    let dy = i64::from(up_px.1) - i64::from(down_px.1);
-    dx * dx + dy * dy <= MAX_CLICK_DRAG_DISTANCE_PX * MAX_CLICK_DRAG_DISTANCE_PX
-}
-
-/// Returns `true` when the Winlogon wallpaper curtain should be woken before typing unlock text
-/// (`last_wake_ms == 0` meaning never woken, or more than `LOCK_WAKE_COOLDOWN_MS` has elapsed).
-pub fn should_wake_lock_curtain(last_wake_ms: u64, now_ms: u64) -> bool {
-    last_wake_ms == 0 || now_ms.saturating_sub(last_wake_ms) > LOCK_WAKE_COOLDOWN_MS
-}
-
-/// Returns `true` when remote input occurred within `AUTO_FOLLOW_REMOTE_WINDOW_MS` (`< 4000ms`).
-pub fn is_remote_input_recent(last_input_ms: u64, now_ms: u64) -> bool {
-    last_input_ms != 0 && now_ms.saturating_sub(last_input_ms) < AUTO_FOLLOW_REMOTE_WINDOW_MS
-}
-
-fn elapsed_ms(start: Instant) -> u64 {
-    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-struct ResetAtomicBoolOnDrop(Arc<AtomicBool>);
-
-impl Drop for ResetAtomicBoolOnDrop {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -441,14 +311,6 @@ pub fn lock_snapshot_to_control_message(snap: &LockStateSnapshot) -> ControlMess
     }
 }
 
-fn mouse_button_bit(button: MouseButton) -> u8 {
-    match button {
-        MouseButton::Left => 1 << 0,
-        MouseButton::Right => 1 << 1,
-        MouseButton::Middle => 1 << 2,
-    }
-}
-
 #[inline]
 fn pack_video_ids(gop_id: u32, frame_id: u32) -> u64 {
     (u64::from(gop_id) << 32) | u64::from(frame_id)
@@ -460,7 +322,6 @@ fn unpack_video_ids(packed: u64) -> (u32, u32) {
 }
 
 /// Dedicated ~6 FPS OS-thread GDI fallback pump for `WinSta0\Winlogon` lock-screen streaming.
-/// Runs on its own OS thread (never on Tokio's blocking pool) so `SetThreadDesktop` stays isolated.
 struct LockGdiPump {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -548,8 +409,6 @@ impl Drop for LockGdiPump {
     }
 }
 
-/// Resolves real encode dimensions, scale, orientation, and target display device name
-/// from an optional `VirtualDisplayResult` with clean fallback to `DisplayModeStatus`.
 fn resolve_display_geometry(
     vdd_result: Option<&VirtualDisplayResult>,
     fallback_disp: &DisplayModeStatus,
@@ -691,6 +550,7 @@ impl ActiveVideoHandles {
         session: &Arc<VelaSession>,
         platform: &Arc<dyn HostPlatform>,
         req: VideoSessionRequest,
+        telemetry: Option<Arc<SessionTelemetry>>,
     ) {
         self.stop().await;
 
@@ -705,15 +565,15 @@ impl ActiveVideoHandles {
             let ids_v = Arc::clone(&self.latest_video_ids);
             self.video_pump = Some(tokio::spawn(async move {
                 while let Some(frame) = v_rx.recv().await {
+                    if let Some(ref t) = telemetry {
+                        t.record_encode_us(frame.encode_us);
+                    }
                     ids_v.store(
                         pack_video_ids(frame.header.gop_id, frame.header.frame_id),
                         Ordering::Relaxed,
                     );
                     match sess_v.send_video_frame(frame.header, frame.payload).await {
-                        Ok(true) => {
-                            // QUIC stalled on a reference frame: request immediate IDR.
-                            ctrl_v.request_keyframe();
-                        }
+                        Ok(true) => ctrl_v.request_keyframe(),
                         Ok(false) => {}
                         Err(_) => break,
                     }
@@ -773,8 +633,6 @@ pub async fn run_server_loop_with_control(
 }
 
 /// Drives one connected `VelaSession` until disconnect or transport close.
-/// Guarantees structured teardown (stopping all pumps/monitors, returning pulled windows, and
-/// restoring any virtual display changes) even when control I/O returns an error mid-session.
 pub async fn handle_session(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
@@ -790,15 +648,16 @@ pub async fn handle_session(
         20_000u32
     };
     let mut abr = AbrController::with_caps(initial_bitrate_kbps, ABR_HARD_MAX_KBPS, 60);
-    let pending_offers = Arc::new(Mutex::new(HashMap::<u64, PendingFileOffer>::new()));
+    let pending_offers = PendingFileOfferRegistry::new();
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
     let is_locked_flag = Arc::new(AtomicBool::new(false));
-    let last_lock_wake_ms = Arc::new(AtomicU64::new(0));
-    let unlock_typing_active = Arc::new(AtomicBool::new(false));
     let last_remote_input_ms = Arc::new(AtomicU64::new(0));
     let known_window_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let has_vdd_flag = Arc::new(AtomicBool::new(false));
+    let profile_store = platform.workspace_profile_store();
+    let telemetry = platform.telemetry();
+
     let mut status = SessionStatusSnapshot {
         connected: true,
         client_name: String::new(),
@@ -809,106 +668,18 @@ pub async fn handle_session(
     };
     let _ = status_tx.send(status.clone());
 
-    // Dedicated binary FastInput (`0x05`) receiver task (zero JSON / zero control lock contention).
-    let fast_input_task = {
-        let sess = Arc::clone(&session);
-        let plat = Arc::clone(&platform);
-        let last_remote = Arc::clone(&last_remote_input_ms);
-        tokio::spawn(async move {
-            while let Ok(pkt) = sess.recv_fast_input().await {
-                last_remote.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                plat.record_remote_input();
-                plat.inject_fast_input(&pkt);
-            }
-        })
-    };
+    let fast_input_task = spawn_fast_input_task(
+        Arc::clone(&session),
+        Arc::clone(&platform),
+        session_start,
+        Arc::clone(&last_remote_input_ms),
+    );
+    let file_accept_task = file_transfer::spawn_file_accept_task(
+        Arc::clone(&session),
+        Arc::clone(&platform),
+        pending_offers.clone(),
+    );
 
-    // Single serialized incoming file-stream acceptor (correlates `transfer_id` against accepted
-    // `pending_offers`, enforces exact byte count & SHA-256, and commits collision-safe filenames).
-    let file_accept_task = {
-        let sess = Arc::clone(&session);
-        let plat = Arc::clone(&platform);
-        let offers = Arc::clone(&pending_offers);
-        tokio::spawn(async move {
-            loop {
-                let dest_dir = plat.downloads_dir();
-                match sess.accept_file_stream(&dest_dir).await {
-                    Ok((rx_id, temp_path, received, actual_sha)) => {
-                        let offer = offers.lock().ok().and_then(|mut map| map.remove(&rx_id));
-                        let Some(offer) = offer else {
-                            let _ = std::fs::remove_file(&temp_path);
-                            let _ = sess
-                                .send_control(&ControlMessage::FileProgress {
-                                    transfer_id: rx_id,
-                                    bytes_done: received,
-                                    total_bytes: received,
-                                    done: false,
-                                    error: "unrecognized or unaccepted file transfer_id".into(),
-                                })
-                                .await;
-                            continue;
-                        };
-
-                        let final_err = if received > MAX_INCOMING_FILE_BYTES {
-                            let _ = std::fs::remove_file(&temp_path);
-                            "received file exceeds 512 MiB safety limit".to_string()
-                        } else if received != offer.size_bytes {
-                            let _ = std::fs::remove_file(&temp_path);
-                            format!(
-                                "file size mismatch: expected {} bytes, received {received}",
-                                offer.size_bytes
-                            )
-                        } else if !offer.expected_sha256.is_empty()
-                            && !actual_sha.eq_ignore_ascii_case(&offer.expected_sha256)
-                        {
-                            let _ = std::fs::remove_file(&temp_path);
-                            format!(
-                                "SHA-256 mismatch: expected {}, got {actual_sha}",
-                                offer.expected_sha256
-                            )
-                        } else {
-                            let dest_dir_commit = dest_dir.clone();
-                            let filename_commit = offer.filename.clone();
-                            let temp_commit = temp_path.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                commit_received_file_unique(
-                                    &temp_commit,
-                                    &dest_dir_commit,
-                                    &filename_commit,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(_saved_path)) => String::new(),
-                                Ok(Err(e)) => {
-                                    let _ = std::fs::remove_file(&temp_path);
-                                    format!("failed to save file: {e}")
-                                }
-                                Err(e) => {
-                                    let _ = std::fs::remove_file(&temp_path);
-                                    format!("file save task failed: {e}")
-                                }
-                            }
-                        };
-
-                        let _ = sess
-                            .send_control(&ControlMessage::FileProgress {
-                                transfer_id: rx_id,
-                                bytes_done: received,
-                                total_bytes: offer.size_bytes,
-                                done: final_err.is_empty(),
-                                error: final_err,
-                            })
-                            .await;
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-    };
-
-    // Serialized auto-follow watcher pulling newly opened physical-monitor windows onto the active
-    // virtual display when remote input was recent (<4s) and physical HID is idle (>=1.5s).
     let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
     let auto_follow_task = {
         let sess_af = Arc::clone(&session);
@@ -997,7 +768,6 @@ pub async fn handle_session(
         })
     };
 
-    // Host -> Android clipboard push task (deduplicated via SHA-256 to prevent echo loops).
     let host_clip_task = platform.subscribe_host_clipboard().map(|mut rx| {
         let sess = Arc::clone(&session);
         let plat = Arc::clone(&platform);
@@ -1023,7 +793,6 @@ pub async fn handle_session(
         })
     });
 
-    // Editable focus prober (auto-summon Android keyboard on non-drag left click).
     let focus_pump_task = {
         let (f_tx, mut f_rx) = mpsc::channel::<EditableFocusResult>(16);
         platform.start_focus_prober(f_tx);
@@ -1046,9 +815,12 @@ pub async fn handle_session(
     let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lock_pump_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut input_state = SessionInputState::new(session_start);
 
     let mut client_cursor_enabled = false;
     let mut has_completed_hello = false;
+    let mut active_client_name = String::new();
+    let mut restored_profile = false;
     let mut current_placement = DisplayPlacement::Corner;
     let mut current_color_mode = VideoColorMode::Auto;
     let mut current_codec = VideoCodec::Hevc;
@@ -1060,8 +832,26 @@ pub async fn handle_session(
     let mut current_enc_height: u16 = 1080;
     let mut current_target_hz: u16 = 60;
     let mut active_device_name: Option<String> = None;
-    let mut left_down_px: Option<(i32, i32)> = None;
-    let mut suppressed_button_mask: u8 = 0;
+
+    let persist_profile = |store: &Option<Arc<WorkspaceProfileStore>>,
+                           client_name: &str,
+                           placement: DisplayPlacement,
+                           refresh_hz: u16,
+                           color_mode: VideoColorMode,
+                           scale: u8| {
+        if let Some(s) = store.as_ref() {
+            s.upsert(
+                client_name,
+                WorkspaceProfile {
+                    display_placement: placement.wire_value().to_string(),
+                    target_refresh_hz: refresh_hz,
+                    color_mode: color_mode.as_wire().to_string(),
+                    preferred_scale: scale,
+                    updated_at_epoch_sec: 0,
+                },
+            );
+        }
+    };
 
     let session_result: Result<()> = async {
         loop {
@@ -1080,11 +870,36 @@ pub async fn handle_session(
                     orientation,
                     prefer_codec,
                 } => {
+                    active_client_name = client_name.clone();
                     current_req_width = width;
                     current_req_height = height;
                     current_req_scale = scale.clamp(1, 3);
                     current_req_orientation = orientation;
                     current_codec = prefer_codec;
+                    current_placement = DisplayPlacement::Corner;
+                    current_color_mode = VideoColorMode::Auto;
+                    current_target_hz = 60;
+                    restored_profile = false;
+
+                    if let Some(saved) = profile_store
+                        .as_ref()
+                        .and_then(|s| s.get(&active_client_name))
+                    {
+                        current_placement = saved.placement();
+                        current_target_hz = saved.target_refresh_hz.clamp(30, 120);
+                        current_color_mode = saved.color_mode_enum();
+                        current_req_scale = saved.preferred_scale.clamp(1, 3);
+                        abr.set_caps(ABR_HARD_MAX_KBPS, current_target_hz as u8);
+                        restored_profile = true;
+                        info!(
+                            "Restored workspace profile for '{}': placement={}, hz={}, color={}, scale={}",
+                            active_client_name,
+                            current_placement.wire_value(),
+                            current_target_hz,
+                            current_color_mode.as_wire(),
+                            current_req_scale
+                        );
+                    }
 
                     let spec = VirtualDisplaySpec {
                         width,
@@ -1146,17 +961,12 @@ pub async fn handle_session(
                         })
                         .await?;
 
-                    // Emit initial ScreenLockState right after HostCapabilities (so Android already
-                    // knows host_os == "windows" before evaluating WindowsLockUnlockPolicy) and
-                    // launch the background LockStateMonitor + Winlogon GDI fallback pump.
                     let initial_lock = platform.probe_lock_state();
                     is_locked_flag.store(initial_lock.locked, Ordering::Relaxed);
                     session
                         .send_control(&lock_snapshot_to_control_message(&initial_lock))
                         .await?;
 
-                    // Immediately warp cursor to the center of the active display when unlocked so
-                    // CursorTrackerController sees the cursor inside monitor_bounds on millisecond 0.
                     if !initial_lock.locked {
                         platform.inject_input(&InputEvent::PointerMove {
                             x_norm: 0.5,
@@ -1164,8 +974,6 @@ pub async fn handle_session(
                         });
                     }
 
-                    // Seed known_window_ids before starting ActiveAppWatcher so pre-existing
-                    // physical-monitor windows are never auto-pulled.
                     {
                         let plat_seed = Arc::clone(&platform);
                         let known_seed = Arc::clone(&known_window_ids);
@@ -1229,8 +1037,6 @@ pub async fn handle_session(
                                         pump.stop_async().await;
                                     }
                                     if !snap.locked && was_locked {
-                                        // Warp cursor off Primary Monitor 1 onto active virtual display
-                                        // immediately after unlock so trackpad + cursor overlay work at 0ms.
                                         plat_l.inject_input(&InputEvent::PointerMove {
                                             x_norm: 0.5,
                                             y_norm: 0.5,
@@ -1250,7 +1056,6 @@ pub async fn handle_session(
                         }));
                     }
 
-                    // Emit initial foreground app (if known) and start deduplicated ActiveAppWatcher.
                     let initial_app = platform.query_foreground_app();
                     if let Some(ref app) = initial_app {
                         session.send_control(&app.to_control_message()).await?;
@@ -1289,15 +1094,18 @@ pub async fn handle_session(
                         color_mode: current_color_mode,
                         target_device_name: active_device_name.clone(),
                     };
-                    video_handles.restart(&session, &platform, req).await;
+                    video_handles
+                        .restart(&session, &platform, req, telemetry.clone())
+                        .await;
                     has_completed_hello = true;
 
                     info!(
-                        "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, device={:?}, usb={})",
+                        "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, color={}, device={:?}, usb={})",
                         client_name,
                         enc_w,
                         enc_h,
                         prefer_codec,
+                        current_color_mode.as_wire(),
                         active_device_name,
                         is_usb_loopback
                     );
@@ -1309,15 +1117,21 @@ pub async fn handle_session(
                     ..
                 } => {
                     let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
-                    current_target_hz = u16::from(cap_fps);
-                    abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+                    if restored_profile {
+                        // Preserve saved per-device refresh preference while honoring device ceiling.
+                        current_target_hz = current_target_hz.min(u16::from(cap_fps));
+                    } else {
+                        current_target_hz = u16::from(cap_fps);
+                    }
+                    let effective_fps = current_target_hz.clamp(30, 120) as u8;
+                    abr.set_caps(ABR_HARD_MAX_KBPS, effective_fps);
                     client_cursor_enabled = supports_client_cursor;
                     if let Some(ctrl) = video_handles.control() {
-                        ctrl.set_target_fps(cap_fps);
+                        ctrl.set_target_fps(effective_fps);
                         ctrl.set_hide_cursor(supports_client_cursor);
                     }
 
-                    if !display_placement.trim().is_empty() {
+                    if !restored_profile && !display_placement.trim().is_empty() {
                         let parsed = DisplayPlacement::from_wire(&display_placement);
                         if parsed != current_placement {
                             current_placement = parsed;
@@ -1358,6 +1172,14 @@ pub async fn handle_session(
                 ControlMessage::DisplayPlacementControl { placement } => {
                     let parsed = DisplayPlacement::from_wire(&placement);
                     current_placement = parsed;
+                    persist_profile(
+                        &profile_store,
+                        &active_client_name,
+                        current_placement,
+                        current_target_hz,
+                        current_color_mode,
+                        current_req_scale,
+                    );
                     let plat_pl = Arc::clone(&platform);
                     if let Ok(Some(res)) = tokio::task::spawn_blocking(move || {
                         plat_pl.set_display_placement(parsed)
@@ -1373,13 +1195,19 @@ pub async fn handle_session(
                     let cap_fps = target_hz.clamp(30, 120) as u8;
                     current_target_hz = u16::from(cap_fps);
                     abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+                    persist_profile(
+                        &profile_store,
+                        &active_client_name,
+                        current_placement,
+                        current_target_hz,
+                        current_color_mode,
+                        current_req_scale,
+                    );
 
                     if has_completed_hello
                         && (active_device_name.is_some()
                             || platform.active_display_device_name().is_some())
                     {
-                        // Stop active capture FIRST so DXGI Desktop Duplication releases the output
-                        // before ChangeDisplaySettingsExW runs (prevents 2-5s DWM mode-set stall).
                         video_handles.stop().await;
 
                         let spec = VirtualDisplaySpec {
@@ -1439,7 +1267,9 @@ pub async fn handle_session(
                             color_mode: current_color_mode,
                             target_device_name: active_device_name.clone(),
                         };
-                        video_handles.restart(&session, &platform, req).await;
+                        video_handles
+                            .restart(&session, &platform, req, telemetry.clone())
+                            .await;
                     }
 
                     if let Some(ctrl) = video_handles.control() {
@@ -1449,8 +1279,17 @@ pub async fn handle_session(
                 ControlMessage::VideoQualityControl { color_mode } => {
                     let parsed = VideoColorMode::from_wire(&color_mode);
                     abr.set_caps(ABR_HARD_MAX_KBPS, abr.max_fps());
-                    if parsed != current_color_mode {
-                        current_color_mode = parsed;
+                    let changed = parsed != current_color_mode;
+                    current_color_mode = parsed;
+                    persist_profile(
+                        &profile_store,
+                        &active_client_name,
+                        current_placement,
+                        current_target_hz,
+                        current_color_mode,
+                        current_req_scale,
+                    );
+                    if changed {
                         if has_completed_hello {
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
@@ -1462,242 +1301,28 @@ pub async fn handle_session(
                                 color_mode: current_color_mode,
                                 target_device_name: active_device_name.clone(),
                             };
-                            video_handles.restart(&session, &platform, req).await;
+                            video_handles
+                                .restart(&session, &platform, req, telemetry.clone())
+                                .await;
                         }
                     } else if let Some(ctrl) = video_handles.control() {
                         ctrl.request_keyframe();
                     }
                 }
-                ControlMessage::Input(event) => match event {
-                    InputEvent::PointerButton {
-                        x_norm,
-                        y_norm,
-                        button,
-                        down: true,
-                        use_current_pos,
-                    } => {
-                        let bounds = platform.target_monitor_bounds();
-                        if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
-                            suppressed_button_mask |= mouse_button_bit(button);
-                            if button == MouseButton::Left {
-                                left_down_px = None;
-                            }
-                            let (notice_x, notice_y) = if use_current_pos {
-                                platform
-                                    .current_cursor_screen_pos()
-                                    .map(|(sx, sy)| screen_px_to_norm(sx, sy, bounds))
-                                    .unwrap_or((x_norm, y_norm))
-                            } else {
-                                (x_norm, y_norm)
-                            };
-                            session
-                                .send_control(&ControlMessage::FocusRequiredNotice {
-                                    reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
-                                    x_norm: notice_x,
-                                    y_norm: notice_y,
-                                })
-                                .await?;
-                        } else {
-                            suppressed_button_mask &= !mouse_button_bit(button);
-                            if button == MouseButton::Left {
-                                let down_px = if use_current_pos {
-                                    match platform.current_cursor_screen_pos() {
-                                        Some(pos) if is_point_in_monitor(pos, bounds) => pos,
-                                        Some(_) => {
-                                            apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds)
-                                        }
-                                        None => norm_to_screen_px(x_norm, y_norm, bounds),
-                                    }
-                                } else {
-                                    norm_to_screen_px(x_norm, y_norm, bounds)
-                                };
-                                left_down_px = Some(down_px);
-                            }
-                            last_remote_input_ms
-                                .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                            platform.record_remote_input();
-                            platform.inject_input(&InputEvent::PointerButton {
-                                x_norm,
-                                y_norm,
-                                button,
-                                down: true,
-                                use_current_pos,
-                            });
-                        }
+                ControlMessage::Input(event) => {
+                    if input_state
+                        .handle_input_event(
+                            event,
+                            &session,
+                            &platform,
+                            &is_locked_flag,
+                            &last_remote_input_ms,
+                        )
+                        .await?
+                    {
+                        let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
                     }
-                    InputEvent::PointerButton {
-                        x_norm,
-                        y_norm,
-                        button,
-                        down: false,
-                        use_current_pos,
-                    } => {
-                        let bit = mouse_button_bit(button);
-                        if (suppressed_button_mask & bit) != 0 {
-                            suppressed_button_mask &= !bit;
-                            if button == MouseButton::Left {
-                                left_down_px = None;
-                            }
-                        } else {
-                            last_remote_input_ms
-                                .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                            platform.record_remote_input();
-                            platform.inject_input(&InputEvent::PointerButton {
-                                x_norm,
-                                y_norm,
-                                button,
-                                down: false,
-                                use_current_pos,
-                            });
-                            if button == MouseButton::Left
-                                && let Some(down_px) = left_down_px.take()
-                            {
-                                let bounds = platform.target_monitor_bounds();
-                                let up_px = if use_current_pos {
-                                    match platform.current_cursor_screen_pos() {
-                                        Some(pos) if is_point_in_monitor(pos, bounds) => pos,
-                                        Some(_) => {
-                                            apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds)
-                                        }
-                                        None => norm_to_screen_px(x_norm, y_norm, bounds),
-                                    }
-                                } else {
-                                    norm_to_screen_px(x_norm, y_norm, bounds)
-                                };
-                                if is_non_drag_click(down_px, up_px) {
-                                    platform.probe_editable_focus_after_click(
-                                        up_px.0, up_px.1, bounds,
-                                    );
-                                }
-                            }
-                            if !is_locked_flag.load(Ordering::Relaxed) {
-                                let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
-                            }
-                        }
-                    }
-                    InputEvent::ConfirmFocusBorrow {
-                        x_norm,
-                        y_norm,
-                        button,
-                    } => {
-                        suppressed_button_mask &= !mouse_button_bit(button);
-                        left_down_px = None;
-                        last_remote_input_ms
-                            .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                        platform.confirm_focus_borrow();
-                        platform.record_remote_input();
-                        platform.inject_input(&InputEvent::ConfirmFocusBorrow {
-                            x_norm,
-                            y_norm,
-                            button,
-                        });
-                        if button == MouseButton::Left {
-                            let bounds = platform.target_monitor_bounds();
-                            let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
-                            platform.probe_editable_focus_after_click(sx, sy, bounds);
-                        }
-                        if !is_locked_flag.load(Ordering::Relaxed) {
-                            let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
-                        }
-                    }
-                    InputEvent::SemanticTap { x_norm, y_norm } => {
-                        if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
-                            session
-                                .send_control(&ControlMessage::FocusRequiredNotice {
-                                    reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
-                                    x_norm,
-                                    y_norm,
-                                })
-                                .await?;
-                        } else {
-                            last_remote_input_ms
-                                .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                            platform.record_remote_input();
-                            platform.inject_input(&InputEvent::SemanticTap { x_norm, y_norm });
-                            let bounds = platform.target_monitor_bounds();
-                            let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
-                            platform.probe_editable_focus_after_click(sx, sy, bounds);
-                            if !is_locked_flag.load(Ordering::Relaxed) {
-                                let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
-                            }
-                        }
-                    }
-                    InputEvent::Key {
-                        mac_keycode,
-                        modifiers,
-                        down,
-                    } => {
-                        // Suppress Android's trailing Return key while hardware Winlogon unlock
-                        // typing is actively submitting credentials so Enter is never double-sent.
-                        if unlock_typing_active.load(Ordering::Relaxed)
-                            && modifiers == 0
-                            && matches!(mac_keycode, MAC_KEYCODE_RETURN | MAC_KEYCODE_KP_ENTER)
-                        {
-                            continue;
-                        }
-                        let now_ms = elapsed_ms(session_start).max(1);
-                        let sas = is_sas_key_chord(mac_keycode, modifiers);
-                        if sas && down {
-                            last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
-                        }
-                        last_remote_input_ms.store(now_ms, Ordering::Relaxed);
-                        platform.record_remote_input();
-                        platform.inject_input(&InputEvent::Key {
-                            mac_keycode,
-                            modifiers,
-                            down,
-                        });
-                        if down && !sas && !is_locked_flag.load(Ordering::Relaxed) {
-                            let _ = auto_follow_tx.try_send(AutoFollowTrigger::AfterInputDelay);
-                        }
-                    }
-                    InputEvent::TextCommit {
-                        text,
-                        bracketed_paste_if_multiline,
-                    } => {
-                        let now_ms = elapsed_ms(session_start).max(1);
-                        last_remote_input_ms.store(now_ms, Ordering::Relaxed);
-                        if is_locked_flag.load(Ordering::Relaxed) {
-                            if !text.is_empty() && !unlock_typing_active.swap(true, Ordering::SeqCst)
-                            {
-                                let prev_wake = last_lock_wake_ms.load(Ordering::Relaxed);
-                                let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
-                                last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
-                                let plat_u = Arc::clone(&platform);
-                                let typing_flag = Arc::clone(&unlock_typing_active);
-                                let wake_ref = Arc::clone(&last_lock_wake_ms);
-                                // Run Winlogon unlock typing on a dedicated short-lived OS thread
-                                // (never Tokio's blocking pool) so SetThreadDesktop stays isolated.
-                                if std::thread::Builder::new()
-                                    .name("vela-win-unlock".to_string())
-                                    .spawn(move || {
-                                        let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
-                                        plat_u.inject_winlogon_unlock_text(&text, need_wake, true);
-                                        wake_ref.store(
-                                            elapsed_ms(session_start).max(1),
-                                            Ordering::Relaxed,
-                                        );
-                                    })
-                                    .is_err()
-                                {
-                                    unlock_typing_active.store(false, Ordering::SeqCst);
-                                }
-                            }
-                        } else {
-                            platform.record_remote_input();
-                            platform.inject_input(&InputEvent::TextCommit {
-                                text,
-                                bracketed_paste_if_multiline,
-                            });
-                        }
-                    }
-                    other => {
-                        last_remote_input_ms
-                            .store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
-                        platform.record_remote_input();
-                        platform.inject_input(&other);
-                    }
-                },
+                }
                 ControlMessage::SwitchSpace { direction } => {
                     last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                     platform.record_remote_input();
@@ -1863,9 +1488,15 @@ pub async fn handle_session(
                     current_req_height = height;
                     current_req_scale = scale.clamp(1, 3);
                     current_req_orientation = orientation;
+                    persist_profile(
+                        &profile_store,
+                        &active_client_name,
+                        current_placement,
+                        current_target_hz,
+                        current_color_mode,
+                        current_req_scale,
+                    );
 
-                    // Stop active capture FIRST so DXGI Desktop Duplication releases the output
-                    // before ChangeDisplaySettingsExW runs (prevents 2-5s DWM mode-set stall).
                     if has_completed_hello {
                         video_handles.stop().await;
                     }
@@ -1933,7 +1564,9 @@ pub async fn handle_session(
                             color_mode: current_color_mode,
                             target_device_name: active_device_name.clone(),
                         };
-                        video_handles.restart(&session, &platform, req).await;
+                        video_handles
+                            .restart(&session, &platform, req, telemetry.clone())
+                            .await;
                     }
                 }
                 ControlMessage::FileOffer {
@@ -1962,26 +1595,14 @@ pub async fn handle_session(
                             .await?;
                         continue;
                     }
-                    let registered = pending_offers
-                        .lock()
-                        .map(|mut map| {
-                            if map.len() >= MAX_PENDING_FILE_OFFERS
-                                && !map.contains_key(&transfer_id)
-                            {
-                                false
-                            } else {
-                                map.insert(
-                                    transfer_id,
-                                    PendingFileOffer {
-                                        filename: safe_name.clone(),
-                                        size_bytes,
-                                        expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
-                                    },
-                                );
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
+                    let registered = pending_offers.register(
+                        transfer_id,
+                        PendingFileOffer {
+                            filename: safe_name,
+                            size_bytes,
+                            expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
+                        },
+                    );
                     if !registered {
                         session
                             .send_control(&ControlMessage::FileResponse {
@@ -2001,11 +1622,10 @@ pub async fn handle_session(
                         .await?;
                 }
                 ControlMessage::FileResponse { transfer_id, .. } => {
-                    if let Ok(mut map) = pending_offers.lock() {
-                        map.remove(&transfer_id);
-                    }
+                    pending_offers.remove(transfer_id);
                 }
                 ControlMessage::Ping { ts_us } => {
+                    let ping_start = Instant::now();
                     let rtt = session.rtt();
                     let rtt_us = rtt.as_micros().min(u32::MAX as u128) as u32;
                     let action = abr.on_sample(rtt, false);
@@ -2024,6 +1644,12 @@ pub async fn handle_session(
                             bitrate_kbps: action.target_bitrate_kbps,
                         })
                         .await?;
+                    if let Some(ref t) = telemetry {
+                        t.record_rtt_us(u64::from(rtt_us));
+                        t.record_ping_processing_us(
+                            ping_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                        );
+                    }
                 }
                 ControlMessage::Disconnect => {
                     session.close();
@@ -2037,7 +1663,6 @@ pub async fn handle_session(
     .await;
 
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
-    // 1. Stop every background pump & monitor.
     fast_input_task.abort();
     file_accept_task.abort();
     auto_follow_task.abort();
@@ -2070,7 +1695,6 @@ pub async fn handle_session(
     }
     video_handles.stop().await;
 
-    // 2. Release any held keyboard state, return pulled windows, then restore virtual display.
     platform.release_all_keys();
     let plat_cleanup = Arc::clone(&platform);
     let _ = tokio::task::spawn_blocking(move || {
@@ -2088,9 +1712,10 @@ mod tests {
     use super::*;
     use crate::display::MonitorDescriptor;
     use crate::display::vdd::{ActiveVirtualDisplay, VddDriverKind};
+    use input_worker::MAC_KEYCODE_RETURN;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use vela_protocol::{
-        AudioCodec, FastInputOp, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME,
+        AudioCodec, FastInputOp, MouseButton, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME,
         VideoFrameHeader,
     };
     use vela_transport::{ReceivedMedia, connect_race};
@@ -2132,6 +1757,8 @@ mod tests {
         initial_lock: Mutex<LockStateSnapshot>,
         gdi_lock_captures: AtomicUsize,
         emit_synthetic_still: AtomicBool,
+        profile_store: Option<Arc<WorkspaceProfileStore>>,
+        telemetry: Option<Arc<SessionTelemetry>>,
     }
 
     impl MockPlatform {
@@ -2179,6 +1806,8 @@ mod tests {
                 initial_lock: Mutex::new(LockStateSnapshot::default()),
                 gdi_lock_captures: AtomicUsize::new(0),
                 emit_synthetic_still: AtomicBool::new(false),
+                profile_store: None,
+                telemetry: None,
             }
         }
     }
@@ -2290,6 +1919,7 @@ mod tests {
                     flags: VIDEO_FLAG_KEYFRAME,
                 },
                 payload: Bytes::from_static(b"\x00\x00\x00\x01\x65mock-idr"),
+                encode_us: 3_250,
             });
             if self.emit_synthetic_still.load(Ordering::SeqCst)
                 && let Some(stx) = still_tx
@@ -2487,53 +2117,24 @@ mod tests {
                 payload: Bytes::from_static(b"\x89PNGwinlogon"),
             })
         }
+        fn workspace_profile_store(&self) -> Option<Arc<WorkspaceProfileStore>> {
+            self.profile_store.clone()
+        }
+        fn telemetry(&self) -> Option<Arc<SessionTelemetry>> {
+            self.telemetry.clone()
+        }
     }
 
     #[test]
-    fn sanitize_offer_filename_blocks_traversal() {
-        assert_eq!(
-            sanitize_offer_filename("../../evil/report.pdf"),
-            Some("report.pdf".to_string())
-        );
-        assert_eq!(
-            sanitize_offer_filename("C:\\Users\\demo\\photo:1.png"),
-            Some("photo_1.png".to_string())
-        );
-        assert_eq!(sanitize_offer_filename(".."), None);
-        assert_eq!(sanitize_offer_filename("   "), None);
-    }
+    fn clipboard_dedup_prevents_loops() {
+        let mut dedup = ClipboardDedup::default();
+        assert!(dedup.record_text("hello"));
+        assert!(!dedup.record_text("hello"));
+        assert!(dedup.record_text("world"));
 
-    #[test]
-    fn collision_safe_file_commit_numbers_duplicates_without_overwriting() {
-        assert_eq!(format_collision_safe_name("report.pdf", 0), "report.pdf");
-        assert_eq!(
-            format_collision_safe_name("report.pdf", 1),
-            "report (1).pdf"
-        );
-        assert_eq!(format_collision_safe_name("README", 2), "README (2)");
-        assert_eq!(
-            format_collision_safe_name("archive.tar.gz", 1),
-            "archive.tar (1).gz"
-        );
-
-        let dir =
-            std::env::temp_dir().join(format!("vela-session-unique-file-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let tmp1 = dir.join("tmp1.part");
-        std::fs::write(&tmp1, b"first").unwrap();
-        let saved1 = commit_received_file_unique(&tmp1, &dir, "report.pdf").unwrap();
-        assert_eq!(saved1.file_name().unwrap(), "report.pdf");
-
-        let tmp2 = dir.join("tmp2.part");
-        std::fs::write(&tmp2, b"second").unwrap();
-        let saved2 = commit_received_file_unique(&tmp2, &dir, "report.pdf").unwrap();
-        assert_eq!(saved2.file_name().unwrap(), "report (1).pdf");
-
-        assert_eq!(std::fs::read(&saved1).unwrap(), b"first");
-        assert_eq!(std::fs::read(&saved2).unwrap(), b"second");
-        let _ = std::fs::remove_dir_all(&dir);
+        let png = b"\x89PNG\r\n\x1a\nfake";
+        assert!(dedup.record_image("", png));
+        assert!(!dedup.record_image("", png));
     }
 
     #[tokio::test]
@@ -2570,7 +2171,6 @@ mod tests {
         std::fs::write(&f1, b"version-one").unwrap();
         std::fs::write(&f2, b"version-two-longer").unwrap();
 
-        // Transfer #1: valid size & SHA -> saved as notes.txt
         let sha1 = sha256_hex_bytes(b"version-one");
         client
             .send_control(&ControlMessage::FileOffer {
@@ -2600,7 +2200,6 @@ mod tests {
             } if error.is_empty()
         ));
 
-        // Transfer #2: same filename -> collision-safe notes (1).txt
         let sha2 = sha256_hex_bytes(b"version-two-longer");
         client
             .send_control(&ControlMessage::FileOffer {
@@ -2630,7 +2229,6 @@ mod tests {
             } if error.is_empty()
         ));
 
-        // Transfer #3: size mismatch -> rejected with error, not saved
         client
             .send_control(&ControlMessage::FileOffer {
                 transfer_id: 3,
@@ -2678,33 +2276,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dl_dir);
     }
 
-    #[test]
-    fn clipboard_dedup_prevents_loops() {
-        let mut dedup = ClipboardDedup::default();
-        assert!(dedup.record_text("hello"));
-        assert!(!dedup.record_text("hello"));
-        assert!(dedup.record_text("world"));
-
-        let png = b"\x89PNG\r\n\x1a\nfake";
-        assert!(dedup.record_image("", png));
-        assert!(!dedup.record_image("", png));
-    }
-
-    #[test]
-    fn non_drag_click_threshold_enforces_8px_radius() {
-        assert!(is_non_drag_click((100, 100), (108, 100)));
-        assert!(is_non_drag_click((100, 100), (105, 106))); // sqrt(25+36) = 7.81 <= 8
-        assert!(!is_non_drag_click((100, 100), (109, 100)));
-        assert!(!is_non_drag_click((100, 100), (106, 106))); // sqrt(72) = 8.48 > 8
-    }
-
     #[tokio::test]
     async fn full_quic_windows_session_streams_video_audio_cursor_fast_input_and_clipboard() {
         let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
         let addr = server.local_addr().unwrap();
         let fp = server.fingerprint_hex();
 
-        let platform = Arc::new(MockPlatform::new());
+        let telemetry = Arc::new(SessionTelemetry::new(true));
+        let mut platform_raw = MockPlatform::new();
+        platform_raw.telemetry = Some(Arc::clone(&telemetry));
+        let platform = Arc::new(platform_raw);
         platform.emit_synthetic_still.store(true, Ordering::SeqCst);
         let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
 
@@ -2765,7 +2346,6 @@ mod tests {
             }
         );
 
-        // Video + StillFrame streams started immediately on Hello
         let mut saw_video = false;
         let mut saw_still = false;
         for _ in 0..2 {
@@ -2789,7 +2369,6 @@ mod tests {
         }
         assert!(saw_video && saw_still);
 
-        // ClientCapabilities -> enables 120Hz cap + placement + hides video cursor + streams cursor update
         client
             .send_control(&ControlMessage::ClientCapabilities {
                 max_refresh_hz: 120,
@@ -2812,7 +2391,6 @@ mod tests {
         assert_eq!(cur_hdr.shape_hash, 0x1234);
         assert_eq!(&cur_png[..], b"PNG!");
 
-        // Binary FastInput (`0x05`) roundtrip
         let stylus_pkt = FastInputPacket {
             op: FastInputOp::Stylus as u8,
             flags: 0x01,
@@ -2825,7 +2403,6 @@ mod tests {
         };
         client.send_fast_input(stylus_pkt).await.unwrap();
 
-        // AudioControl -> streams audio frame
         client
             .send_control(&ControlMessage::AudioControl { enabled: true })
             .await
@@ -2839,7 +2416,6 @@ mod tests {
             ReceivedMedia::Audio { header, .. } if header.sample_rate == 48_000
         ));
 
-        // Host -> Android clipboard push
         let _ = platform.host_clip_tx.send("from-windows-host".into());
         let pushed_clip = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
             .await
@@ -2852,7 +2428,6 @@ mod tests {
             }
         );
 
-        // RequestKeyframe bumps capture control generation
         let kf_before = platform
             .video_control
             .lock()
@@ -2881,6 +2456,14 @@ mod tests {
         assert_eq!(platform.fast_inputs.lock().unwrap().len(), 1);
         assert!(platform.remote_input_count.load(Ordering::SeqCst) >= 1);
 
+        // Opt-in telemetry recorded both video encode latency and Ping/RTT samples!
+        let snap = telemetry.snapshot();
+        assert!(snap.enabled);
+        assert_eq!(snap.frames_recorded, 1);
+        assert_eq!(snap.capture_encode.p50_us, 3_250);
+        assert_eq!(snap.rtt.count, 1);
+        assert_eq!(snap.ping_processing.count, 1);
+
         client
             .send_control(&ControlMessage::Disconnect)
             .await
@@ -2900,6 +2483,99 @@ mod tests {
                 .is_stopped()
         );
         server.close();
+    }
+
+    #[tokio::test]
+    async fn workspace_profile_restores_saved_preferences_on_reconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-session-profile-reconnect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(WorkspaceProfileStore::load(
+            dir.join("workspace-profiles.json"),
+        ));
+        store.upsert(
+            "MatePad Pro",
+            WorkspaceProfile {
+                display_placement: "left".into(),
+                target_refresh_hz: 120,
+                color_mode: "10bit_420".into(),
+                preferred_scale: 2,
+                updated_at_epoch_sec: 100,
+            },
+        );
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let mut platform_raw = MockPlatform::new();
+        platform_raw.profile_store = Some(Arc::clone(&store));
+        let platform = Arc::new(platform_raw);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "MatePad Pro".into(),
+                width: 2560,
+                height: 1600,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_control().await.unwrap(); // HelloAck
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let _ = client.recv_control().await.unwrap(); // ScreenLockState
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Restored saved profile must apply left placement, 120Hz, 10-bit color mode, and scale 2.
+        {
+            let specs = platform.vdd_specs.lock().unwrap();
+            assert_eq!(specs[0].placement, DisplayPlacement::Left);
+            assert_eq!(specs[0].refresh_hz, 120);
+            assert_eq!(specs[0].scale, 2);
+            let reqs = platform.video_requests.lock().unwrap();
+            assert_eq!(reqs[0].color_mode, VideoColorMode::Hdr10Bit420);
+            assert_eq!(reqs[0].fps, 120);
+        }
+
+        // Updating placement persists back into the store.
+        client
+            .send_control(&ControlMessage::DisplayPlacementControl {
+                placement: "right".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        assert_eq!(
+            store.get("MatePad Pro").unwrap().placement(),
+            DisplayPlacement::Right
+        );
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2927,7 +2603,6 @@ mod tests {
             .await
             .expect("connect");
 
-        // 1. Handshake -> HelloAck, HostCapabilities, ScreenLockState, ActiveAppChanged
         client
             .send_control(&ControlMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
@@ -2967,13 +2642,11 @@ mod tests {
             }
         );
 
-        // Drain initial IDR
         let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
             .unwrap();
 
-        // 2. Orientation change + DisplayPlacementControl + VideoQualityControl (10-bit P010)
         client
             .send_control(&ControlMessage::DisplayPlacementControl {
                 placement: "left".into(),
@@ -2998,7 +2671,6 @@ mod tests {
                 ..
             }
         ));
-        // Restarted capture emits fresh IDR with rotated dimensions
         let rotated_video = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
@@ -3028,7 +2700,6 @@ mod tests {
             );
         }
 
-        // 3. Focus-borrow protection + ConfirmFocusBorrow -> triggers editable focus probe -> TextInputFocus
         platform.require_borrow.store(true, Ordering::SeqCst);
         client
             .send_control(&ControlMessage::Input(InputEvent::PointerButton {
@@ -3040,7 +2711,6 @@ mod tests {
             }))
             .await
             .unwrap();
-        // Matching release must be suppressed while borrow was required
         client
             .send_control(&ControlMessage::Input(InputEvent::PointerButton {
                 x_norm: 0.5,
@@ -3058,13 +2728,11 @@ mod tests {
         ));
         {
             let inputs = platform.inputs.lock().unwrap();
-            // Only the 2 automatic center cursor warps (Hello + SetOrientation) were injected;
-            // the suppressed PointerButton click must NOT have been dispatched.
-            assert!(
-                inputs
-                    .iter()
-                    .all(|ev| matches!(ev, InputEvent::PointerMove { x_norm, y_norm } if (*x_norm - 0.5).abs() < 1e-4 && (*y_norm - 0.5).abs() < 1e-4))
-            );
+            assert!(inputs.iter().all(|ev| matches!(
+                ev,
+                InputEvent::PointerMove { x_norm, y_norm }
+                    if (*x_norm - 0.5).abs() < 1e-4 && (*y_norm - 0.5).abs() < 1e-4
+            )));
             assert_eq!(inputs.len(), 2);
         }
 
@@ -3082,7 +2750,6 @@ mod tests {
         ));
         assert_eq!(platform.borrow_confirmed_count.load(Ordering::SeqCst), 1);
 
-        // 4. WindowListRequest -> WindowListResponse + AppIconsResponse (deduplicated on second pull)
         client
             .send_control(&ControlMessage::WindowListRequest)
             .await
@@ -3096,7 +2763,6 @@ mod tests {
             ControlMessage::AppIconsResponse { icons } if icons.len() == 1 && icons[0].bundle_id == "code.exe"
         ));
 
-        // PullWindow automatically pushes refreshed WindowListResponse without duplicating icon
         client
             .send_control(&ControlMessage::PullWindow { window_id: 101 })
             .await
@@ -3107,7 +2773,6 @@ mod tests {
         ));
         assert_eq!(*platform.pulled.lock().unwrap(), vec![101]);
 
-        // WindowThumbnailsRequest -> WindowThumbnailsResponse
         client
             .send_control(&ControlMessage::WindowThumbnailsRequest {
                 max_width: 360,
@@ -3120,7 +2785,6 @@ mod tests {
             ControlMessage::WindowThumbnailsResponse { thumbnails } if thumbnails.len() == 1
         ));
 
-        // 5. Lock-screen transition (SYSTEM mode) -> ScreenLockState + live GDI StillFrame + unlock IDR
         {
             let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
             lock_tx
@@ -3180,7 +2844,6 @@ mod tests {
             .unwrap()
             .keyframe_generation();
         assert!(kf_after_unlock > kf_before_unlock);
-        // Unlock transition also warps cursor to center (0.5, 0.5) of active display.
         assert!(matches!(
             platform.inputs.lock().unwrap().last(),
             Some(InputEvent::PointerMove { x_norm, y_norm })
@@ -3198,23 +2861,11 @@ mod tests {
             *platform.placements.lock().unwrap(),
             vec![DisplayPlacement::Left]
         );
-        // SetOrientation stopped active capture BEFORE calling ensure_virtual_display.
         assert_eq!(
             *platform.vdd_video_stopped_before_call.lock().unwrap(),
             vec![None, Some(true)]
         );
         server.close();
-    }
-
-    #[test]
-    fn wake_cooldown_and_remote_input_window_helpers_enforce_bounds() {
-        assert!(should_wake_lock_curtain(0, 100));
-        assert!(!should_wake_lock_curtain(100, 3_600));
-        assert!(should_wake_lock_curtain(100, 3_601));
-
-        assert!(!is_remote_input_recent(0, 500));
-        assert!(is_remote_input_recent(100, 4_099));
-        assert!(!is_remote_input_recent(100, 4_100));
     }
 
     #[tokio::test]
@@ -3261,17 +2912,14 @@ mod tests {
             })
             .await
             .unwrap();
-        let _ = client.recv_control().await.unwrap(); // HelloAck
-        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let _ = client.recv_control().await.unwrap();
+        let _ = client.recv_control().await.unwrap();
         assert!(matches!(
             client.recv_control().await.unwrap(),
             ControlMessage::ScreenLockState { locked: true, .. }
         ));
-        // When initially locked, Hello must NOT warp cursor onto desktop.
         assert!(platform.inputs.lock().unwrap().is_empty());
 
-        // 1. TextCommit while locked (never woken) -> wake_curtain_first=true, press_enter=true.
-        //    Immediate trailing Return key (mac_keycode=36) must be suppressed while typing is active.
         client
             .send_control(&ControlMessage::Input(InputEvent::TextCommit {
                 text: "123456".into(),
@@ -3302,10 +2950,8 @@ mod tests {
             assert_eq!(unlocks.len(), 1);
             assert_eq!(unlocks[0], ("123456".to_string(), true, true));
         }
-        // Trailing Return must NOT have been forwarded to inject_input.
         assert!(platform.inputs.lock().unwrap().is_empty());
 
-        // 2. Explicit SAS chord updates last_lock_wake_ms -> immediate retry uses wake_curtain_first=false.
         platform.unlock_typing_delay_ms.store(0, Ordering::SeqCst);
         client
             .send_control(&ControlMessage::Input(InputEvent::Key {
@@ -3329,7 +2975,6 @@ mod tests {
             assert_eq!(unlocks[1], ("Pass!9".to_string(), false, true));
         }
 
-        // 3. Unlock transition warps cursor to (0.5, 0.5).
         {
             let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
             lock_tx.send(LockStateSnapshot::default()).await.unwrap();
@@ -3385,15 +3030,14 @@ mod tests {
             })
             .await
             .unwrap();
-        let _ = client.recv_control().await.unwrap(); // HelloAck
-        let _ = client.recv_control().await.unwrap(); // HostCapabilities
-        let _ = client.recv_control().await.unwrap(); // ScreenLockState
+        let _ = client.recv_control().await.unwrap();
+        let _ = client.recv_control().await.unwrap();
+        let _ = client.recv_control().await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()
             .unwrap();
 
-        // 1. RefreshRateControl must stop capture BEFORE calling ensure_virtual_display, then restart.
         client
             .send_control(&ControlMessage::RefreshRateControl { target_hz: 120 })
             .await
@@ -3407,8 +3051,6 @@ mod tests {
             vec![None, Some(true)]
         );
 
-        // 2. When physical human HID is active (require_borrow=true), a newly opened physical window
-        //    must NOT be stolen when ActiveAppChanged fires.
         platform.require_borrow.store(true, Ordering::SeqCst);
         platform.windows_list.lock().unwrap().push(WindowInfo {
             window_id: 202,
@@ -3437,8 +3079,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(platform.pulled.lock().unwrap().is_empty());
 
-        // 3. When physical HID is idle and remote clicks, a brand-new window (>=200x120) spawned on
-        //    the primary monitor auto-follows after 300ms (while tiny popup 304 is ignored).
         platform.require_borrow.store(false, Ordering::SeqCst);
         platform.blocked_auto_follow_ids.lock().unwrap().insert(304);
         platform.windows_list.lock().unwrap().push(WindowInfo {
@@ -3477,7 +3117,6 @@ mod tests {
             ControlMessage::WindowListResponse { ref windows }
                 if windows.iter().any(|w| w.window_id == 303 && w.is_on_virtual_display)
         ));
-        // Only 303 was auto-pulled (not 202 opened by physical human, and not tiny popup 304).
         assert_eq!(*platform.pulled.lock().unwrap(), vec![303]);
 
         client

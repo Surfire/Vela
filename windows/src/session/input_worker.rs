@@ -1,0 +1,386 @@
+//! Session input routing helpers: normalized/screen pixel coordinate transforms, non-drag click
+//! classification, focus-borrow suppression state, Winlogon unlock typing thread isolation, and
+//! high-rate binary `FastInputPacket` (`0x05`) task runner.
+
+use super::HostPlatform;
+use crate::input::{apply_clamped_delta_in_monitor, is_point_in_monitor};
+use crate::lock_screen::is_sas_key_chord;
+use crate::windows_mgr::interaction::FocusDecision;
+use anyhow::Result;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+use vela_protocol::{ControlMessage, InputEvent, MouseButton};
+use vela_transport::VelaSession;
+
+pub use crate::input::Win32InputWorker;
+
+/// Maximum pointer travel distance (pixels) between left button down & up to qualify as a non-drag click.
+pub const MAX_CLICK_DRAG_DISTANCE_PX: i64 = 8;
+/// Cooldown (ms) after SAS / lock wake within which the Winlogon curtain is already dismissed.
+pub const LOCK_WAKE_COOLDOWN_MS: u64 = 3_500;
+/// Window (ms) after remote input during which newly opened physical-monitor windows auto-follow.
+pub const AUTO_FOLLOW_REMOTE_WINDOW_MS: u64 = 4_000;
+
+pub(crate) const MAC_KEYCODE_RETURN: u16 = 36;
+pub(crate) const MAC_KEYCODE_KP_ENTER: u16 = 76;
+
+/// Maps normalized `[0.0, 1.0]` pointer coordinates into desktop pixel coordinates inside `bounds`
+/// `(left, top, width, height)`.
+pub fn norm_to_screen_px(x_norm: f32, y_norm: f32, bounds: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (left, top, width, height) = bounds;
+    let sx =
+        left + ((f64::from(x_norm.clamp(0.0, 1.0)) * f64::from((width - 1).max(0))).round() as i32);
+    let sy =
+        top + ((f64::from(y_norm.clamp(0.0, 1.0)) * f64::from((height - 1).max(0))).round() as i32);
+    (sx, sy)
+}
+
+/// Converts desktop pixel coordinates `(sx, sy)` into normalized `[0.0, 1.0]` coordinates inside `bounds`.
+pub fn screen_px_to_norm(sx: i32, sy: i32, bounds: (i32, i32, i32, i32)) -> (f32, f32) {
+    let (left, top, width, height) = bounds;
+    let xn = if width > 1 {
+        ((sx - left) as f32 / (width - 1) as f32).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let yn = if height > 1 {
+        ((sy - top) as f32 / (height - 1) as f32).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (xn, yn)
+}
+
+/// Returns `true` when pointer movement between button down & up is `<= 8px` (non-drag click).
+pub fn is_non_drag_click(down_px: (i32, i32), up_px: (i32, i32)) -> bool {
+    let dx = i64::from(up_px.0) - i64::from(down_px.0);
+    let dy = i64::from(up_px.1) - i64::from(down_px.1);
+    dx * dx + dy * dy <= MAX_CLICK_DRAG_DISTANCE_PX * MAX_CLICK_DRAG_DISTANCE_PX
+}
+
+/// Returns `true` when the Winlogon wallpaper curtain should be woken before typing unlock text.
+pub fn should_wake_lock_curtain(last_wake_ms: u64, now_ms: u64) -> bool {
+    last_wake_ms == 0 || now_ms.saturating_sub(last_wake_ms) > LOCK_WAKE_COOLDOWN_MS
+}
+
+/// Returns `true` when remote input occurred within `AUTO_FOLLOW_REMOTE_WINDOW_MS` (`< 4000ms`).
+pub fn is_remote_input_recent(last_input_ms: u64, now_ms: u64) -> bool {
+    last_input_ms != 0 && now_ms.saturating_sub(last_input_ms) < AUTO_FOLLOW_REMOTE_WINDOW_MS
+}
+
+#[inline]
+pub(crate) fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+    }
+}
+
+struct ResetAtomicBoolOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetAtomicBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Per-session input state tracking focus-borrow suppression, left-button non-drag click bounds,
+/// and Winlogon unlock typing isolation.
+pub(crate) struct SessionInputState {
+    session_start: Instant,
+    last_lock_wake_ms: Arc<AtomicU64>,
+    unlock_typing_active: Arc<AtomicBool>,
+    left_down_px: Option<(i32, i32)>,
+    suppressed_button_mask: u8,
+}
+
+impl SessionInputState {
+    pub(crate) fn new(session_start: Instant) -> Self {
+        Self {
+            session_start,
+            last_lock_wake_ms: Arc::new(AtomicU64::new(0)),
+            unlock_typing_active: Arc::new(AtomicBool::new(false)),
+            left_down_px: None,
+            suppressed_button_mask: 0,
+        }
+    }
+
+    /// Handles one `ControlMessage::Input(event)` and returns `true` when auto-follow should be
+    /// nudged after a short input debounce.
+    pub(crate) async fn handle_input_event(
+        &mut self,
+        event: InputEvent,
+        session: &Arc<VelaSession>,
+        platform: &Arc<dyn HostPlatform>,
+        is_locked_flag: &AtomicBool,
+        last_remote_input_ms: &AtomicU64,
+    ) -> Result<bool> {
+        let mut trigger_auto_follow = false;
+        match event {
+            InputEvent::PointerButton {
+                x_norm,
+                y_norm,
+                button,
+                down: true,
+                use_current_pos,
+            } => {
+                let bounds = platform.target_monitor_bounds();
+                if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                    self.suppressed_button_mask |= mouse_button_bit(button);
+                    if button == MouseButton::Left {
+                        self.left_down_px = None;
+                    }
+                    let (notice_x, notice_y) = if use_current_pos {
+                        platform
+                            .current_cursor_screen_pos()
+                            .map(|(sx, sy)| screen_px_to_norm(sx, sy, bounds))
+                            .unwrap_or((x_norm, y_norm))
+                    } else {
+                        (x_norm, y_norm)
+                    };
+                    session
+                        .send_control(&ControlMessage::FocusRequiredNotice {
+                            reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
+                            x_norm: notice_x,
+                            y_norm: notice_y,
+                        })
+                        .await?;
+                } else {
+                    self.suppressed_button_mask &= !mouse_button_bit(button);
+                    if button == MouseButton::Left {
+                        let down_px = if use_current_pos {
+                            match platform.current_cursor_screen_pos() {
+                                Some(pos) if is_point_in_monitor(pos, bounds) => pos,
+                                Some(_) => apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds),
+                                None => norm_to_screen_px(x_norm, y_norm, bounds),
+                            }
+                        } else {
+                            norm_to_screen_px(x_norm, y_norm, bounds)
+                        };
+                        self.left_down_px = Some(down_px);
+                    }
+                    last_remote_input_ms
+                        .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
+                    platform.record_remote_input();
+                    platform.inject_input(&InputEvent::PointerButton {
+                        x_norm,
+                        y_norm,
+                        button,
+                        down: true,
+                        use_current_pos,
+                    });
+                }
+            }
+            InputEvent::PointerButton {
+                x_norm,
+                y_norm,
+                button,
+                down: false,
+                use_current_pos,
+            } => {
+                let bit = mouse_button_bit(button);
+                if (self.suppressed_button_mask & bit) != 0 {
+                    self.suppressed_button_mask &= !bit;
+                    if button == MouseButton::Left {
+                        self.left_down_px = None;
+                    }
+                } else {
+                    last_remote_input_ms
+                        .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
+                    platform.record_remote_input();
+                    platform.inject_input(&InputEvent::PointerButton {
+                        x_norm,
+                        y_norm,
+                        button,
+                        down: false,
+                        use_current_pos,
+                    });
+                    if button == MouseButton::Left
+                        && let Some(down_px) = self.left_down_px.take()
+                    {
+                        let bounds = platform.target_monitor_bounds();
+                        let up_px = if use_current_pos {
+                            match platform.current_cursor_screen_pos() {
+                                Some(pos) if is_point_in_monitor(pos, bounds) => pos,
+                                Some(_) => apply_clamped_delta_in_monitor(None, 0.0, 0.0, bounds),
+                                None => norm_to_screen_px(x_norm, y_norm, bounds),
+                            }
+                        } else {
+                            norm_to_screen_px(x_norm, y_norm, bounds)
+                        };
+                        if is_non_drag_click(down_px, up_px) {
+                            platform.probe_editable_focus_after_click(up_px.0, up_px.1, bounds);
+                        }
+                    }
+                    if !is_locked_flag.load(Ordering::Relaxed) {
+                        trigger_auto_follow = true;
+                    }
+                }
+            }
+            InputEvent::ConfirmFocusBorrow {
+                x_norm,
+                y_norm,
+                button,
+            } => {
+                self.suppressed_button_mask &= !mouse_button_bit(button);
+                self.left_down_px = None;
+                last_remote_input_ms
+                    .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
+                platform.confirm_focus_borrow();
+                platform.record_remote_input();
+                platform.inject_input(&InputEvent::ConfirmFocusBorrow {
+                    x_norm,
+                    y_norm,
+                    button,
+                });
+                if button == MouseButton::Left {
+                    let bounds = platform.target_monitor_bounds();
+                    let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                    platform.probe_editable_focus_after_click(sx, sy, bounds);
+                }
+                if !is_locked_flag.load(Ordering::Relaxed) {
+                    trigger_auto_follow = true;
+                }
+            }
+            InputEvent::SemanticTap { x_norm, y_norm } => {
+                if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                    session
+                        .send_control(&ControlMessage::FocusRequiredNotice {
+                            reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
+                            x_norm,
+                            y_norm,
+                        })
+                        .await?;
+                } else {
+                    last_remote_input_ms
+                        .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
+                    platform.record_remote_input();
+                    platform.inject_input(&InputEvent::SemanticTap { x_norm, y_norm });
+                    let bounds = platform.target_monitor_bounds();
+                    let (sx, sy) = norm_to_screen_px(x_norm, y_norm, bounds);
+                    platform.probe_editable_focus_after_click(sx, sy, bounds);
+                    if !is_locked_flag.load(Ordering::Relaxed) {
+                        trigger_auto_follow = true;
+                    }
+                }
+            }
+            InputEvent::Key {
+                mac_keycode,
+                modifiers,
+                down,
+            } => {
+                if self.unlock_typing_active.load(Ordering::Relaxed)
+                    && modifiers == 0
+                    && matches!(mac_keycode, MAC_KEYCODE_RETURN | MAC_KEYCODE_KP_ENTER)
+                {
+                    return Ok(false);
+                }
+                let now_ms = elapsed_ms(self.session_start).max(1);
+                let sas = is_sas_key_chord(mac_keycode, modifiers);
+                if sas && down {
+                    self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+                }
+                last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+                platform.record_remote_input();
+                platform.inject_input(&InputEvent::Key {
+                    mac_keycode,
+                    modifiers,
+                    down,
+                });
+                if down && !sas && !is_locked_flag.load(Ordering::Relaxed) {
+                    trigger_auto_follow = true;
+                }
+            }
+            InputEvent::TextCommit {
+                text,
+                bracketed_paste_if_multiline,
+            } => {
+                let now_ms = elapsed_ms(self.session_start).max(1);
+                last_remote_input_ms.store(now_ms, Ordering::Relaxed);
+                if is_locked_flag.load(Ordering::Relaxed) {
+                    if !text.is_empty() && !self.unlock_typing_active.swap(true, Ordering::SeqCst) {
+                        let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
+                        let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
+                        self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
+                        let plat_u = Arc::clone(platform);
+                        let typing_flag = Arc::clone(&self.unlock_typing_active);
+                        let wake_ref = Arc::clone(&self.last_lock_wake_ms);
+                        let start = self.session_start;
+                        // Run Winlogon unlock typing on a dedicated short-lived OS thread
+                        // (never Tokio's blocking pool) so SetThreadDesktop stays isolated.
+                        if std::thread::Builder::new()
+                            .name("vela-win-unlock".to_string())
+                            .spawn(move || {
+                                let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
+                                plat_u.inject_winlogon_unlock_text(&text, need_wake, true);
+                                wake_ref.store(elapsed_ms(start).max(1), Ordering::Relaxed);
+                            })
+                            .is_err()
+                        {
+                            self.unlock_typing_active.store(false, Ordering::SeqCst);
+                        }
+                    }
+                } else {
+                    platform.record_remote_input();
+                    platform.inject_input(&InputEvent::TextCommit {
+                        text,
+                        bracketed_paste_if_multiline,
+                    });
+                }
+            }
+            other => {
+                last_remote_input_ms
+                    .store(elapsed_ms(self.session_start).max(1), Ordering::Relaxed);
+                platform.record_remote_input();
+                platform.inject_input(&other);
+            }
+        }
+        Ok(trigger_auto_follow)
+    }
+}
+
+/// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
+pub(crate) fn spawn_fast_input_task(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    session_start: Instant,
+    last_remote_input_ms: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(pkt) = session.recv_fast_input().await {
+            last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
+            platform.record_remote_input();
+            platform.inject_fast_input(&pkt);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_drag_click_threshold_enforces_8px_radius() {
+        assert!(is_non_drag_click((100, 100), (108, 100)));
+        assert!(is_non_drag_click((100, 100), (105, 106)));
+        assert!(!is_non_drag_click((100, 100), (109, 100)));
+        assert!(!is_non_drag_click((100, 100), (106, 106)));
+    }
+
+    #[test]
+    fn wake_cooldown_and_remote_input_window_helpers_enforce_bounds() {
+        assert!(should_wake_lock_curtain(0, 100));
+        assert!(!should_wake_lock_curtain(100, 3_600));
+        assert!(should_wake_lock_curtain(100, 3_601));
+
+        assert!(!is_remote_input_recent(0, 500));
+        assert!(is_remote_input_recent(100, 4_099));
+        assert!(!is_remote_input_recent(100, 4_100));
+    }
+}

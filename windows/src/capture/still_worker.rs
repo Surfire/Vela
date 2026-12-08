@@ -1,11 +1,11 @@
-//! Lossless 4:4:4 crisp still-frame PNG encoder (`StillFormat::Png`) and 250ms idle debouncer
-//! matching macOS Vela's Hybrid Still-Sharpness semantics.
+//! Lossless 4:4:4 crisp still-frame PNG encoder (`StillFormat::Png`), 250ms idle debouncer,
+//! and off-thread [`StillFrameWorker`] matching macOS Vela's Hybrid Still-Sharpness semantics.
 //!
 //! During active video motion (`60–120fps`), [`StillFrameDebouncer::on_motion_frame`] records only
 //! the latest `(gop_id, frame_id)` and timestamp with zero pixel touching or GPU readback. Once
-//! the display stays visually still for `>= 250ms`, [`StillFrameDebouncer::should_emit_still`]
-//! triggers exactly once for that frame, enabling a single lossless PNG still overlay that
-//! decodes natively on Android via `BitmapFactory.decodeByteArray`.
+//! the display stays visually still for `>= 250ms`, [`StillFrameDebouncer::peek_due_still`]
+//! triggers a single GPU-downscaled copy queued onto [`StillFrameWorker`], keeping the 120Hz
+//! capture thread 100% free of 40–150ms PNG compression stalls.
 
 use crate::png_util;
 use anyhow::{Context, Result, bail};
@@ -145,12 +145,6 @@ pub fn build_still_frame_png(
 }
 
 /// Pure-Rust 250ms visual-stillness debouncer matching macOS Vela's Hybrid Still-Sharpness rules.
-///
-/// - Zero hot-path cost during motion: [`Self::on_motion_frame`] only updates integer metadata
-///   and the quiet timer without touching pixel data.
-/// - Fires [`Self::should_emit_still`] at most once per `(gop_id, frame_id)` after `>= idle_delay`
-///   of stillness, never re-emitting for the same frame and resetting cleanly on new motion or
-///   [`Self::reset`].
 #[derive(Clone, Debug)]
 pub struct StillFrameDebouncer {
     idle_delay: Duration,
@@ -505,7 +499,6 @@ mod tests {
 
     #[test]
     fn encode_bgra_to_png_roundtrips_pixels_with_padded_stride() {
-        // 4x3 BGRA image with 8 bytes of row padding (stride = 24 instead of 16)
         let w = 4u32;
         let h = 3u32;
         let stride = 24usize;
@@ -535,7 +528,6 @@ mod tests {
 
     #[test]
     fn encode_bgra_to_png_compresses_desktop_like_image_strongly() {
-        // Simulated 640x360 desktop frame with solid editor background + horizontal bars + text-like stripes.
         let w = 640u32;
         let h = 360u32;
         let stride = (w as usize) * 4;
@@ -544,13 +536,13 @@ mod tests {
             for x in 0..w {
                 let off = (y as usize) * stride + (x as usize) * 4;
                 let (b, g, r) = if y < 32 {
-                    (40, 38, 36) // titlebar
+                    (40, 38, 36)
                 } else if x < 120 {
-                    (32, 30, 28) // sidebar
+                    (32, 30, 28)
                 } else if y % 18 == 0 && (x % 7 == 0 || x % 7 == 1) {
-                    (220, 220, 220) // crisp text strokes
+                    (220, 220, 220)
                 } else {
-                    (24, 24, 24) // editor canvas
+                    (24, 24, 24)
                 };
                 bgra[off] = b;
                 bgra[off + 1] = g;
@@ -561,7 +553,6 @@ mod tests {
 
         let raw_bytes = (w * h * 4) as usize;
         let png = encode_bgra_to_png(&bgra, w, h, stride).expect("encode desktop PNG");
-        // Sub filter + deflate fast must compress far better than 10x on a UI frame.
         assert!(
             png.len() * 10 < raw_bytes,
             "expected >=10x compression on desktop UI frame, got {} vs raw {}",
@@ -571,7 +562,6 @@ mod tests {
 
         let (dw, dh, decoded) = decode_png_rgba(&png);
         assert_eq!((dw, dh), (w, h));
-        // Spot-check titlebar pixel (0,0) and text pixel
         assert_eq!(&decoded[0..4], &[36, 38, 40, 255]);
     }
 
@@ -579,22 +569,21 @@ mod tests {
     fn encode_bgra_to_png_rejects_invalid_dimensions_and_short_buffers() {
         assert!(encode_bgra_to_png(&[0u8; 16], 0, 2, 8).is_err());
         assert!(encode_bgra_to_png(&[0u8; 16], 2, 0, 8).is_err());
-        assert!(encode_bgra_to_png(&[0u8; 16], 4, 2, 12).is_err()); // stride < w*4
-        assert!(encode_bgra_to_png(&[0u8; 12], 2, 2, 8).is_err()); // truncated
+        assert!(encode_bgra_to_png(&[0u8; 16], 4, 2, 12).is_err());
+        assert!(encode_bgra_to_png(&[0u8; 12], 2, 2, 8).is_err());
     }
 
     #[test]
     fn build_still_frame_png_caps_4k_and_forces_opaque_alpha() {
-        // 3200x1800 solid frame with alpha = 0 (like GDI GetDIBits)
         let src_w = 3200u32;
         let src_h = 1800u32;
         let stride = (src_w as usize) * 4;
         let mut bgra = vec![0u8; stride * (src_h as usize)];
         for px in bgra.as_chunks_mut::<4>().0 {
-            px[0] = 10; // B
-            px[1] = 20; // G
-            px[2] = 30; // R
-            px[3] = 0; // A (zero from GDI)
+            px[0] = 10;
+            px[1] = 20;
+            px[2] = 30;
+            px[3] = 0;
         }
 
         let still = build_still_frame_png(7, 42, &bgra, src_w, src_h, stride, STILL_MAX_LONG_EDGE)
@@ -616,21 +605,18 @@ mod tests {
         let t0 = Instant::now();
         let mut debouncer = StillFrameDebouncer::new();
 
-        // Never fires before any motion frame is observed.
         assert_eq!(debouncer.should_emit_still(t0), None);
         assert_eq!(
             debouncer.should_emit_still(t0 + Duration::from_secs(1)),
             None
         );
 
-        // Motion frame arrives at t0.
         debouncer.on_motion_frame(1, 10, t0);
         assert_eq!(
             debouncer.should_emit_still(t0 + Duration::from_millis(249)),
             None
         );
 
-        // New motion at +200ms resets the quiet timer!
         let t1 = t0 + Duration::from_millis(200);
         debouncer.on_motion_frame(1, 11, t1);
         assert_eq!(
@@ -642,17 +628,14 @@ mod tests {
             None
         );
 
-        // At +250ms after t1, emits ONCE for (1, 11).
         let t2 = t1 + Duration::from_millis(250);
         assert_eq!(debouncer.should_emit_still(t2), Some((1, 11)));
-        // Never re-emits for the same (gop_id, frame_id), even much later.
         assert_eq!(debouncer.should_emit_still(t2), None);
         assert_eq!(
             debouncer.should_emit_still(t2 + Duration::from_secs(5)),
             None
         );
 
-        // New motion frame (same GOP, new frame_id) arms debouncer again.
         let t3 = t2 + Duration::from_secs(1);
         debouncer.on_motion_frame(1, 12, t3);
         assert_eq!(
@@ -664,7 +647,6 @@ mod tests {
             None
         );
 
-        // Stream restart reset allows re-emitting even if frame IDs restart at (1, 1).
         debouncer.reset();
         assert_eq!(
             debouncer.should_emit_still(t3 + Duration::from_secs(2)),
@@ -694,7 +676,6 @@ mod tests {
             .peek_due_still(t0 + Duration::from_millis(10))
             .expect("due");
         assert_eq!((gop, frame), (2, 9));
-        // Peek must NOT mark emitted prematurely!
         assert_eq!(
             debouncer.peek_due_still(t0 + Duration::from_millis(10)),
             Some((2, 9))
@@ -732,7 +713,6 @@ mod tests {
         assert_eq!((still.header.width, still.header.height), (8, 4));
         assert_eq!(&still.payload[..8], &PNG_SIGNATURE);
 
-        // Wait briefly for worker to finish recycling buffer.
         let pool_deadline = Instant::now() + Duration::from_secs(1);
         while worker.is_busy() && Instant::now() < pool_deadline {
             std::thread::sleep(Duration::from_millis(2));

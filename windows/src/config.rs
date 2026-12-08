@@ -430,6 +430,8 @@ pub struct ServiceRuntimeState {
     pub port: u16,
     pub fingerprint: String,
     pub p2p_endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_token: Option<String>,
     pub vdd_driver: String,
     pub connected: bool,
     pub client_name: String,
@@ -452,6 +454,7 @@ impl ServiceRuntimeState {
             && self.port == other.port
             && self.fingerprint == other.fingerprint
             && self.p2p_endpoint_id == other.p2p_endpoint_id
+            && self.pairing_token == other.pairing_token
             && self.vdd_driver == other.vdd_driver
             && self.connected == other.connected
             && self.client_name == other.client_name
@@ -913,6 +916,7 @@ mod tests {
             port: DEFAULT_PORT,
             fingerprint: "ab".repeat(32),
             p2p_endpoint_id: "node1234567890".to_string(),
+            pairing_token: Some("pair-tok-42".to_string()),
             vdd_driver: "SudoVDA".to_string(),
             connected: true,
             client_name: "Pixel Tablet".to_string(),
@@ -930,6 +934,10 @@ mod tests {
         }));
         assert!(!loaded.same_visible_state(&ServiceRuntimeState {
             connected: false,
+            ..fresh.clone()
+        }));
+        assert!(!loaded.same_visible_state(&ServiceRuntimeState {
+            pairing_token: Some("pair-tok-99".to_string()),
             ..fresh.clone()
         }));
 

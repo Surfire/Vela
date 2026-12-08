@@ -42,6 +42,8 @@ pub enum HostToUi {
         lan_ip: String,
         tailscale_ip: String,
         fingerprint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pairing_token: Option<String>,
         pairing_json: String,
         qr_svg: String,
         config: HostConfig,
@@ -1001,6 +1003,7 @@ mod tests {
             lan_ip: "192.168.1.2".into(),
             tailscale_ip: String::new(),
             fingerprint: "abc".into(),
+            pairing_token: Some("tok-win-123".into()),
             pairing_json: "{}".into(),
             qr_svg: String::new(),
             config: HostConfig::default(),
@@ -1014,9 +1017,31 @@ mod tests {
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
+        assert!(json.contains("\"pairing_token\":\"tok-win-123\""));
         assert!(json.contains("\"service_mode_active\":true"));
         assert!(json.contains("\"update_available_version\":\"0.5.0\""));
         assert!(json.contains("\"session_controls_available\":true"));
+
+        let snap_without_token = HostToUi::StateSnapshot {
+            version: "0.3.0".into(),
+            host_name: "WIN".into(),
+            lan_ip: "192.168.1.2".into(),
+            tailscale_ip: String::new(),
+            fingerprint: "abc".into(),
+            pairing_token: None,
+            pairing_json: "{}".into(),
+            qr_svg: String::new(),
+            config: HostConfig::default(),
+            display: DisplayModeStatus::default(),
+            session: SessionStatusSnapshot::default(),
+            virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
+            vdd_driver: format_vdd_driver_label(VddDriverKind::None).into(),
+            service_mode_active: false,
+            update_available_version: None,
+            session_controls_available: false,
+        };
+        let json_no_tok = serde_json::to_string(&snap_without_token).unwrap();
+        assert!(!json_no_tok.contains("pairing_token"));
     }
 
     #[test]

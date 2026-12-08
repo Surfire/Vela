@@ -1,5 +1,5 @@
 //! Shared, zero-C-dependency PNG encoder (table-driven CRC-32 + Sub scanline filter + `flate2`)
-//! used by crisp still frames (`still_frame.rs`), cursor shapes (`cursor.rs`), and window icons /
+//! used by crisp still frames (`capture/still_worker.rs`), cursor shapes (`cursor.rs`), and window icons /
 //! thumbnails (`windows_mgr.rs`).
 
 use anyhow::{Context, Result, bail};

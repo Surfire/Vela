@@ -1,0 +1,1554 @@
+//! Windows.Graphics.Capture (WGC) / DXGI Desktop Duplication + 3-slot D3D11 GPU VideoProcessor
+//! (SDR BT.709 NV12 & true 10-bit HDR10 PQ BT.2020 P010 via `R16G16B16A16_FLOAT`) + Media
+//! Foundation hardware H.264/HEVC capture pipeline, off-thread 250ms lossless PNG still overlays,
+//! high-resolution 120Hz waitable-timer pacing, and GDI fallback for `WinSta0\Winlogon`.
+
+pub mod gpu_yuv;
+pub mod mf_encoder;
+pub mod sources;
+pub mod still_worker;
+
+pub use still_worker as still_frame;
+
+pub use gpu_yuv::{
+    CaptureColorProfile, VideoProcessorColorPlan, YUV_RING_SLOTS, bgra_to_nv12_bt709_full,
+    plan_video_processor_colors, resolve_capture_color_profile, wants_fp16_surface_capture,
+    wants_p010_hevc,
+};
+pub use mf_encoder::{
+    MfVuiDescriptor, apply_video_color_flags, is_annexb_keyframe, make_video_header,
+    vui_descriptor_for_profile,
+};
+pub use sources::dxgi_should_process_frame;
+pub use still_worker::{
+    EncodedStillFrame, StillEncodeJob, StillFrameDebouncer, StillFrameWorker, encode_bgra_to_png,
+};
+
+use anyhow::Result;
+use bytes::Bytes;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use vela_protocol::{VideoCodec, VideoFrameHeader};
+
+/// Requested video color depth & chroma subsampling mode (wire-compatible with macOS Vela).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoColorMode {
+    #[default]
+    Auto,
+    Sdr8Bit420,
+    Hdr10Bit420,
+    Chroma444,
+}
+
+impl VideoColorMode {
+    /// Parses the wire `VideoQualityControl.color_mode` string into a [`VideoColorMode`].
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "10bit_420" | "10bit" | "hdr10" | "p010" => Self::Hdr10Bit420,
+            "444" | "chroma444" | "4:4:4" => Self::Chroma444,
+            _ => Self::Sdr8Bit420,
+        }
+    }
+
+    /// Returns the canonical wire representation matching macOS `VelaVideoColorMode`.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sdr8Bit420 => "8bit_420",
+            Self::Hdr10Bit420 => "10bit_420",
+            Self::Chroma444 => "444",
+        }
+    }
+}
+
+/// Computes the deterministic next wait slice toward `next_deadline`, advancing `next_deadline`
+/// cleanly without cumulative drift at 120Hz (`8.33ms` budget) while capping each wait to `8ms`
+/// so stop/keyframe signals remain responsive.
+pub fn compute_next_frame_wait(
+    now: std::time::Instant,
+    next_deadline: &mut std::time::Instant,
+    frame_budget: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if now >= *next_deadline {
+        *next_deadline = now + frame_budget;
+        return None;
+    }
+    let remain = *next_deadline - now;
+    Some(remain.min(std::time::Duration::from_millis(8)))
+}
+
+/// Reusable high-resolution frame pacer backed by Win32 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// on Windows (achieving sub-ms deterministic 8.33ms 120Hz pacing without OS 15.6ms tick jitter)
+/// and `std::thread::sleep` on non-Windows.
+pub struct HighResPacer {
+    #[cfg(windows)]
+    timer: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+impl Default for HighResPacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HighResPacer {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+            };
+            use windows::core::PCWSTR;
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+                .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
+            }
+            .ok();
+            Self { timer }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn wait(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                INFINITE, SetWaitableTimer, WaitForSingleObject,
+            };
+            if let Some(handle) = self.timer {
+                let ticks_100ns = -((duration.as_nanos() / 100).max(1) as i64);
+                if unsafe { SetWaitableTimer(handle, &ticks_100ns, 0, None, None, false) }.is_ok() {
+                    unsafe {
+                        let _ = WaitForSingleObject(handle, INFINITE);
+                    }
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResPacer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.timer.take()
+            && !handle.is_invalid()
+        {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Optional extended capture parameters (color profile & exact Windows display device targeting)
+/// kept separate from [`CaptureConfig`] for backwards-compatible struct initialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureExtras {
+    pub color_mode: VideoColorMode,
+    /// Exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to bind WGC/DXGI directly.
+    pub target_device_name: Option<String>,
+}
+
+/// Video capture & encoder configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureConfig {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+    pub prefer_virtual_display: bool,
+    pub hide_cursor: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            width: 2560,
+            height: 1600,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            codec: VideoCodec::Hevc,
+            prefer_virtual_display: true,
+            hide_cursor: false,
+        }
+    }
+}
+
+/// Shared lock-free runtime control handle passed between `SessionController` and the capture loop.
+#[derive(Debug)]
+pub struct CaptureControl {
+    stop: AtomicBool,
+    target_fps: AtomicU32,
+    target_bitrate_kbps: AtomicU32,
+    force_keyframe_gen: AtomicU64,
+    hide_cursor: AtomicBool,
+}
+
+impl CaptureControl {
+    pub fn new(initial_fps: u8, initial_bitrate_kbps: u32, hide_cursor: bool) -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            target_fps: AtomicU32::new(u32::from(initial_fps.clamp(15, 120))),
+            target_bitrate_kbps: AtomicU32::new(initial_bitrate_kbps.clamp(2_000, 50_000)),
+            force_keyframe_gen: AtomicU64::new(1),
+            hide_cursor: AtomicBool::new(hide_cursor),
+        })
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn set_target_fps(&self, fps: u8) {
+        self.target_fps
+            .store(u32::from(fps.clamp(15, 120)), Ordering::Relaxed);
+    }
+
+    pub fn target_fps(&self) -> u32 {
+        self.target_fps.load(Ordering::Relaxed).clamp(15, 120)
+    }
+
+    pub fn set_target_bitrate_kbps(&self, kbps: u32) {
+        self.target_bitrate_kbps
+            .store(kbps.clamp(2_000, 50_000), Ordering::Relaxed);
+    }
+
+    pub fn target_bitrate_kbps(&self) -> u32 {
+        self.target_bitrate_kbps
+            .load(Ordering::Relaxed)
+            .clamp(2_000, 50_000)
+    }
+
+    pub fn request_keyframe(&self) {
+        self.force_keyframe_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn keyframe_generation(&self) -> u64 {
+        self.force_keyframe_gen.load(Ordering::Acquire)
+    }
+
+    pub fn set_hide_cursor(&self, hide: bool) {
+        self.hide_cursor.store(hide, Ordering::Relaxed);
+    }
+
+    pub fn hide_cursor(&self) -> bool {
+        self.hide_cursor.load(Ordering::Relaxed)
+    }
+}
+
+/// Runtime capability & fallback summary for diagnostics / headless CI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureBackendStatus {
+    pub wgc_available: bool,
+    pub mf_hardware_encoder: bool,
+    pub active_codec: VideoCodec,
+    pub fallback_reason: Option<String>,
+}
+
+/// Encoded video access unit ready for `VelaSession::send_video_frame`, carrying observed
+/// capture+encode latency (`encode_us`) for opt-in Glass-to-Glass telemetry.
+#[derive(Clone, Debug)]
+pub struct EncodedVideoFrame {
+    pub header: VideoFrameHeader,
+    pub payload: Bytes,
+    pub encode_us: u64,
+}
+
+/// Computes aspect-preserving even encode dimensions from the physical/virtual monitor size and
+/// the client's requested viewport dimensions.
+pub fn compute_encode_dimensions(
+    monitor_w: u16,
+    monitor_h: u16,
+    client_req_w: u16,
+    client_req_h: u16,
+) -> (u16, u16) {
+    let mw = u32::from(monitor_w.max(2)) & !1;
+    let mh = u32::from(monitor_h.max(2)) & !1;
+    let cap_long = if client_req_w == 0 && client_req_h == 0 {
+        2560u32
+    } else {
+        u32::from(client_req_w.max(client_req_h)).clamp(1280, 3840)
+    };
+    let mon_long = mw.max(mh);
+    if mon_long <= cap_long {
+        return (mw as u16, mh as u16);
+    }
+    let scale = f64::from(cap_long) / f64::from(mon_long);
+    let ew = (((f64::from(mw) * scale).round() as u32) & !1).max(2);
+    let eh = (((f64::from(mh) * scale).round() as u32) & !1).max(2);
+    (
+        ew.min(u32::from(u16::MAX)) as u16,
+        eh.min(u32::from(u16::MAX)) as u16,
+    )
+}
+
+/// Probes whether WGC + Media Foundation hardware encoding is available on this host.
+pub fn probe_capture_backend(prefer_codec: VideoCodec) -> CaptureBackendStatus {
+    #[cfg(windows)]
+    {
+        mf_encoder::win32::probe_capture_backend_win32(prefer_codec)
+    }
+    #[cfg(not(windows))]
+    {
+        CaptureBackendStatus {
+            wgc_available: false,
+            mf_hardware_encoder: false,
+            active_codec: prefer_codec,
+            fallback_reason: Some("WGC/Media Foundation is only available on Windows".to_string()),
+        }
+    }
+}
+
+/// Exercises the full shared D3D11 GPU VideoProcessor + DXGI Device Manager zero-copy + Media
+/// Foundation Async/Sync hardware encoder pipeline using a synthetic GPU test texture.
+pub fn probe_gpu_encoder_pipeline(
+    prefer_codec: VideoCodec,
+    width: u16,
+    height: u16,
+    fps: u8,
+    frame_count: u32,
+) -> Result<String> {
+    #[cfg(windows)]
+    {
+        mf_encoder::win32::probe_gpu_encoder_win32(prefer_codec, width, height, fps, frame_count)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (prefer_codec, width, height, fps, frame_count);
+        anyhow::bail!("GPU encoder probe is only supported on Windows")
+    }
+}
+
+/// Exercises the shared GPU encoder pipeline with an explicit [`VideoColorMode`] and optional
+/// HDR10 FP16 scRGB -> P010 BT.2020 PQ conversion path.
+pub fn probe_gpu_encoder_pipeline_with_color(
+    prefer_codec: VideoCodec,
+    color_mode: VideoColorMode,
+    hdr_desktop: bool,
+    width: u16,
+    height: u16,
+    fps: u8,
+    frame_count: u32,
+) -> Result<String> {
+    #[cfg(windows)]
+    {
+        mf_encoder::win32::probe_gpu_encoder_win32_with_color(
+            prefer_codec,
+            color_mode,
+            hdr_desktop,
+            width,
+            height,
+            fps,
+            frame_count,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            prefer_codec,
+            color_mode,
+            hdr_desktop,
+            width,
+            height,
+            fps,
+            frame_count,
+        );
+        anyhow::bail!("GPU encoder probe is only supported on Windows")
+    }
+}
+
+/// Captures the thread's active desktop via GDI (`GetDC(None)` + `BitBlt(SRCCOPY | CAPTUREBLT)` +
+/// top-down 32bpp `GetDIBits`) as `(width, height, bgra_bytes)` with opaque alpha (`255`).
+pub fn capture_gdi_desktop_bgra() -> Result<(u16, u16, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        sources::win32::capture_gdi_desktop_bgra_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("GDI desktop capture is only available on Windows")
+    }
+}
+
+/// Captures the thread's active desktop via GDI and encodes a lossless crisp PNG [`EncodedStillFrame`].
+pub fn capture_gdi_still_frame(gop_id: u32, frame_id: u32) -> Result<EncodedStillFrame> {
+    let (w, h, bgra) = capture_gdi_desktop_bgra()?;
+    still_worker::build_still_frame_png(
+        gop_id,
+        frame_id,
+        &bgra,
+        u32::from(w),
+        u32::from(h),
+        usize::from(w) * 4,
+        still_worker::STILL_MAX_LONG_EDGE,
+    )
+}
+
+/// Native WGC/DXGI + D3D11 VideoProcessor + Media Foundation capture session wrapper.
+pub struct CapturePipeline {
+    #[cfg(windows)]
+    inner: windows_pipeline::WgcMfPipeline,
+    #[cfg(not(windows))]
+    _config: CaptureConfig,
+    #[cfg(not(windows))]
+    _extras: CaptureExtras,
+}
+
+impl CapturePipeline {
+    pub fn start(config: CaptureConfig) -> Result<Self> {
+        Self::start_with_extras(config, CaptureExtras::default())
+    }
+
+    pub fn start_with_extras(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let inner = windows_pipeline::WgcMfPipeline::start(config, extras)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&config, &extras);
+            anyhow::bail!("WGC + Media Foundation capture is only supported on Windows 10/11")
+        }
+    }
+
+    pub fn active_dimensions(&self) -> (u16, u16) {
+        #[cfg(windows)]
+        {
+            (self.inner.enc_width, self.inner.enc_height)
+        }
+        #[cfg(not(windows))]
+        {
+            (self._config.width, self._config.height)
+        }
+    }
+
+    pub fn active_codec(&self) -> VideoCodec {
+        #[cfg(windows)]
+        {
+            self.inner.codec
+        }
+        #[cfg(not(windows))]
+        {
+            self._config.codec
+        }
+    }
+
+    pub fn active_color_profile(&self) -> CaptureColorProfile {
+        #[cfg(windows)]
+        {
+            self.inner.color_profile
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self._extras;
+            CaptureColorProfile::Sdr8Bit420Bt709
+        }
+    }
+
+    pub fn is_hardware_encoder(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.is_hw_encoder
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn is_gpu_zero_copy(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.dxgi_zero_copy
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn is_ten_bit(&self) -> bool {
+        self.active_color_profile().is_ten_bit()
+    }
+
+    pub fn set_hide_cursor(&mut self, hide: bool) {
+        #[cfg(windows)]
+        {
+            self.inner.set_hide_cursor(hide);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hide;
+        }
+    }
+
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) {
+        #[cfg(windows)]
+        {
+            self.inner.set_bitrate_kbps(kbps);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = kbps;
+        }
+    }
+
+    pub fn poll_encoded_frame(
+        &mut self,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedVideoFrame>> {
+        #[cfg(windows)]
+        {
+            self.inner.poll_encoded_frame(force_keyframe)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, force_keyframe);
+            Ok(None)
+        }
+    }
+
+    pub fn capture_still_raw_into(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32, usize, u32)>> {
+        #[cfg(windows)]
+        {
+            self.inner.capture_still_raw_into(out_buf)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras, out_buf);
+            Ok(None)
+        }
+    }
+
+    pub fn capture_still_frame(
+        &mut self,
+        gop_id: u32,
+        frame_id: u32,
+    ) -> Result<Option<EncodedStillFrame>> {
+        let mut raw = Vec::new();
+        let Some((w, h, stride, max_long_edge)) = self.capture_still_raw_into(&mut raw)? else {
+            return Ok(None);
+        };
+        let encoded = still_worker::build_still_frame_png(
+            gop_id,
+            frame_id,
+            &raw,
+            w,
+            h,
+            stride,
+            max_long_edge,
+        )?;
+        Ok(Some(encoded))
+    }
+
+    pub fn try_capture_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+        self.poll_encoded_frame(false)
+    }
+}
+
+pub const CAPTURE_START_FAST_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(80);
+pub const CAPTURE_START_FAST_RETRY_ATTEMPTS: u32 = 6;
+pub const CAPTURE_START_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+pub const CAPTURE_RECOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+pub const CAPTURE_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+pub const CAPTURE_CONSECUTIVE_ERROR_THRESHOLD: u32 = 3;
+
+pub fn capture_start_retry_delay(attempt: u32) -> std::time::Duration {
+    if attempt > 0 && attempt <= CAPTURE_START_FAST_RETRY_ATTEMPTS {
+        CAPTURE_START_FAST_RETRY_DELAY
+    } else {
+        CAPTURE_START_RETRY_DELAY
+    }
+}
+
+pub fn should_log_capture_retry(attempt: u32) -> bool {
+    attempt == 1 || (attempt > 0 && attempt.is_multiple_of(10))
+}
+
+pub fn should_restart_pipeline_after_error(consecutive_errors: u32) -> bool {
+    consecutive_errors >= CAPTURE_CONSECUTIVE_ERROR_THRESHOLD
+}
+
+fn sleep_interruptible(
+    total: std::time::Duration,
+    slice: std::time::Duration,
+    is_cancelled: impl Fn() -> bool,
+) {
+    let step = slice.max(std::time::Duration::from_millis(1));
+    let deadline = std::time::Instant::now() + total;
+    while !is_cancelled() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(step));
+    }
+}
+
+pub fn spawn_capture_loop(
+    config: CaptureConfig,
+    control: Arc<CaptureControl>,
+    tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+) -> std::thread::JoinHandle<()> {
+    spawn_capture_loop_with_still(config, CaptureExtras::default(), control, tx, None)
+}
+
+pub fn spawn_capture_loop_with_still(
+    config: CaptureConfig,
+    extras: CaptureExtras,
+    control: Arc<CaptureControl>,
+    video_tx: tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+    still_tx: Option<tokio::sync::mpsc::Sender<EncodedStillFrame>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("vela-win-capture".to_string())
+        .spawn(move || {
+            let pacer = HighResPacer::new();
+            let mut still_worker = still_tx
+                .as_ref()
+                .map(|stx| still_worker::StillFrameWorker::spawn(stx.clone()));
+            let mut sent_frames: u64 = 0;
+            let mut sent_stills: u64 = 0;
+            let mut start_failures: u32 = 0;
+            let mut last_kf_gen: u64 = 0;
+
+            while !control.is_stopped() && !video_tx.is_closed() {
+                let mut pipeline =
+                    match CapturePipeline::start_with_extras(config.clone(), extras.clone()) {
+                        Ok(p) => {
+                            if start_failures > 0 {
+                                tracing::info!(
+                                    "[vela-win-capture] capture pipeline recovered after {start_failures} failed start attempt(s)"
+                                );
+                                start_failures = 0;
+                            }
+                            p
+                        }
+                        Err(err) => {
+                            start_failures = start_failures.saturating_add(1);
+                            let retry_delay = capture_start_retry_delay(start_failures);
+                            if should_log_capture_retry(start_failures) {
+                                tracing::warn!(
+                                    "[vela-win-capture] failed to start capture pipeline (attempt {start_failures}); retrying in {}ms: {err:#}",
+                                    retry_delay.as_millis()
+                                );
+                            }
+                            sleep_interruptible(retry_delay, CAPTURE_RETRY_SLICE, || {
+                                control.is_stopped() || video_tx.is_closed()
+                            });
+                            continue;
+                        }
+                    };
+
+                let (ew, eh) = pipeline.active_dimensions();
+                tracing::info!(
+                    "[vela-win-capture] started {}x{} codec={:?} profile={} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
+                    ew,
+                    eh,
+                    pipeline.active_codec(),
+                    pipeline.active_color_profile().label(),
+                    pipeline.is_ten_bit(),
+                    pipeline.is_hardware_encoder(),
+                    pipeline.is_gpu_zero_copy(),
+                    still_tx.is_some(),
+                    control.target_fps()
+                );
+
+                let mut last_hide_cursor = config.hide_cursor;
+                let mut last_bitrate_kbps = config.bitrate_kbps;
+                let mut stats_window_start = std::time::Instant::now();
+                let mut stats_frames: u64 = 0;
+                let mut still_debouncer = StillFrameDebouncer::new();
+                let mut consecutive_errors: u32 = 0;
+                let mut needs_recovery = false;
+                let mut next_frame_deadline = std::time::Instant::now();
+
+                while !control.is_stopped() && !video_tx.is_closed() {
+                    let target_fps = control.target_fps();
+                    let frame_budget =
+                        std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
+                    let tick_now = std::time::Instant::now();
+                    if tick_now >= next_frame_deadline {
+                        next_frame_deadline = tick_now + frame_budget;
+                    }
+
+                    let hide_cursor = control.hide_cursor();
+                    if hide_cursor != last_hide_cursor {
+                        pipeline.set_hide_cursor(hide_cursor);
+                        last_hide_cursor = hide_cursor;
+                    }
+
+                    let desired_kbps = control.target_bitrate_kbps();
+                    let delta_pct = (desired_kbps.abs_diff(last_bitrate_kbps) * 100)
+                        / last_bitrate_kbps.max(1);
+                    if delta_pct >= 15 {
+                        pipeline.set_bitrate_kbps(desired_kbps);
+                        last_bitrate_kbps = desired_kbps;
+                    }
+
+                    let cur_kf_gen = control.keyframe_generation();
+                    let force_kf = cur_kf_gen != last_kf_gen;
+
+                    match pipeline.poll_encoded_frame(force_kf) {
+                        Ok(Some(frame)) => {
+                            consecutive_errors = 0;
+                            if force_kf && frame.header.is_keyframe() {
+                                last_kf_gen = cur_kf_gen;
+                            }
+                            still_debouncer.on_motion_frame(
+                                frame.header.gop_id,
+                                frame.header.frame_id,
+                                std::time::Instant::now(),
+                            );
+                            sent_frames += 1;
+                            stats_frames += 1;
+                            if sent_frames == 1 {
+                                tracing::info!(
+                                    "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} encode_us={} bytes={}",
+                                    frame.header.gop_id,
+                                    frame.header.frame_id,
+                                    frame.header.is_keyframe(),
+                                    frame.header.is_ten_bit(),
+                                    frame.encode_us,
+                                    frame.payload.len()
+                                );
+                            }
+                            if video_tx.blocking_send(frame).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            consecutive_errors = 0;
+                            if let Some(worker) = still_worker.as_ref()
+                                && let Some(stx) = still_tx.as_ref()
+                                && !stx.is_closed()
+                                && !worker.is_busy()
+                                && let Some((gop_id, frame_id)) =
+                                    still_debouncer.peek_due_still(std::time::Instant::now())
+                            {
+                                let mut buf = worker.acquire_buffer();
+                                match pipeline.capture_still_raw_into(&mut buf) {
+                                    Ok(Some((w, h, stride, max_long_edge))) => {
+                                        let job = StillEncodeJob {
+                                            gop_id,
+                                            frame_id,
+                                            width: w,
+                                            height: h,
+                                            stride,
+                                            max_long_edge,
+                                            bgra: buf,
+                                        };
+                                        match worker.try_submit(job) {
+                                            Ok(()) => {
+                                                still_debouncer.mark_emitted(gop_id, frame_id);
+                                                sent_stills += 1;
+                                            }
+                                            Err(rejected) => {
+                                                worker.recycle_buffer(rejected.bgra);
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        worker.recycle_buffer(buf);
+                                    }
+                                    Err(err) => {
+                                        worker.recycle_buffer(buf);
+                                        tracing::debug!(
+                                            "[vela-win-capture] still BGRA copy skipped: {err:#}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            if should_restart_pipeline_after_error(consecutive_errors) {
+                                tracing::warn!(
+                                    "[vela-win-capture] {consecutive_errors} consecutive frame errors; recycling pipeline in {}ms: {err:#}",
+                                    CAPTURE_RECOVER_DELAY.as_millis()
+                                );
+                                last_kf_gen = 0;
+                                needs_recovery = true;
+                                break;
+                            }
+                            tracing::warn!(
+                                "[vela-win-capture] frame error ({consecutive_errors}/{CAPTURE_CONSECUTIVE_ERROR_THRESHOLD}): {err:#}"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                    }
+
+                    if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
+                        if stats_frames > 0 {
+                            let secs = stats_window_start.elapsed().as_secs_f64();
+                            tracing::debug!(
+                                "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
+                                stats_frames as f64 / secs,
+                                target_fps,
+                                last_bitrate_kbps,
+                                sent_frames,
+                                sent_stills
+                            );
+                        }
+                        stats_window_start = std::time::Instant::now();
+                        stats_frames = 0;
+                    }
+
+                    if let Some(wait_slice) = compute_next_frame_wait(
+                        std::time::Instant::now(),
+                        &mut next_frame_deadline,
+                        frame_budget,
+                    ) {
+                        pacer.wait(wait_slice);
+                    }
+                }
+
+                drop(pipeline);
+                if needs_recovery && !control.is_stopped() && !video_tx.is_closed() {
+                    sleep_interruptible(CAPTURE_RECOVER_DELAY, CAPTURE_RETRY_SLICE, || {
+                        control.is_stopped() || video_tx.is_closed()
+                    });
+                }
+            }
+
+            if let Some(mut worker) = still_worker.take() {
+                worker.stop();
+            }
+            tracing::info!(
+                "[vela-win-capture] stopped cleanly after {sent_frames} frames ({sent_stills} stills)"
+            );
+        })
+        .expect("spawn vela-win-capture thread")
+}
+
+#[cfg(windows)]
+mod windows_pipeline {
+    use super::gpu_yuv::win32::{GpuBgraScaler, GpuYuvConverter};
+    use super::gpu_yuv::{
+        CaptureColorProfile, bgra_to_nv12_bt709_full, wants_fp16_surface_capture,
+    };
+    use super::mf_encoder::win32::MfEncoderSession;
+    use super::mf_encoder::{apply_video_color_flags, make_video_header};
+    use super::sources::win32::{CaptureSource, open_capture_source, resolve_target_hmonitor};
+    use super::still_worker;
+    use super::{CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions};
+    use anyhow::{Context, Result, anyhow};
+    use std::time::Instant;
+    use vela_protocol::VideoCodec;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+    use windows::core::Interface;
+
+    /// Holds every COM, WinRT/WGC, D3D11, DXGI, and Media Foundation object inside an explicit
+    /// inner struct so `WgcMfPipeline::drop` releases ALL interfaces cleanly BEFORE invoking
+    /// `MFShutdown()` and `CoUninitialize()`.
+    struct WgcMfResources {
+        encoder: MfEncoderSession,
+        still_scaler: Option<GpuBgraScaler>,
+        staging_yuv: Option<ID3D11Texture2D>,
+        staging_bgra: Option<ID3D11Texture2D>,
+        still_staging_bgra: Option<ID3D11Texture2D>,
+        source: CaptureSource,
+        context: ID3D11DeviceContext,
+        device: ID3D11Device,
+    }
+
+    pub struct WgcMfPipeline {
+        resources: Option<WgcMfResources>,
+        pub is_hw_encoder: bool,
+        pub dxgi_zero_copy: bool,
+        pub color_profile: CaptureColorProfile,
+        yuv_buf: Vec<u8>,
+        has_valid_frame: bool,
+        pub enc_width: u16,
+        pub enc_height: u16,
+        pub codec: VideoCodec,
+        started_at: Instant,
+        gop_id: u32,
+        frame_id: u32,
+        mf_started: bool,
+        com_initialized: bool,
+    }
+
+    impl WgcMfPipeline {
+        pub fn start(config: CaptureConfig, extras: CaptureExtras) -> Result<Self> {
+            let is_system = crate::service::is_running_as_system();
+            if is_system {
+                let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
+            }
+            let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            struct ShutdownGuard {
+                com_initialized: bool,
+                mf_started: bool,
+            }
+            impl Drop for ShutdownGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        if self.mf_started {
+                            let _ = MFShutdown();
+                        }
+                        if self.com_initialized {
+                            CoUninitialize();
+                        }
+                    }
+                }
+            }
+            let mut shutdown_guard = ShutdownGuard {
+                com_initialized,
+                mf_started: false,
+            };
+
+            let hmonitor = resolve_target_hmonitor(
+                config.prefer_virtual_display,
+                extras.target_device_name.as_deref(),
+            )
+            .ok_or_else(|| anyhow!("no active target monitor found for capture"))?;
+
+            let want_fp16 = wants_fp16_surface_capture(config.codec, extras.color_mode, false);
+            let opened = open_capture_source(hmonitor, is_system, config.hide_cursor, want_fp16)
+                .context(
+                    "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
+                )?;
+
+            let (enc_width, enc_height) =
+                compute_encode_dimensions(opened.mon_w, opened.mon_h, config.width, config.height);
+
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup failed")?;
+            shutdown_guard.mf_started = true;
+
+            let fps = u32::from(config.fps.clamp(15, 120));
+            let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
+            let encoder = MfEncoderSession::open(
+                &opened.device,
+                &opened.context,
+                u32::from(opened.mon_w),
+                u32::from(opened.mon_h),
+                enc_width,
+                enc_height,
+                fps,
+                bitrate_bps,
+                config.codec,
+                extras.color_mode,
+                opened.desktop_is_hdr,
+                opened.is_fp16,
+            )?;
+
+            let is_hw_encoder = encoder.is_hw_encoder;
+            let dxgi_zero_copy = encoder.dxgi_zero_copy;
+            let color_profile = encoder.color_profile;
+            let active_codec = encoder.codec;
+
+            let resources = WgcMfResources {
+                encoder,
+                still_scaler: None,
+                staging_yuv: None,
+                staging_bgra: None,
+                still_staging_bgra: None,
+                source: opened.source,
+                context: opened.context,
+                device: opened.device,
+            };
+
+            let mf_started = shutdown_guard.mf_started;
+            let com_initialized = shutdown_guard.com_initialized;
+            shutdown_guard.mf_started = false;
+            shutdown_guard.com_initialized = false;
+
+            Ok(Self {
+                resources: Some(resources),
+                is_hw_encoder,
+                dxgi_zero_copy,
+                color_profile,
+                yuv_buf: Vec::new(),
+                has_valid_frame: false,
+                enc_width,
+                enc_height,
+                codec: active_codec,
+                started_at: Instant::now(),
+                gop_id: 0,
+                frame_id: 0,
+                mf_started,
+                com_initialized,
+            })
+        }
+
+        fn res_mut(&mut self) -> Result<&mut WgcMfResources> {
+            self.resources
+                .as_mut()
+                .ok_or_else(|| anyhow!("WgcMfPipeline resources already released"))
+        }
+
+        pub fn set_hide_cursor(&mut self, hide: bool) {
+            if let Some(res) = self.resources.as_mut() {
+                res.source.set_hide_cursor(hide);
+            }
+        }
+
+        pub fn set_bitrate_kbps(&mut self, kbps: u32) {
+            if let Some(res) = self.resources.as_ref() {
+                res.encoder.set_bitrate_kbps(kbps);
+            }
+        }
+
+        fn convert_src_texture(&mut self, src_tex: &ID3D11Texture2D) -> Result<()> {
+            let dxgi_zero_copy = self.dxgi_zero_copy;
+            let (readback_info, need_cpu_fallback) = {
+                let res = self.res_mut()?;
+                if let Some(conv) = &mut res.encoder.gpu_conv {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut desc) };
+                    let actual_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    if (desc.Width != conv.src_w || desc.Height != conv.src_h)
+                        && let Ok(rebuilt) = GpuYuvConverter::create(
+                            &res.device,
+                            &res.context,
+                            desc.Width,
+                            desc.Height,
+                            conv.dst_w,
+                            conv.dst_h,
+                            conv.color_profile,
+                            actual_fp16,
+                        )
+                    {
+                        *conv = rebuilt;
+                    }
+                    let yuv_tex = conv.convert(src_tex)?.clone();
+                    let is_p010 = conv.is_p010();
+                    ((!dxgi_zero_copy).then_some((yuv_tex, is_p010)), false)
+                } else {
+                    (None, true)
+                }
+            };
+            if let Some((yuv_tex, is_p010)) = readback_info {
+                self.readback_yuv_texture(&yuv_tex, is_p010)?;
+            } else if need_cpu_fallback {
+                self.readback_bgra_cpu_nv12(src_tex)?;
+            }
+            self.has_valid_frame = true;
+            Ok(())
+        }
+
+        pub fn poll_encoded_frame(
+            &mut self,
+            force_keyframe: bool,
+        ) -> Result<Option<EncodedVideoFrame>> {
+            let work_start = Instant::now();
+            let acquired_tex = {
+                let res = self.res_mut()?;
+                res.source
+                    .acquire_latest_texture(&res.device, &res.context)?
+            };
+
+            let got_new_frame = if let Some(tex) = acquired_tex {
+                self.convert_src_texture(&tex)?;
+                true
+            } else {
+                false
+            };
+
+            if !got_new_frame && !(force_keyframe && self.has_valid_frame) {
+                return Ok(None);
+            }
+
+            let pts_us = self.started_at.elapsed().as_micros() as u64;
+            let encoded_payload = {
+                let cpu_yuv = &self.yuv_buf;
+                let res = self
+                    .resources
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("WgcMfPipeline resources already released"))?;
+                let sample = res.encoder.build_input_sample(pts_us, cpu_yuv)?;
+                if force_keyframe {
+                    res.encoder.force_keyframe();
+                }
+                res.encoder.encode_sample(&sample, 80)?
+            };
+
+            let Some(payload) = encoded_payload else {
+                return Ok(None);
+            };
+            if payload.is_empty() {
+                return Ok(None);
+            }
+
+            let mut header = make_video_header(
+                &mut self.gop_id,
+                &mut self.frame_id,
+                pts_us,
+                self.enc_width,
+                self.enc_height,
+                self.codec,
+                &payload,
+            );
+            apply_video_color_flags(
+                &mut header,
+                self.color_profile.is_ten_bit(),
+                self.color_profile.is_chroma_444(),
+            );
+            let encode_us = work_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            Ok(Some(EncodedVideoFrame {
+                header,
+                payload,
+                encode_us,
+            }))
+        }
+
+        /// GPU-downscales (and converts FP16 HDR -> sRGB BGRA8 when active) and copies the last
+        /// captured frame into `out_buf`, immediately unmapping D3D11 staging memory.
+        pub fn capture_still_raw_into(
+            &mut self,
+            out_buf: &mut Vec<u8>,
+        ) -> Result<Option<(u32, u32, usize, u32)>> {
+            let target_cap = u32::from(self.enc_width.max(self.enc_height))
+                .min(still_worker::STILL_MAX_LONG_EDGE);
+            let res = self.res_mut()?;
+            let src_tex: ID3D11Texture2D = match &res.source {
+                CaptureSource::Wgc {
+                    last_capture_frame, ..
+                } => {
+                    let Some(frame) = last_capture_frame.as_ref() else {
+                        return Ok(None);
+                    };
+                    let surface = frame.Surface()?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                    unsafe { access.GetInterface() }?
+                }
+                CaptureSource::DxgiDupl { last_frame_tex, .. } => {
+                    let Some(tex) = last_frame_tex.as_ref() else {
+                        return Ok(None);
+                    };
+                    tex.clone()
+                }
+                CaptureSource::Gdi {
+                    width,
+                    height,
+                    bgra_buf,
+                    has_frame,
+                    ..
+                } => {
+                    if !*has_frame || bgra_buf.is_empty() {
+                        return Ok(None);
+                    }
+                    out_buf.clear();
+                    out_buf.extend_from_slice(bgra_buf);
+                    return Ok(Some((*width, *height, (*width as usize) * 4, target_cap)));
+                }
+            };
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            let src_is_fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let (cap_w, cap_h) =
+                still_worker::cap_still_dimensions(desc.Width, desc.Height, target_cap);
+
+            // Convert FP16 HDR -> sRGB BGRA8 or downscale oversized captures on GPU before readback.
+            let need_gpu_convert = desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                || cap_w < desc.Width
+                || cap_h < desc.Height;
+            let copy_source = if need_gpu_convert && cap_w > 0 && cap_h > 0 {
+                let need_new_scaler = match res.still_scaler.as_ref() {
+                    None => true,
+                    Some(s) => {
+                        s.src_w != desc.Width
+                            || s.src_h != desc.Height
+                            || s.dst_w != cap_w
+                            || s.dst_h != cap_h
+                            || s.src_is_fp16 != src_is_fp16
+                    }
+                };
+                if need_new_scaler {
+                    res.still_scaler = GpuBgraScaler::create(
+                        &res.device,
+                        &res.context,
+                        desc.Width,
+                        desc.Height,
+                        cap_w,
+                        cap_h,
+                        src_is_fp16,
+                    )
+                    .ok();
+                }
+                match res
+                    .still_scaler
+                    .as_ref()
+                    .and_then(|s| s.scale(&src_tex).ok())
+                {
+                    Some(scaled_tex) => scaled_tex,
+                    None if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM => src_tex,
+                    None => return Ok(None),
+                }
+            } else {
+                src_tex
+            };
+
+            let mut copy_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { copy_source.GetDesc(&mut copy_desc) };
+
+            let needs_recreate = match &res.still_staging_bgra {
+                None => true,
+                Some(tex) => {
+                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { tex.GetDesc(&mut cur) };
+                    cur.Width != copy_desc.Width
+                        || cur.Height != copy_desc.Height
+                        || cur.Format != copy_desc.Format
+                }
+            };
+            if needs_recreate {
+                let mut sdesc = copy_desc;
+                sdesc.Usage = D3D11_USAGE_STAGING;
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                sdesc.MiscFlags = 0;
+                let mut tex: Option<ID3D11Texture2D> = None;
+                unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                res.still_staging_bgra = tex;
+            }
+            let staging = res
+                .still_staging_bgra
+                .as_ref()
+                .ok_or_else(|| anyhow!("still BGRA staging texture missing"))?
+                .clone();
+
+            unsafe { res.context.CopyResource(&staging, &copy_source) };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                res.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            }?;
+            let row_pitch = mapped.RowPitch as usize;
+            let dst_stride = (copy_desc.Width as usize) * 4;
+            let height = copy_desc.Height as usize;
+            let total_src = row_pitch.saturating_mul(height);
+            out_buf.resize(dst_stride.saturating_mul(height), 0);
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src) };
+            for y in 0..height {
+                let s0 = y * row_pitch;
+                let d0 = y * dst_stride;
+                out_buf[d0..d0 + dst_stride].copy_from_slice(&src_slice[s0..s0 + dst_stride]);
+            }
+            unsafe { res.context.Unmap(&staging, 0) };
+
+            Ok(Some((
+                copy_desc.Width,
+                copy_desc.Height,
+                dst_stride,
+                target_cap,
+            )))
+        }
+
+        fn readback_yuv_texture(&mut self, yuv_tex: &ID3D11Texture2D, is_p010: bool) -> Result<()> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { yuv_tex.GetDesc(&mut desc) };
+            let (staging, context) = {
+                let res = self.res_mut()?;
+                let needs_recreate = match &res.staging_yuv {
+                    None => true,
+                    Some(tex) => {
+                        let mut cur = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { tex.GetDesc(&mut cur) };
+                        cur.Width != desc.Width
+                            || cur.Height != desc.Height
+                            || cur.Format != desc.Format
+                    }
+                };
+                if needs_recreate {
+                    let mut sdesc = desc;
+                    sdesc.Usage = D3D11_USAGE_STAGING;
+                    sdesc.BindFlags = 0;
+                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    sdesc.MiscFlags = 0;
+                    let mut tex: Option<ID3D11Texture2D> = None;
+                    unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                    res.staging_yuv = tex;
+                }
+                let staging = res
+                    .staging_yuv
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("YUV staging texture missing"))?
+                    .clone();
+                (staging, res.context.clone())
+            };
+            unsafe { context.CopyResource(&staging, yuv_tex) };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
+            let w = self.enc_width as usize;
+            let h = self.enc_height as usize;
+            let row_bytes = if is_p010 { w * 2 } else { w };
+            let pitch = mapped.RowPitch as usize;
+            let uv_rows = h / 2;
+            self.yuv_buf.resize(row_bytes * (h + uv_rows), 0);
+            let src_total = pitch.saturating_mul(h + uv_rows);
+            let src = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), src_total) };
+            for row in 0..(h + uv_rows) {
+                let s0 = row * pitch;
+                let d0 = row * row_bytes;
+                self.yuv_buf[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+            }
+            unsafe { context.Unmap(&staging, 0) };
+            Ok(())
+        }
+
+        fn readback_bgra_cpu_nv12(&mut self, src_tex: &ID3D11Texture2D) -> Result<()> {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            let (staging, context) = {
+                let res = self.res_mut()?;
+                let needs_recreate = match &res.staging_bgra {
+                    None => true,
+                    Some(tex) => {
+                        let mut cur = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { tex.GetDesc(&mut cur) };
+                        cur.Width != desc.Width || cur.Height != desc.Height
+                    }
+                };
+                if needs_recreate {
+                    let mut sdesc = desc;
+                    sdesc.Usage = D3D11_USAGE_STAGING;
+                    sdesc.BindFlags = 0;
+                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    sdesc.MiscFlags = 0;
+                    let mut tex: Option<ID3D11Texture2D> = None;
+                    unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                    res.staging_bgra = tex;
+                }
+                let staging = res
+                    .staging_bgra
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("BGRA staging texture missing"))?
+                    .clone();
+                (staging, res.context.clone())
+            };
+            unsafe { context.CopyResource(&staging, src_tex) };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
+            let row_pitch = mapped.RowPitch as usize;
+            let total = row_pitch.saturating_mul(desc.Height as usize);
+            let bgra_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
+            bgra_to_nv12_bt709_full(
+                bgra_slice,
+                (desc.Width as usize).min(self.enc_width as usize),
+                (desc.Height as usize).min(self.enc_height as usize),
+                row_pitch,
+                &mut self.yuv_buf,
+            );
+            unsafe { context.Unmap(&staging, 0) };
+            Ok(())
+        }
+    }
+
+    impl Drop for WgcMfPipeline {
+        fn drop(&mut self) {
+            if let Some(mut res) = self.resources.take() {
+                res.encoder.flush();
+                res.source.close_wgc();
+                // Drop EVERY COM, WinRT/WGC, D3D11, DXGI, and Media Foundation interface
+                // strictly BEFORE `MFShutdown()` and `CoUninitialize()`.
+                drop(res);
+            }
+            unsafe {
+                if self.mf_started {
+                    let _ = MFShutdown();
+                }
+                if self.com_initialized {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_encode_dimensions_preserves_aspect_and_caps_4k_cleanly() {
+        assert_eq!(
+            compute_encode_dimensions(3840, 2160, 2560, 1600),
+            (2560, 1440)
+        );
+        assert_eq!(
+            compute_encode_dimensions(1920, 1080, 2560, 1600),
+            (1920, 1080)
+        );
+        assert_eq!(
+            compute_encode_dimensions(3840, 2160, 3840, 2160),
+            (3840, 2160)
+        );
+        assert_eq!(compute_encode_dimensions(3840, 2160, 0, 0), (2560, 1440));
+    }
+
+    #[test]
+    fn capture_control_clamps_and_tracks_keyframe_generation() {
+        let ctrl = CaptureControl::new(120, 45_000, true);
+        assert_eq!(ctrl.target_fps(), 120);
+        assert_eq!(ctrl.target_bitrate_kbps(), 45_000);
+        assert!(ctrl.hide_cursor());
+        let g0 = ctrl.keyframe_generation();
+        ctrl.request_keyframe();
+        assert_eq!(ctrl.keyframe_generation(), g0 + 1);
+        ctrl.set_target_fps(240);
+        assert_eq!(ctrl.target_fps(), 120);
+    }
+
+    #[test]
+    fn video_color_mode_parses_wire_strings_and_gates_p010_hevc() {
+        assert_eq!(VideoColorMode::from_wire("auto"), VideoColorMode::Auto);
+        assert_eq!(VideoColorMode::from_wire(""), VideoColorMode::Auto);
+        assert_eq!(
+            VideoColorMode::from_wire("10bit_420"),
+            VideoColorMode::Hdr10Bit420
+        );
+        assert_eq!(
+            VideoColorMode::from_wire(" 10BIT "),
+            VideoColorMode::Hdr10Bit420
+        );
+        assert_eq!(VideoColorMode::from_wire("444"), VideoColorMode::Chroma444);
+        assert_eq!(
+            VideoColorMode::from_wire("8bit_420"),
+            VideoColorMode::Sdr8Bit420
+        );
+        assert_eq!(VideoColorMode::Hdr10Bit420.as_wire(), "10bit_420");
+        assert_eq!(VideoColorMode::Auto.as_wire(), "auto");
+
+        assert!(wants_p010_hevc(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420
+        ));
+        assert!(!wants_p010_hevc(
+            VideoCodec::H264,
+            VideoColorMode::Hdr10Bit420
+        ));
+        assert!(!wants_p010_hevc(VideoCodec::Hevc, VideoColorMode::Auto));
+        assert!(!wants_p010_hevc(
+            VideoCodec::Hevc,
+            VideoColorMode::Sdr8Bit420
+        ));
+    }
+
+    #[test]
+    fn capture_extras_defaults_and_non_windows_gdi_returns_clean_error() {
+        let extras = CaptureExtras::default();
+        assert_eq!(extras.color_mode, VideoColorMode::Auto);
+        assert_eq!(extras.target_device_name, None);
+
+        #[cfg(not(windows))]
+        {
+            assert!(capture_gdi_desktop_bgra().is_err());
+            assert!(capture_gdi_still_frame(1, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn capture_retry_logging_and_consecutive_error_thresholds_work_as_designed() {
+        assert!(!should_log_capture_retry(0));
+        assert!(should_log_capture_retry(1));
+        for attempt in 2..=9 {
+            assert!(!should_log_capture_retry(attempt));
+        }
+        assert!(should_log_capture_retry(10));
+        assert!(should_log_capture_retry(20));
+
+        assert_eq!(CAPTURE_CONSECUTIVE_ERROR_THRESHOLD, 3);
+        assert!(!should_restart_pipeline_after_error(2));
+        assert!(should_restart_pipeline_after_error(3));
+
+        for attempt in 1..=6 {
+            assert_eq!(
+                capture_start_retry_delay(attempt),
+                std::time::Duration::from_millis(80)
+            );
+        }
+        assert_eq!(
+            capture_start_retry_delay(7),
+            std::time::Duration::from_millis(500)
+        );
+
+        let started = std::time::Instant::now();
+        sleep_interruptible(CAPTURE_START_RETRY_DELAY, CAPTURE_RETRY_SLICE, || true);
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn spawn_capture_loop_keeps_retrying_until_stopped_cleanly() {
+        let control = CaptureControl::new(60, 20_000, false);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let handle = spawn_capture_loop_with_still(
+            CaptureConfig::default(),
+            CaptureExtras::default(),
+            Arc::clone(&control),
+            tx,
+            None,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!handle.is_finished());
+
+        let stop_at = std::time::Instant::now();
+        control.stop();
+        handle.join().expect("capture thread should exit cleanly");
+        assert!(stop_at.elapsed() < std::time::Duration::from_millis(250));
+    }
+
+    #[test]
+    fn dxgi_pointer_only_frames_skipped_when_hide_cursor_enabled_and_pacer_bounds_120hz() {
+        assert_eq!(YUV_RING_SLOTS, 3);
+        assert!(dxgi_should_process_frame(0, 0, false, true));
+        assert!(!dxgi_should_process_frame(0, 0, true, true));
+        assert!(dxgi_should_process_frame(1, 0, true, true));
+        assert!(dxgi_should_process_frame(0, 12345, true, true));
+
+        let now = std::time::Instant::now();
+        let budget = std::time::Duration::from_micros(8_333);
+        let mut deadline = now + budget;
+        let wait = compute_next_frame_wait(now, &mut deadline, budget).unwrap();
+        assert_eq!(wait, std::time::Duration::from_millis(8));
+        assert_eq!(
+            compute_next_frame_wait(now + budget, &mut deadline, budget),
+            None
+        );
+
+        let pacer = HighResPacer::new();
+        pacer.wait(std::time::Duration::from_millis(1));
+    }
+}

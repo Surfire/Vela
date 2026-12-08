@@ -19,7 +19,8 @@ use vela_transport::{TransportError, VelaServer};
 use vela_win::audio::WasapiLoopbackController;
 use vela_win::capture::{
     CaptureConfig, CaptureControl, CaptureExtras, CapturePipeline, EncodedStillFrame,
-    EncodedVideoFrame, capture_gdi_still_frame, probe_capture_backend, probe_gpu_encoder_pipeline,
+    EncodedVideoFrame, VideoColorMode, capture_gdi_still_frame, probe_capture_backend,
+    probe_gpu_encoder_pipeline, probe_gpu_encoder_pipeline_with_color,
     spawn_capture_loop_with_still,
 };
 #[cfg(windows)]
@@ -230,6 +231,7 @@ fn wait_for_initial_service_state(fallback_port: u16) -> config::ServiceRuntimeS
         port: fallback_port,
         fingerprint: String::new(),
         p2p_endpoint_id: String::new(),
+        pairing_token: None,
         vdd_driver,
         connected: false,
         client_name: String::new(),
@@ -294,6 +296,8 @@ struct LiveWindowsPlatform {
     audio: WasapiLoopbackController,
     cursor: CursorTrackerController,
     host_clip_tx: broadcast::Sender<String>,
+    workspace_profiles: Arc<session::WorkspaceProfileStore>,
+    telemetry: Arc<session::SessionTelemetry>,
 }
 
 impl LiveWindowsPlatform {
@@ -320,6 +324,8 @@ impl LiveWindowsPlatform {
             audio: WasapiLoopbackController::new(),
             cursor: CursorTrackerController::new(),
             host_clip_tx,
+            workspace_profiles: Arc::new(session::WorkspaceProfileStore::load_default()),
+            telemetry: Arc::new(session::SessionTelemetry::default()),
         }
     }
 
@@ -616,6 +622,14 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn stop_cursor_tracker(&self) {
         self.cursor.stop();
+    }
+
+    fn workspace_profile_store(&self) -> Option<Arc<session::WorkspaceProfileStore>> {
+        Some(Arc::clone(&self.workspace_profiles))
+    }
+
+    fn telemetry(&self) -> Option<Arc<session::SessionTelemetry>> {
+        Some(Arc::clone(&self.telemetry))
     }
 }
 
@@ -941,6 +955,18 @@ fn main() -> Result<()> {
         println!("{hevc}");
         let h264 = probe_gpu_encoder_pipeline(VideoCodec::H264, 2560, 1440, 120, 60)?;
         println!("{h264}");
+        match probe_gpu_encoder_pipeline_with_color(
+            VideoCodec::Hevc,
+            VideoColorMode::Hdr10Bit420,
+            true,
+            2560,
+            1440,
+            120,
+            60,
+        ) {
+            Ok(hdr10) => println!("{hdr10}"),
+            Err(err) => println!("gpu_encoder_probe hdr10_skipped: {err:#}"),
+        }
         return Ok(());
     }
 
@@ -1039,6 +1065,7 @@ fn main() -> Result<()> {
     };
     let fp = server.fingerprint_hex();
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
+    let pairing_token: Option<String> = None;
     let actual_port = server.local_addr()?.port();
     info!(
         "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={}, cert_dir={})",
@@ -1085,6 +1112,7 @@ fn main() -> Result<()> {
             let ts_ip = ts_ip.clone();
             let fp = fp.clone();
             let p2p_endpoint_id = p2p_endpoint_id.clone();
+            let pairing_token = pairing_token.clone();
             move |snap: &SessionStatusSnapshot| config::ServiceRuntimeState {
                 host_name: host_name.clone(),
                 lan_ip: lan_ip.clone(),
@@ -1092,6 +1120,7 @@ fn main() -> Result<()> {
                 port: actual_port,
                 fingerprint: fp.clone(),
                 p2p_endpoint_id: p2p_endpoint_id.clone(),
+                pairing_token: pairing_token.clone(),
                 vdd_driver: vdd_driver.clone(),
                 connected: snap.connected,
                 client_name: snap.client_name.clone(),
@@ -1157,7 +1186,8 @@ fn main() -> Result<()> {
             actual_port,
             &fp,
             &p2p_endpoint_id,
-        );
+        )
+        .with_pairing_token(pairing_token.clone());
         if opts.headless {
             println!("PAIRING_JSON={}", pairing.to_json());
         }
@@ -1207,6 +1237,7 @@ fn main() -> Result<()> {
             actual_port,
             fp,
             p2p_endpoint_id,
+            pairing_token,
             config_arc,
             prefer_virtual_flag,
             host_clip_tx,
@@ -1230,7 +1261,7 @@ fn main() -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let _ = (status_rx, opts.start_hidden, host_clip_tx);
+        let _ = (status_rx, opts.start_hidden, host_clip_tx, pairing_token);
         info!("Running Vela Host headless on non-Windows platform; press Ctrl+C to exit.");
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -1300,6 +1331,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
+        pairing_token: Option<String>,
         vdd_driver: String,
         session: SessionStatusSnapshot,
         service_mode_active: bool,
@@ -1313,6 +1345,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
+        pairing_token: Option<String>,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
@@ -1356,6 +1389,7 @@ mod windows_shell {
                     port: svc.port,
                     fp: svc.fingerprint,
                     p2p_endpoint_id: svc.p2p_endpoint_id,
+                    pairing_token: svc.pairing_token,
                     vdd_driver,
                     session: SessionStatusSnapshot {
                         connected: svc.connected,
@@ -1375,6 +1409,7 @@ mod windows_shell {
                     port: self.port,
                     fp: self.fp.clone(),
                     p2p_endpoint_id: self.p2p_endpoint_id.clone(),
+                    pairing_token: self.pairing_token.clone(),
                     vdd_driver: fallback_vdd,
                     session: self.status_rx.borrow().clone(),
                     service_mode_active: service::is_running_as_system(),
@@ -1395,7 +1430,8 @@ mod windows_shell {
                 id.port,
                 &id.fp,
                 &id.p2p_endpoint_id,
-            );
+            )
+            .with_pairing_token(id.pairing_token.clone());
             let pairing_json = pairing.to_json();
             let qr_svg = if id.fp.is_empty() {
                 String::new()
@@ -1410,6 +1446,7 @@ mod windows_shell {
                 lan_ip: id.lan_ip,
                 tailscale_ip: id.ts_ip,
                 fingerprint: id.fp,
+                pairing_token: id.pairing_token,
                 pairing_json,
                 qr_svg,
                 config: cfg,
@@ -1565,7 +1602,8 @@ mod windows_shell {
                         id.port,
                         &id.fp,
                         &id.p2p_endpoint_id,
-                    );
+                    )
+                    .with_pairing_token(id.pairing_token.clone());
                     let ok = clipboard::write_clipboard_text_transient(&pairing.to_json()).is_ok();
                     self.ui_window.send_to_ui(&HostToUi::Toast {
                         message: if ok {
@@ -1627,6 +1665,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
+        pairing_token: Option<String>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -1643,6 +1682,7 @@ mod windows_shell {
             port,
             fp,
             p2p_endpoint_id,
+            pairing_token,
             None,
             Some(session_control),
             Some(platform),
@@ -1671,6 +1711,7 @@ mod windows_shell {
             0,
             String::new(),
             String::new(),
+            None,
             Some(companion_state),
             None,
             None,
@@ -1691,6 +1732,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
+        pairing_token: Option<String>,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
@@ -1742,6 +1784,7 @@ mod windows_shell {
             port,
             fp,
             p2p_endpoint_id,
+            pairing_token,
             companion_state,
             session_control,
             platform,
