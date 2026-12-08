@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>把手机和平板，变成 Mac 与 Windows 的 120Hz 原生无线副屏与远程桌面。</strong><br>
-  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 11+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解、静止 4:4:4 锐化、国产中文输入法零吞字与刷指纹远程解锁。
+  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 10+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解与 Windows 10-bit HDR PQ、静止 4:4:4 锐化、原生 AAudio、国产中文输入法零吞字、双向 Ed25519 mTLS 1.3、macOS 桌面互控 Viewer 与刷指纹远程解锁。
 </p>
 
 <p align="center">
   <a href="https://github.com/Surfire/Vela/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0c7c94&label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_11%2B-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_10%2B-1e293b?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Stack-Rust_QUIC_%2B_Swift_6_%2B_Win32%2FDXGI_%2B_Kotlin-052028?style=flat-square" alt="Stack">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d8a4e?style=flat-square" alt="MIT License"></a>
 </p>
@@ -34,7 +34,7 @@
 
 | **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1120 B** · 双层 TUN 安全 MTU | **0 元 · MIT** · 开源零订阅 |
 | :---: | :---: | :---: | :---: |
-| Android NDK 零 GC 解码直出 | 10-bit HEVC + 250ms 4:4:4 锐化 | 穿透 5G IPv6 / Tailscale / FlClash | 无账号无遥测，绝不抢占系统 VPN |
+| Android NDK 零 GC 解码 + 原生 AAudio | Windows 10-bit HDR PQ + 250ms 4:4:4 锐化 | 穿透 5G IPv6 / Tailscale / FlClash | 双向 Ed25519 mTLS 1.3，零账号零遥测 |
 
 ---
 
@@ -59,7 +59,7 @@
 - **跨平台窗口智能跟随**：远端刚操作过虚拟副屏时，主机新打开的应用窗口自动迁移到当前活跃副屏；内置多屏实时缩略图「窗口全览」，一键拉入或归还任意窗口。
 
 ### 02 · 真 120Hz 零拷贝硬解 & 静止 4:4:4 锐度
-- **运动态极限丝滑**：macOS `ScreenCaptureKit + VideoToolbox`、Windows `DXGI/WGC + NVENC / Media Foundation` 硬件编码（支持 60/90/120Hz 与 8/10-bit HEVC），Android 端基于 `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView`，告别软件解码发烫。
+- **运动态极限丝滑**：macOS `ScreenCaptureKit + VideoToolbox`（`MaxFrameDelayCount=0`）、Windows `DXGI/WGC + NVENC / Media Foundation` 3 槽无锁 GPU 环与 HLSL `FP16 → 10-bit HDR PQ (BT.2020)`（RTX 4070 Ti SUPER 实测 230+ fps），Android 端基于 `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView` 并搭配原生 `dlopen("libaaudio.so")` 低延迟音频与 `baseline.prof`，告别软件解码发烫。
 - **静止态视网膜文字锐度**：画面静止超过 `250ms` 自动进入 0fps 节能状态并补发 1 帧 **4:4:4 无损高清静止帧**（`BitmapOverlay`），彻底消除 4:2:0 视频压缩带来的代码和细小汉字彩边模糊。
 
 ### 03 · 国产中文输入法零吞字 & 专业外设满血支持
@@ -73,18 +73,18 @@
 - **硬件级凭据保险库**：解锁密码可选存入 Android 硬件级 `AndroidKeyStore` AES-256-GCM 保险库并强绑定 `BiometricPrompt`，每次刷指纹/面容按需解密、发送后立即清零内存。
 
 ### 05 · 多路并发直连：LAN / USB / Tailscale / iroh P2P
-- 基于共享 Rust `quinn` **QUIC Stream-per-Frame** 传输核，启用 BBR 拥塞控制与 `gop_id` 纪元围栏（绝不静默丢弃参考 P 帧），强制 `max_udp_payload_size <= 1120` 字节稳定穿透 5G IPv6、Tailscale 与 FlClash 双层 TUN。
+- 基于共享 Rust `quinn` **QUIC Stream-per-Frame** + **不可靠数据报（`0x05 FastInput` / `0x06 CursorPosition`）** 传输核，启用 **ABR 2.0（滑动窗口 `min-RTT` + 直连/`iroh` P2P BBR3）** 与 `gop_id` 纪元围栏（绝不静默丢弃参考 P 帧），强制 `max_udp_payload_size <= 1120` 字节稳定穿透 5G IPv6、Tailscale 与 FlClash 双层 TUN。
 - 支持同 Wi-Fi mDNS、USB-C `adb reverse`、Tailscale 与 `iroh` P2P 公网打洞自动 Happy Eyeballs 并发竞速，**绝不内嵌 VPN 抢占 Android 唯一的 `VpnService` 通道**。
 
 ### 06 · 多主机管理 & 完整生产力闭环
-- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略）。
-- 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI）、防回环双向剪贴板同步、SHA-256 校验文件互传、三端自动检查更新（Stable / RC 双通道）以及会话内防误触返回保护（优先收起抽屉/弹窗，连续两次返回才断开连接）。
+- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略），macOS 同步提供 **Desktop-to-Desktop Viewer** 与按设备记忆布局的 `WorkspaceProfileStore`。
+- 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI → Android 原生 AAudio）、按需双向虚拟麦克风（`0x08`）、防回环双向剪贴板同步、SHA-256 校验文件互传、Ed25519 验签自动更新（Stable / RC 双通道）与 Vela Design Language 2.0 四端 Abyssal Teal 统一视觉。
 
 ---
 
 ## 4 条写进代码的隐私与系统工程底线
 
-1. **零信任 mTLS 1.3 端到端直连**：配对固定双向 Ed25519 证书指纹，所有音视频、输入、剪贴板与文件流端到端加密，无任何中转明文服务器。
+1. **零信任双向 Ed25519 mTLS 1.3**：握手校验双向 Ed25519 证书并在 Stream 0 通过 `AuthorizedClientsStore` 与一次性配对令牌轮换严格鉴权（未授权以 QUIC `401` 拒绝），所有音视频、输入、剪贴板与文件流端到端加密，无任何中转明文服务器。
 2. **凭据硬件隔离、用后即焚**：锁屏解锁凭据仅存于 `AndroidKeyStore` AES-256-GCM 并强制绑定生物识别，零明文落盘，解密使用后立即清零内存。
 3. **零遥测、零账号、绝不抢占 VPN**：无任何分析埋点与账号登录；透明复用系统已有代理与异地组网。
 4. **单席位克制与 80ms 熔断**：锚定 OS HID 空闲遥测（`1.5s`）保护桌面实体操作不抢焦点；所有 AX / UIA 探测运行在独立串行后台队列并强设 `80ms` 熔断，绝不拖慢主机。
@@ -104,11 +104,11 @@
 3. 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
 
 ### 2. Windows 宿主（Windows 11 / 10 2004+ · x64）
-- **安装版（推荐）**：下载 **`Vela-0.3.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
+- **安装版（推荐）**：下载 **`Vela-0.5.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
 - **便携版**：下载 **`Vela-windows-x64-portable.zip`** —— 解压即用，零注册表残留。
 - **启用自适应虚拟副屏（推荐）**：安装开源虚拟显示器驱动（如 [Virtual Display Driver / MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）后，Vela 会自动检测并启用与 Mac 同款的动态虚拟副屏与旋转秒切。
 
-### 3. Android 客户端（Android 11+ · `arm64-v8a`）
+### 3. Android 客户端（Android 10+ · `arm64-v8a`）
 1. 下载安装 **`Vela-android-arm64.apk`**（支持手机、平板与折叠屏）。
 2. 同 Wi-Fi 下直接点击「局域网发现的电脑」或扫描桌面端二维码即可配对；可同时配对多台 Mac 与 Windows 主机并在首页一键切换。
 3. 如需 USB-C 有线极速隧道，电脑连接手机后执行：

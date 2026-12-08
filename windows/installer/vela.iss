@@ -5,10 +5,10 @@
 ; with locked-down ACLs (SYSTEM/Administrators full, Users read-execute) so the LocalSystem
 ; service NEVER executes from user-writable `{localappdata}\Programs\Vela`.
 ; Override defaults via ISCC /D flags, e.g.:
-;   iscc /DMyAppVersion=0.3.0 /DMySourceExe=..\target\release\vela-win.exe /DMyOutputDir=..\dist vela.iss
+;   iscc /DMyAppVersion=0.5.0 /DMySourceExe=..\target\release\vela-win.exe /DMyOutputDir=..\dist vela.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.5.0"
 #endif
 
 #ifndef MySourceExe

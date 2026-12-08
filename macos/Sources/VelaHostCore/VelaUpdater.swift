@@ -248,8 +248,8 @@ private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unch
 // MARK: - Updater Core
 
 public final class VelaUpdater: Sendable {
-    public static let defaultVersion = "0.3.0"
-    public static let defaultBuild = "3"
+    public static let defaultVersion = "0.5.0"
+    public static let defaultBuild = "5"
     public static let manifestAssetName = "vela-update-macos.json"
     public static let allowedDownloadHosts: Set<String> = [
         "github.com",

@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>Turn your Android phone or tablet into a 120Hz native wireless display &amp; remote desktop for Mac and Windows.</strong><br>
-  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 11+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming, 250ms 4:4:4 still-frame sharpness, zero-garble CJK input, and biometric remote unlock.
+  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 10+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming &amp; true 10-bit HDR PQ on Windows, 250ms 4:4:4 still-frame sharpness, native AAudio, mutual Ed25519 mTLS 1.3, macOS Desktop-to-Desktop Viewer, and biometric remote unlock.
 </p>
 
 <p align="center">
   <a href="https://github.com/Surfire/Vela/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Vela?style=flat-square&color=0c7c94&label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Surfire/Vela/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Vela/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
-  <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_11%2B-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_Windows_11%2F10_x64_%7C_Android_10%2B-1e293b?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Stack-Rust_QUIC_%2B_Swift_6_%2B_Win32%2FDXGI_%2B_Kotlin-052028?style=flat-square" alt="Stack">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2d8a4e?style=flat-square" alt="MIT License"></a>
 </p>
@@ -34,7 +34,7 @@
 
 | **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1120 B** · Double-TUN safe MTU | **$0 · MIT** · 100% open source |
 | :---: | :---: | :---: | :---: |
-| Zero-GC Android NDK decode to `SurfaceView` | 10-bit HEVC + 250ms 4:4:4 still sharpness | Clears 5G IPv6 / Tailscale / FlClash TUNs | Zero accounts, telemetry, or VPN hijacking |
+| Zero-GC NDK decode + native AAudio | Windows 10-bit HDR PQ + 250ms 4:4:4 | Clears 5G IPv6 / Tailscale / FlClash TUNs | Mutual Ed25519 mTLS 1.3, zero telemetry |
 
 ---
 
@@ -59,7 +59,7 @@
 - **Cross-OS Active-Screen Window Following**: Newly opened desktop windows automatically follow onto the active virtual display after recent remote input, paired with live multi-monitor Mission Control thumbnails for 1-tap pull/return.
 
 ### 02 · True 120Hz Zero-Copy Decode & 250ms 4:4:4 Still Sharpness
-- **Fluid Motion**: Hardware HEVC (8/10-bit, 60/90/120Hz) via `VideoToolbox` on macOS and `NVENC` / Media Foundation on Windows, decoded directly onto `SurfaceView` via `dlopen` zero-GC Android NDK `AMediaCodec`.
+- **Fluid Motion**: Hardware HEVC (8/10-bit, 60/90/120Hz) via `VideoToolbox` (`MaxFrameDelayCount=0`) on macOS and 3-slot GPU ring `NVENC` / Media Foundation with HLSL `FP16 → 10-bit HDR PQ (BT.2020)` (230+ fps on RTX 4070 Ti SUPER) on Windows, decoded directly onto `SurfaceView` via `dlopen` zero-GC Android NDK `AMediaCodec` with native `dlopen("libaaudio.so")` audio and `baseline.prof`.
 - **Crisp Static Text**: After `250ms` idle, Vela drops to 0fps power saving and overlays a lossless **4:4:4 still frame** (`BitmapOverlay`), eliminating 4:2:0 chroma fringes on small code and typography.
 
 ### 03 · Zero-Garble CJK IME & Pro Peripherals
@@ -73,18 +73,18 @@
 - **Hardware Credential Vault**: Optional saved passwords stay strictly inside `AndroidKeyStore` AES-256-GCM bound to `BiometricPrompt`, decrypted on demand and wiped from memory immediately after use.
 
 ### 05 · Multi-Path Transport: LAN / USB / Tailscale / iroh P2P
-- Shared Rust `quinn` **QUIC Stream-per-Frame** transport with BBR congestion control, `gop_id` epoch fencing (never silently resetting mid-GOP reference P-frames), and `max_udp_payload_size <= 1120` bytes for double-encapsulated 5G IPv6 + FlClash + Tailscale MTUs.
+- Shared Rust `quinn` **QUIC Stream-per-Frame** + **Unreliable Datagrams (`0x05 FastInput` / `0x06 CursorPosition`)** transport with **ABR 2.0 (sliding-window `min-RTT` + BBR3 across direct & `iroh` P2P)**, `gop_id` epoch fencing (never silently resetting mid-GOP reference P-frames), and `max_udp_payload_size <= 1120` bytes for double-encapsulated 5G IPv6 + FlClash + Tailscale MTUs.
 - Races LAN mDNS, USB-C `adb reverse`, Tailscale, and `iroh` P2P automatically via Happy Eyeballs—**never embedding a conflicting VPN that steals Android's single `VpnService` slot**.
 
 ### 06 · Multi-Host Management & Complete Productivity Loop
-- Manage and switch between multiple paired Macs and Windows PCs from the Android home screen (`VelaHostStore`).
-- Includes low-latency system audio streaming (macOS SCK / Windows WASAPI), anti-loop bidirectional clipboard sync, SHA-256-verified file transfer, Stable/RC update channels, and accidental-disconnect Back-key protection (dismisses drawers/sheets first; requires double Back within 2s to disconnect).
+- Manage and switch between multiple paired Macs and Windows PCs (`VelaHostStore`), with macOS **Desktop-to-Desktop Viewer** and per-device `WorkspaceProfileStore`.
+- Includes low-latency system audio (macOS SCK / Windows WASAPI → native Android AAudio), opt-in bidirectional Virtual Mic (`0x08`), anti-loop clipboard sync, SHA-256-verified file transfer, Ed25519-signed Stable/RC updates, and unified Vela Design Language 2.0 (Abyssal Teal).
 
 ---
 
 ## Four Hard Privacy & OS Boundaries
 
-1. **Zero-Trust mTLS 1.3 Pinning**: QR/code pairing pins mutual Ed25519 certificates; all media, input, clipboard, and file streams travel end-to-end encrypted with zero plaintext relay servers.
+1. **Zero-Trust Mutual Ed25519 mTLS 1.3**: TLS 1.3 verifies mutual Ed25519 certificates and Stream 0 enforces `AuthorizedClientsStore` + rotatable CSPRNG pairing tokens (rejecting unauthorized peers with QUIC `401`); all media, input, clipboard, and file streams travel end-to-end encrypted with zero plaintext relay servers.
 2. **Hardware-Backed Unlock Vault**: Optional lock-screen credentials live strictly inside `AndroidKeyStore` AES-256-GCM + `BiometricPrompt` and are wiped from memory immediately after unlock.
 3. **Zero Telemetry & Zero VPN Hijacking**: No accounts or analytics; coexists cleanly with FlClash, Tailscale, and WireGuard.
 4. **Honest Single-Seat & 80ms Circuit Breaker**: Anchors focus arbitration to OS HID idle telemetry (`1.5s`) and runs all AX/UIA probes on a dedicated serial queue with an `80ms` timeout.
@@ -104,12 +104,12 @@ Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https:
 3. Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
 
 ### 2. Windows Host (Windows 11 / 10 2004+ · x64)
-- **Installer (Recommended)**: **`Vela-0.3.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
+- **Installer (Recommended)**: **`Vela-0.5.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
 - **Portable ZIP**: **`Vela-windows-x64-portable.zip`** — unzip and run with zero registry footprint.
 - **Adaptive Virtual Display (Recommended)**: Install an open-source driver such as [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA; Vela auto-detects it for dynamic Mac-like virtual screens.
 
-### 3. Android Client (Android 11+ · `arm64-v8a`)
-1. Install **`Vela-android-arm64.apk`** on any Android 11+ phone, tablet, or foldable.
+### 3. Android Client (Android 10+ · `arm64-v8a`)
+1. Install **`Vela-android-arm64.apk`** on any Android 10+ phone, tablet, or foldable.
 2. Tap a LAN-discovered computer or scan the host QR code to pair; optionally run `adb reverse tcp:47891 tcp:47890` over USB-C for wired low-latency streaming.
 
 ---

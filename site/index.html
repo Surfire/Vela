@@ -85,8 +85,8 @@
           <div class="hero-meta">
             <img src="./assets/brand/vela-favicon.svg" alt="Vela icon" width="46" height="46" class="hero-logo">
             <div class="meta-text">
-              <span class="meta-badge" data-i18n="heroBadge">v0.3.0 · macOS 15+ · Windows 11/10 · Android 10+ · MIT 开源</span>
-              <span class="meta-stack" data-i18n="heroStack">三端全原生架构 · 共享 Rust QUIC / iroh P2P 传输核</span>
+              <span class="meta-badge" data-i18n="heroBadge">v0.5.0 · macOS 15+ · Windows 11/10 · Android 10+ · MIT 开源</span>
+              <span class="meta-stack" data-i18n="heroStack">三端全原生架构 · 双向 Ed25519 mTLS 1.3 · 共享 Rust QUIC / iroh P2P 传输核</span>
             </div>
           </div>
 
@@ -100,7 +100,7 @@
               </svg>
               <span data-i18n="ctaDownloadMac">下载 macOS 版 (.dmg)</span>
             </a>
-            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v0.3.0/Vela-0.3.0-win64-setup.exe">
+            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0-win64-setup.exe">
               <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
@@ -316,7 +316,7 @@
               <span class="role-tag" data-i18n="platMacTag">Apple Silicon · macOS 15+</span>
             </div>
             <h3 data-i18n="platMacTitle">macOS 原生宿主</h3>
-            <p data-i18n="platMacBody">自动创建不打扰主屏的 2x HiDPI 虚拟副屏，支持横竖屏原位切换、120fps 硬件编码、不污染剪贴板的中文直输与远程锁屏唤醒解锁。</p>
+            <p data-i18n="platMacBody">自动创建不打扰主屏的 2x HiDPI 虚拟副屏，支持横竖屏原位切换、120fps 零延迟硬编、不污染剪贴板的中文直输、内置 Desktop-to-Desktop 桌面互控 Viewer 与远程锁屏解锁。</p>
           </article>
 
           <article class="platform-card platform-card-accent">
@@ -325,7 +325,7 @@
               <span class="role-tag role-accent" data-i18n="platWinTag">Windows 11 / 10 · x64</span>
             </div>
             <h3 data-i18n="platWinTitle">Windows 原生宿主</h3>
-            <p data-i18n="platWinBody">零拷贝 GPU 采集与 8/10-bit HEVC 硬件编码，搭配虚拟副屏实现旋转秒切、系统音频回传，以及系统服务级锁屏解锁与管理员窗口操控。</p>
+            <p data-i18n="platWinBody">3 槽无锁 GPU 采集与真 10-bit HDR PQ（BT.2020）硬编，搭配虚拟副屏旋转秒切、系统音频回传、原生深色标题栏，以及系统服务级锁屏解锁与 UAC 管理员操控。</p>
           </article>
 
           <article class="platform-card">
@@ -334,7 +334,7 @@
               <span class="role-tag" data-i18n="platAndroidTag">Android 10+ · 手机 / 平板 / 折叠屏</span>
             </div>
             <h3 data-i18n="platAndroidTitle">Android 沉浸式客户端</h3>
-            <p data-i18n="platAndroidBody">120Hz 零拷贝硬件解码直出屏幕、多台 Mac &amp; Windows 一键切换、独立高刷光标、手写笔压感倾角、防误触双击返回与指纹解锁保险库。</p>
+            <p data-i18n="platAndroidBody">覆盖 Android 10+，120Hz 零拷贝硬件解码 + 原生 AAudio 低延迟音频、MacBook 级触控板与硬件鼠标捕捉、手写笔压感倾角、多台主机一键切换与指纹解锁保险库。</p>
           </article>
         </div>
       </div>
@@ -526,7 +526,7 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./assets/brand/vela-favicon.svg" alt="Vela" width="24" height="24">
-        <span data-i18n="footerBrand">Vela v0.3.0 · MIT 开源 · 用 ♥ 与 Gemini 打造</span>
+        <span data-i18n="footerBrand">Vela v0.5.0 · MIT 开源 · 用 ♥ 与 Gemini 打造</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/Surfire/Vela" target="_blank" rel="noopener noreferrer">GitHub</a>
