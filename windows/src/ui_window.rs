@@ -54,6 +54,7 @@ pub enum HostToUi {
         service_mode_active: bool,
         update_available_version: Option<String>,
         session_controls_available: bool,
+        can_rotate_pairing_token: bool,
     },
     UpdateResult {
         outcome: UpdateCheckOutcome,
@@ -71,6 +72,7 @@ pub enum UiToHost {
     RequestState,
     SaveConfig { config: HostConfig },
     CopyPairingJson,
+    RotatePairingToken,
     RefreshDisplays,
     CheckUpdates,
     ReturnAllWindows,
@@ -1014,6 +1016,7 @@ mod tests {
             service_mode_active: true,
             update_available_version: Some("0.5.0".into()),
             session_controls_available: true,
+            can_rotate_pairing_token: true,
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
@@ -1021,6 +1024,7 @@ mod tests {
         assert!(json.contains("\"service_mode_active\":true"));
         assert!(json.contains("\"update_available_version\":\"0.5.0\""));
         assert!(json.contains("\"session_controls_available\":true"));
+        assert!(json.contains("\"can_rotate_pairing_token\":true"));
 
         let snap_without_token = HostToUi::StateSnapshot {
             version: "0.3.0".into(),
@@ -1039,9 +1043,10 @@ mod tests {
             service_mode_active: false,
             update_available_version: None,
             session_controls_available: false,
+            can_rotate_pairing_token: false,
         };
         let json_no_tok = serde_json::to_string(&snap_without_token).unwrap();
-        assert!(!json_no_tok.contains("pairing_token"));
+        assert!(!json_no_tok.contains("\"pairing_token\""));
     }
 
     #[test]
@@ -1057,6 +1062,10 @@ mod tests {
         assert_eq!(
             decode_ui_message(r#"{"type":"disconnect_session"}"#).unwrap(),
             UiToHost::DisconnectSession
+        );
+        assert_eq!(
+            decode_ui_message(r#"{"type":"rotate_pairing_token"}"#).unwrap(),
+            UiToHost::RotatePairingToken
         );
     }
 }

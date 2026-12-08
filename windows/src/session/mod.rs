@@ -8,11 +8,13 @@
 //! - [`workspace_profile`]: Per-client adaptive workspace profiles (`workspace-profiles.json`).
 //! - [`telemetry`]: Opt-in zero-allocation Glass-to-Glass latency & encode/RTT ring buffers.
 
+pub mod client_mic;
 pub mod file_transfer;
 pub mod input_worker;
 pub mod telemetry;
 pub mod workspace_profile;
 
+pub use client_mic::{ClientMicReceiver, ClientMicStats, MAX_CLIENT_MIC_FRAME_BYTES};
 pub use file_transfer::{
     MAX_INCOMING_FILE_BYTES, MAX_PENDING_FILE_OFFERS, PendingFileOffer, PendingFileOfferRegistry,
     commit_received_file_unique, format_collision_safe_name, sanitize_offer_filename,
@@ -34,10 +36,10 @@ pub use workspace_profile::{
 use crate::capture::{
     CaptureControl, EncodedStillFrame, EncodedVideoFrame, VideoColorMode, compute_encode_dimensions,
 };
+use crate::clipboard::ClipboardDedupRing;
 use crate::display::DisplayModeStatus;
 use crate::display::vdd::{DisplayPlacement, VirtualDisplayResult, VirtualDisplaySpec};
 use crate::lock_screen::LockStateSnapshot;
-use crate::updater::sha256_hex_bytes;
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use crate::windows_mgr::{select_auto_follow_window_ids, should_auto_follow_hwnd};
 use anyhow::Result;
@@ -262,37 +264,50 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn telemetry(&self) -> Option<Arc<SessionTelemetry>> {
         None
     }
+
+    // --- Wave 3 Bidirectional Virtual Microphone (0x08) ---
+    fn client_mic_receiver(&self) -> Option<Arc<ClientMicReceiver>> {
+        None
+    }
 }
 
-/// SHA-256 content-hash deduplicator preventing bidirectional clipboard echo loops.
-#[derive(Default)]
+/// Bounded SHA-256 deduplicator backed by shared `vela_domain::ClipboardDedupRing`,
+/// preventing bidirectional clipboard echo loops across text and image payloads.
 pub struct ClipboardDedup {
-    last_text_hash: Option<String>,
-    last_image_hash: Option<String>,
+    text_ring: ClipboardDedupRing,
+    image_ring: ClipboardDedupRing,
+}
+
+impl Default for ClipboardDedup {
+    fn default() -> Self {
+        Self {
+            text_ring: ClipboardDedupRing::new(16),
+            image_ring: ClipboardDedupRing::new(16),
+        }
+    }
+}
+
+fn parse_sha256_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[idx * 2..idx * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 impl ClipboardDedup {
     pub fn record_text(&mut self, text: &str) -> bool {
-        let hash = sha256_hex_bytes(text.as_bytes());
-        if self.last_text_hash.as_deref() == Some(hash.as_str()) {
-            return false;
-        }
-        self.last_text_hash = Some(hash);
-        true
+        self.text_ring.check_and_record(text.as_bytes())
     }
 
     pub fn record_image(&mut self, content_hash: &str, bytes: &[u8]) -> bool {
-        let norm =
-            if content_hash.len() == 64 && content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                content_hash.to_ascii_lowercase()
-            } else {
-                sha256_hex_bytes(bytes)
-            };
-        if self.last_image_hash.as_deref() == Some(norm.as_str()) {
-            return false;
-        }
-        self.last_image_hash = Some(norm);
-        true
+        let digest =
+            parse_sha256_hex_32(content_hash).unwrap_or_else(|| vela_domain::sha256_bytes(bytes));
+        self.image_ring.record_hash(digest)
     }
 }
 
@@ -406,6 +421,15 @@ impl Drop for LockGdiPump {
         if let Some(task) = self.pump_task.take() {
             task.abort();
         }
+    }
+}
+
+/// Maps active `VideoColorMode` to honest `DisplayChanged` color space metadata.
+fn display_color_metadata_for_mode(mode: VideoColorMode) -> (Option<String>, Option<String>) {
+    match mode {
+        VideoColorMode::Hdr10Bit420 => (Some("bt2020".to_string()), Some("pq".to_string())),
+        VideoColorMode::Sdr8Bit420 => (Some("bt709".to_string()), Some("srgb".to_string())),
+        VideoColorMode::Auto | VideoColorMode::Chroma444 => (None, None),
     }
 }
 
@@ -657,6 +681,18 @@ pub async fn handle_session(
     let has_vdd_flag = Arc::new(AtomicBool::new(false));
     let profile_store = platform.workspace_profile_store();
     let telemetry = platform.telemetry();
+    let client_mic = platform
+        .client_mic_receiver()
+        .unwrap_or_else(|| Arc::new(ClientMicReceiver::new()));
+    client_mic.on_session_ended();
+
+    // Enforce transport-level file-transfer authorization BEFORE any `0x04` stream touches disk.
+    {
+        let offers_auth = pending_offers.clone();
+        session.set_file_transfer_authorizer(move |transfer_id, size_bytes| {
+            offers_auth.is_authorized(transfer_id, size_bytes)
+        });
+    }
 
     let mut status = SessionStatusSnapshot {
         connected: true,
@@ -679,6 +715,8 @@ pub async fn handle_session(
         Arc::clone(&platform),
         pending_offers.clone(),
     );
+    let client_mic_task =
+        client_mic::spawn_client_mic_task(Arc::clone(&session), Arc::clone(&client_mic));
 
     let (auto_follow_tx, mut auto_follow_rx) = mpsc::channel::<AutoFollowTrigger>(16);
     let auto_follow_task = {
@@ -819,7 +857,7 @@ pub async fn handle_session(
 
     let mut client_cursor_enabled = false;
     let mut has_completed_hello = false;
-    let mut active_client_name = String::new();
+    let mut active_profile_key = String::new();
     let mut restored_profile = false;
     let mut current_placement = DisplayPlacement::Corner;
     let mut current_color_mode = VideoColorMode::Auto;
@@ -869,8 +907,15 @@ pub async fn handle_session(
                     scale,
                     orientation,
                     prefer_codec,
+                    pairing_token: _,
+                    client_id,
                 } => {
-                    active_client_name = client_name.clone();
+                    active_profile_key = client_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&client_name)
+                        .to_string();
                     current_req_width = width;
                     current_req_height = height;
                     current_req_scale = scale.clamp(1, 3);
@@ -883,7 +928,7 @@ pub async fn handle_session(
 
                     if let Some(saved) = profile_store
                         .as_ref()
-                        .and_then(|s| s.get(&active_client_name))
+                        .and_then(|s| s.get(&active_profile_key))
                     {
                         current_placement = saved.placement();
                         current_target_hz = saved.target_refresh_hz.clamp(30, 120);
@@ -893,7 +938,7 @@ pub async fn handle_session(
                         restored_profile = true;
                         info!(
                             "Restored workspace profile for '{}': placement={}, hz={}, color={}, scale={}",
-                            active_client_name,
+                            active_profile_key,
                             current_placement.wire_value(),
                             current_target_hz,
                             current_color_mode.as_wire(),
@@ -1174,7 +1219,7 @@ pub async fn handle_session(
                     current_placement = parsed;
                     persist_profile(
                         &profile_store,
-                        &active_client_name,
+                        &active_profile_key,
                         current_placement,
                         current_target_hz,
                         current_color_mode,
@@ -1197,7 +1242,7 @@ pub async fn handle_session(
                     abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
                     persist_profile(
                         &profile_store,
-                        &active_client_name,
+                        &active_profile_key,
                         current_placement,
                         current_target_hz,
                         current_color_mode,
@@ -1246,12 +1291,16 @@ pub async fn handle_session(
                             if enc_w != current_enc_width || enc_h != current_enc_height {
                                 current_enc_width = enc_w;
                                 current_enc_height = enc_h;
+                                let (color_primaries, color_transfer) =
+                                    display_color_metadata_for_mode(current_color_mode);
                                 session
                                     .send_control(&ControlMessage::DisplayChanged {
                                         width: enc_w,
                                         height: enc_h,
                                         scale: resolved_scale,
                                         orientation: resolved_orientation,
+                                        color_primaries,
+                                        color_transfer,
                                     })
                                     .await?;
                             }
@@ -1283,7 +1332,7 @@ pub async fn handle_session(
                     current_color_mode = parsed;
                     persist_profile(
                         &profile_store,
-                        &active_client_name,
+                        &active_profile_key,
                         current_placement,
                         current_target_hz,
                         current_color_mode,
@@ -1473,6 +1522,9 @@ pub async fn handle_session(
                     status.audio_streaming = enabled;
                     let _ = status_tx.send(status.clone());
                 }
+                ControlMessage::AudioMicControl { mic_enabled } => {
+                    client_mic.set_enabled(mic_enabled);
+                }
                 ControlMessage::RequestKeyframe => {
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.request_keyframe();
@@ -1490,7 +1542,7 @@ pub async fn handle_session(
                     current_req_orientation = orientation;
                     persist_profile(
                         &profile_store,
-                        &active_client_name,
+                        &active_profile_key,
                         current_placement,
                         current_target_hz,
                         current_color_mode,
@@ -1537,12 +1589,16 @@ pub async fn handle_session(
                         Ordering::Relaxed,
                     );
 
+                    let (color_primaries, color_transfer) =
+                        display_color_metadata_for_mode(current_color_mode);
                     session
                         .send_control(&ControlMessage::DisplayChanged {
                             width: enc_w,
                             height: enc_h,
                             scale: resolved_scale,
                             orientation: resolved_orientation,
+                            color_primaries,
+                            color_transfer,
                         })
                         .await?;
 
@@ -1665,6 +1721,8 @@ pub async fn handle_session(
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
     fast_input_task.abort();
     file_accept_task.abort();
+    client_mic_task.abort();
+    client_mic.on_session_ended();
     auto_follow_task.abort();
     if let Some(task) = host_clip_task {
         task.abort();
@@ -1712,6 +1770,7 @@ mod tests {
     use super::*;
     use crate::display::MonitorDescriptor;
     use crate::display::vdd::{ActiveVirtualDisplay, VddDriverKind};
+    use crate::updater::sha256_hex_bytes;
     use input_worker::MAC_KEYCODE_RETURN;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use vela_protocol::{
@@ -1759,6 +1818,7 @@ mod tests {
         emit_synthetic_still: AtomicBool,
         profile_store: Option<Arc<WorkspaceProfileStore>>,
         telemetry: Option<Arc<SessionTelemetry>>,
+        client_mic: Option<Arc<ClientMicReceiver>>,
     }
 
     impl MockPlatform {
@@ -1808,6 +1868,7 @@ mod tests {
                 emit_synthetic_still: AtomicBool::new(false),
                 profile_store: None,
                 telemetry: None,
+                client_mic: None,
             }
         }
     }
@@ -2123,6 +2184,9 @@ mod tests {
         fn telemetry(&self) -> Option<Arc<SessionTelemetry>> {
             self.telemetry.clone()
         }
+        fn client_mic_receiver(&self) -> Option<Arc<ClientMicReceiver>> {
+            self.client_mic.clone()
+        }
     }
 
     #[test]
@@ -2170,6 +2234,18 @@ mod tests {
         let f2 = src_dir.join("notes_v2.txt");
         std::fs::write(&f1, b"version-one").unwrap();
         std::fs::write(&f2, b"version-two-longer").unwrap();
+
+        // 0. Un-offered transfer_id must be rejected at the transport authorizer BEFORE any disk write.
+        assert!(client.send_file_stream(99_999, &f1).await.is_err());
+        let stray_parts: Vec<_> = std::fs::read_dir(&dl_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            stray_parts.is_empty(),
+            "unauthorized stream must never create a temp file"
+        );
 
         let sha1 = sha256_hex_bytes(b"version-one");
         client
@@ -2309,6 +2385,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Landscape,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             })
             .await
             .unwrap();
@@ -2378,6 +2456,9 @@ mod tests {
                 supports_hevc_444: false,
                 supports_client_cursor: true,
                 supports_stylus: true,
+                supports_client_mic: true,
+                color_primaries: None,
+                color_transfer: None,
             })
             .await
             .unwrap();
@@ -2536,6 +2617,8 @@ mod tests {
                 scale: 1,
                 orientation: Orientation::Landscape,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             })
             .await
             .unwrap();
@@ -2612,6 +2695,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Portrait,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             })
             .await
             .unwrap();
@@ -2909,6 +2994,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Portrait,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             })
             .await
             .unwrap();
@@ -3027,6 +3114,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Landscape,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             })
             .await
             .unwrap();
@@ -3125,5 +3214,330 @@ mod tests {
             .unwrap();
         srv_task.await.unwrap();
         server.close();
+    }
+
+    #[tokio::test]
+    async fn client_mic_0x08_streams_frames_and_respects_audio_mic_control() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let mic = Arc::new(ClientMicReceiver::new());
+        let mut platform_raw = MockPlatform::new();
+        platform_raw.client_mic = Some(Arc::clone(&mic));
+        let platform = Arc::new(platform_raw);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        // Open the QUIC control stream first (disabled) so `server.accept()` completes.
+        client
+            .send_control(&ControlMessage::AudioMicControl { mic_enabled: false })
+            .await
+            .unwrap();
+        let hdr1 = AudioFrameHeader {
+            seq: 1,
+            pts_us: 20_000,
+            sample_rate: 48_000,
+            channels: 1,
+            codec: AudioCodec::Opus,
+        };
+        // Before enabling, incoming frames are dropped cleanly without activating mic.
+        client
+            .send_client_audio_frame(hdr1, Bytes::from_static(b"disabled-frame"))
+            .await
+            .unwrap();
+        let drop_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < drop_deadline && mic.stats().dropped_disabled < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mic.stats().dropped_disabled, 1);
+        assert_eq!(mic.stats().frames_received, 0);
+
+        // Enable mic -> frames are received and counted accurately.
+        client
+            .send_control(&ControlMessage::AudioMicControl { mic_enabled: true })
+            .await
+            .unwrap();
+        let en_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < en_deadline && !mic.is_enabled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mic.is_enabled());
+        let hdr2 = AudioFrameHeader { seq: 2, ..hdr1 };
+        client
+            .send_client_audio_frame(hdr2, Bytes::from_static(b"opus-mic-payload"))
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && mic.stats().frames_received < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let st = mic.stats();
+        assert!(st.enabled);
+        assert_eq!(st.frames_received, 1);
+        assert_eq!(st.bytes_received, b"opus-mic-payload".len() as u64);
+        assert_eq!(st.last_seq, 2);
+        assert_eq!(st.last_sample_rate, 48_000);
+        assert_eq!(st.last_channels, 1);
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        assert!(
+            !mic.is_enabled(),
+            "mic must reset to disabled on disconnect"
+        );
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn mutual_auth_enrolls_via_pairing_token_and_rotates_token() {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "vela-win-mutual-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&cert_dir);
+        std::fs::create_dir_all(&cert_dir).unwrap();
+
+        let server =
+            Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), Some(&cert_dir)).unwrap());
+        assert!(server.is_auth_enforced());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let initial_token = server.pairing_token();
+        assert!(!initial_token.is_empty());
+
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let server_bg = Arc::clone(&server);
+        let plat_bg = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            run_server_loop(server_bg, plat_bg, status_tx).await;
+        });
+
+        let client_a_id = vela_transport::tls::ClientIdentity::generate_ephemeral().unwrap();
+        let client_b_id = vela_transport::tls::ClientIdentity::generate_ephemeral().unwrap();
+
+        // 1. Valid pairing_token enrolls client A and completes HelloAck.
+        let (client_ok, _, _) = vela_transport::connect_direct_with_identity(
+            addr,
+            Some(&fp),
+            &client_a_id,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("connect enrolled");
+        client_ok
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Pixel 9".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(initial_token.clone()),
+                client_id: Some("android-pixel9".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), client_ok.recv_control())
+                .await
+                .expect("HelloAck timeout")
+                .expect("HelloAck"),
+            ControlMessage::HelloAck { .. }
+        ));
+        client_ok
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 2. Rotating pairing token invalidates the old token for un-enrolled client B.
+        let rotated_token = server.rotate_pairing_token().unwrap();
+        assert_ne!(rotated_token, initial_token);
+
+        let (client_stale, _, _) = vela_transport::connect_direct_with_identity(
+            addr,
+            Some(&fp),
+            &client_b_id,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("connect stale");
+        let _ = client_stale
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Rogue Device".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(initial_token),
+                client_id: Some("rogue".into()),
+            })
+            .await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), client_stale.recv_control())
+                .await
+                .map(|r| r.is_err())
+                .unwrap_or(true),
+            "old rotated pairing_token must be rejected for un-enrolled peer"
+        );
+
+        // 3. Previously enrolled client A reconnects without any pairing_token even after rotation.
+        let (client_reconn, _, _) = vela_transport::connect_direct_with_identity(
+            addr,
+            Some(&fp),
+            &client_a_id,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("reconnect enrolled");
+        client_reconn
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Pixel 9".into(),
+                width: 1920,
+                height: 1080,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: Some("android-pixel9".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), client_reconn.recv_control())
+                .await
+                .expect("reconnect HelloAck timeout")
+                .expect("reconnect HelloAck"),
+            ControlMessage::HelloAck { .. }
+        ));
+        client_reconn
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+
+        server.close();
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[test]
+    fn golden_control_vectors_match_windows_session_and_vela_domain() {
+        #[derive(serde::Deserialize)]
+        struct GoldenFile {
+            schema_version: String,
+            vectors: Vec<GoldenVector>,
+        }
+        #[derive(serde::Deserialize)]
+        struct GoldenVector {
+            name: String,
+            legacy_json: Option<String>,
+            canonical_json: String,
+            expected_discriminant: u8,
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/vela-protocol/tests/golden_control_vectors.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let golden: GoldenFile = serde_json::from_str(&raw).expect("valid golden JSON");
+        assert_eq!(golden.schema_version, "0.5.0");
+        assert!(golden.vectors.len() >= 30);
+
+        let mut dedup = ClipboardDedup::default();
+        let mic = ClientMicReceiver::new();
+        let mut saw_mic = false;
+        let mut saw_file_offer = false;
+
+        for v in &golden.vectors {
+            let msg: ControlMessage = serde_json::from_str(&v.canonical_json)
+                .unwrap_or_else(|e| panic!("vector '{}' canonical decode failed: {e}", v.name));
+            let reencoded = serde_json::to_string(&msg).unwrap();
+            assert_eq!(
+                reencoded, v.canonical_json,
+                "vector '{}' JSON roundtrip mismatch",
+                v.name
+            );
+
+            if let Some(ref legacy) = v.legacy_json {
+                let legacy_msg: ControlMessage = serde_json::from_str(legacy)
+                    .unwrap_or_else(|e| panic!("vector '{}' legacy decode failed: {e}", v.name));
+                assert_eq!(
+                    legacy_msg, msg,
+                    "vector '{}' legacy JSON must decode to canonical ControlMessage",
+                    v.name
+                );
+            }
+
+            let wire = vela_protocol::encode_control(&msg).expect("postcard encode");
+            assert_eq!(
+                wire[4], v.expected_discriminant,
+                "vector '{}' postcard discriminant drift",
+                v.name
+            );
+            let decoded = vela_protocol::decode_control(&wire[4..]).expect("postcard decode");
+            assert_eq!(decoded, msg);
+
+            match msg {
+                ControlMessage::Hello {
+                    client_name,
+                    client_id,
+                    ..
+                } => {
+                    let key_src = client_id.as_deref().unwrap_or(&client_name);
+                    assert!(normalize_client_key(key_src).is_some());
+                }
+                ControlMessage::FileOffer { filename, .. } => {
+                    saw_file_offer = true;
+                    assert_eq!(
+                        sanitize_offer_filename(&filename).as_deref(),
+                        Some(vela_domain::sanitize_filename(&filename).as_str())
+                    );
+                }
+                ControlMessage::ClipboardPush { text } => {
+                    assert!(dedup.record_text(&text));
+                    assert!(!dedup.record_text(&text));
+                }
+                ControlMessage::DisplayPlacementControl { placement } => {
+                    assert_eq!(
+                        DisplayPlacement::from_wire(&placement).wire_value(),
+                        placement
+                    );
+                }
+                ControlMessage::VideoQualityControl { color_mode } => {
+                    assert_eq!(VideoColorMode::from_wire(&color_mode).as_wire(), color_mode);
+                }
+                ControlMessage::AudioMicControl { mic_enabled } => {
+                    saw_mic = true;
+                    mic.set_enabled(mic_enabled);
+                    assert_eq!(mic.is_enabled(), mic_enabled);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_mic && saw_file_offer);
     }
 }

@@ -9,6 +9,7 @@ authors = ["Surfire"]
 description = "Native Windows 10/11 Host for Vela remote desktop (QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI + WebView2)"
 
 [dependencies]
+vela-domain = { path = "../core/vela-domain" }
 vela-protocol = { path = "../core/vela-protocol" }
 vela-transport = { path = "../core/vela-transport" }
 anyhow = "1"

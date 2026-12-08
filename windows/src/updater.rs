@@ -1,14 +1,18 @@
 //! SemVer 2.0 + Stable/RC channel update checker (`vela-update-windows.json`)
-//! with HTTPS + GitHub host pinning, SHA-256 verification, and Win32 Authenticode (`WinVerifyTrust`).
+//! backed by shared `vela-domain` (SemVer 2.0, origin-pinned GitHub Releases URL validation,
+//! Ed25519 detached manifest signatures) plus SHA-256 streaming & Win32 Authenticode (`WinVerifyTrust`).
 
 use crate::config::UpdateChannel;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+pub use vela_domain::semver::{PreReleaseId, SemVer};
+use vela_domain::updater::{
+    ReleaseUrlKind, validate_release_url, verify_manifest_ed25519, verify_manifest_ed25519_encoded,
+};
 
 /// User-Agent header reported to GitHub Releases & update endpoints.
 pub const UPDATER_USER_AGENT: &str = concat!("VelaHost-Windows/", env!("CARGO_PKG_VERSION"));
@@ -79,138 +83,15 @@ pub enum UpdateCheckOutcome {
     Error { message: String },
 }
 
-/// Parsed SemVer 2.0.0 version supporting prerelease precedence (`0.1.0-rc.1 < 0.1.0`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-    pub pre: Vec<PreIdentifier>,
-}
-
-impl SemVer {
-    pub fn is_prerelease(&self) -> bool {
-        !self.pre.is_empty()
-    }
-}
-
-/// Single dot-separated prerelease identifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PreIdentifier {
-    Numeric(u64),
-    AlphaNumeric(String),
-}
-
-impl Ord for PreIdentifier {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
-            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
-            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
-            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreIdentifier {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
-            Ordering::Equal => match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
-            },
-            non_eq => non_eq,
-        }
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn parse_semver_num(raw: &str) -> Result<u64> {
-    ensure!(
-        !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()),
-        "invalid numeric SemVer component '{raw}'"
-    );
-    ensure!(
-        raw == "0" || !raw.starts_with('0'),
-        "SemVer numeric component '{raw}' cannot have leading zeros"
-    );
-    raw.parse::<u64>()
-        .with_context(|| format!("SemVer numeric component '{raw}' out of range"))
-}
-
-/// Parses a SemVer string (`major.minor.patch[-pre][+build]`, optional leading `v`).
+/// Parses a strict SemVer 2.0.0 string (`major.minor.patch[-pre][+build]`, optional leading `v`)
+/// via the shared `vela-domain` parser.
 pub fn parse_semver(raw: &str) -> Result<SemVer> {
-    let trimmed = raw.trim();
-    let without_v = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let without_build = without_v
-        .split_once('+')
-        .map_or(without_v, |(core, _)| core);
-    let (core, pre_raw) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (without_build, None),
-    };
-
-    let mut parts = core.split('.');
-    let major = parse_semver_num(parts.next().context("missing major version")?)?;
-    let minor = parse_semver_num(parts.next().context("missing minor version")?)?;
-    let patch = parse_semver_num(parts.next().context("missing patch version")?)?;
-    ensure!(
-        parts.next().is_none(),
-        "unexpected extra version components in '{raw}'"
-    );
-
-    let mut pre = Vec::new();
-    if let Some(pre_str) = pre_raw {
-        ensure!(
-            !pre_str.is_empty(),
-            "empty prerelease suffix in SemVer '{raw}'"
-        );
-        for seg in pre_str.split('.') {
-            ensure!(
-                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                "invalid SemVer prerelease identifier '{seg}'"
-            );
-            if seg.bytes().all(|b| b.is_ascii_digit()) {
-                pre.push(PreIdentifier::Numeric(parse_semver_num(seg)?));
-            } else {
-                pre.push(PreIdentifier::AlphaNumeric(seg.to_string()));
-            }
-        }
-    }
-
-    Ok(SemVer {
-        major,
-        minor,
-        patch,
-        pre,
-    })
+    SemVer::parse(raw).map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-/// Returns `true` when `candidate` is strictly newer than `current` per SemVer 2.0.
+/// Returns `true` when `candidate` is strictly newer than `current` per shared `vela-domain` SemVer 2.0.
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
-    let Ok(cand) = parse_semver(candidate) else {
-        return false;
-    };
-    let Ok(curr) = parse_semver(current) else {
-        return false;
-    };
-    cand > curr
+    vela_domain::is_newer_release(current, None, candidate, None).unwrap_or(false)
 }
 
 /// Validated download URL parts for WinHTTP transport.
@@ -228,30 +109,18 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Returns `true` when `(host, path_and_query)` belongs to the pinned GitHub Releases origins
-/// for Vela (`github.com/Surfire/Vela/...`, `api.github.com/repos/Surfire/Vela/...`,
-/// `objects.githubusercontent.com/...`, `release-assets.githubusercontent.com/...`).
+/// enforced by shared `vela-domain` (`github.com/Surfire/Vela/releases/...`,
+/// `api.github.com/repos/Surfire/Vela/...`, `objects.githubusercontent.com/...`,
+/// `release-assets.githubusercontent.com/...`).
 pub fn is_pinned_release_origin(host: &str, path_and_query: &str) -> bool {
-    let host_lower = host.to_ascii_lowercase();
-    let path_lower = path_and_query.to_ascii_lowercase();
-    if path_lower.contains("/../") || path_lower.ends_with("/..") {
-        return false;
-    }
-    match host_lower.as_str() {
-        "github.com" => {
-            path_lower.starts_with(&TRUSTED_GITHUB_REPO_PATH_PREFIX.to_ascii_lowercase())
-        }
-        "api.github.com" => {
-            path_lower.starts_with(&TRUSTED_GITHUB_API_PATH_PREFIX.to_ascii_lowercase())
-        }
-        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
-            path_lower.starts_with('/')
-        }
-        _ => false,
-    }
+    let url = format!("https://{host}{path_and_query}");
+    validate_release_url(&url, ReleaseUrlKind::Download).is_ok()
+        || validate_release_url(&url, ReleaseUrlKind::Api).is_ok()
 }
 
-/// Enforces HTTPS + trusted GitHub Releases host pinning (or loopback HTTP/HTTPS in test mode),
-/// rejecting embedded credentials, path traversal, and untrusted download hosts.
+/// Enforces HTTPS + trusted GitHub Releases host pinning via shared `vela-domain`
+/// (or loopback HTTP/HTTPS in test mode), rejecting embedded credentials, path traversal,
+/// custom ports, and untrusted download hosts.
 pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
     ensure!(
@@ -288,10 +157,12 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Val
             "plain HTTP is only permitted for loopback in tests"
         );
     } else if !(allow_loopback_http && loopback) {
-        ensure!(
-            is_pinned_release_origin(&host, &path_and_query),
-            "download URL host/path '{host}' is outside pinned GitHub Releases origins"
-        );
+        let kind = if host.eq_ignore_ascii_case("api.github.com") {
+            ReleaseUrlKind::Api
+        } else {
+            ReleaseUrlKind::Download
+        };
+        validate_release_url(trimmed, kind).map_err(|err| anyhow::anyhow!("{err}"))?;
     }
 
     Ok(ValidatedDownloadUrl {
@@ -312,15 +183,30 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Computes lowercase SHA-256 hex of an in-memory buffer.
+/// Computes lowercase SHA-256 hex of an in-memory buffer via shared `vela-domain`.
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    vela_domain::sha256_hex(bytes)
+}
+
+/// Verifies a hex- or base64-encoded Ed25519 detached update manifest signature using shared
+/// `vela-domain` (`ring::signature::ED25519`).
+pub fn verify_manifest_ed25519_signature(
+    public_key_encoded: &str,
+    manifest_bytes: &[u8],
+    signature_encoded: &str,
+) -> Result<()> {
+    verify_manifest_ed25519_encoded(public_key_encoded, manifest_bytes, signature_encoded)
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Verifies a raw 64-byte Ed25519 detached update manifest signature using a 32-byte public key.
+pub fn verify_manifest_ed25519_raw(
+    public_key_32: &[u8],
+    manifest_bytes: &[u8],
+    signature_64: &[u8],
+) -> Result<()> {
+    verify_manifest_ed25519(public_key_32, manifest_bytes, signature_64)
+        .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 /// Computes lowercase SHA-256 hex by streaming a file from disk (never buffers large installers).
@@ -555,7 +441,7 @@ pub fn select_manifest_url_from_github_releases(
         let Ok(ver) = parse_semver(&rel.tag_name) else {
             continue;
         };
-        let is_pre = rel.prerelease || ver.is_prerelease();
+        let is_pre = rel.prerelease || !ver.pre_release.is_empty();
         if channel == UpdateChannel::Stable && is_pre {
             continue;
         }
@@ -950,5 +836,31 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_ed25519_detached_manifest_signatures_via_vela_domain() {
+        let (signer, _pkcs8) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let manifest_bytes =
+            br#"{"version":"0.5.0","url":"https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0-win64-setup.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let pub_hex = signer.public_key_hex();
+        let sig_hex = signer.sign_hex(manifest_bytes);
+        let sig_b64 = signer.sign_base64(manifest_bytes);
+        let sig_raw = signer.sign(manifest_bytes);
+
+        verify_manifest_ed25519_signature(&pub_hex, manifest_bytes, &sig_hex).unwrap();
+        verify_manifest_ed25519_signature(&pub_hex, manifest_bytes, &sig_b64).unwrap();
+        verify_manifest_ed25519_raw(&signer.public_key_bytes(), manifest_bytes, &sig_raw).unwrap();
+
+        // Tampered manifest or corrupted signature must be rejected.
+        let tampered =
+            br#"{"version":"0.5.1","url":"https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0-win64-setup.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        assert!(verify_manifest_ed25519_signature(&pub_hex, tampered, &sig_hex).is_err());
+        let mut bad_raw = sig_raw;
+        bad_raw[0] ^= 0xFF;
+        assert!(
+            verify_manifest_ed25519_raw(&signer.public_key_bytes(), manifest_bytes, &bad_raw)
+                .is_err()
+        );
     }
 }
