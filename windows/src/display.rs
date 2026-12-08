@@ -68,6 +68,24 @@ impl Default for MonitorDescriptor {
     }
 }
 
+/// Converts an effective Windows monitor DPI (e.g. `96`, `144`, `192`, `288`) into Vela's
+/// integer scale factor (`1..=3`), replacing the broken `DEVMODEW.dmLogPixels` lookup.
+pub fn dpi_to_scale(dpi_x: u32) -> u8 {
+    if dpi_x == 0 {
+        return 1;
+    }
+    ((f64::from(dpi_x) / 96.0).round() as u8).clamp(1, 3)
+}
+
+/// Converts a Windows CCD percentage scale (e.g. `100`, `150`, `200`, `300`) into Vela's
+/// integer scale factor (`1..=3`).
+pub fn dpi_percent_to_scale(percent: u32) -> u8 {
+    if percent == 0 {
+        return 1;
+    }
+    dpi_to_scale((percent.saturating_mul(96) + 50) / 100)
+}
+
 /// Identifies known Windows IddCx virtual display adapters by `DeviceString` or `DeviceID`.
 pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool {
     let combined = format!(
@@ -228,7 +246,11 @@ pub fn target_hmonitor_for_device(
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{MonitorDescriptor, is_virtual_display_adapter, select_active_display};
+    use super::{
+        MonitorDescriptor, dpi_percent_to_scale, dpi_to_scale, is_virtual_display_adapter,
+        select_active_display,
+    };
+    use std::collections::HashMap;
     use windows::Win32::Foundation::{LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
@@ -236,11 +258,54 @@ mod windows_impl {
         GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
         MONITORINFOEXW, MonitorFromPoint,
     };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows_core::{BOOL, PCWSTR};
 
     fn utf16_z_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn query_scale_for_hmonitor(hmon: Option<HMONITOR>, device_name: &str) -> u8 {
+        if let Some(hm) = hmon {
+            let mut dpi_x: u32 = 0;
+            let mut dpi_y: u32 = 0;
+            if unsafe { GetDpiForMonitor(hm, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+                && dpi_x >= 48
+            {
+                return dpi_to_scale(dpi_x);
+            }
+        }
+        if let Some(pct) = super::vdd::query_monitor_dpi_percent(device_name) {
+            return dpi_percent_to_scale(pct);
+        }
+        1
+    }
+
+    fn collect_hmonitors_by_device() -> HashMap<String, HMONITOR> {
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let map = unsafe { &mut *(lparam.0 as *mut HashMap<String, HMONITOR>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() }
+            {
+                let dev = utf16_z_to_string(&info.szDevice);
+                if !dev.is_empty() {
+                    map.insert(dev.to_ascii_lowercase(), hmon);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut map = HashMap::new();
+        let ptr = (&raw mut map) as isize;
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
+        map
     }
 
     fn fallback_enum_display_monitors() -> Vec<MonitorDescriptor> {
@@ -261,6 +326,7 @@ mod windows_impl {
                 let dev_name = utf16_z_to_string(&info.szDevice);
                 let is_primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
                 let is_virtual = is_virtual_display_adapter(&dev_name, "");
+                let scale = query_scale_for_hmonitor(Some(hmon), &dev_name);
                 out.push(MonitorDescriptor {
                     device_name: dev_name.clone(),
                     adapter_string: if dev_name.is_empty() {
@@ -274,7 +340,7 @@ mod windows_impl {
                     top: r.top,
                     width: w,
                     height: h,
-                    scale: 1,
+                    scale,
                     refresh_hz: 60,
                 });
             }
@@ -288,6 +354,7 @@ mod windows_impl {
     }
 
     pub fn enumerate_monitors_win32() -> Vec<MonitorDescriptor> {
+        let hmonitors = collect_hmonitors_by_device();
         let mut out = Vec::new();
         let mut idx: u32 = 0;
 
@@ -330,11 +397,14 @@ mod windows_impl {
             let is_virtual = is_virtual_display_adapter(&adapter_string, &device_id)
                 || is_virtual_display_adapter(&monitor_string, &monitor_id);
 
+            let hmon_opt = hmonitors.get(&device_name.to_ascii_lowercase()).copied();
+            let scale = query_scale_for_hmonitor(hmon_opt, &device_name);
+
             let mut devmode = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 ..Default::default()
             };
-            let (left, top, width, height, scale, refresh_hz) = if unsafe {
+            let (left, top, width, height, refresh_hz) = if unsafe {
                 EnumDisplaySettingsW(
                     PCWSTR::from_raw(dd.DeviceName.as_ptr()),
                     ENUM_CURRENT_SETTINGS,
@@ -345,21 +415,14 @@ mod windows_impl {
                 let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
                 let w = devmode.dmPelsWidth.clamp(360, u32::from(u16::MAX)) as u16;
                 let h = devmode.dmPelsHeight.clamp(360, u32::from(u16::MAX)) as u16;
-                let dpi_scale = if devmode.dmLogPixels >= 264 {
-                    3
-                } else if devmode.dmLogPixels >= 168 {
-                    2
-                } else {
-                    1
-                };
                 let hz = if (24..=480).contains(&devmode.dmDisplayFrequency) {
                     devmode.dmDisplayFrequency as u16
                 } else {
                     60
                 };
-                (pos.x, pos.y, w, h, dpi_scale, hz)
+                (pos.x, pos.y, w, h, hz)
             } else {
-                (0, 0, 1920, 1080, 1, 60)
+                (0, 0, 1920, 1080, 60)
             };
 
             let display_label = if !monitor_string.trim().is_empty()
@@ -427,24 +490,7 @@ mod windows_impl {
         };
         let ptr = (&raw mut ctx) as isize;
         let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
-        if ctx.found.is_some() {
-            return ctx.found;
-        }
-
-        // Fallback: look up center point from enumerated monitor bounds.
-        if let Some((left, top, width, height)) =
-            super::find_monitor_bounds_for_device(&enumerate_monitors_win32(), needle)
-        {
-            let center = POINT {
-                x: left + width / 2,
-                y: top + height / 2,
-            };
-            let hm = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
-            if !hm.is_invalid() {
-                return Some(hm);
-            }
-        }
-        None
+        ctx.found
     }
 
     pub fn target_hmonitor_win32(prefer_virtual: bool) -> Option<HMONITOR> {
@@ -571,5 +617,24 @@ mod tests {
         );
         assert_eq!(find_monitor_bounds_for_device(&list, r"\\.\DISPLAY9"), None);
         assert_eq!(find_monitor_bounds_for_device(&list, "   "), None);
+    }
+
+    #[test]
+    fn converts_effective_dpi_and_ccd_percent_to_scale() {
+        assert_eq!(dpi_to_scale(0), 1);
+        assert_eq!(dpi_to_scale(96), 1);
+        assert_eq!(dpi_to_scale(120), 1);
+        assert_eq!(dpi_to_scale(144), 2);
+        assert_eq!(dpi_to_scale(192), 2);
+        assert_eq!(dpi_to_scale(240), 3);
+        assert_eq!(dpi_to_scale(288), 3);
+        assert_eq!(dpi_to_scale(384), 3);
+
+        assert_eq!(dpi_percent_to_scale(100), 1);
+        assert_eq!(dpi_percent_to_scale(125), 1);
+        assert_eq!(dpi_percent_to_scale(150), 2);
+        assert_eq!(dpi_percent_to_scale(200), 2);
+        assert_eq!(dpi_percent_to_scale(250), 3);
+        assert_eq!(dpi_percent_to_scale(300), 3);
     }
 }

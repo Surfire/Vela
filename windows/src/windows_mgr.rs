@@ -6,11 +6,9 @@
 #[path = "interaction.rs"]
 pub mod interaction;
 
+use crate::png_util;
 use base64::Engine as _;
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::sync::Mutex;
 use vela_protocol::{WindowInfo, WindowThumbnailEntry};
 
@@ -429,70 +427,16 @@ pub fn scale_rgba_bilinear(
     Some(out)
 }
 
-/// Encodes an RGBA8 pixel buffer into a compact zlib-compressed PNG byte stream using `flate2`.
+/// Encodes an RGBA8 pixel buffer into a compact zlib-compressed PNG byte stream using the shared
+/// [`crate::png_util::encode_rgba_to_png`] encoder.
 pub fn encode_rgba_png_compressed(rgba: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
-    let w = usize::from(width);
-    let h = usize::from(height);
-    let row_bytes = w.checked_mul(4)?;
-    let expected = row_bytes.checked_mul(h)?;
-    if w == 0 || h == 0 || rgba.len() < expected {
-        return None;
-    }
-
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(expected / 2 + 64), Compression::fast());
-    for y in 0..h {
-        encoder.write_all(&[0u8]).ok()?; // Filter type 0 (None)
-        let row_start = y * row_bytes;
-        encoder
-            .write_all(&rgba[row_start..row_start + row_bytes])
-            .ok()?;
-    }
-    let zlib_data = encoder.finish().ok()?;
-
-    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib_data.len() + 12);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&u32::from(width).to_be_bytes());
-    ihdr[4..8].copy_from_slice(&u32::from(height).to_be_bytes());
-    ihdr[8] = 8; // bit depth: 8
-    ihdr[9] = 6; // color type: RGBA
-    ihdr[10] = 0; // compression: deflate
-    ihdr[11] = 0; // filter: adaptive
-    ihdr[12] = 0; // interlace: none
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib_data);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    Some(png)
+    png_util::encode_rgba_to_png(rgba, u32::from(width), u32::from(height)).ok()
 }
 
 /// Encodes an RGBA8 buffer as a base64-encoded compressed PNG string.
 pub fn encode_rgba_png_base64(rgba: &[u8], width: u16, height: u16) -> Option<String> {
     let png = encode_rgba_png_compressed(rgba, width, height)?;
     Some(base64::engine::general_purpose::STANDARD.encode(png))
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_png(chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
 }
 
 #[cfg(windows)]

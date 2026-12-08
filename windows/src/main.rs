@@ -22,6 +22,7 @@ use vela_win::capture::{
     EncodedVideoFrame, capture_gdi_still_frame, probe_capture_backend, probe_gpu_encoder_pipeline,
     spawn_capture_loop_with_still,
 };
+#[cfg(windows)]
 use vela_win::clipboard;
 use vela_win::config::{self, HostConfig};
 use vela_win::cursor::CursorTrackerController;
@@ -35,7 +36,8 @@ use vela_win::mdns::MdnsAdvertiser;
 use vela_win::pairing::{self, PairingPayload};
 use vela_win::service;
 use vela_win::session::{
-    self, HostPlatform, SessionStatusSnapshot, StartedVideoSession, VideoSessionRequest,
+    self, HostPlatform, SessionControlHandle, SessionStatusSnapshot, StartedVideoSession,
+    VideoSessionRequest,
 };
 use vela_win::usb_bridge::{DEFAULT_USB_BRIDGE_PORT, UsbAdbBridgeWatcher};
 use vela_win::windows_mgr::WindowManager;
@@ -283,6 +285,7 @@ struct LiveWindowsPlatform {
     config: Arc<RwLock<HostConfig>>,
     prefer_virtual_flag: Arc<AtomicBool>,
     vdd: Arc<VirtualDisplayManager>,
+    input_worker: input::Win32InputWorker,
     windows_mgr: WindowManager,
     active_app_watcher: ActiveAppWatcher,
     focus_prober: Mutex<Option<EditableFocusProber>>,
@@ -308,6 +311,7 @@ impl LiveWindowsPlatform {
             config,
             prefer_virtual_flag,
             vdd,
+            input_worker: input::Win32InputWorker::spawn(),
             windows_mgr: WindowManager::new(),
             active_app_watcher: ActiveAppWatcher::new(),
             focus_prober: Mutex::new(None),
@@ -383,8 +387,7 @@ impl HostPlatform for LiveWindowsPlatform {
     fn inject_input(&self, event: &InputEvent) {
         let bounds = self.resolved_monitor_bounds();
         self.focus_arbitrator.record_remote_input_now();
-        input::dispatch_input_event(event, bounds);
-        self.focus_arbitrator.record_remote_input_now();
+        self.input_worker.send_input(event.clone(), bounds);
     }
 
     fn inject_winlogon_unlock_text(&self, text: &str, wake_curtain_first: bool, press_enter: bool) {
@@ -396,20 +399,21 @@ impl HostPlatform for LiveWindowsPlatform {
     fn inject_fast_input(&self, pkt: &FastInputPacket) {
         let bounds = self.resolved_monitor_bounds();
         self.focus_arbitrator.record_remote_input_now();
-        input::dispatch_fast_input(pkt, bounds);
-        self.focus_arbitrator.record_remote_input_now();
+        self.input_worker.send_fast_input(*pkt, bounds);
+    }
+
+    fn release_all_keys(&self) {
+        self.input_worker.release_all_keys();
     }
 
     fn switch_space(&self, direction: i8) {
         self.focus_arbitrator.record_remote_input_now();
-        input::dispatch_switch_space(direction);
-        self.focus_arbitrator.record_remote_input_now();
+        self.input_worker.send_switch_space(direction);
     }
 
     fn pinch_zoom(&self, scale_delta: f32, _x_norm: f32, _y_norm: f32) {
         self.focus_arbitrator.record_remote_input_now();
-        input::dispatch_pinch_zoom(scale_delta);
-        self.focus_arbitrator.record_remote_input_now();
+        self.input_worker.send_pinch_zoom(scale_delta);
     }
 
     fn list_windows(&self) -> Vec<WindowInfo> {
@@ -542,15 +546,12 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn set_clipboard_text(&self, text: &str) {
-        if let Err(err) = clipboard::write_clipboard_text_transient(text) {
-            warn!("clipboard text write failed: {err}");
-        }
+        self.input_worker.send_clipboard_text(text.to_string());
     }
 
     fn set_clipboard_image(&self, mime: &str, bytes: &[u8]) {
-        if let Err(err) = clipboard::write_clipboard_image_transient(mime, bytes) {
-            warn!("clipboard image write failed: {err}");
-        }
+        self.input_worker
+            .send_clipboard_image(mime.to_string(), bytes.to_vec());
     }
 
     fn subscribe_host_clipboard(&self) -> Option<broadcast::Receiver<String>> {
@@ -712,8 +713,186 @@ fn install_panic_hook() {
     }));
 }
 
+fn enable_per_monitor_v2_dpi_awareness() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+}
+
+/// Interactive message-only loop for `--session-agent` on Windows:
+/// 1. Registers a `WM_CLIPBOARDUPDATE` listener so Host -> Android clipboard sync works in service mode.
+/// 2. Waits cleanly on `Global\VelaSessionAgentStop_<sid>` (or Ctrl+C) via `MsgWaitForMultipleObjects`
+///    so `--session-agent` can return windows and restore VDD cleanly before exiting.
+#[cfg(windows)]
+fn wait_session_agent_with_clipboard(
+    host_clip_tx: broadcast::Sender<String>,
+    rt_handle: tokio::runtime::Handle,
+) {
+    use windows::Win32::Foundation::{
+        CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetWindowLongPtrW, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+        PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+        WM_QUIT, WNDCLASSEXW,
+    };
+    use windows::core::w;
+
+    unsafe extern "system" fn agent_msg_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const broadcast::Sender<String>;
+        match msg {
+            WM_CLIPBOARDUPDATE => {
+                if !ptr.is_null()
+                    && let Some(text) = clipboard::read_clipboard_text_if_safe()
+                {
+                    let tx = unsafe { &*ptr };
+                    let _ = tx.send(text);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+        Ok(h) => h.into(),
+        Err(err) => {
+            warn!("GetModuleHandleW failed in session agent clipboard loop: {err}");
+            rt_handle.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+            return;
+        }
+    };
+    let cls = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(agent_msg_wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: w!("VelaWinSessionAgentMsg"),
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassExW(&cls) };
+
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("VelaWinSessionAgentMsg"),
+            w!("Vela Session Agent"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(err) => {
+            warn!("CreateWindowExW failed in session agent loop: {err}");
+            rt_handle.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+            return;
+        }
+    };
+
+    let clip_box = Box::new(host_clip_tx);
+    let clip_ptr = (&*clip_box as *const broadcast::Sender<String>) as isize;
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, clip_ptr);
+    }
+    if let Err(err) = clipboard::register_clipboard_listener(hwnd) {
+        warn!("session-agent clipboard listener registration failed: {err:#}");
+    }
+
+    let stop_event = service::open_current_session_stop_event();
+    if let Some((sid, _)) = stop_event {
+        info!(
+            "Session agent registered Host->Android clipboard listener & stop event for session {sid}"
+        );
+    }
+
+    let hwnd_raw = hwnd.0 as isize;
+    let ctrl_c_task = rt_handle.spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    });
+
+    let mut running = true;
+    while running {
+        let wait_res = if let Some((_, ev)) = stop_event {
+            let handles = [ev];
+            unsafe { MsgWaitForMultipleObjects(Some(&handles), false, 1_000, QS_ALLINPUT) }
+        } else {
+            unsafe { MsgWaitForMultipleObjects(None, false, 1_000, QS_ALLINPUT) }
+        };
+
+        if stop_event.is_some() && wait_res == WAIT_OBJECT_0 {
+            info!("Session agent received graceful stop event from VelaHostService.");
+            break;
+        }
+
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            if msg.message == WM_QUIT {
+                running = false;
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    ctrl_c_task.abort();
+    clipboard::unregister_clipboard_listener(hwnd);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+        if let Some((_, ev)) = stop_event
+            && !ev.is_invalid()
+        {
+            let _ = CloseHandle(ev);
+        }
+    }
+    drop(clip_box);
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
+    enable_per_monitor_v2_dpi_awareness();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -799,11 +978,25 @@ fn main() -> Result<()> {
 
     let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
+
+    // Recover any display topology snapshot orphaned by an unexpected crash/reboot.
+    if vela_win::display::vdd::recover_orphaned_snapshot() {
+        info!("Recovered orphaned virtual display snapshot from previous run.");
+    }
+
     let vdd = Arc::new(VirtualDisplayManager::new());
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
     let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
+    if is_service_agent {
+        if let Err(err) = config::ensure_program_data_hardened() {
+            warn!("failed to harden %ProgramData%\\Vela DACL: {err:#}");
+        }
+        if let Err(err) = config::ensure_program_data_certs_hardened() {
+            warn!("failed to harden %ProgramData%\\Vela\\certs DACL: {err:#}");
+        }
+    }
     let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
         let trimmed = cfg.custom_relay_url.trim();
@@ -942,10 +1135,18 @@ fn main() -> Result<()> {
         None
     };
 
+    let session_control = SessionControlHandle::new();
     let server_bg = Arc::clone(&server);
     let platform_bg = Arc::clone(&platform);
+    let session_control_bg = session_control.clone();
     rt.spawn(async move {
-        session::run_server_loop(server_bg, platform_bg, status_tx).await;
+        session::run_server_loop_with_control(
+            server_bg,
+            platform_bg,
+            status_tx,
+            session_control_bg,
+        )
+        .await;
     });
 
     if opts.headless || opts.session_agent {
@@ -969,16 +1170,29 @@ fn main() -> Result<()> {
             },
             service::is_running_as_system()
         );
+        #[cfg(windows)]
+        if opts.session_agent {
+            wait_session_agent_with_clipboard(host_clip_tx.clone(), rt.handle().clone());
+        } else {
+            rt.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+        }
+        #[cfg(not(windows))]
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
+
         if let Some(task) = service_state_task {
             task.abort();
         }
+        session_control.disconnect_active();
+        platform.release_all_keys();
+        platform.return_all_windows();
+        let _ = vdd.restore_and_release();
         if is_service_agent {
             config::remove_service_state();
         }
-        let _ = vdd.restore_and_release();
         server.close();
         return Ok(());
     }
@@ -997,11 +1211,16 @@ fn main() -> Result<()> {
             prefer_virtual_flag,
             host_clip_tx,
             status_rx,
+            session_control.clone(),
+            Arc::clone(&platform),
             opts.start_hidden,
         )?;
         if let Some(task) = service_state_task {
             task.abort();
         }
+        session_control.disconnect_active();
+        platform.release_all_keys();
+        platform.return_all_windows();
         if is_service_agent {
             config::remove_service_state();
         }
@@ -1019,6 +1238,9 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
+        session_control.disconnect_active();
+        platform.release_all_keys();
+        platform.return_all_windows();
         if is_service_agent {
             config::remove_service_state();
         }
@@ -1033,26 +1255,28 @@ fn main() -> Result<()> {
 mod windows_shell {
     use super::{APP_VERSION, SERVICE_STATE_MAX_AGE_MS};
     use anyhow::{Context, Result};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, RwLock, mpsc};
+    use std::sync::{Arc, Mutex, RwLock, mpsc};
     use tokio::sync::{broadcast, watch};
+    #[cfg(windows)]
     use vela_win::clipboard;
     use vela_win::config::{self, HostConfig, ServiceRuntimeState};
     use vela_win::display;
     use vela_win::display::vdd::detect_installed_vdd_driver;
     use vela_win::pairing::PairingPayload;
     use vela_win::service;
-    use vela_win::session::SessionStatusSnapshot;
+    use vela_win::session::{HostPlatform, SessionControlHandle, SessionStatusSnapshot};
     use vela_win::tray::{
         CMD_TRAY_CHECK_UPDATES, CMD_TRAY_COPY_PAIRING, CMD_TRAY_QUIT, CMD_TRAY_SHOW,
         TrayController, TrayMenuState,
     };
     use vela_win::ui_window::{
         HostToUi, UiToHost, VelaUiWindow, format_vdd_driver_label, open_external_url,
+        system_prefers_dark_mode,
     };
-    use vela_win::updater;
+    use vela_win::updater::{self, UpdateCheckOutcome};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1060,13 +1284,14 @@ mod windows_shell {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
         RegisterClassExW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WNDCLASSEXW,
+        WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_SETTINGCHANGE, WNDCLASSEXW,
     };
     use windows::core::w;
 
     const WM_VELA_TRAY: u32 = WM_APP + 1;
     const WM_VELA_UI_MSG: u32 = WM_APP + 2;
     const WM_VELA_STATUS_CHANGED: u32 = WM_APP + 3;
+    const WM_VELA_UPDATE_RESULT: u32 = WM_APP + 4;
 
     struct EffectiveHostIdentity {
         host_name: String,
@@ -1081,6 +1306,7 @@ mod windows_shell {
     }
 
     struct ShellState {
+        host_hwnd: Cell<isize>,
         host_name: String,
         lan_ip: String,
         ts_ip: String,
@@ -1088,10 +1314,15 @@ mod windows_shell {
         fp: String,
         p2p_endpoint_id: String,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
+        session_control: Option<SessionControlHandle>,
+        platform: Option<Arc<dyn HostPlatform>>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
+        update_check_in_flight: Arc<AtomicBool>,
+        pending_update_result: Arc<Mutex<Option<(UpdateCheckOutcome, bool)>>>,
+        update_available_version: RefCell<Option<String>>,
         tray: RefCell<TrayController>,
         ui_window: VelaUiWindow,
         ui_rx: mpsc::Receiver<UiToHost>,
@@ -1187,6 +1418,8 @@ mod windows_shell {
                 virtual_display_guide_url: vdd_kind.guide_url().to_string(),
                 vdd_driver: id.vdd_driver,
                 service_mode_active: id.service_mode_active,
+                update_available_version: self.update_available_version.borrow().clone(),
+                session_controls_available: self.session_control.is_some(),
             }
         }
 
@@ -1221,8 +1454,74 @@ mod windows_shell {
                 is_zh,
                 status_line,
                 detail_line,
-                update_available_version: None,
+                update_available_version: self.update_available_version.borrow().clone(),
             }
+        }
+
+        fn trigger_async_update_check(&self, notify_ui: bool) {
+            if self.update_check_in_flight.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let channel = self
+                .config
+                .read()
+                .map(|c| c.update_channel)
+                .unwrap_or_default();
+            let in_flight = Arc::clone(&self.update_check_in_flight);
+            let pending = Arc::clone(&self.pending_update_result);
+            let hwnd_raw = self.host_hwnd.get();
+            let spawn_res = std::thread::Builder::new()
+                .name("vela-win-updater".to_string())
+                .spawn(move || {
+                    let outcome = updater::check_for_updates(APP_VERSION, channel);
+                    if let Ok(mut guard) = pending.lock() {
+                        *guard = Some((outcome, notify_ui));
+                    }
+                    in_flight.store(false, Ordering::SeqCst);
+                    if hwnd_raw != 0 {
+                        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VELA_UPDATE_RESULT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+            if spawn_res.is_err() {
+                self.update_check_in_flight.store(false, Ordering::SeqCst);
+            }
+        }
+
+        fn handle_update_result(&self) {
+            let result = self
+                .pending_update_result
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            let Some((outcome, notify_ui)) = result else {
+                return;
+            };
+            match &outcome {
+                UpdateCheckOutcome::Available { manifest } => {
+                    *self.update_available_version.borrow_mut() = Some(manifest.version.clone());
+                }
+                UpdateCheckOutcome::UpToDate { .. } => {
+                    *self.update_available_version.borrow_mut() = None;
+                }
+                UpdateCheckOutcome::Error { .. } => {}
+            }
+            if notify_ui {
+                self.ui_window
+                    .send_to_ui(&HostToUi::UpdateResult { outcome });
+            }
+            self.ui_window.send_to_ui(&self.build_snapshot());
+            let menu_state = self.tray_menu_state();
+            self.tray
+                .borrow()
+                .update_tooltip(&format!("Vela Host · {}", menu_state.status_line));
         }
 
         fn handle_ui_command(&self, cmd: UiToHost) {
@@ -1278,14 +1577,34 @@ mod windows_shell {
                     });
                 }
                 UiToHost::CheckUpdates => {
-                    let channel = self
-                        .config
-                        .read()
-                        .map(|c| c.update_channel)
-                        .unwrap_or_default();
-                    let outcome = updater::check_for_updates(APP_VERSION, channel);
-                    self.ui_window
-                        .send_to_ui(&HostToUi::UpdateResult { outcome });
+                    self.trigger_async_update_check(true);
+                }
+                UiToHost::ReturnAllWindows => {
+                    if let Some(ref plat) = self.platform {
+                        let plat_bg = Arc::clone(plat);
+                        let _ = std::thread::Builder::new()
+                            .name("vela-win-return-windows".to_string())
+                            .spawn(move || {
+                                plat_bg.return_all_windows();
+                            });
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "已归还所有窗口 / Returned all windows".to_string(),
+                            is_error: false,
+                        });
+                    }
+                }
+                UiToHost::DisconnectSession => {
+                    if let Some(ref ctrl) = self.session_control {
+                        let closed = ctrl.disconnect_active();
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: if closed {
+                                "已断开当前连接 / Session disconnected".to_string()
+                            } else {
+                                "当前无活动连接 / No active session".to_string()
+                            },
+                            is_error: false,
+                        });
+                    }
                 }
                 UiToHost::OpenExternalUrl { url } => {
                     if let Err(e) = open_external_url(&url) {
@@ -1312,6 +1631,8 @@ mod windows_shell {
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
+        session_control: SessionControlHandle,
+        platform: Arc<dyn HostPlatform>,
         start_hidden: bool,
     ) -> Result<()> {
         run_shell_inner(
@@ -1323,6 +1644,8 @@ mod windows_shell {
             fp,
             p2p_endpoint_id,
             None,
+            Some(session_control),
+            Some(platform),
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -1349,6 +1672,8 @@ mod windows_shell {
             String::new(),
             String::new(),
             Some(companion_state),
+            None,
+            None,
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -1367,6 +1692,8 @@ mod windows_shell {
         fp: String,
         p2p_endpoint_id: String,
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
+        session_control: Option<SessionControlHandle>,
+        platform: Option<Arc<dyn HostPlatform>>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -1408,6 +1735,7 @@ mod windows_shell {
         let is_companion = companion_state.is_some();
         let (ui_tx, ui_rx) = mpsc::channel();
         let state = Rc::new(ShellState {
+            host_hwnd: Cell::new(hwnd.0 as isize),
             host_name,
             lan_ip,
             ts_ip,
@@ -1415,10 +1743,15 @@ mod windows_shell {
             fp,
             p2p_endpoint_id,
             companion_state,
+            session_control,
+            platform,
             config,
             prefer_virtual_flag,
             host_clip_tx,
             status_rx,
+            update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_update_result: Arc::new(Mutex::new(None)),
+            update_available_version: RefCell::new(None),
             tray: RefCell::new(TrayController::new()),
             ui_window: VelaUiWindow::new(),
             ui_rx,
@@ -1502,10 +1835,13 @@ mod windows_shell {
                 &config::webview_user_data_dir(),
                 state.ui_tx.clone(),
                 WM_VELA_UI_MSG,
-                false,
+                system_prefers_dark_mode(),
             );
             state.ui_window.send_to_ui(&state.build_snapshot());
         }
+
+        // Kick off one silent background update check off the UI thread to populate tray + sidebar.
+        state.trigger_async_update_check(false);
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
@@ -1572,6 +1908,14 @@ mod windows_shell {
                     .update_tooltip(&format!("Vela Host · {}", menu_state.status_line));
                 LRESULT(0)
             }
+            WM_VELA_UPDATE_RESULT => {
+                state.handle_update_result();
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                state.ui_window.set_dark_mode(system_prefers_dark_mode());
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_COMMAND => {
                 let cmd_id = (wparam.0 & 0xFFFF) as u16;
                 match cmd_id {
@@ -1581,7 +1925,7 @@ mod windows_shell {
                             &config::webview_user_data_dir(),
                             state.ui_tx.clone(),
                             WM_VELA_UI_MSG,
-                            false,
+                            system_prefers_dark_mode(),
                         );
                         state.ui_window.send_to_ui(&state.build_snapshot());
                     }
@@ -1594,7 +1938,7 @@ mod windows_shell {
                             &config::webview_user_data_dir(),
                             state.ui_tx.clone(),
                             WM_VELA_UI_MSG,
-                            false,
+                            system_prefers_dark_mode(),
                         );
                         state.handle_ui_command(UiToHost::CheckUpdates);
                     }

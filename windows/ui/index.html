@@ -6,7 +6,7 @@
   <title>Vela Host</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
+<body class="vela-hydrating">
   <div class="vela-shell">
     <!-- Editorial Sidebar -->
     <aside class="vela-sidebar">
@@ -48,7 +48,10 @@
           <span class="nav-sub" data-zh="自启动、剪贴板与中继" data-en="Startup, clipboard & relay">自启动、剪贴板与中继</span>
         </button>
         <button class="nav-item" data-tab="about" type="button">
-          <span class="nav-title" data-zh="更新与关于" data-en="Updates & About">更新与关于</span>
+          <span class="nav-title-row">
+            <span class="nav-title" data-zh="更新与关于" data-en="Updates & About">更新与关于</span>
+            <span id="nav-update-badge" class="nav-update-badge" hidden>NEW</span>
+          </span>
           <span class="nav-sub" data-zh="版本通道与开源信息" data-en="Release channel & license">版本通道与开源信息</span>
         </button>
       </nav>
@@ -58,7 +61,11 @@
           <span class="status-dot"></span>
           <span id="status-pill-text" data-zh="等待连接" data-en="Ready to Pair">等待连接</span>
         </div>
-        <div id="service-mode-pill" class="service-meta" data-zh="用户模式" data-en="User Mode">用户模式</div>
+        <button id="update-pill" class="update-pill" type="button" hidden>
+          <span class="status-dot"></span>
+          <span id="update-pill-text"></span>
+        </button>
+        <div id="service-mode-pill" class="service-meta" data-zh="桌面模式" data-en="Desktop Mode">桌面模式</div>
         <div id="version-meta" class="version-meta">v0.3.0 · MIT</div>
       </div>
     </aside>
@@ -109,6 +116,13 @@
                   <code id="kv-fp" class="kv-val mono-truncate">--</code>
                 </div>
               </div>
+              <div id="session-actions" class="session-actions" hidden>
+                <div class="hairline"></div>
+                <div class="inline-actions">
+                  <button id="btn-return-windows" class="btn secondary" type="button" data-zh="归还所有窗口" data-en="Return All Windows">归还所有窗口</button>
+                  <button id="btn-disconnect-session" class="btn danger" type="button" data-zh="断开连接" data-en="Disconnect">断开连接</button>
+                </div>
+              </div>
             </article>
 
             <article class="card">
@@ -120,10 +134,10 @@
                 <div id="display-name" class="display-name">Primary Display</div>
                 <div class="display-meta-row">
                   <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
-                  <span id="display-driver" class="badge subtle">None (Mirror Mode)</span>
+                  <span id="display-driver" class="badge subtle" data-zh="未安装（镜像屏幕）" data-en="Not Installed (Mirror)">未安装（镜像屏幕）</span>
                 </div>
               </div>
-              <p id="vdd-hint" class="card-desc" data-zh="未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。" data-en="No virtual display driver detected; streaming your active physical monitor seamlessly. Install an open-source IddCx virtual display driver for a dedicated phone canvas.">未检测到虚拟显示器驱动，当前将无缝串流主物理显示器。安装开源 IddCx 虚拟显示器驱动即可获得独立手机画布。</p>
+              <p id="vdd-hint" class="card-desc" data-zh="当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。" data-en="Streaming your active physical monitor. Install a virtual display driver for a dedicated phone/tablet canvas with automatic resolution and rotation.">当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。</p>
               <div class="inline-actions">
                 <button id="btn-vdd-guide" class="btn secondary" type="button" data-zh="查看虚拟显示器驱动指南" data-en="Virtual Display Driver Guide">查看虚拟显示器驱动指南</button>
                 <button id="btn-refresh-display" class="btn ghost" type="button" data-zh="重新检测" data-en="Re-scan">重新检测</button>
@@ -138,22 +152,22 @@
         <header class="section-header">
           <div class="section-kicker" data-zh="宿主机配置" data-en="HOST PREFERENCES">宿主机配置</div>
           <h1 data-zh="偏好设置" data-en="Preferences">偏好设置</h1>
-          <p data-zh="所有设置保存在 %APPDATA%\Vela\config.json，修改后立即生效。" data-en="Stored in %APPDATA%\Vela\config.json and applied immediately.">所有设置保存在 %APPDATA%\Vela\config.json，修改后立即生效。</p>
+          <p data-zh="偏好设置会自动保存并在本机立即生效。" data-en="Preferences are saved automatically on this PC and applied immediately.">偏好设置会自动保存并在本机立即生效。</p>
         </header>
 
         <article class="card settings-card">
           <label class="toggle-row">
             <div>
               <div class="row-title" data-zh="登录 Windows 时自动启动" data-en="Launch at Windows Sign-in">登录 Windows 时自动启动</div>
-              <div class="row-desc" data-zh="写入 HKCU\...\Run\Vela，开机静默驻留系统托盘" data-en="Starts silently in the system tray via HKCU\...\Run\Vela">写入 HKCU\...\Run\Vela，开机静默驻留系统托盘</div>
+              <div class="row-desc" data-zh="登录 Windows 后静默驻留系统托盘，随时等待连接" data-en="Starts quietly in the system tray when you sign in to Windows">登录 Windows 后静默驻留系统托盘，随时等待连接</div>
             </div>
             <input id="opt-launch" type="checkbox" class="switch" />
           </label>
           <div class="hairline"></div>
           <label class="toggle-row">
             <div>
-              <div class="row-title" data-zh="双向剪贴板同步（不污染历史）" data-en="Bidirectional Clipboard Sync">双向剪贴板同步（不污染历史）</div>
-              <div class="row-desc" data-zh="自动标记 CanIncludeInClipboardHistory = 0，避免污染 Win+V 历史" data-en="Marks remote pushes with CanIncludeInClipboardHistory = 0 to keep Win+V clean">自动标记 CanIncludeInClipboardHistory = 0，避免污染 Win+V 历史</div>
+              <div class="row-title" data-zh="双向剪贴板同步" data-en="Bidirectional Clipboard Sync">双向剪贴板同步</div>
+              <div class="row-desc" data-zh="在手机与电脑之间实时同步文字和图片，不留痕迹在 Win+V 剪贴板历史中" data-en="Syncs text and images between Android and Windows without cluttering Win+V history">在手机与电脑之间实时同步文字和图片，不留痕迹在 Win+V 剪贴板历史中</div>
             </div>
             <input id="opt-clipboard" type="checkbox" class="switch" />
           </label>
@@ -161,23 +175,23 @@
           <label class="toggle-row">
             <div>
               <div class="row-title" data-zh="优先使用虚拟显示器" data-en="Prefer Virtual Display">优先使用虚拟显示器</div>
-              <div class="row-desc" data-zh="检测到 SudoMaker / Parsec VDD 时自动切换至虚拟画布" data-en="Automatically stream SudoMaker / Parsec VDD when installed">检测到 SudoMaker / Parsec VDD 时自动切换至虚拟画布</div>
+              <div class="row-desc" data-zh="已安装虚拟显示器驱动时，连接后自动切换到独立画布" data-en="Automatically switches to an isolated canvas when a virtual display driver is installed">已安装虚拟显示器驱动时，连接后自动切换到独立画布</div>
             </div>
             <input id="opt-vdd" type="checkbox" class="switch" />
           </label>
           <div class="hairline"></div>
           <label class="toggle-row">
             <div>
-              <div class="row-title" data-zh="WASAPI 系统音频串流" data-en="WASAPI System Audio Streaming">WASAPI 系统音频串流</div>
-              <div class="row-desc" data-zh="48kHz 立体声低延迟环回采集，按需开启" data-en="48kHz stereo loopback capture streamed on demand">48kHz 立体声低延迟环回采集，按需开启</div>
+              <div class="row-title" data-zh="系统声音串流" data-en="System Audio Streaming">系统声音串流</div>
+              <div class="row-desc" data-zh="按需将电脑正在播放的立体声低延迟传输到 Android 设备" data-en="Streams desktop audio to Android in low-latency stereo when enabled">按需将电脑正在播放的立体声低延迟传输到 Android 设备</div>
             </div>
             <input id="opt-audio" type="checkbox" class="switch" />
           </label>
           <div class="hairline"></div>
           <label class="toggle-row">
             <div>
-              <div class="row-title" data-zh="启用 P2P 穿透与自定义中继" data-en="Enable P2P & Custom Relay">启用 P2P 穿透与自定义中继</div>
-              <div class="row-desc" data-zh="无公网 IP 时通过中继协助建立端到端加密通道" data-en="Assists NAT traversal with optional custom HTTPS relay">无公网 IP 时通过中继协助建立端到端加密通道</div>
+              <div class="row-title" data-zh="启用跨网穿透与自定义中继" data-en="Enable P2P & Custom Relay">启用跨网穿透与自定义中继</div>
+              <div class="row-desc" data-zh="不在同一局域网时自动穿透建立加密直连，可选配置私有中继地址" data-en="Establishes encrypted direct connections across networks with an optional private relay">不在同一局域网时自动穿透建立加密直连，可选配置私有中继地址</div>
             </div>
             <input id="opt-p2p" type="checkbox" class="switch" />
           </label>
@@ -212,7 +226,7 @@
         <header class="section-header">
           <div class="section-kicker" data-zh="版本与开源" data-en="RELEASES & ABOUT">版本与开源</div>
           <h1 data-zh="更新与关于" data-en="Updates & About">更新与关于</h1>
-          <p data-zh="纯 Rust 原生 Windows 宿主机（无 Electron、无 FFmpeg），基于 QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI。" data-en="Pure Rust native Windows Host (zero Electron, zero FFmpeg) powered by QUIC Stream-per-Frame, WGC, Media Foundation, and WASAPI.">纯 Rust 原生 Windows 宿主机（无 Electron、无 FFmpeg），基于 QUIC Stream-per-Frame + WGC + Media Foundation + WASAPI。</p>
+          <p data-zh="原生 Windows 宿主机，使用硬件视频编码与低延迟加密直连，轻巧无冗余后台。" data-en="Native Windows host powered by hardware video encoding and low-latency encrypted streaming.">原生 Windows 宿主机，使用硬件视频编码与低延迟加密直连，轻巧无冗余后台。</p>
         </header>
 
         <article class="card">

@@ -48,6 +48,124 @@ impl VideoColorMode {
     }
 }
 
+/// Number of D3D11 NV12/P010 output textures cycled in `GpuYuvConverter` so pipelined Async HW
+/// MFT encoders (NVENC/AMF/QSV) never read a surface while the next frame is blitting into it.
+pub const YUV_RING_SLOTS: usize = 3;
+
+/// Returns `true` when an acquired DXGI Desktop Duplication frame represents a desktop image
+/// update that should be converted and encoded.
+///
+/// When `hide_cursor == true` (client renders its own 120Hz cursor overlay), pointer-only updates
+/// (`accumulated_frames == 0 && last_present_time == 0`) carry zero desktop pixel changes and are
+/// skipped cleanly so we never double-draw a software cursor or waste encoder bandwidth.
+pub fn dxgi_should_process_frame(
+    accumulated_frames: u32,
+    last_present_time: i64,
+    has_previous_frame: bool,
+    hide_cursor: bool,
+) -> bool {
+    if !has_previous_frame {
+        return true;
+    }
+    if hide_cursor && accumulated_frames == 0 && last_present_time == 0 {
+        return false;
+    }
+    accumulated_frames > 0 || last_present_time > 0
+}
+
+/// Computes the deterministic next wait slice toward `next_deadline`, advancing `next_deadline`
+/// cleanly without cumulative drift at 120Hz (`8.33ms` budget) while capping each wait to `8ms`
+/// so stop/keyframe signals remain responsive.
+pub fn compute_next_frame_wait(
+    now: std::time::Instant,
+    next_deadline: &mut std::time::Instant,
+    frame_budget: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if now >= *next_deadline {
+        *next_deadline = now + frame_budget;
+        return None;
+    }
+    let remain = *next_deadline - now;
+    Some(remain.min(std::time::Duration::from_millis(8)))
+}
+
+/// Reusable high-resolution frame pacer backed by Win32 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+/// on Windows (achieving sub-ms deterministic 8.33ms 120Hz pacing without OS 15.6ms tick jitter)
+/// and `std::thread::sleep` on non-Windows.
+pub struct HighResPacer {
+    #[cfg(windows)]
+    timer: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+impl Default for HighResPacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HighResPacer {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+            };
+            use windows::core::PCWSTR;
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+                .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
+            }
+            .ok();
+            Self { timer }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn wait(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                INFINITE, SetWaitableTimer, WaitForSingleObject,
+            };
+            if let Some(handle) = self.timer {
+                // Relative negative due time in 100ns intervals.
+                let ticks_100ns = -((duration.as_nanos() / 100).max(1) as i64);
+                if unsafe { SetWaitableTimer(handle, &ticks_100ns, 0, None, None, false) }.is_ok() {
+                    unsafe {
+                        let _ = WaitForSingleObject(handle, INFINITE);
+                    }
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResPacer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.timer.take()
+            && !handle.is_invalid()
+        {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
 /// Optional extended capture parameters (color profile & exact Windows display device targeting)
 /// kept separate from [`CaptureConfig`] for backwards-compatible struct initialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -543,6 +661,24 @@ impl CapturePipeline {
         }
     }
 
+    /// Performs a single on-demand GPU-downscaled BGRA readback of the last captured frame into
+    /// a caller-owned reusable buffer (immediately unmapping D3D11 staging memory), returning
+    /// `(width, height, stride, max_long_edge)` for off-thread PNG encoding.
+    pub fn capture_still_raw_into(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32, usize, u32)>> {
+        #[cfg(windows)]
+        {
+            self.inner.capture_still_raw_into(out_buf)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self._config, &self._extras, out_buf);
+            Ok(None)
+        }
+    }
+
     /// Performs a single on-demand GPU-to-CPU BGRA staging copy of the last captured WGC frame
     /// and encodes it as a crisp lossless PNG [`EncodedStillFrame`] (`<= 2560` long edge,
     /// `<= 6 MiB` guard). Must only be invoked after `>= 250ms` of visual stillness.
@@ -551,15 +687,20 @@ impl CapturePipeline {
         gop_id: u32,
         frame_id: u32,
     ) -> Result<Option<EncodedStillFrame>> {
-        #[cfg(windows)]
-        {
-            self.inner.capture_still_frame(gop_id, frame_id)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (&self._config, &self._extras, gop_id, frame_id);
-            Ok(None)
-        }
+        let mut raw = Vec::new();
+        let Some((w, h, stride, max_long_edge)) = self.capture_still_raw_into(&mut raw)? else {
+            return Ok(None);
+        };
+        let encoded = still_frame::build_still_frame_png(
+            gop_id,
+            frame_id,
+            &raw,
+            w,
+            h,
+            stride,
+            max_long_edge,
+        )?;
+        Ok(Some(encoded))
     }
 
     /// Legacy convenience wrapper kept for direct tests.
@@ -645,6 +786,10 @@ pub fn spawn_capture_loop_with_still(
     std::thread::Builder::new()
         .name("vela-win-capture".to_string())
         .spawn(move || {
+            let pacer = HighResPacer::new();
+            let mut still_worker = still_tx
+                .as_ref()
+                .map(|stx| still_frame::StillFrameWorker::spawn(stx.clone()));
             let mut sent_frames: u64 = 0;
             let mut sent_stills: u64 = 0;
             let mut start_failures: u32 = 0;
@@ -698,12 +843,16 @@ pub fn spawn_capture_loop_with_still(
                 let mut still_debouncer = StillFrameDebouncer::new();
                 let mut consecutive_errors: u32 = 0;
                 let mut needs_recovery = false;
+                let mut next_frame_deadline = std::time::Instant::now();
 
                 while !control.is_stopped() && !video_tx.is_closed() {
-                    let tick_start = std::time::Instant::now();
                     let target_fps = control.target_fps();
                     let frame_budget =
                         std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
+                    let tick_now = std::time::Instant::now();
+                    if tick_now >= next_frame_deadline {
+                        next_frame_deadline = tick_now + frame_budget;
+                    }
 
                     let hide_cursor = control.hide_cursor();
                     if hide_cursor != last_hide_cursor {
@@ -751,28 +900,42 @@ pub fn spawn_capture_loop_with_still(
                         }
                         Ok(None) => {
                             consecutive_errors = 0;
-                            if let Some(stx) = still_tx.as_ref()
+                            if let Some(worker) = still_worker.as_ref()
+                                && let Some(stx) = still_tx.as_ref()
                                 && !stx.is_closed()
+                                && !worker.is_busy()
                                 && let Some((gop_id, frame_id)) =
-                                    still_debouncer.should_emit_still(std::time::Instant::now())
+                                    still_debouncer.peek_due_still(std::time::Instant::now())
                             {
-                                match pipeline.capture_still_frame(gop_id, frame_id) {
-                                    Ok(Some(still)) => {
-                                        sent_stills += 1;
-                                        tracing::debug!(
-                                            "[vela-win-capture] emitted 250ms still PNG: gop={} id={} {}x{} bytes={}",
-                                            still.header.gop_id,
-                                            still.header.frame_id,
-                                            still.header.width,
-                                            still.header.height,
-                                            still.payload.len()
-                                        );
-                                        let _ = stx.try_send(still);
+                                let mut buf = worker.acquire_buffer();
+                                match pipeline.capture_still_raw_into(&mut buf) {
+                                    Ok(Some((w, h, stride, max_long_edge))) => {
+                                        let job = still_frame::StillEncodeJob {
+                                            gop_id,
+                                            frame_id,
+                                            width: w,
+                                            height: h,
+                                            stride,
+                                            max_long_edge,
+                                            bgra: buf,
+                                        };
+                                        match worker.try_submit(job) {
+                                            Ok(()) => {
+                                                still_debouncer.mark_emitted(gop_id, frame_id);
+                                                sent_stills += 1;
+                                            }
+                                            Err(rejected) => {
+                                                worker.recycle_buffer(rejected.bgra);
+                                            }
+                                        }
                                     }
-                                    Ok(None) => {}
+                                    Ok(None) => {
+                                        worker.recycle_buffer(buf);
+                                    }
                                     Err(err) => {
+                                        worker.recycle_buffer(buf);
                                         tracing::debug!(
-                                            "[vela-win-capture] still PNG skipped: {err:#}"
+                                            "[vela-win-capture] still BGRA copy skipped: {err:#}"
                                         );
                                     }
                                 }
@@ -812,11 +975,12 @@ pub fn spawn_capture_loop_with_still(
                         stats_frames = 0;
                     }
 
-                    let elapsed = tick_start.elapsed();
-                    if elapsed < frame_budget {
-                        let remain = frame_budget - elapsed;
-                        // Sleep in short slices when >2ms remains so stop/keyframe responds instantly.
-                        std::thread::sleep(remain.min(std::time::Duration::from_millis(4)));
+                    if let Some(wait_slice) = compute_next_frame_wait(
+                        std::time::Instant::now(),
+                        &mut next_frame_deadline,
+                        frame_budget,
+                    ) {
+                        pacer.wait(wait_slice);
                     }
                 }
 
@@ -828,6 +992,9 @@ pub fn spawn_capture_loop_with_still(
                 }
             }
 
+            if let Some(mut worker) = still_worker.take() {
+                worker.stop();
+            }
             tracing::info!(
                 "[vela-win-capture] stopped cleanly after {sent_frames} frames ({sent_stills} stills)"
             );
@@ -838,14 +1005,15 @@ pub fn spawn_capture_loop_with_still(
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        CaptureBackendStatus, CaptureConfig, CaptureExtras, EncodedStillFrame, EncodedVideoFrame,
+        CaptureBackendStatus, CaptureConfig, CaptureExtras, EncodedVideoFrame, YUV_RING_SLOTS,
         apply_video_color_flags, bgra_to_nv12_bt709_full, compute_encode_dimensions,
-        make_video_header, still_frame, wants_p010_hevc,
+        dxgi_should_process_frame, make_video_header, still_frame, wants_p010_hevc,
     };
-    use crate::display::target_hmonitor;
+    use crate::display::{target_hmonitor, target_hmonitor_for_device};
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
     use std::mem::ManuallyDrop;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use vela_protocol::VideoCodec;
     use windows::Graphics::Capture::{
@@ -855,7 +1023,7 @@ mod windows_impl {
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, RECT, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
         D3D_FEATURE_LEVEL_11_0,
@@ -887,99 +1055,203 @@ mod windows_impl {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
         CreateCompatibleDC, DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-        EnumDisplayMonitors, GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, HBITMAP, HDC,
-        HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+        GetDC, GetDIBits, GetDeviceCaps, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+        MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate,
-        IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-        METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-        MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager,
+        IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+        METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255,
-        MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFNominalRange_0_255, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
         MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
         eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    use windows::core::{GUID, Interface};
-    use windows_core::BOOL;
+    use windows::core::{GUID, Interface, PCWSTR};
+    use windows_core::{Ref, implement};
 
     fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
-    fn utf16_z_to_string(buf: &[u16]) -> String {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..len])
-    }
-
-    /// Resolves an exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) to its `HMONITOR`
-    /// via `EnumDisplayMonitors` + `GetMonitorInfoW`, falling back cleanly to `target_hmonitor`.
+    /// Resolves an exact Windows display device name (e.g. `r"\\.\DISPLAY2"`) STRICTLY to its
+    /// `HMONITOR`. During VDD mode switches, if `target_device_name` is explicitly requested and
+    /// temporarily absent, returns `None` so capture retries in `80ms` instead of silently leaking
+    /// the physical monitor.
     fn resolve_target_hmonitor(
         prefer_virtual: bool,
         target_device_name: Option<&str>,
     ) -> Option<HMONITOR> {
         if let Some(target) = target_device_name.map(str::trim).filter(|s| !s.is_empty()) {
-            struct Lookup<'a> {
-                target: &'a str,
-                found: Option<HMONITOR>,
+            let found = target_hmonitor_for_device(target);
+            if found.is_none() {
+                tracing::debug!(
+                    "[vela-win-capture] target device '{}' not ready yet; awaiting fast retry without leaking physical monitor",
+                    target
+                );
             }
-            unsafe extern "system" fn cb(
-                hmon: HMONITOR,
-                _hdc: HDC,
-                _rect: *mut RECT,
-                lparam: LPARAM,
-            ) -> BOOL {
-                let state = unsafe { &mut *(lparam.0 as *mut Lookup<'_>) };
-                let mut info = MONITORINFOEXW::default();
-                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-                if unsafe {
-                    GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool()
-                } {
-                    let dev = utf16_z_to_string(&info.szDevice);
-                    if dev.eq_ignore_ascii_case(state.target) {
-                        state.found = Some(hmon);
-                        return BOOL(0);
-                    }
-                }
-                BOOL(1)
-            }
-
-            let mut lookup = Lookup {
-                target,
-                found: None,
-            };
-            let ptr = (&raw mut lookup) as isize;
-            let _ = unsafe { EnumDisplayMonitors(None, None, Some(cb), LPARAM(ptr)) };
-            if let Some(hmon) = lookup.found {
-                return Some(hmon);
-            }
-            tracing::warn!(
-                "[vela-win-capture] target device '{}' not found; falling back to default monitor selection",
-                target
-            );
+            return found;
         }
         target_hmonitor(prefer_virtual)
+    }
+
+    struct SendAsyncResult(IMFAsyncResult);
+    unsafe impl Send for SendAsyncResult {}
+
+    struct AsyncEventSignal {
+        event_raw: isize,
+        pending: Mutex<Option<SendAsyncResult>>,
+    }
+
+    impl AsyncEventSignal {
+        fn new() -> Result<Arc<Self>> {
+            let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                .context("CreateEventW failed for Async MFT event waiter")?;
+            Ok(Arc::new(Self {
+                event_raw: handle.0 as isize,
+                pending: Mutex::new(None),
+            }))
+        }
+
+        fn handle(&self) -> HANDLE {
+            HANDLE(self.event_raw as *mut core::ffi::c_void)
+        }
+
+        fn deliver(&self, result: IMFAsyncResult) {
+            if let Ok(mut guard) = self.pending.lock() {
+                *guard = Some(SendAsyncResult(result));
+            }
+            unsafe {
+                let _ = SetEvent(self.handle());
+            }
+        }
+
+        fn take_pending(&self) -> Option<IMFAsyncResult> {
+            self.pending
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take().map(|wrapped| wrapped.0))
+        }
+    }
+
+    impl Drop for AsyncEventSignal {
+        fn drop(&mut self) {
+            let h = self.handle();
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    #[implement(IMFAsyncCallback)]
+    struct MftAsyncCallback {
+        signal: Arc<AsyncEventSignal>,
+    }
+
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    impl IMFAsyncCallback_Impl for MftAsyncCallback_Impl {
+        fn GetParameters(
+            &self,
+            pdwflags: *mut u32,
+            pdwqueue: *mut u32,
+        ) -> windows_core::Result<()> {
+            unsafe {
+                if !pdwflags.is_null() {
+                    *pdwflags = 0;
+                }
+                if !pdwqueue.is_null() {
+                    *pdwqueue = MFASYNC_CALLBACK_QUEUE_STANDARD;
+                }
+            }
+            Ok(())
+        }
+
+        fn Invoke(&self, pasyncresult: Ref<'_, IMFAsyncResult>) -> windows_core::Result<()> {
+            if let Some(res) = pasyncresult.as_ref().cloned() {
+                self.signal.deliver(res);
+            }
+            Ok(())
+        }
+    }
+
+    /// Kernel-event-driven Async MFT event waiter (`BeginGetEvent`/`EndGetEvent` + auto-reset Win32
+    /// Event), eliminating `500us` busy-polling sleep loops and 1-15ms Windows timer jitter.
+    struct AsyncMftEventWaiter {
+        ev_gen: IMFMediaEventGenerator,
+        signal: Arc<AsyncEventSignal>,
+        callback: IMFAsyncCallback,
+        in_flight: bool,
+    }
+
+    impl AsyncMftEventWaiter {
+        fn new(ev_gen: IMFMediaEventGenerator) -> Result<Self> {
+            let signal = AsyncEventSignal::new()?;
+            let callback: IMFAsyncCallback = MftAsyncCallback {
+                signal: Arc::clone(&signal),
+            }
+            .into();
+            Ok(Self {
+                ev_gen,
+                signal,
+                callback,
+                in_flight: false,
+            })
+        }
+
+        fn arm_if_needed(&mut self) -> Result<()> {
+            if !self.in_flight {
+                unsafe { self.ev_gen.BeginGetEvent(&self.callback, None) }
+                    .context("IMFMediaEventGenerator::BeginGetEvent failed")?;
+                self.in_flight = true;
+            }
+            Ok(())
+        }
+
+        fn next_event(&mut self, timeout_ms: u32) -> Result<Option<IMFMediaEvent>> {
+            self.arm_if_needed()?;
+            if let Some(res) = self.signal.take_pending() {
+                self.in_flight = false;
+                let ev = unsafe { self.ev_gen.EndGetEvent(&res) }
+                    .context("IMFMediaEventGenerator::EndGetEvent failed")?;
+                return Ok(Some(ev));
+            }
+            let wait = unsafe { WaitForSingleObject(self.signal.handle(), timeout_ms) };
+            if wait == WAIT_OBJECT_0
+                && let Some(res) = self.signal.take_pending()
+            {
+                self.in_flight = false;
+                let ev = unsafe { self.ev_gen.EndGetEvent(&res) }
+                    .context("IMFMediaEventGenerator::EndGetEvent failed")?;
+                return Ok(Some(ev));
+            }
+            Ok(None)
+        }
     }
 
     /// Captures the thread's active desktop (including `WinSta0\Winlogon` when switched by the
@@ -1176,13 +1448,19 @@ mod windows_impl {
         Ok((d, c, false))
     }
 
+    const MAX_CACHED_INPUT_VIEWS: usize = 8;
+
+    /// 3-slot D3D11 GPU VideoProcessor converter (BGRA8 -> BT.709 Full-Range NV12/P010) with
+    /// cached `ID3D11VideoProcessorInputView` handles per source texture pointer so 120Hz zero-copy
+    /// encoding never overwrites an in-flight NVENC/AMF/QSV surface or churns COM views per frame.
     struct GpuYuvConverter {
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
-        output_tex: ID3D11Texture2D,
-        output_view: ID3D11VideoProcessorOutputView,
+        slots: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+        current_slot: usize,
+        input_views: Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
         is_p010: bool,
         src_w: u32,
         src_h: u32,
@@ -1235,28 +1513,32 @@ mod windows_impl {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut out_tex_opt: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt)) }?;
-            let output_tex =
-                out_tex_opt.ok_or_else(|| anyhow!("YUV output texture creation failed"))?;
-
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                 },
             };
-            let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
-            unsafe {
-                video_device.CreateVideoProcessorOutputView(
-                    &output_tex,
-                    &enumerator,
-                    &out_view_desc,
-                    Some(&mut out_view_opt),
-                )
-            }?;
-            let output_view =
-                out_view_opt.ok_or_else(|| anyhow!("VideoProcessorOutputView creation failed"))?;
+
+            let mut slots = Vec::with_capacity(YUV_RING_SLOTS);
+            for _ in 0..YUV_RING_SLOTS {
+                let mut out_tex_opt: Option<ID3D11Texture2D> = None;
+                unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt)) }?;
+                let output_tex = out_tex_opt
+                    .ok_or_else(|| anyhow!("YUV ring output texture creation failed"))?;
+                let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+                unsafe {
+                    video_device.CreateVideoProcessorOutputView(
+                        &output_tex,
+                        &enumerator,
+                        &out_view_desc,
+                        Some(&mut out_view_opt),
+                    )
+                }?;
+                let output_view = out_view_opt
+                    .ok_or_else(|| anyhow!("YUV ring VideoProcessorOutputView creation failed"))?;
+                slots.push((output_tex, output_view));
+            }
 
             // Configure BT.709 Full-Range RGB -> BT.709 Full-Range NV12/P010 on the GPU.
             if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
@@ -1308,8 +1590,9 @@ mod windows_impl {
                 video_context,
                 enumerator,
                 processor,
-                output_tex,
-                output_view,
+                slots,
+                current_slot: 0,
+                input_views: Vec::with_capacity(MAX_CACHED_INPUT_VIEWS),
                 is_p010,
                 src_w,
                 src_h,
@@ -1318,7 +1601,14 @@ mod windows_impl {
             })
         }
 
-        fn convert(&self, src_bgra: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+        fn get_or_create_input_view(
+            &mut self,
+            src_bgra: &ID3D11Texture2D,
+        ) -> Result<ID3D11VideoProcessorInputView> {
+            let key = src_bgra.as_raw() as usize;
+            if let Some((_, _, view)) = self.input_views.iter().find(|(k, _, _)| *k == key) {
+                return Ok(view.clone());
+            }
             let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -1339,7 +1629,186 @@ mod windows_impl {
                 )
             }?;
             let in_view = in_view_opt.ok_or_else(|| anyhow!("VideoProcessorInputView missing"))?;
+            if self.input_views.len() >= MAX_CACHED_INPUT_VIEWS {
+                self.input_views.remove(0);
+            }
+            // Retaining a clone of `src_bgra` guarantees the raw COM pointer cannot be ABA-reused.
+            self.input_views
+                .push((key, src_bgra.clone(), in_view.clone()));
+            Ok(in_view)
+        }
 
+        fn convert(&mut self, src_bgra: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+            let in_view = self.get_or_create_input_view(src_bgra)?;
+            self.current_slot = (self.current_slot + 1) % self.slots.len();
+            let out_view = &self.slots[self.current_slot].1;
+
+            let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: ManuallyDrop::new(Some(in_view)),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            }];
+            let blt_res = unsafe {
+                self.video_context
+                    .VideoProcessorBlt(&self.processor, out_view, 0, &streams)
+            };
+            // Drop input view held inside ManuallyDrop cleanly.
+            let mut streams = streams;
+            unsafe {
+                let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
+                let _ = ManuallyDrop::take(&mut streams[0].pInputSurfaceRight);
+            }
+            blt_res?;
+            Ok(&self.slots[self.current_slot].0)
+        }
+
+        fn current_output_tex(&self) -> &ID3D11Texture2D {
+            &self.slots[self.current_slot].0
+        }
+    }
+
+    /// Lazily-created GPU BGRA8 -> BGRA8 downscaler via `VideoProcessorBlt` so 4K idle still
+    /// frames are downscaled on the GPU before PCIe staging readback (2.25x less copy bandwidth).
+    struct GpuBgraScaler {
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+        output_tex: ID3D11Texture2D,
+        output_view: ID3D11VideoProcessorOutputView,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    }
+
+    impl GpuBgraScaler {
+        fn create(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+        ) -> Result<Self> {
+            let video_device: ID3D11VideoDevice = device.cast()?;
+            let video_context: ID3D11VideoContext = context.cast()?;
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputWidth: src_w,
+                InputHeight: src_h,
+                OutputWidth: dst_w,
+                OutputHeight: dst_h,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                ..Default::default()
+            };
+            let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }?;
+            let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }?;
+
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: dst_w,
+                Height: dst_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut out_tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt)) }?;
+            let output_tex =
+                out_tex_opt.ok_or_else(|| anyhow!("BGRA still scaler output texture missing"))?;
+
+            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &output_tex,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut out_view_opt),
+                )
+            }?;
+            let output_view =
+                out_view_opt.ok_or_else(|| anyhow!("BGRA still scaler output view missing"))?;
+
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: src_w as i32,
+                bottom: src_h as i32,
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dst_w as i32,
+                bottom: dst_h as i32,
+            };
+            unsafe {
+                video_context.VideoProcessorSetStreamSourceRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&src_rect),
+                );
+                video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+                video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+            }
+
+            Ok(Self {
+                video_device,
+                video_context,
+                enumerator,
+                processor,
+                output_tex,
+                output_view,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+            })
+        }
+
+        fn scale(&self, src_bgra: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    src_bgra,
+                    &self.enumerator,
+                    &in_desc,
+                    Some(&mut in_view_opt),
+                )
+            }?;
+            let in_view = in_view_opt.ok_or_else(|| anyhow!("BGRA still input view missing"))?;
             let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -1361,14 +1830,13 @@ mod windows_impl {
                     &streams,
                 )
             };
-            // Drop input view held inside ManuallyDrop cleanly.
             let mut streams = streams;
             unsafe {
                 let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
                 let _ = ManuallyDrop::take(&mut streams[0].pInputSurfaceRight);
             }
             blt_res?;
-            Ok(&self.output_tex)
+            Ok(self.output_tex.clone())
         }
     }
 
@@ -1619,7 +2087,7 @@ mod windows_impl {
                 }
             };
 
-            let gpu_conv = GpuYuvConverter::create(&device, &context, w, h, w, h, false)
+            let mut gpu_conv = GpuYuvConverter::create(&device, &context, w, h, w, h, false)
                 .context("GpuYuvConverter::create failed")?;
 
             // Create synthetic BGRA8 GPU texture filled with a gradient pattern.
@@ -1668,8 +2136,10 @@ mod windows_impl {
                 prefer_codec,
                 false,
             )?;
-            let ev_gen = if is_async {
-                Some(mft.cast::<IMFMediaEventGenerator>()?)
+            let mut event_waiter = if is_async {
+                Some(AsyncMftEventWaiter::new(
+                    mft.cast::<IMFMediaEventGenerator>()?,
+                )?)
             } else {
                 None
             };
@@ -1711,7 +2181,7 @@ mod windows_impl {
                 }
 
                 let mut frame_out: Option<Bytes> = None;
-                if let Some(ev_gen_ref) = &ev_gen {
+                if let Some(waiter) = event_waiter.as_mut() {
                     let deadline = Instant::now() + Duration::from_millis(200);
                     let mut submitted = false;
                     if pending_need_input > 0 {
@@ -1719,73 +2189,74 @@ mod windows_impl {
                         unsafe { mft.ProcessInput(0, &sample, 0) }?;
                         submitted = true;
                     }
-                    while Instant::now() < deadline {
-                        match unsafe { ev_gen_ref.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                            Ok(ev) => {
-                                let t = unsafe { ev.GetType() }.unwrap_or(0);
-                                if t == METransformNeedInput.0 as u32 {
-                                    if !submitted {
-                                        unsafe { mft.ProcessInput(0, &sample, 0) }?;
-                                        submitted = true;
-                                    } else {
-                                        pending_need_input += 1;
-                                    }
-                                } else if t == METransformHaveOutput.0 as u32 {
-                                    let out_info = unsafe { mft.GetOutputStreamInfo(0) }?;
-                                    let mft_provides = (out_info.dwFlags
-                                        & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)
-                                        != 0;
-                                    let out_sample = if mft_provides {
-                                        None
-                                    } else {
-                                        let s = unsafe { MFCreateSample() }?;
-                                        let b = unsafe {
-                                            MFCreateMemoryBuffer(out_info.cbSize.max(512 * 1024))
-                                        }?;
-                                        unsafe { s.AddBuffer(&b)? };
-                                        Some(s)
-                                    };
-                                    let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                                        dwStreamID: 0,
-                                        pSample: ManuallyDrop::new(out_sample),
-                                        dwStatus: 0,
-                                        pEvents: ManuallyDrop::new(None),
-                                    }];
-                                    let mut status = 0u32;
-                                    let res =
-                                        unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
-                                    let prod =
-                                        unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
-                                    let _ev =
-                                        unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
-                                    if res.is_ok()
-                                        && let Some(es) = prod
-                                    {
-                                        let contig = unsafe { es.ConvertToContiguousBuffer() }?;
-                                        let mut ptr: *mut u8 = std::ptr::null_mut();
-                                        let mut len = 0u32;
-                                        let bytes = unsafe {
-                                            contig.Lock(&mut ptr, None, Some(&mut len))?;
-                                            let b = Bytes::copy_from_slice(
-                                                std::slice::from_raw_parts(ptr, len as usize),
-                                            );
-                                            let _ = contig.Unlock();
-                                            b
-                                        };
-                                        frame_out = Some(bytes);
-                                        if submitted {
-                                            break;
-                                        }
-                                    }
-                                }
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let remain_ms = deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, 200) as u32;
+                        let Some(ev) = waiter.next_event(remain_ms)? else {
+                            if submitted && frame_out.is_some() {
+                                break;
                             }
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                                if submitted && frame_out.is_some() {
+                            continue;
+                        };
+                        let t = unsafe { ev.GetType() }.unwrap_or(0);
+                        if t == METransformNeedInput.0 as u32 {
+                            if !submitted {
+                                unsafe { mft.ProcessInput(0, &sample, 0) }?;
+                                submitted = true;
+                            } else {
+                                pending_need_input += 1;
+                            }
+                        } else if t == METransformHaveOutput.0 as u32 {
+                            let out_info = unsafe { mft.GetOutputStreamInfo(0) }?;
+                            let mft_provides = (out_info.dwFlags
+                                & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)
+                                != 0;
+                            let out_sample = if mft_provides {
+                                None
+                            } else {
+                                let s = unsafe { MFCreateSample() }?;
+                                let b = unsafe {
+                                    MFCreateMemoryBuffer(out_info.cbSize.max(512 * 1024))
+                                }?;
+                                unsafe { s.AddBuffer(&b)? };
+                                Some(s)
+                            };
+                            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                                dwStreamID: 0,
+                                pSample: ManuallyDrop::new(out_sample),
+                                dwStatus: 0,
+                                pEvents: ManuallyDrop::new(None),
+                            }];
+                            let mut status = 0u32;
+                            let res = unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
+                            let prod = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
+                            let _ev = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
+                            if res.is_ok()
+                                && let Some(es) = prod
+                            {
+                                let contig = unsafe { es.ConvertToContiguousBuffer() }?;
+                                let mut ptr: *mut u8 = std::ptr::null_mut();
+                                let mut len = 0u32;
+                                let bytes = unsafe {
+                                    contig.Lock(&mut ptr, None, Some(&mut len))?;
+                                    let b = Bytes::copy_from_slice(std::slice::from_raw_parts(
+                                        ptr,
+                                        len as usize,
+                                    ));
+                                    let _ = contig.Unlock();
+                                    b
+                                };
+                                frame_out = Some(bytes);
+                                if submitted {
                                     break;
                                 }
-                                std::thread::sleep(Duration::from_micros(250));
                             }
-                            Err(e) => return Err(e.into()),
                         }
                     }
                 } else {
@@ -1817,6 +2288,15 @@ mod windows_impl {
             } else {
                 0.0
             };
+            // Release all MF/D3D11 COM interfaces BEFORE `_mf` runs `MFShutdown()` and `CoUninitialize()`.
+            let _ = unsafe { mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+            drop(event_waiter);
+            drop(mft);
+            drop(src_tex);
+            drop(gpu_conv);
+            drop(dxgi_manager);
+            drop(context);
+            drop(device);
             Ok(format!(
                 "gpu_encoder_probe OK: {}x{} codec={:?} hw_d3d={} hw_mft={} async_mft={} dxgi_zero_copy={} produced={}/{} keyframes={} total_bytes={} elapsed_ms={:.1} avg_ms_per_frame={:.2} throughput_fps={:.1}",
                 w,
@@ -2057,6 +2537,7 @@ mod windows_impl {
         DxgiDupl {
             duplication: IDXGIOutputDuplication,
             last_bgra_tex: Option<ID3D11Texture2D>,
+            hide_cursor: bool,
         },
         Gdi {
             left: i32,
@@ -2070,21 +2551,29 @@ mod windows_impl {
         },
     }
 
-    pub struct WgcMfPipeline {
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        _dxgi_manager: Option<IMFDXGIDeviceManager>,
-        source: CaptureSource,
+    /// Holds every COM, WinRT/WGC, D3D11, DXGI, and Media Foundation object inside an explicit
+    /// inner struct so `WgcMfPipeline::drop` releases ALL interfaces cleanly BEFORE invoking
+    /// `MFShutdown()` and `CoUninitialize()` (eliminating COM/MF teardown UB).
+    struct WgcMfResources {
+        event_waiter: Option<AsyncMftEventWaiter>,
         mft: IMFTransform,
-        event_gen: Option<IMFMediaEventGenerator>,
+        gpu_conv: Option<GpuYuvConverter>,
+        still_scaler: Option<GpuBgraScaler>,
+        staging_yuv: Option<ID3D11Texture2D>,
+        staging_bgra: Option<ID3D11Texture2D>,
+        still_staging_bgra: Option<ID3D11Texture2D>,
+        source: CaptureSource,
+        _dxgi_manager: Option<IMFDXGIDeviceManager>,
+        context: ID3D11DeviceContext,
+        device: ID3D11Device,
+    }
+
+    pub struct WgcMfPipeline {
+        resources: Option<WgcMfResources>,
         is_async_mft: bool,
         pub is_hw_encoder: bool,
         pub dxgi_zero_copy: bool,
         pub is_ten_bit: bool,
-        gpu_conv: Option<GpuYuvConverter>,
-        staging_yuv: Option<ID3D11Texture2D>,
-        staging_bgra: Option<ID3D11Texture2D>,
-        still_staging_bgra: Option<ID3D11Texture2D>,
         yuv_buf: Vec<u8>,
         has_valid_frame: bool,
         pub enc_width: u16,
@@ -2095,6 +2584,7 @@ mod windows_impl {
         gop_id: u32,
         frame_id: u32,
         pending_need_input: u32,
+        mf_started: bool,
         com_initialized: bool,
     }
 
@@ -2209,17 +2699,34 @@ mod windows_impl {
                 let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
             }
             let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            // Declared FIRST so if any error returns early, all local COM/WGC/D3D11/MF objects
+            // created afterwards drop BEFORE `ShutdownGuard` invokes `MFShutdown` & `CoUninitialize`.
+            struct ShutdownGuard {
+                com_initialized: bool,
+                mf_started: bool,
+            }
+            impl Drop for ShutdownGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        if self.mf_started {
+                            let _ = MFShutdown();
+                        }
+                        if self.com_initialized {
+                            CoUninitialize();
+                        }
+                    }
+                }
+            }
+            let mut shutdown_guard = ShutdownGuard {
+                com_initialized,
+                mf_started: false,
+            };
 
             let hmonitor = resolve_target_hmonitor(
                 config.prefer_virtual_display,
                 extras.target_device_name.as_deref(),
             )
-            .ok_or_else(|| {
-                if com_initialized {
-                    unsafe { CoUninitialize() };
-                }
-                anyhow!("no active monitor found for capture")
-            })?;
+            .ok_or_else(|| anyhow!("no active target monitor found for capture"))?;
 
             // Under `LocalSystem` (VelaHostService --session-agent), WinRT WGC is blocked by
             // Windows CaptureService isolation, so prefer zero-copy DXGI Desktop Duplication first,
@@ -2229,7 +2736,8 @@ mod windows_impl {
                 match open_dxgi_duplication_for_monitor(hmonitor) {
                     Ok((d, c, dupl, w, h)) => {
                         tracing::info!(
-                            "[vela-win-capture] using zero-copy DXGI Desktop Duplication ({w}x{h}, system=true)"
+                            "[vela-win-capture] using zero-copy DXGI Desktop Duplication ({w}x{h}, system=true, hide_cursor={})",
+                            config.hide_cursor
                         );
                         Ok((
                             d,
@@ -2237,6 +2745,7 @@ mod windows_impl {
                             CaptureSource::DxgiDupl {
                                 duplication: dupl,
                                 last_bgra_tex: None,
+                                hide_cursor: config.hide_cursor,
                             },
                             w,
                             h,
@@ -2269,6 +2778,7 @@ mod windows_impl {
                                     CaptureSource::DxgiDupl {
                                         duplication: dupl,
                                         last_bgra_tex: None,
+                                        hide_cursor: config.hide_cursor,
                                     },
                                     w,
                                     h,
@@ -2279,22 +2789,15 @@ mod windows_impl {
                 }
             };
 
-            let (device, context, source, mon_w, mon_h) = match opened {
-                Ok(v) => v,
-                Err(err) => {
-                    if com_initialized {
-                        unsafe { CoUninitialize() };
-                    }
-                    return Err(err).context(
-                        "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
-                    );
-                }
-            };
+            let (device, context, source, mon_w, mon_h) = opened.context(
+                "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
+            )?;
 
             let (enc_width, enc_height) =
                 compute_encode_dimensions(mon_w, mon_h, config.width, config.height);
 
             unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup failed")?;
+            shutdown_guard.mf_started = true;
 
             let dxgi_manager = {
                 let mut reset_token = 0u32;
@@ -2439,30 +2942,42 @@ mod windows_impl {
                 }
             };
 
-            let event_gen = if is_async_mft {
-                Some(
-                    mft.cast::<IMFMediaEventGenerator>()
-                        .context("Async MFT missing IMFMediaEventGenerator")?,
-                )
+            let event_waiter = if is_async_mft {
+                let ev_gen = mft
+                    .cast::<IMFMediaEventGenerator>()
+                    .context("Async MFT missing IMFMediaEventGenerator")?;
+                Some(AsyncMftEventWaiter::new(ev_gen)?)
             } else {
                 None
             };
 
-            Ok(Self {
-                device,
-                context,
-                _dxgi_manager: dxgi_manager,
-                source,
+            let resources = WgcMfResources {
+                event_waiter,
                 mft,
-                event_gen,
-                is_async_mft,
-                is_hw_encoder,
-                dxgi_zero_copy: dxgi_zero_copy && gpu_conv.is_some(),
-                is_ten_bit,
                 gpu_conv,
+                still_scaler: None,
                 staging_yuv: None,
                 staging_bgra: None,
                 still_staging_bgra: None,
+                source,
+                _dxgi_manager: dxgi_manager,
+                context,
+                device,
+            };
+
+            // Ownership of MFStartup & CoInitializeEx now transfers to `WgcMfPipeline`.
+            let mf_started = shutdown_guard.mf_started;
+            let com_initialized = shutdown_guard.com_initialized;
+            shutdown_guard.mf_started = false;
+            shutdown_guard.com_initialized = false;
+
+            let has_gpu_conv = resources_has_gpu_conv(&resources);
+            Ok(Self {
+                resources: Some(resources),
+                is_async_mft,
+                is_hw_encoder,
+                dxgi_zero_copy: dxgi_zero_copy && has_gpu_conv,
+                is_ten_bit,
                 yuv_buf: Vec::new(),
                 has_valid_frame: false,
                 enc_width,
@@ -2473,18 +2988,41 @@ mod windows_impl {
                 gop_id: 0,
                 frame_id: 0,
                 pending_need_input: 0,
+                mf_started,
                 com_initialized,
             })
         }
 
+        fn res(&self) -> Result<&WgcMfResources> {
+            self.resources
+                .as_ref()
+                .ok_or_else(|| anyhow!("WgcMfPipeline resources already released"))
+        }
+
+        fn res_mut(&mut self) -> Result<&mut WgcMfResources> {
+            self.resources
+                .as_mut()
+                .ok_or_else(|| anyhow!("WgcMfPipeline resources already released"))
+        }
+
         pub fn set_hide_cursor(&mut self, hide: bool) {
-            if let CaptureSource::Wgc { session, .. } = &self.source {
-                let _ = session.SetIsCursorCaptureEnabled(!hide);
+            if let Some(res) = self.resources.as_mut() {
+                match &mut res.source {
+                    CaptureSource::Wgc { session, .. } => {
+                        let _ = session.SetIsCursorCaptureEnabled(!hide);
+                    }
+                    CaptureSource::DxgiDupl { hide_cursor, .. } => {
+                        *hide_cursor = hide;
+                    }
+                    CaptureSource::Gdi { .. } => {}
+                }
             }
         }
 
         pub fn set_bitrate_kbps(&mut self, kbps: u32) {
-            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+            if let Some(res) = self.resources.as_ref()
+                && let Ok(codec_api) = res.mft.cast::<ICodecAPI>()
+            {
                 let bps = kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
                 let v = VARIANT::from(bps);
                 unsafe {
@@ -2494,7 +3032,9 @@ mod windows_impl {
         }
 
         fn trigger_force_keyframe(&self) {
-            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+            if let Some(res) = self.resources.as_ref()
+                && let Ok(codec_api) = res.mft.cast::<ICodecAPI>()
+            {
                 let v = VARIANT::from(1u32);
                 unsafe {
                     let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
@@ -2503,28 +3043,35 @@ mod windows_impl {
         }
 
         fn convert_src_texture(&mut self, src_tex: &ID3D11Texture2D) -> Result<()> {
-            if let Some(conv) = &mut self.gpu_conv {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { src_tex.GetDesc(&mut desc) };
-                if (desc.Width != conv.src_w || desc.Height != conv.src_h)
-                    && let Ok(rebuilt) = GpuYuvConverter::create(
-                        &self.device,
-                        &self.context,
-                        desc.Width,
-                        desc.Height,
-                        conv.dst_w,
-                        conv.dst_h,
-                        conv.is_p010,
-                    )
-                {
-                    *conv = rebuilt;
+            let dxgi_zero_copy = self.dxgi_zero_copy;
+            let (readback_info, need_cpu_fallback) = {
+                let res = self.res_mut()?;
+                if let Some(conv) = &mut res.gpu_conv {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut desc) };
+                    if (desc.Width != conv.src_w || desc.Height != conv.src_h)
+                        && let Ok(rebuilt) = GpuYuvConverter::create(
+                            &res.device,
+                            &res.context,
+                            desc.Width,
+                            desc.Height,
+                            conv.dst_w,
+                            conv.dst_h,
+                            conv.is_p010,
+                        )
+                    {
+                        *conv = rebuilt;
+                    }
+                    let yuv_tex = conv.convert(src_tex)?.clone();
+                    let is_p010 = conv.is_p010;
+                    ((!dxgi_zero_copy).then_some((yuv_tex, is_p010)), false)
+                } else {
+                    (None, true)
                 }
-                let yuv_tex = conv.convert(src_tex)?.clone();
-                let is_p010 = conv.is_p010;
-                if !self.dxgi_zero_copy {
-                    self.readback_yuv_texture(&yuv_tex, is_p010)?;
-                }
-            } else {
+            };
+            if let Some((yuv_tex, is_p010)) = readback_info {
+                self.readback_yuv_texture(&yuv_tex, is_p010)?;
+            } else if need_cpu_fallback {
                 self.readback_bgra_cpu_nv12(src_tex)?;
             }
             self.has_valid_frame = true;
@@ -2535,128 +3082,143 @@ mod windows_impl {
             &mut self,
             force_keyframe: bool,
         ) -> Result<Option<EncodedVideoFrame>> {
-            let got_new_frame = match &mut self.source {
-                CaptureSource::Wgc {
-                    frame_pool,
-                    last_capture_frame,
-                    ..
-                } => {
-                    let mut latest_frame = None;
-                    while let Ok(frame) = frame_pool.TryGetNextFrame() {
-                        latest_frame = Some(frame);
+            let acquired_tex: Option<ID3D11Texture2D> = {
+                let res = self.res_mut()?;
+                match &mut res.source {
+                    CaptureSource::Wgc {
+                        frame_pool,
+                        last_capture_frame,
+                        ..
+                    } => {
+                        let mut latest_frame = None;
+                        while let Ok(frame) = frame_pool.TryGetNextFrame() {
+                            latest_frame = Some(frame);
+                        }
+                        if let Some(frame) = latest_frame {
+                            let surface = frame.Surface()?;
+                            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                            let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+                            *last_capture_frame = Some(frame);
+                            Some(src_tex)
+                        } else {
+                            None
+                        }
                     }
-                    if let Some(frame) = latest_frame {
-                        let surface = frame.Surface()?;
-                        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-                        let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-                        *last_capture_frame = Some(frame);
-                        self.convert_src_texture(&src_tex)?;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                CaptureSource::DxgiDupl {
-                    duplication,
-                    last_bgra_tex,
-                } => {
-                    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                    let mut res_opt: Option<IDXGIResource> = None;
-                    let acquire =
-                        unsafe { duplication.AcquireNextFrame(0, &mut info, &mut res_opt) };
-                    match acquire {
-                        Ok(()) => {
-                            let res_tex: Result<Option<ID3D11Texture2D>> = (|| {
-                                if let Some(res) = res_opt {
-                                    let src_tex: ID3D11Texture2D = res.cast()?;
-                                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                                    unsafe { src_tex.GetDesc(&mut desc) };
-                                    let need_alloc = match last_bgra_tex.as_ref() {
-                                        None => true,
-                                        Some(t) => {
-                                            let mut cur = D3D11_TEXTURE2D_DESC::default();
-                                            unsafe { t.GetDesc(&mut cur) };
-                                            cur.Width != desc.Width
-                                                || cur.Height != desc.Height
-                                                || cur.Format != desc.Format
+                    CaptureSource::DxgiDupl {
+                        duplication,
+                        last_bgra_tex,
+                        hide_cursor,
+                    } => {
+                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                        let mut res_opt: Option<IDXGIResource> = None;
+                        let acquire =
+                            unsafe { duplication.AcquireNextFrame(0, &mut info, &mut res_opt) };
+                        match acquire {
+                            Ok(()) => {
+                                let should_copy = dxgi_should_process_frame(
+                                    info.AccumulatedFrames,
+                                    info.LastPresentTime,
+                                    last_bgra_tex.is_some(),
+                                    *hide_cursor,
+                                );
+                                let res_tex: Result<Option<ID3D11Texture2D>> = if !should_copy {
+                                    Ok(None)
+                                } else {
+                                    (|| {
+                                        if let Some(res_obj) = res_opt {
+                                            let src_tex: ID3D11Texture2D = res_obj.cast()?;
+                                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                            unsafe { src_tex.GetDesc(&mut desc) };
+                                            let need_alloc = match last_bgra_tex.as_ref() {
+                                                None => true,
+                                                Some(t) => {
+                                                    let mut cur = D3D11_TEXTURE2D_DESC::default();
+                                                    unsafe { t.GetDesc(&mut cur) };
+                                                    cur.Width != desc.Width
+                                                        || cur.Height != desc.Height
+                                                        || cur.Format != desc.Format
+                                                }
+                                            };
+                                            if need_alloc {
+                                                let mut cdesc = desc;
+                                                cdesc.Usage = D3D11_USAGE_DEFAULT;
+                                                cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
+                                                    | D3D11_BIND_RENDER_TARGET.0)
+                                                    as u32;
+                                                cdesc.CPUAccessFlags = 0;
+                                                cdesc.MiscFlags = 0;
+                                                let mut copy_tex: Option<ID3D11Texture2D> = None;
+                                                unsafe {
+                                                    res.device.CreateTexture2D(
+                                                        &cdesc,
+                                                        None,
+                                                        Some(&mut copy_tex),
+                                                    )
+                                                }?;
+                                                *last_bgra_tex = copy_tex;
+                                            }
+                                            if let Some(dst_tex) = last_bgra_tex.as_ref() {
+                                                unsafe {
+                                                    res.context.CopyResource(dst_tex, &src_tex);
+                                                }
+                                                return Ok(Some(dst_tex.clone()));
+                                            }
                                         }
-                                    };
-                                    if need_alloc {
-                                        let mut cdesc = desc;
-                                        cdesc.Usage = D3D11_USAGE_DEFAULT;
-                                        cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
-                                            | D3D11_BIND_RENDER_TARGET.0)
-                                            as u32;
-                                        cdesc.CPUAccessFlags = 0;
-                                        cdesc.MiscFlags = 0;
-                                        let mut copy_tex: Option<ID3D11Texture2D> = None;
-                                        unsafe {
-                                            self.device.CreateTexture2D(
-                                                &cdesc,
-                                                None,
-                                                Some(&mut copy_tex),
-                                            )
-                                        }?;
-                                        *last_bgra_tex = copy_tex;
-                                    }
-                                    if let Some(dst_tex) = last_bgra_tex.as_ref() {
-                                        unsafe { self.context.CopyResource(dst_tex, &src_tex) };
-                                        return Ok(Some(dst_tex.clone()));
-                                    }
-                                }
-                                Ok(None)
-                            })(
-                            );
-                            let _ = unsafe { duplication.ReleaseFrame() };
-                            if let Some(copied) = res_tex? {
-                                self.convert_src_texture(&copied)?;
-                                true
-                            } else {
-                                false
+                                        Ok(None)
+                                    })()
+                                };
+                                let _ = unsafe { duplication.ReleaseFrame() };
+                                res_tex?
                             }
+                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
+                            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                                return Err(anyhow!(
+                                    "DXGI Desktop Duplication access lost (desktop switched or mode changed)"
+                                ));
+                            }
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
-                        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                            return Err(anyhow!(
-                                "DXGI Desktop Duplication access lost (desktop switched or mode changed)"
-                            ));
+                    }
+                    CaptureSource::Gdi {
+                        left,
+                        top,
+                        width,
+                        height,
+                        bgra_buf,
+                        upload_tex,
+                        last_hash,
+                        has_frame,
+                    } => {
+                        capture_monitor_gdi_bgra(*left, *top, *width, *height, bgra_buf)?;
+                        let h = fnv1a_sample_hash(bgra_buf);
+                        if !*has_frame || h != *last_hash {
+                            *last_hash = h;
+                            *has_frame = true;
+                            let row_pitch = (*width) * 4;
+                            let upload_clone = upload_tex.clone();
+                            unsafe {
+                                res.context.UpdateSubresource(
+                                    &upload_clone,
+                                    0,
+                                    None,
+                                    bgra_buf.as_ptr().cast(),
+                                    row_pitch,
+                                    0,
+                                );
+                            }
+                            Some(upload_clone)
+                        } else {
+                            None
                         }
-                        Err(e) => return Err(e.into()),
                     }
                 }
-                CaptureSource::Gdi {
-                    left,
-                    top,
-                    width,
-                    height,
-                    bgra_buf,
-                    upload_tex,
-                    last_hash,
-                    has_frame,
-                } => {
-                    capture_monitor_gdi_bgra(*left, *top, *width, *height, bgra_buf)?;
-                    let h = fnv1a_sample_hash(bgra_buf);
-                    if !*has_frame || h != *last_hash {
-                        *last_hash = h;
-                        *has_frame = true;
-                        let row_pitch = (*width) * 4;
-                        let upload_clone = upload_tex.clone();
-                        unsafe {
-                            self.context.UpdateSubresource(
-                                &upload_clone,
-                                0,
-                                None,
-                                bgra_buf.as_ptr().cast(),
-                                row_pitch,
-                                0,
-                            );
-                        }
-                        self.convert_src_texture(&upload_clone)?;
-                        true
-                    } else {
-                        false
-                    }
-                }
+            };
+
+            let got_new_frame = if let Some(tex) = acquired_tex {
+                self.convert_src_texture(&tex)?;
+                true
+            } else {
+                false
             };
 
             if !got_new_frame && !(force_keyframe && self.has_valid_frame) {
@@ -2696,16 +3258,16 @@ mod windows_impl {
             Ok(Some(EncodedVideoFrame { header, payload }))
         }
 
-        /// Copies the last captured GPU BGRA texture ONCE to a lazily-allocated `D3D11_USAGE_STAGING`
-        /// texture and encodes a crisp lossless PNG [`EncodedStillFrame`].
-        pub fn capture_still_frame(
+        /// GPU-downscales (when needed) and copies the last captured BGRA frame into `out_buf`,
+        /// immediately unmapping D3D11 staging memory so PNG encoding runs 100% off the capture thread.
+        pub fn capture_still_raw_into(
             &mut self,
-            gop_id: u32,
-            frame_id: u32,
-        ) -> Result<Option<EncodedStillFrame>> {
+            out_buf: &mut Vec<u8>,
+        ) -> Result<Option<(u32, u32, usize, u32)>> {
             let target_cap = u32::from(self.enc_width.max(self.enc_height))
                 .min(still_frame::STILL_MAX_LONG_EDGE);
-            let src_tex: ID3D11Texture2D = match &self.source {
+            let res = self.res_mut()?;
+            let src_tex: ID3D11Texture2D = match &res.source {
                 CaptureSource::Wgc {
                     last_capture_frame, ..
                 } => {
@@ -2732,81 +3294,125 @@ mod windows_impl {
                     if !*has_frame || bgra_buf.is_empty() {
                         return Ok(None);
                     }
-                    let encoded = still_frame::build_still_frame_png(
-                        gop_id,
-                        frame_id,
-                        bgra_buf,
-                        *width,
-                        *height,
-                        (*width as usize) * 4,
-                        target_cap,
-                    )?;
-                    return Ok(Some(encoded));
+                    out_buf.clear();
+                    out_buf.extend_from_slice(bgra_buf);
+                    return Ok(Some((*width, *height, (*width as usize) * 4, target_cap)));
                 }
             };
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut desc) };
-            let needs_recreate = match &self.still_staging_bgra {
+            let (cap_w, cap_h) =
+                still_frame::cap_still_dimensions(desc.Width, desc.Height, target_cap);
+
+            // GPU-downscale oversized (e.g. 4K) captures via VideoProcessorBlt BEFORE staging readback.
+            let copy_source =
+                if cap_w > 0 && cap_h > 0 && (cap_w < desc.Width || cap_h < desc.Height) {
+                    let need_new_scaler = match res.still_scaler.as_ref() {
+                        None => true,
+                        Some(s) => {
+                            s.src_w != desc.Width
+                                || s.src_h != desc.Height
+                                || s.dst_w != cap_w
+                                || s.dst_h != cap_h
+                        }
+                    };
+                    if need_new_scaler {
+                        res.still_scaler = GpuBgraScaler::create(
+                            &res.device,
+                            &res.context,
+                            desc.Width,
+                            desc.Height,
+                            cap_w,
+                            cap_h,
+                        )
+                        .ok();
+                    }
+                    match res
+                        .still_scaler
+                        .as_ref()
+                        .and_then(|s| s.scale(&src_tex).ok())
+                    {
+                        Some(scaled_tex) => scaled_tex,
+                        None => src_tex,
+                    }
+                } else {
+                    src_tex
+                };
+
+            let mut copy_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { copy_source.GetDesc(&mut copy_desc) };
+
+            let needs_recreate = match &res.still_staging_bgra {
                 None => true,
                 Some(tex) => {
                     let mut cur = D3D11_TEXTURE2D_DESC::default();
                     unsafe { tex.GetDesc(&mut cur) };
-                    cur.Width != desc.Width
-                        || cur.Height != desc.Height
-                        || cur.Format != desc.Format
+                    cur.Width != copy_desc.Width
+                        || cur.Height != copy_desc.Height
+                        || cur.Format != copy_desc.Format
                 }
             };
             if needs_recreate {
-                let mut sdesc = desc;
+                let mut sdesc = copy_desc;
                 sdesc.Usage = D3D11_USAGE_STAGING;
                 sdesc.BindFlags = 0;
                 sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 sdesc.MiscFlags = 0;
                 let mut tex: Option<ID3D11Texture2D> = None;
-                unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
-                self.still_staging_bgra = tex;
+                unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                res.still_staging_bgra = tex;
             }
-            let staging = self
+            let staging = res
                 .still_staging_bgra
                 .as_ref()
                 .ok_or_else(|| anyhow!("still BGRA staging texture missing"))?
                 .clone();
 
-            unsafe { self.context.CopyResource(&staging, &src_tex) };
+            unsafe { res.context.CopyResource(&staging, &copy_source) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
-                self.context
+                res.context
                     .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             }?;
             let row_pitch = mapped.RowPitch as usize;
-            let total = row_pitch.saturating_mul(desc.Height as usize);
-            let encoded = {
-                let bgra_slice =
-                    unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
-                still_frame::build_still_frame_png(
-                    gop_id,
-                    frame_id,
-                    bgra_slice,
-                    desc.Width,
-                    desc.Height,
-                    row_pitch,
-                    target_cap,
-                )
-            };
-            unsafe { self.context.Unmap(&staging, 0) };
-            encoded.map(Some)
+            let dst_stride = (copy_desc.Width as usize) * 4;
+            let height = copy_desc.Height as usize;
+            let total_src = row_pitch.saturating_mul(height);
+            out_buf.resize(dst_stride.saturating_mul(height), 0);
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_src) };
+            for y in 0..height {
+                let s0 = y * row_pitch;
+                let d0 = y * dst_stride;
+                out_buf[d0..d0 + dst_stride].copy_from_slice(&src_slice[s0..s0 + dst_stride]);
+            }
+            // Immediately Unmap staging texture BEFORE any PNG encoding begins!
+            unsafe { res.context.Unmap(&staging, 0) };
+
+            Ok(Some((
+                copy_desc.Width,
+                copy_desc.Height,
+                dst_stride,
+                target_cap,
+            )))
         }
 
         fn build_input_sample(&self, pts_us: u64) -> Result<IMFSample> {
+            let res = self.res()?;
             let sample = unsafe { MFCreateSample() }?;
             let duration_100ns = (10_000_000i64 / i64::from(self.fps.max(15))).max(83_333);
             if self.dxgi_zero_copy
-                && let Some(conv) = &self.gpu_conv
+                && let Some(conv) = &res.gpu_conv
             {
                 let buf = unsafe {
-                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &conv.output_tex, 0, false)
+                    MFCreateDXGISurfaceBuffer(
+                        &ID3D11Texture2D::IID,
+                        conv.current_output_tex(),
+                        0,
+                        false,
+                    )
                 }?;
                 // NV12 uses 1.5 bytes/px (`w*h*3/2`); P010 uses 3.0 bytes/px (`w*h*3`).
                 let yuv_len = if conv.is_p010 {
@@ -2841,14 +3447,19 @@ mod windows_impl {
         }
 
         fn encode_sync(&mut self, sample: &IMFSample) -> Result<Option<Bytes>> {
-            unsafe { self.mft.ProcessInput(0, sample, 0) }?;
-            self.drain_mft_output()
+            let mft = self.res()?.mft.clone();
+            unsafe { mft.ProcessInput(0, sample, 0) }?;
+            Self::drain_mft_output(&mft)
         }
 
         fn encode_async(&mut self, sample: &IMFSample) -> Result<Option<Bytes>> {
-            let Some(ev_gen) = self.event_gen.clone() else {
+            let has_waiter = self
+                .resources
+                .as_ref()
+                .is_some_and(|r| r.event_waiter.is_some());
+            if !has_waiter {
                 return self.encode_sync(sample);
-            };
+            }
             let deadline = Instant::now() + Duration::from_millis(80);
             let mut submitted = false;
             let mut latest_output: Option<Bytes> = None;
@@ -2856,45 +3467,58 @@ mod windows_impl {
             // If a prior METransformNeedInput token is already available, submit immediately.
             if self.pending_need_input > 0 {
                 self.pending_need_input -= 1;
-                unsafe { self.mft.ProcessInput(0, sample, 0) }?;
+                let mft = self.res()?.mft.clone();
+                unsafe { mft.ProcessInput(0, sample, 0) }?;
                 submitted = true;
             }
 
-            while Instant::now() < deadline {
-                let ev_res = unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
-                match ev_res {
-                    Ok(ev) => {
-                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                        if ev_type == METransformNeedInput.0 as u32 {
-                            if !submitted {
-                                unsafe { self.mft.ProcessInput(0, sample, 0) }?;
-                                submitted = true;
-                            } else {
-                                self.pending_need_input = self.pending_need_input.saturating_add(1);
-                            }
-                        } else if ev_type == METransformHaveOutput.0 as u32
-                            && let Some(bytes) = self.drain_mft_output()?
-                        {
-                            latest_output = Some(bytes);
-                            if submitted {
-                                break;
-                            }
-                        }
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remain_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 80) as u32;
+                let (mft, next_ev) = {
+                    let res = self.res_mut()?;
+                    let mft = res.mft.clone();
+                    let ev = res
+                        .event_waiter
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("AsyncMftEventWaiter missing"))?
+                        .next_event(remain_ms)?;
+                    (mft, ev)
+                };
+                let Some(ev) = next_ev else {
+                    if submitted && latest_output.is_some() {
+                        break;
                     }
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        if submitted && latest_output.is_some() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_micros(500));
+                    continue;
+                };
+                let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                if ev_type == METransformNeedInput.0 as u32 {
+                    if !submitted {
+                        unsafe { mft.ProcessInput(0, sample, 0) }?;
+                        submitted = true;
+                    } else {
+                        self.pending_need_input = self.pending_need_input.saturating_add(1);
                     }
-                    Err(e) => return Err(e.into()),
+                } else if ev_type == METransformHaveOutput.0 as u32
+                    && let Some(bytes) = Self::drain_mft_output(&mft)?
+                {
+                    latest_output = Some(bytes);
+                    if submitted {
+                        break;
+                    }
                 }
             }
             Ok(latest_output)
         }
 
-        fn drain_mft_output(&self) -> Result<Option<Bytes>> {
-            let out_info = unsafe { self.mft.GetOutputStreamInfo(0) }?;
+        fn drain_mft_output(mft: &IMFTransform) -> Result<Option<Bytes>> {
+            let out_info = unsafe { mft.GetOutputStreamInfo(0) }?;
             let mft_provides =
                 (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
             let out_sample = if mft_provides {
@@ -2913,21 +3537,22 @@ mod windows_impl {
                 pEvents: ManuallyDrop::new(None),
             }];
             let mut status: u32 = 0;
-            let out_res = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
+            let out_res = unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
             let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
             let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
             if let Err(err) = out_res {
                 if err.code() == MF_E_TRANSFORM_STREAM_CHANGE {
                     // Refresh output media type after format negotiation update.
-                    if let Ok(new_type) = unsafe { self.mft.GetOutputAvailableType(0, 0) } {
-                        let _ = unsafe { self.mft.SetOutputType(0, &new_type, 0) };
+                    if let Ok(new_type) = unsafe { mft.GetOutputAvailableType(0, 0) } {
+                        let _ = unsafe { mft.SetOutputType(0, &new_type, 0) };
                     }
                     return Ok(None);
                 }
                 if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
                     return Ok(None);
                 }
-                return Ok(None);
+                // Propagate non-transient MFT / DXGI errors so capture recovery triggers cleanly.
+                return Err(err).context("IMFTransform::ProcessOutput failed");
             }
             let Some(encoded_sample) = produced else {
                 return Ok(None);
@@ -2948,38 +3573,39 @@ mod windows_impl {
         fn readback_yuv_texture(&mut self, yuv_tex: &ID3D11Texture2D, is_p010: bool) -> Result<()> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { yuv_tex.GetDesc(&mut desc) };
-            let needs_recreate = match &self.staging_yuv {
-                None => true,
-                Some(tex) => {
-                    let mut cur = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { tex.GetDesc(&mut cur) };
-                    cur.Width != desc.Width
-                        || cur.Height != desc.Height
-                        || cur.Format != desc.Format
+            let (staging, context) = {
+                let res = self.res_mut()?;
+                let needs_recreate = match &res.staging_yuv {
+                    None => true,
+                    Some(tex) => {
+                        let mut cur = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { tex.GetDesc(&mut cur) };
+                        cur.Width != desc.Width
+                            || cur.Height != desc.Height
+                            || cur.Format != desc.Format
+                    }
+                };
+                if needs_recreate {
+                    let mut sdesc = desc;
+                    sdesc.Usage = D3D11_USAGE_STAGING;
+                    sdesc.BindFlags = 0;
+                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    sdesc.MiscFlags = 0;
+                    let mut tex: Option<ID3D11Texture2D> = None;
+                    unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                    res.staging_yuv = tex;
                 }
+                let staging = res
+                    .staging_yuv
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("YUV staging texture missing"))?
+                    .clone();
+                (staging, res.context.clone())
             };
-            if needs_recreate {
-                let mut sdesc = desc;
-                sdesc.Usage = D3D11_USAGE_STAGING;
-                sdesc.BindFlags = 0;
-                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                sdesc.MiscFlags = 0;
-                let mut tex: Option<ID3D11Texture2D> = None;
-                unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
-                self.staging_yuv = tex;
-            }
-            let staging = self
-                .staging_yuv
-                .as_ref()
-                .ok_or_else(|| anyhow!("YUV staging texture missing"))?
-                .clone();
-            unsafe { self.context.CopyResource(&staging, yuv_tex) };
+            unsafe { context.CopyResource(&staging, yuv_tex) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                self.context
-                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            }?;
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
             let w = self.enc_width as usize;
             let h = self.enc_height as usize;
             let row_bytes = if is_p010 { w * 2 } else { w };
@@ -2993,43 +3619,44 @@ mod windows_impl {
                 let d0 = row * row_bytes;
                 self.yuv_buf[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
             }
-            unsafe { self.context.Unmap(&staging, 0) };
+            unsafe { context.Unmap(&staging, 0) };
             Ok(())
         }
 
         fn readback_bgra_cpu_nv12(&mut self, src_tex: &ID3D11Texture2D) -> Result<()> {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut desc) };
-            let needs_recreate = match &self.staging_bgra {
-                None => true,
-                Some(tex) => {
-                    let mut cur = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { tex.GetDesc(&mut cur) };
-                    cur.Width != desc.Width || cur.Height != desc.Height
+            let (staging, context) = {
+                let res = self.res_mut()?;
+                let needs_recreate = match &res.staging_bgra {
+                    None => true,
+                    Some(tex) => {
+                        let mut cur = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { tex.GetDesc(&mut cur) };
+                        cur.Width != desc.Width || cur.Height != desc.Height
+                    }
+                };
+                if needs_recreate {
+                    let mut sdesc = desc;
+                    sdesc.Usage = D3D11_USAGE_STAGING;
+                    sdesc.BindFlags = 0;
+                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    sdesc.MiscFlags = 0;
+                    let mut tex: Option<ID3D11Texture2D> = None;
+                    unsafe { res.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
+                    res.staging_bgra = tex;
                 }
+                let staging = res
+                    .staging_bgra
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("BGRA staging texture missing"))?
+                    .clone();
+                (staging, res.context.clone())
             };
-            if needs_recreate {
-                let mut sdesc = desc;
-                sdesc.Usage = D3D11_USAGE_STAGING;
-                sdesc.BindFlags = 0;
-                sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                sdesc.MiscFlags = 0;
-                let mut tex: Option<ID3D11Texture2D> = None;
-                unsafe { self.device.CreateTexture2D(&sdesc, None, Some(&mut tex)) }?;
-                self.staging_bgra = tex;
-            }
-            let staging = self
-                .staging_bgra
-                .as_ref()
-                .ok_or_else(|| anyhow!("BGRA staging texture missing"))?
-                .clone();
-            unsafe { self.context.CopyResource(&staging, src_tex) };
+            unsafe { context.CopyResource(&staging, src_tex) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                self.context
-                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            }?;
+            unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
             let row_pitch = mapped.RowPitch as usize;
             let total = row_pitch.saturating_mul(desc.Height as usize);
             let bgra_slice =
@@ -3041,24 +3668,37 @@ mod windows_impl {
                 row_pitch,
                 &mut self.yuv_buf,
             );
-            unsafe { self.context.Unmap(&staging, 0) };
+            unsafe { context.Unmap(&staging, 0) };
             Ok(())
         }
     }
 
+    fn resources_has_gpu_conv(res: &WgcMfResources) -> bool {
+        res.gpu_conv.is_some()
+    }
+
     impl Drop for WgcMfPipeline {
         fn drop(&mut self) {
-            if let CaptureSource::Wgc {
-                frame_pool,
-                last_capture_frame,
-                ..
-            } = &mut self.source
-            {
-                *last_capture_frame = None;
-                let _ = frame_pool.Close();
+            if let Some(mut res) = self.resources.take() {
+                let _ = unsafe { res.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+                if let CaptureSource::Wgc {
+                    frame_pool,
+                    session,
+                    last_capture_frame,
+                } = &mut res.source
+                {
+                    *last_capture_frame = None;
+                    let _ = session.Close();
+                    let _ = frame_pool.Close();
+                }
+                // Drop EVERY COM, WinRT/WGC, D3D11, DXGI, and Media Foundation interface
+                // strictly BEFORE `MFShutdown()` and `CoUninitialize()`.
+                drop(res);
             }
             unsafe {
-                let _ = MFShutdown();
+                if self.mf_started {
+                    let _ = MFShutdown();
+                }
                 if self.com_initialized {
                     CoUninitialize();
                 }
@@ -3303,5 +3943,30 @@ mod tests {
         control.stop();
         handle.join().expect("capture thread should exit cleanly");
         assert!(stop_at.elapsed() < std::time::Duration::from_millis(250));
+    }
+
+    #[test]
+    fn dxgi_pointer_only_frames_skipped_when_hide_cursor_enabled_and_pacer_bounds_120hz() {
+        assert_eq!(YUV_RING_SLOTS, 3);
+        // Initial frame must always be processed even if LastPresentTime == 0.
+        assert!(dxgi_should_process_frame(0, 0, false, true));
+        // Subsequent pointer-only updates must be skipped when hide_cursor is enabled.
+        assert!(!dxgi_should_process_frame(0, 0, true, true));
+        // Real desktop updates must always be processed.
+        assert!(dxgi_should_process_frame(1, 0, true, true));
+        assert!(dxgi_should_process_frame(0, 12345, true, true));
+
+        let now = std::time::Instant::now();
+        let budget = std::time::Duration::from_micros(8_333);
+        let mut deadline = now + budget;
+        let wait = compute_next_frame_wait(now, &mut deadline, budget).unwrap();
+        assert_eq!(wait, std::time::Duration::from_millis(8));
+        assert_eq!(
+            compute_next_frame_wait(now + budget, &mut deadline, budget),
+            None
+        );
+
+        let pacer = HighResPacer::new();
+        pacer.wait(std::time::Duration::from_millis(1));
     }
 }

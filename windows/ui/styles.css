@@ -14,7 +14,7 @@
   --nav-hover: rgba(28, 25, 23, 0.055);
   --text: #1c1917;
   --text-secondary: #57534e;
-  --text-muted: #87817b;
+  --text-muted: #6b655f;
   --accent: #0f91ab;
   --accent-soft: rgba(15, 145, 171, 0.12);
   --cta-bg: #0c7c94;
@@ -44,7 +44,7 @@
     --nav-hover: rgba(255, 255, 255, 0.06);
     --text: #f4f4f6;
     --text-secondary: #a9a9b4;
-    --text-muted: #7b7b86;
+    --text-muted: #92929e;
     --accent: #2ad1e3;
     --accent-soft: rgba(42, 209, 227, 0.16);
     --cta-bg: #149eb8;
@@ -80,6 +80,29 @@ html, body {
   display: flex;
   width: 100%;
   height: 100%;
+  opacity: 1;
+  transition: opacity 0.12s ease;
+}
+
+body.vela-hydrating .vela-shell {
+  opacity: 0;
+}
+
+.nav-item:focus-visible,
+.btn:focus-visible,
+.switch:focus-visible,
+.text-input:focus-visible,
+.update-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.nav-item:focus:not(:focus-visible),
+.btn:focus:not(:focus-visible),
+.switch:focus:not(:focus-visible),
+.text-input:focus:not(:focus-visible),
+.update-pill:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .vela-sidebar {
@@ -158,6 +181,26 @@ html, body {
   background: var(--nav-active-indicator);
 }
 
+.nav-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 6px;
+}
+.nav-update-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.nav-item.active .nav-update-badge {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
 .nav-title { font-size: 12.5px; font-weight: 600; }
 .nav-sub { font-size: 10.5px; color: var(--text-muted); }
 .nav-item.active .nav-sub { color: var(--nav-active-sub); }
@@ -182,6 +225,23 @@ html, body {
 }
 .status-pill.neutral { background: var(--well-bg); color: var(--text-secondary); }
 .status-pill.green { background: var(--green-soft); color: var(--green); }
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  width: fit-content;
+  cursor: pointer;
+  transition: opacity 0.14s ease;
+}
+.update-pill:hover { opacity: 0.88; }
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .service-meta {
   font-size: 10.5px;
@@ -297,6 +357,7 @@ html, body {
 .display-res { font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); }
 .card-desc { margin: 6px 0 12px; font-size: 12px; color: var(--text-secondary); }
 .inline-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.session-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 11px; }
 
 .btn {
   border: 1px solid transparent;
@@ -311,6 +372,7 @@ html, body {
 .btn:hover { opacity: 0.9; }
 .btn.primary { background: var(--cta-bg); color: #ffffff; }
 .btn.secondary { background: var(--accent-soft); color: var(--accent); }
+.btn.danger { background: var(--red-soft); color: var(--red); }
 .btn.ghost { background: var(--well-bg); color: var(--text-secondary); border-color: var(--well-border); }
 
 .settings-card { display: flex; flex-direction: column; gap: 11px; }

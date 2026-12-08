@@ -4,9 +4,11 @@
 //! Runs ONLY while a connected client advertises `supports_client_cursor == true` and emits
 //! 0% idle network traffic when neither cursor position nor shape has changed.
 
+use crate::png_util;
 use bytes::Bytes;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use vela_protocol::CursorUpdateHeader;
 
 /// Maximum cursor bitmap edge length sent over the wire (matches macOS & Android LRU cache).
@@ -71,89 +73,10 @@ pub fn scale_rgba_cursor(
     Some((out, out_w as u16, out_h as u16, hx, hy))
 }
 
-/// Encodes an RGBA8 image into a valid PNG byte stream using uncompressed zlib stored blocks.
-/// Keeps `vela-win` free of extra C/compression dependencies while staying tiny (~4 KB for 32x32)
-/// and sent at most once per unique cursor shape hash.
+/// Encodes an RGBA8 image into a compact zlib-compressed PNG byte stream using the shared
+/// [`crate::png_util::encode_rgba_to_png`] encoder.
 pub fn encode_rgba_png(rgba: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
-    let w = usize::from(width);
-    let h = usize::from(height);
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
-        return None;
-    }
-
-    // Raw PNG scanlines: 1 filter byte (0 = None) + 4*width RGBA bytes per row.
-    let row_bytes = w * 4;
-    let mut raw = Vec::with_capacity(h * (1 + row_bytes));
-    for y in 0..h {
-        raw.push(0u8);
-        raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
-    }
-
-    // Zlib stream: CMF=0x78 (deflate, 32K window), FLG=0x01 (no dict, check bits).
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let chunk_len = (raw.len() - offset).min(65535);
-        let is_final = offset + chunk_len == raw.len();
-        zlib.push(u8::from(is_final));
-        let len16 = chunk_len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
-    }
-
-    // Adler-32 checksum of raw scanlines.
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for &b in &raw {
-        s1 = (s1 + u32::from(b)) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    let adler = (s2 << 16) | s1;
-    zlib.extend_from_slice(&adler.to_be_bytes());
-
-    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
-    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // color type: RGBA
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    Some(png)
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_png(chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
+    png_util::encode_rgba_to_png(rgba, u32::from(width), u32::from(height)).ok()
 }
 
 /// Normalizes a screen cursor coordinate against `monitor_bounds` `(left, top, width, height)`.
@@ -177,8 +100,10 @@ pub fn normalize_cursor_pos(
 }
 
 /// Background 120Hz Win32 cursor separation tracker handle.
+/// Joins its background OS thread cleanly on [`Self::stop`] and [`Drop`].
 pub struct CursorTrackerController {
     running: Arc<AtomicBool>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for CursorTrackerController {
@@ -191,6 +116,7 @@ impl CursorTrackerController {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            join_handle: Mutex::new(None),
         }
     }
 
@@ -221,15 +147,25 @@ impl CursorTrackerController {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Reap any previously exited worker handle before storing a new one.
+        if let Ok(mut slot) = self.join_handle.lock()
+            && let Some(prev) = slot.take()
+        {
+            let _ = prev.join();
+        }
         let flag = Arc::clone(&self.running);
         #[cfg(windows)]
         {
-            let _ = std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("vela-win-cursor".to_string())
                 .spawn(move || {
                     windows_impl::run_cursor_loop(&flag, get_bounds, on_update);
                     flag.store(false, Ordering::SeqCst);
-                });
+                })
+                .ok();
+            if let Ok(mut slot) = self.join_handle.lock() {
+                *slot = handle;
+            }
         }
         #[cfg(not(windows))]
         {
@@ -237,8 +173,20 @@ impl CursorTrackerController {
         }
     }
 
+    /// Stops the background cursor tracker thread and joins it cleanly.
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.join_handle.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CursorTrackerController {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -584,5 +532,15 @@ mod tests {
             normalize_cursor_pos(2000, 500, false, (1920, 0, 1920, 1080)),
             (false, 0.0, 0.0)
         );
+    }
+
+    #[test]
+    fn cursor_tracker_stops_and_joins_cleanly_on_drop() {
+        let tracker = CursorTrackerController::new();
+        assert!(!tracker.is_running());
+        tracker.start_with_bounds(|| (0, 0, 1920, 1080), |_, _| {});
+        tracker.stop();
+        assert!(!tracker.is_running());
+        drop(tracker);
     }
 }

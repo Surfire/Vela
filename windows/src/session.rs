@@ -23,7 +23,7 @@ use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ use vela_transport::{AbrController, VelaServer, VelaSession};
 
 /// Maximum incoming file transfer size accepted automatically (512 MiB).
 pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of concurrent accepted-but-uncompleted incoming file offers per session.
+pub const MAX_PENDING_FILE_OFFERS: usize = 64;
 /// Maximum decoded clipboard image size (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum pointer travel distance (pixels) between left button down & up to qualify as a non-drag click.
@@ -55,6 +57,41 @@ pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(300);
 const MAC_KEYCODE_RETURN: u16 = 36;
 const MAC_KEYCODE_KP_ENTER: u16 = 76;
 
+/// Shared handle allowing the desktop UI/tray to disconnect the active session cleanly.
+#[derive(Clone, Default)]
+pub struct SessionControlHandle {
+    active: Arc<Mutex<Option<Arc<VelaSession>>>>,
+}
+
+impl SessionControlHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_active(&self, session: Option<Arc<VelaSession>>) {
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = session;
+        }
+    }
+
+    /// Closes the currently active client session, if any. Returns `true` if a session was closed.
+    pub fn disconnect_active(&self) -> bool {
+        let active = self.active.lock().ok().and_then(|mut g| g.take());
+        if let Some(sess) = active {
+            sess.close();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingFileOffer {
+    filename: String,
+    size_bytes: u64,
+    expected_sha256: String,
+}
 /// Live snapshot of the Windows host session status pushed to Tray & WebView2 UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SessionStatusSnapshot {
@@ -123,6 +160,7 @@ pub trait HostPlatform: Send + Sync + 'static {
         crate::input::dispatch_winlogon_unlock_text(text, wake_curtain_first, press_enter);
     }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
+    fn release_all_keys(&self) {}
     fn switch_space(&self, direction: i8);
     fn pinch_zoom(&self, scale_delta: f32, x_norm: f32, y_norm: f32);
     fn list_windows(&self) -> Vec<WindowInfo>;
@@ -272,6 +310,63 @@ pub fn sanitize_offer_filename(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Splits a filename into `(stem, dot_ext)` suitable for collision-safe numbering (`name (1).ext`).
+fn split_filename_stem_ext(name: &str) -> (&str, &str) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        (&name[..dot], &name[dot..])
+    } else {
+        (name, "")
+    }
+}
+
+/// Formats a collision-safe candidate filename (`report.pdf`, `report (1).pdf`, `README (2)`).
+pub fn format_collision_safe_name(safe_name: &str, index: usize) -> String {
+    if index == 0 {
+        return safe_name.to_string();
+    }
+    let (stem, ext) = split_filename_stem_ext(safe_name);
+    format!("{stem} ({index}){ext}")
+}
+
+/// Atomically moves `temp_path` into `dest_dir` under `safe_name` without ever overwriting an
+/// existing file, falling back to `name (1).ext`, `name (2).ext`, etc.
+pub fn commit_received_file_unique(
+    temp_path: &Path,
+    dest_dir: &Path,
+    safe_name: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dest_dir)?;
+    for idx in 0..10_000usize {
+        let candidate = dest_dir.join(format_collision_safe_name(safe_name, idx));
+        match std::fs::hard_link(temp_path, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp_path);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Filesystem without hard-link support (e.g. FAT32/exFAT): check & rename.
+                if candidate.exists() {
+                    continue;
+                }
+                std::fs::rename(temp_path, &candidate)?;
+                return Ok(candidate);
+            }
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let (stem, ext) = split_filename_stem_ext(safe_name);
+    let fallback = dest_dir.join(format!("{stem} ({ts}){ext}"));
+    std::fs::rename(temp_path, &fallback)?;
+    Ok(fallback)
 }
 
 /// Maps normalized `[0.0, 1.0]` pointer coordinates into desktop pixel coordinates inside `bounds`
@@ -653,13 +748,26 @@ pub async fn run_server_loop(
     platform: Arc<dyn HostPlatform>,
     status_tx: watch::Sender<SessionStatusSnapshot>,
 ) {
+    run_server_loop_with_control(server, platform, status_tx, SessionControlHandle::new()).await;
+}
+
+/// Runs the QUIC accept loop for `server` with a shared `SessionControlHandle` so desktop UI /
+/// tray actions can cleanly disconnect an active session.
+pub async fn run_server_loop_with_control(
+    server: Arc<VelaServer>,
+    platform: Arc<dyn HostPlatform>,
+    status_tx: watch::Sender<SessionStatusSnapshot>,
+    control: SessionControlHandle,
+) {
     while let Some(session) = server.accept().await {
         let session = Arc::new(session);
+        control.set_active(Some(Arc::clone(&session)));
         let platform_clone = Arc::clone(&platform);
         let status_clone = status_tx.clone();
         if let Err(err) = handle_session(session, platform_clone, status_clone).await {
             warn!("Vela session ended: {err}");
         }
+        control.set_active(None);
         let _ = status_tx.send(SessionStatusSnapshot::default());
     }
 }
@@ -682,7 +790,7 @@ pub async fn handle_session(
         20_000u32
     };
     let mut abr = AbrController::with_caps(initial_bitrate_kbps, ABR_HARD_MAX_KBPS, 60);
-    let mut pending_offers: HashMap<u64, (String, String)> = HashMap::new();
+    let pending_offers = Arc::new(Mutex::new(HashMap::<u64, PendingFileOffer>::new()));
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
     let is_locked_flag = Arc::new(AtomicBool::new(false));
@@ -711,6 +819,90 @@ pub async fn handle_session(
                 last_remote.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
                 plat.record_remote_input();
                 plat.inject_fast_input(&pkt);
+            }
+        })
+    };
+
+    // Single serialized incoming file-stream acceptor (correlates `transfer_id` against accepted
+    // `pending_offers`, enforces exact byte count & SHA-256, and commits collision-safe filenames).
+    let file_accept_task = {
+        let sess = Arc::clone(&session);
+        let plat = Arc::clone(&platform);
+        let offers = Arc::clone(&pending_offers);
+        tokio::spawn(async move {
+            loop {
+                let dest_dir = plat.downloads_dir();
+                match sess.accept_file_stream(&dest_dir).await {
+                    Ok((rx_id, temp_path, received, actual_sha)) => {
+                        let offer = offers.lock().ok().and_then(|mut map| map.remove(&rx_id));
+                        let Some(offer) = offer else {
+                            let _ = std::fs::remove_file(&temp_path);
+                            let _ = sess
+                                .send_control(&ControlMessage::FileProgress {
+                                    transfer_id: rx_id,
+                                    bytes_done: received,
+                                    total_bytes: received,
+                                    done: false,
+                                    error: "unrecognized or unaccepted file transfer_id".into(),
+                                })
+                                .await;
+                            continue;
+                        };
+
+                        let final_err = if received > MAX_INCOMING_FILE_BYTES {
+                            let _ = std::fs::remove_file(&temp_path);
+                            "received file exceeds 512 MiB safety limit".to_string()
+                        } else if received != offer.size_bytes {
+                            let _ = std::fs::remove_file(&temp_path);
+                            format!(
+                                "file size mismatch: expected {} bytes, received {received}",
+                                offer.size_bytes
+                            )
+                        } else if !offer.expected_sha256.is_empty()
+                            && !actual_sha.eq_ignore_ascii_case(&offer.expected_sha256)
+                        {
+                            let _ = std::fs::remove_file(&temp_path);
+                            format!(
+                                "SHA-256 mismatch: expected {}, got {actual_sha}",
+                                offer.expected_sha256
+                            )
+                        } else {
+                            let dest_dir_commit = dest_dir.clone();
+                            let filename_commit = offer.filename.clone();
+                            let temp_commit = temp_path.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                commit_received_file_unique(
+                                    &temp_commit,
+                                    &dest_dir_commit,
+                                    &filename_commit,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(_saved_path)) => String::new(),
+                                Ok(Err(e)) => {
+                                    let _ = std::fs::remove_file(&temp_path);
+                                    format!("failed to save file: {e}")
+                                }
+                                Err(e) => {
+                                    let _ = std::fs::remove_file(&temp_path);
+                                    format!("file save task failed: {e}")
+                                }
+                            }
+                        };
+
+                        let _ = sess
+                            .send_control(&ControlMessage::FileProgress {
+                                transfer_id: rx_id,
+                                bytes_done: received,
+                                total_bytes: offer.size_bytes,
+                                done: final_err.is_empty(),
+                                error: final_err,
+                            })
+                            .await;
+                    }
+                    Err(_) => break,
+                }
             }
         })
     };
@@ -1474,14 +1666,22 @@ pub async fn handle_session(
                                 let plat_u = Arc::clone(&platform);
                                 let typing_flag = Arc::clone(&unlock_typing_active);
                                 let wake_ref = Arc::clone(&last_lock_wake_ms);
-                                tokio::task::spawn_blocking(move || {
-                                    let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
-                                    plat_u.inject_winlogon_unlock_text(&text, need_wake, true);
-                                    wake_ref.store(
-                                        elapsed_ms(session_start).max(1),
-                                        Ordering::Relaxed,
-                                    );
-                                });
+                                // Run Winlogon unlock typing on a dedicated short-lived OS thread
+                                // (never Tokio's blocking pool) so SetThreadDesktop stays isolated.
+                                if std::thread::Builder::new()
+                                    .name("vela-win-unlock".to_string())
+                                    .spawn(move || {
+                                        let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
+                                        plat_u.inject_winlogon_unlock_text(&text, need_wake, true);
+                                        wake_ref.store(
+                                            elapsed_ms(session_start).max(1),
+                                            Ordering::Relaxed,
+                                        );
+                                    })
+                                    .is_err()
+                                {
+                                    unlock_typing_active.store(false, Ordering::SeqCst);
+                                }
                             }
                         } else {
                             platform.record_remote_input();
@@ -1762,7 +1962,36 @@ pub async fn handle_session(
                             .await?;
                         continue;
                     }
-                    pending_offers.insert(transfer_id, (safe_name.clone(), sha256_hex.clone()));
+                    let registered = pending_offers
+                        .lock()
+                        .map(|mut map| {
+                            if map.len() >= MAX_PENDING_FILE_OFFERS
+                                && !map.contains_key(&transfer_id)
+                            {
+                                false
+                            } else {
+                                map.insert(
+                                    transfer_id,
+                                    PendingFileOffer {
+                                        filename: safe_name.clone(),
+                                        size_bytes,
+                                        expected_sha256: sha256_hex.trim().to_ascii_lowercase(),
+                                    },
+                                );
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !registered {
+                        session
+                            .send_control(&ControlMessage::FileResponse {
+                                transfer_id,
+                                accepted: false,
+                                reason: "too many pending file transfers".to_string(),
+                            })
+                            .await?;
+                        continue;
+                    }
                     session
                         .send_control(&ControlMessage::FileResponse {
                             transfer_id,
@@ -1770,54 +1999,11 @@ pub async fn handle_session(
                             reason: String::new(),
                         })
                         .await?;
-
-                    let session_xfer = Arc::clone(&session);
-                    let dest_dir = platform.downloads_dir();
-                    let expected_sha = sha256_hex.trim().to_ascii_lowercase();
-                    tokio::spawn(async move {
-                        match session_xfer.accept_file_stream(&dest_dir).await {
-                            Ok((rx_id, temp_path, received, actual_sha)) => {
-                                let hash_ok = expected_sha.is_empty() || actual_sha == expected_sha;
-                                let final_err = if !hash_ok {
-                                    let _ = std::fs::remove_file(&temp_path);
-                                    format!(
-                                        "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
-                                    )
-                                } else {
-                                    let final_path = dest_dir.join(&safe_name);
-                                    if let Err(e) = std::fs::rename(&temp_path, &final_path) {
-                                        let _ = std::fs::remove_file(&temp_path);
-                                        format!("failed to save file: {e}")
-                                    } else {
-                                        String::new()
-                                    }
-                                };
-                                let _ = session_xfer
-                                    .send_control(&ControlMessage::FileProgress {
-                                        transfer_id: rx_id,
-                                        bytes_done: received,
-                                        total_bytes: size_bytes,
-                                        done: final_err.is_empty(),
-                                        error: final_err,
-                                    })
-                                    .await;
-                            }
-                            Err(err) => {
-                                let _ = session_xfer
-                                    .send_control(&ControlMessage::FileProgress {
-                                        transfer_id,
-                                        bytes_done: 0,
-                                        total_bytes: size_bytes,
-                                        done: false,
-                                        error: err.to_string(),
-                                    })
-                                    .await;
-                            }
-                        }
-                    });
                 }
                 ControlMessage::FileResponse { transfer_id, .. } => {
-                    pending_offers.remove(&transfer_id);
+                    if let Ok(mut map) = pending_offers.lock() {
+                        map.remove(&transfer_id);
+                    }
                 }
                 ControlMessage::Ping { ts_us } => {
                     let rtt = session.rtt();
@@ -1853,6 +2039,7 @@ pub async fn handle_session(
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
     // 1. Stop every background pump & monitor.
     fast_input_task.abort();
+    file_accept_task.abort();
     auto_follow_task.abort();
     if let Some(task) = host_clip_task {
         task.abort();
@@ -1883,7 +2070,8 @@ pub async fn handle_session(
     }
     video_handles.stop().await;
 
-    // 2. Always return pulled windows first, then restore & release any virtual display changes.
+    // 2. Release any held keyboard state, return pulled windows, then restore virtual display.
+    platform.release_all_keys();
     let plat_cleanup = Arc::clone(&platform);
     let _ = tokio::task::spawn_blocking(move || {
         plat_cleanup.return_all_windows();
@@ -2313,6 +2501,181 @@ mod tests {
         );
         assert_eq!(sanitize_offer_filename(".."), None);
         assert_eq!(sanitize_offer_filename("   "), None);
+    }
+
+    #[test]
+    fn collision_safe_file_commit_numbers_duplicates_without_overwriting() {
+        assert_eq!(format_collision_safe_name("report.pdf", 0), "report.pdf");
+        assert_eq!(
+            format_collision_safe_name("report.pdf", 1),
+            "report (1).pdf"
+        );
+        assert_eq!(format_collision_safe_name("README", 2), "README (2)");
+        assert_eq!(
+            format_collision_safe_name("archive.tar.gz", 1),
+            "archive.tar (1).gz"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("vela-session-unique-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tmp1 = dir.join("tmp1.part");
+        std::fs::write(&tmp1, b"first").unwrap();
+        let saved1 = commit_received_file_unique(&tmp1, &dir, "report.pdf").unwrap();
+        assert_eq!(saved1.file_name().unwrap(), "report.pdf");
+
+        let tmp2 = dir.join("tmp2.part");
+        std::fs::write(&tmp2, b"second").unwrap();
+        let saved2 = commit_received_file_unique(&tmp2, &dir, "report.pdf").unwrap();
+        assert_eq!(saved2.file_name().unwrap(), "report (1).pdf");
+
+        assert_eq!(std::fs::read(&saved1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_transfer_correlates_offers_enforces_size_and_avoids_overwrite() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let dl_dir =
+            std::env::temp_dir().join(format!("vela-session-xfer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dl_dir);
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let mut platform_raw = MockPlatform::new();
+        platform_raw.downloads = dl_dir.clone();
+        let platform = Arc::new(platform_raw);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        let src_dir = dl_dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let f1 = src_dir.join("notes.txt");
+        let f2 = src_dir.join("notes_v2.txt");
+        std::fs::write(&f1, b"version-one").unwrap();
+        std::fs::write(&f2, b"version-two-longer").unwrap();
+
+        // Transfer #1: valid size & SHA -> saved as notes.txt
+        let sha1 = sha256_hex_bytes(b"version-one");
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 1,
+                filename: "notes.txt".into(),
+                size_bytes: 11,
+                sha256_hex: sha1,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse {
+                transfer_id: 1,
+                accepted: true,
+                ..
+            }
+        ));
+        client.send_file_stream(1, &f1).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileProgress {
+                transfer_id: 1,
+                done: true,
+                ref error,
+                ..
+            } if error.is_empty()
+        ));
+
+        // Transfer #2: same filename -> collision-safe notes (1).txt
+        let sha2 = sha256_hex_bytes(b"version-two-longer");
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 2,
+                filename: "notes.txt".into(),
+                size_bytes: 18,
+                sha256_hex: sha2,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse {
+                transfer_id: 2,
+                accepted: true,
+                ..
+            }
+        ));
+        client.send_file_stream(2, &f2).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileProgress {
+                transfer_id: 2,
+                done: true,
+                ref error,
+                ..
+            } if error.is_empty()
+        ));
+
+        // Transfer #3: size mismatch -> rejected with error, not saved
+        client
+            .send_control(&ControlMessage::FileOffer {
+                transfer_id: 3,
+                filename: "bad.txt".into(),
+                size_bytes: 999,
+                sha256_hex: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileResponse {
+                transfer_id: 3,
+                accepted: true,
+                ..
+            }
+        ));
+        client.send_file_stream(3, &f1).await.unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FileProgress {
+                transfer_id: 3,
+                done: false,
+                ref error,
+                ..
+            } if error.contains("size mismatch")
+        ));
+
+        assert_eq!(
+            std::fs::read(dl_dir.join("notes.txt")).unwrap(),
+            b"version-one"
+        );
+        assert_eq!(
+            std::fs::read(dl_dir.join("notes (1).txt")).unwrap(),
+            b"version-two-longer"
+        );
+        assert!(!dl_dir.join("bad.txt").exists());
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+        let _ = std::fs::remove_dir_all(&dl_dir);
     }
 
     #[test]

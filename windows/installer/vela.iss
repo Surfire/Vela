@@ -1,7 +1,11 @@
 ; Vela Host for Windows 10/11 - Inno Setup 6 Installer Script
 ; Per-user, non-admin by default ({localappdata}\Programs\Vela).
+; When the optional Windows Service task is selected, `{app}\vela-win.exe --install-service`
+; runs elevated (`Verb: runas`) and stages a read-only copy into `%ProgramFiles%\Vela\vela-win.exe`
+; with locked-down ACLs (SYSTEM/Administrators full, Users read-execute) so the LocalSystem
+; service NEVER executes from user-writable `{localappdata}\Programs\Vela`.
 ; Override defaults via ISCC /D flags, e.g.:
-;   iscc /DMyAppVersion=0.1.0 /DMySourceExe=..\target\release\vela-win.exe /DMyOutputDir=..\dist vela.iss
+;   iscc /DMyAppVersion=0.3.0 /DMySourceExe=..\target\release\vela-win.exe /DMyOutputDir=..\dist vela.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.3.0"
@@ -91,11 +95,14 @@ Name: "{userdesktop}\Vela Host"; Filename: "{app}\vela-win.exe"; WorkingDir: "{a
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Vela"; ValueData: """{app}\vela-win.exe"" --background"; Flags: uninsdeletevalue createvalueifdoesntexist; Tasks: launchonlogin
 
 [Run]
+; Elevated `--install-service` stages `vela-win.exe` into `%ProgramFiles%\Vela\vela-win.exe` with
+; restricted ACLs and registers `VelaHostService` exclusively against that protected path.
 Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Tasks: installservice
 Filename: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases"; Flags: shellexec nowait skipifsilent; Tasks: vddguide
 Filename: "{app}\vela-win.exe"; Description: "{cm:LaunchProgram,Vela Host}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; Stops/deletes `VelaHostService`, removes firewall rule, and cleans up `%ProgramFiles%\Vela\vela-win.exe`.
 Filename: "{app}\vela-win.exe"; Parameters: "--uninstall-service"; RunOnceId: "UninstallVelaHostService"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Check: IsVelaServiceInstalled
 
 [UninstallDelete]

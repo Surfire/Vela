@@ -14,6 +14,7 @@ pub mod keymap;
 pub mod lock_screen;
 pub mod mdns;
 pub mod pairing;
+pub mod png_util;
 pub mod service;
 pub mod session;
 pub mod tray;

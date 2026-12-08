@@ -11,10 +11,12 @@
 //!   never leave orphaned display resolution, layout, or DPI changes
 //! - Strict primary-physical-monitor protection (`allow_physical_resize` defaults to `false`).
 
+use crate::config;
 use crate::display::{
     MonitorDescriptor, VIRTUAL_DISPLAY_GUIDE_URL, enumerate_monitors, find_primary_monitor,
 };
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::Mutex;
 #[cfg(windows)]
 use tracing::{info, warn};
@@ -180,7 +182,9 @@ pub struct DisplayModeCandidate {
 }
 
 /// Snapshot of a display's pre-session geometry, mode, orientation, and DPI relative step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Persisted atomically to disk before mutating a display so unexpected crashes / power loss
+/// automatically restore the user's pre-session display layout on next boot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplaySnapshot {
     pub device_name: String,
     pub width: u32,
@@ -190,6 +194,73 @@ pub struct DisplaySnapshot {
     pub pos_y: i32,
     pub orientation_raw: u32,
     pub dpi_scale_rel: Option<i32>,
+}
+
+/// Persists a pre-session [`DisplaySnapshot`] atomically to `path` for crash recovery.
+pub fn save_recovery_snapshot_to(path: &Path, snapshot: &DisplaySnapshot) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(snapshot)?;
+    config::write_file_atomic_hardened(path, format!("{json}\n").as_bytes())
+}
+
+/// Reads an orphaned crash-recovery [`DisplaySnapshot`] from `path`, if present and valid.
+pub fn load_recovery_snapshot_from(path: &Path) -> Option<DisplaySnapshot> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Removes a persisted crash-recovery snapshot at `path` (best-effort).
+pub fn clear_recovery_snapshot_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Checks for an orphaned pre-session `DisplaySnapshot` persisted before an unclean exit / crash,
+/// restores that display's mode & DPI scale on Windows, and removes the recovery file.
+/// Returns `true` if an orphaned snapshot was found and processed.
+pub fn recover_orphaned_snapshot() -> bool {
+    let path = config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+    let Some(snap) = load_recovery_snapshot_from(&path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        if snap.width >= 360
+            && snap.height >= 360
+            && let (Ok(w), Ok(h), Ok(hz)) = (
+                u16::try_from(snap.width),
+                u16::try_from(snap.height),
+                u16::try_from(snap.refresh_hz.clamp(24, 480)),
+            )
+        {
+            if let Err(code) = windows_impl::apply_devmode_win32(
+                &snap.device_name,
+                w,
+                h,
+                hz,
+                snap.pos_x,
+                snap.pos_y,
+                snap.orientation_raw,
+            ) {
+                warn!(
+                    "Crash-recovery restore failed for '{}' (DISP_CHANGE={code})",
+                    snap.device_name
+                );
+            } else {
+                info!(
+                    "Recovered orphaned display snapshot for '{}' ({}x{}@{}Hz at ({}, {}))",
+                    snap.device_name, w, h, hz, snap.pos_x, snap.pos_y
+                );
+            }
+        }
+        if let Some(orig_dpi_rel) = snap.dpi_scale_rel {
+            let _ = windows_impl::set_dpi_scale_rel_win32(&snap.device_name, orig_dpi_rel);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = snap;
+    }
+    clear_recovery_snapshot_at(&path);
+    true
 }
 
 /// Active virtual display descriptor returned after `ensure_display` succeeds on a VDD monitor.
@@ -381,6 +452,30 @@ pub fn compute_virtual_placement_origin(
         DisplayPlacement::Corner => (main_right, main_bottom),
         DisplayPlacement::Right => (main_right, main_top),
         DisplayPlacement::Left => (main_left.saturating_sub(i32::from(virt_width)), main_top),
+    }
+}
+
+/// Converts Windows CCD `(min_scale_rel, cur_scale_rel)` relative indices into a concrete
+/// DPI scaling percentage (e.g. `100`, `125`, `150`, `200`, `300`).
+pub fn ccd_relative_dpi_to_percent(min_scale_rel: i32, cur_scale_rel: i32) -> u32 {
+    let max_idx = (WINDOWS_DPI_SCALE_STEPS.len() - 1) as i32;
+    let recommended_idx = (-min_scale_rel).clamp(0, max_idx);
+    let cur_idx = (recommended_idx + cur_scale_rel).clamp(0, max_idx) as usize;
+    WINDOWS_DPI_SCALE_STEPS[cur_idx]
+}
+
+/// Queries the current per-monitor DPI scaling percentage (e.g. `150`, `200`) for `device_name`
+/// via Windows CCD `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`.
+pub fn query_monitor_dpi_percent(device_name: &str) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let (min_rel, cur_rel, _) = windows_impl::get_dpi_scale_info_win32(device_name)?;
+        Some(ccd_relative_dpi_to_percent(min_rel, cur_rel))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        None
     }
 }
 
@@ -761,6 +856,9 @@ impl VirtualDisplayManager {
                 "Restored Windows display '{}' to {}x{}@{}Hz at ({}, {})",
                 snap.device_name, snap.width, snap.height, snap.refresh_hz, snap.pos_x, snap.pos_y
             );
+            clear_recovery_snapshot_at(&config::vdd_recovery_snapshot_path(
+                crate::service::is_running_as_system(),
+            ));
         }
 
         #[cfg(not(windows))]
@@ -806,7 +904,8 @@ impl VirtualDisplayManager {
             }
         };
 
-        // Snapshot original DEVMODEW & DPI scale before the first mutation of this target.
+        // Snapshot original DEVMODEW & DPI scale before the first mutation of this target,
+        // and persist to disk for crash/power-loss recovery on next boot.
         {
             if let Ok(mut guard) = self.state.lock()
                 && guard.original_snapshot.is_none()
@@ -816,6 +915,14 @@ impl VirtualDisplayManager {
                 orig_snap.dpi_scale_rel =
                     windows_impl::get_dpi_scale_info_win32(&target.device_name)
                         .map(|(_, cur, _)| cur);
+                let recovery_path =
+                    config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+                if let Err(err) = save_recovery_snapshot_to(&recovery_path, &orig_snap) {
+                    warn!(
+                        "Failed to persist VDD crash-recovery snapshot to {}: {err:#}",
+                        recovery_path.display()
+                    );
+                }
                 guard.original_devmode = Some(orig_dm);
                 guard.original_snapshot = Some(orig_snap);
             }
@@ -1799,5 +1906,33 @@ mod tests {
         assert_eq!(res.bounds(), (-1920, 0, 1920, 1080));
         assert_eq!(mgr.active_device_name().as_deref(), Some(r"\\.\DISPLAY2"));
         drop(mgr);
+    }
+
+    #[test]
+    fn persists_and_recovers_display_snapshot_and_decodes_ccd_dpi_percent() {
+        assert_eq!(ccd_relative_dpi_to_percent(-2, -2), 100);
+        assert_eq!(ccd_relative_dpi_to_percent(-2, 0), 150);
+        assert_eq!(ccd_relative_dpi_to_percent(-2, 2), 200);
+        assert_eq!(ccd_relative_dpi_to_percent(0, 0), 100);
+
+        let dir = std::env::temp_dir().join(format!("vela-vdd-snap-{}", std::process::id()));
+        let path = dir.join("vdd-recovery-snapshot.json");
+        let snap = DisplaySnapshot {
+            device_name: r"\\.\DISPLAY2".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            pos_x: 3840,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: Some(-2),
+        };
+        save_recovery_snapshot_to(&path, &snap).unwrap();
+        let loaded = load_recovery_snapshot_from(&path).expect("persisted snapshot");
+        assert_eq!(loaded, snap);
+
+        clear_recovery_snapshot_at(&path);
+        assert!(load_recovery_snapshot_from(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

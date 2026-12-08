@@ -3,9 +3,402 @@
 //! `FastInputPacket` (`0x05`) binary pointer/scroll/stylus events, `SwitchSpace`, and `PinchZoom`.
 
 use crate::keymap::{
-    TranslatedKeyChord, pinch_zoom_chord, switch_space_chord, translate_key_chord,
+    TranslatedKeyChord, is_extended_vk, pinch_zoom_chord, switch_space_chord, translate_key_chord,
+    vk,
 };
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use vela_protocol::{FastInputOp, FastInputPacket, InputEvent, ScrollPhase};
+
+/// One low-level Win32 keyboard transition emitted by `KeyboardStateTracker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyAction {
+    pub vk: u16,
+    pub key_up: bool,
+    pub is_extended: bool,
+}
+
+/// Returns `true` when `vk_code` is a standalone Windows modifier virtual key.
+pub fn is_modifier_vk(vk_code: u16) -> bool {
+    matches!(
+        vk_code,
+        vk::SHIFT
+            | vk::CONTROL
+            | vk::MENU
+            | vk::LSHIFT
+            | vk::RSHIFT
+            | vk::LCONTROL
+            | vk::RCONTROL
+            | vk::LMENU
+            | vk::RMENU
+            | vk::LWIN
+            | vk::RWIN
+    )
+}
+
+#[derive(Clone, Debug)]
+struct HeldKeyEntry {
+    vk: u16,
+    is_extended: bool,
+    synth_mods: Vec<u16>,
+}
+
+/// Stateful keyboard modifier & chord hold tracker preventing premature modifier release on
+/// hardware keyboards (`Shift+Arrow`, `Alt+Tab`) and stuck keys on remapped chords or disconnect.
+#[derive(Default, Debug)]
+pub struct KeyboardStateTracker {
+    explicit_modifiers: HashSet<u16>,
+    held_keys: HashMap<u16, HeldKeyEntry>,
+    synthesized_mod_counts: HashMap<u16, usize>,
+}
+
+impl KeyboardStateTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_modifier_physically_down(&self, mod_vk: u16) -> bool {
+        self.explicit_modifiers.contains(&mod_vk)
+            || self
+                .synthesized_mod_counts
+                .get(&mod_vk)
+                .copied()
+                .unwrap_or(0)
+                > 0
+    }
+
+    /// Processes a Vela `InputEvent::Key` (`mac_keycode`, `modifiers`, `down`) and returns the
+    /// exact sequence of Win32 virtual-key press/release transitions to inject.
+    pub fn process_key(&mut self, mac_keycode: u16, modifiers: u32, down: bool) -> Vec<KeyAction> {
+        let mut actions = Vec::new();
+
+        if !down {
+            // Release using the originally pressed entry for `mac_keycode` first, even if
+            // modifiers changed before key-up (e.g. `⌘Q` -> `Alt+F4` where `⌘` released early).
+            if let Some(entry) = self.held_keys.remove(&mac_keycode) {
+                actions.push(KeyAction {
+                    vk: entry.vk,
+                    key_up: true,
+                    is_extended: entry.is_extended,
+                });
+                for mod_vk in entry.synth_mods.into_iter().rev() {
+                    let remaining = self
+                        .synthesized_mod_counts
+                        .get_mut(&mod_vk)
+                        .map(|c| {
+                            *c = c.saturating_sub(1);
+                            *c
+                        })
+                        .unwrap_or(0);
+                    if remaining == 0 {
+                        self.synthesized_mod_counts.remove(&mod_vk);
+                        if !self.explicit_modifiers.contains(&mod_vk) {
+                            actions.push(KeyAction {
+                                vk: mod_vk,
+                                key_up: true,
+                                is_extended: is_extended_vk(mod_vk),
+                            });
+                        }
+                    }
+                }
+                return actions;
+            }
+        }
+
+        let Some(chord) = translate_key_chord(mac_keycode, modifiers) else {
+            return actions;
+        };
+
+        if is_modifier_vk(chord.key) {
+            if down {
+                let already_down = self.is_modifier_physically_down(chord.key);
+                self.explicit_modifiers.insert(chord.key);
+                if !already_down {
+                    actions.push(KeyAction {
+                        vk: chord.key,
+                        key_up: false,
+                        is_extended: chord.is_extended,
+                    });
+                }
+            } else {
+                let was_explicit = self.explicit_modifiers.remove(&chord.key);
+                if was_explicit
+                    && self
+                        .synthesized_mod_counts
+                        .get(&chord.key)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+                {
+                    actions.push(KeyAction {
+                        vk: chord.key,
+                        key_up: true,
+                        is_extended: chord.is_extended,
+                    });
+                }
+            }
+            return actions;
+        }
+
+        if down {
+            // Key auto-repeat while already held: re-emit primary key down without double-counting
+            // synthesized modifiers.
+            if let Some(existing) = self.held_keys.get(&mac_keycode) {
+                actions.push(KeyAction {
+                    vk: existing.vk,
+                    key_up: false,
+                    is_extended: existing.is_extended,
+                });
+                return actions;
+            }
+
+            let mut synth_mods = Vec::new();
+            for &mod_vk in &chord.modifiers {
+                if !self.explicit_modifiers.contains(&mod_vk) {
+                    let count = self.synthesized_mod_counts.entry(mod_vk).or_insert(0);
+                    if *count == 0 {
+                        actions.push(KeyAction {
+                            vk: mod_vk,
+                            key_up: false,
+                            is_extended: is_extended_vk(mod_vk),
+                        });
+                    }
+                    *count += 1;
+                    synth_mods.push(mod_vk);
+                }
+            }
+            actions.push(KeyAction {
+                vk: chord.key,
+                key_up: false,
+                is_extended: chord.is_extended,
+            });
+            self.held_keys.insert(
+                mac_keycode,
+                HeldKeyEntry {
+                    vk: chord.key,
+                    is_extended: chord.is_extended,
+                    synth_mods,
+                },
+            );
+        } else {
+            // Key-up for a key we didn't track as held (e.g. reconnected mid-press): pass through.
+            actions.push(KeyAction {
+                vk: chord.key,
+                key_up: true,
+                is_extended: chord.is_extended,
+            });
+        }
+
+        actions
+    }
+
+    /// Releases every tracked non-modifier key, synthesized chord modifier, and explicit modifier
+    /// so no key can ever remain stuck down after a disconnect or focus loss.
+    pub fn release_all(&mut self) -> Vec<KeyAction> {
+        let mut actions = Vec::new();
+        let mut held_codes: Vec<u16> = self.held_keys.keys().copied().collect();
+        held_codes.sort_unstable();
+        for mac_code in held_codes {
+            if let Some(entry) = self.held_keys.remove(&mac_code) {
+                actions.push(KeyAction {
+                    vk: entry.vk,
+                    key_up: true,
+                    is_extended: entry.is_extended,
+                });
+            }
+        }
+
+        let mut mods: Vec<u16> = self
+            .synthesized_mod_counts
+            .keys()
+            .copied()
+            .chain(self.explicit_modifiers.iter().copied())
+            .collect();
+        mods.sort_unstable();
+        mods.dedup();
+        self.synthesized_mod_counts.clear();
+        self.explicit_modifiers.clear();
+
+        for mod_vk in mods {
+            actions.push(KeyAction {
+                vk: mod_vk,
+                key_up: true,
+                is_extended: is_extended_vk(mod_vk),
+            });
+        }
+        actions
+    }
+}
+
+/// Releases all held virtual keys tracked by the process keyboard state (call on session teardown).
+pub fn release_all_held_keys() {
+    #[cfg(windows)]
+    {
+        windows_impl::release_all_keys_win32();
+    }
+}
+
+enum InputWorkerCmd {
+    Input {
+        event: InputEvent,
+        monitor_bounds: (i32, i32, i32, i32),
+    },
+    FastInput {
+        pkt: FastInputPacket,
+        monitor_bounds: (i32, i32, i32, i32),
+    },
+    SwitchSpace(i8),
+    PinchZoom(f32),
+    ClipboardText(String),
+    ClipboardImage {
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    ReleaseAllKeys,
+    Shutdown,
+}
+
+/// Dedicated OS worker thread isolating all blocking Win32 `SendInput`, `SetThreadDesktop`, and
+/// clipboard calls off Tokio runtime worker threads. Joins cleanly on drop.
+pub struct Win32InputWorker {
+    tx: mpsc::Sender<InputWorkerCmd>,
+    pending_fast_moves: Arc<AtomicUsize>,
+    join_handle: std::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Win32InputWorker {
+    /// Spawns the dedicated `"vela-win-input"` OS worker thread.
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<InputWorkerCmd>();
+        let pending_fast_moves = Arc::new(AtomicUsize::new(0));
+        let pending_bg = Arc::clone(&pending_fast_moves);
+
+        let handle = std::thread::Builder::new()
+            .name("vela-win-input".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        InputWorkerCmd::Input {
+                            event,
+                            monitor_bounds,
+                        } => {
+                            dispatch_input_event(&event, monitor_bounds);
+                        }
+                        InputWorkerCmd::FastInput {
+                            pkt,
+                            monitor_bounds,
+                        } => {
+                            if is_coalescible_fast_packet(&pkt) {
+                                pending_bg.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            dispatch_fast_input(&pkt, monitor_bounds);
+                        }
+                        InputWorkerCmd::SwitchSpace(direction) => {
+                            dispatch_switch_space(direction);
+                        }
+                        InputWorkerCmd::PinchZoom(scale_delta) => {
+                            dispatch_pinch_zoom(scale_delta);
+                        }
+                        InputWorkerCmd::ClipboardText(text) => {
+                            if let Err(err) =
+                                crate::clipboard::write_clipboard_text_transient(&text)
+                            {
+                                tracing::warn!("write_clipboard_text_transient failed: {err:#}");
+                            }
+                        }
+                        InputWorkerCmd::ClipboardImage { mime, bytes } => {
+                            if let Err(err) =
+                                crate::clipboard::write_clipboard_image_transient(&mime, &bytes)
+                            {
+                                tracing::warn!("write_clipboard_image_transient failed: {err:#}");
+                            }
+                        }
+                        InputWorkerCmd::ReleaseAllKeys => {
+                            release_all_held_keys();
+                        }
+                        InputWorkerCmd::Shutdown => break,
+                    }
+                }
+                release_all_held_keys();
+            })
+            .ok();
+
+        Self {
+            tx,
+            pending_fast_moves,
+            join_handle: std::sync::Mutex::new(handle),
+        }
+    }
+
+    pub fn send_input(&self, event: InputEvent, monitor_bounds: (i32, i32, i32, i32)) {
+        let _ = self.tx.send(InputWorkerCmd::Input {
+            event,
+            monitor_bounds,
+        });
+    }
+
+    pub fn send_fast_input(&self, pkt: FastInputPacket, monitor_bounds: (i32, i32, i32, i32)) {
+        if is_coalescible_fast_packet(&pkt) {
+            let depth = self.pending_fast_moves.load(Ordering::Relaxed);
+            if depth >= 128 {
+                return;
+            }
+            self.pending_fast_moves.fetch_add(1, Ordering::Relaxed);
+        }
+        if self
+            .tx
+            .send(InputWorkerCmd::FastInput {
+                pkt,
+                monitor_bounds,
+            })
+            .is_err()
+            && is_coalescible_fast_packet(&pkt)
+        {
+            self.pending_fast_moves.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn send_switch_space(&self, direction: i8) {
+        let _ = self.tx.send(InputWorkerCmd::SwitchSpace(direction));
+    }
+
+    pub fn send_pinch_zoom(&self, scale_delta: f32) {
+        let _ = self.tx.send(InputWorkerCmd::PinchZoom(scale_delta));
+    }
+
+    pub fn send_clipboard_text(&self, text: String) {
+        let _ = self.tx.send(InputWorkerCmd::ClipboardText(text));
+    }
+
+    pub fn send_clipboard_image(&self, mime: String, bytes: Vec<u8>) {
+        let _ = self.tx.send(InputWorkerCmd::ClipboardImage { mime, bytes });
+    }
+
+    pub fn release_all_keys(&self) {
+        let _ = self.tx.send(InputWorkerCmd::ReleaseAllKeys);
+    }
+}
+
+impl Drop for Win32InputWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(InputWorkerCmd::Shutdown);
+        if let Ok(mut guard) = self.join_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn is_coalescible_fast_packet(pkt: &FastInputPacket) -> bool {
+    matches!(
+        pkt.op_kind(),
+        Ok(FastInputOp::PointerMove | FastInputOp::PointerDelta | FastInputOp::Scroll)
+    )
+}
 
 pub const STYLUS_FLAG_CONTACT: u8 = 0x01;
 pub const STYLUS_FLAG_HOVER: u8 = 0x02;
@@ -319,11 +712,11 @@ pub fn translate_input_key(mac_keycode: u16, modifiers: u32) -> Option<Translate
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        apply_clamped_delta_in_monitor, classify_unlock_char_vk, encode_unicode_units,
-        is_point_in_monitor, map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop,
-        map_stylus_to_pen_params,
+        KeyAction, KeyboardStateTracker, apply_clamped_delta_in_monitor, classify_unlock_char_vk,
+        encode_unicode_units, is_point_in_monitor, map_norm_to_virtual_desktop,
+        map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
     };
-    use crate::keymap::{TranslatedKeyChord, is_extended_vk, translate_key_chord, vk};
+    use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
@@ -359,6 +752,30 @@ mod windows_impl {
     }
 
     static PEN_STATE: OnceLock<Mutex<SyntheticPenState>> = OnceLock::new();
+    static KEYBOARD_STATE: OnceLock<Mutex<KeyboardStateTracker>> = OnceLock::new();
+
+    fn keyboard_state() -> &'static Mutex<KeyboardStateTracker> {
+        KEYBOARD_STATE.get_or_init(|| Mutex::new(KeyboardStateTracker::new()))
+    }
+
+    fn send_key_actions(actions: &[KeyAction]) {
+        if actions.is_empty() {
+            return;
+        }
+        let seq: Vec<INPUT> = actions
+            .iter()
+            .map(|a| vk_input(a.vk, a.key_up, a.is_extended))
+            .collect();
+        send_inputs(&seq);
+    }
+
+    pub fn release_all_keys_win32() {
+        let actions = keyboard_state()
+            .lock()
+            .map(|mut tracker| tracker.release_all())
+            .unwrap_or_default();
+        send_key_actions(&actions);
+    }
 
     fn virtual_desktop_rect() -> (i32, i32, i32, i32) {
         unsafe {
@@ -414,6 +831,7 @@ mod windows_impl {
     }
 
     fn vk_input(vk_code: u16, key_up: bool, extended: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk_code), MAPVK_VK_TO_VSC) } as u16;
         let mut flags = KEYBD_EVENT_FLAGS(0);
         if key_up {
             flags |= KEYEVENTF_KEYUP;
@@ -426,7 +844,7 @@ mod windows_impl {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk_code),
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -456,26 +874,7 @@ mod windows_impl {
     }
 
     fn hw_vk_input(vk_code: u16, key_up: bool) -> INPUT {
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk_code), MAPVK_VK_TO_VSC) } as u16;
-        let mut flags = KEYBD_EVENT_FLAGS(0);
-        if key_up {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        if is_extended_vk(vk_code) {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk_code),
-                    wScan: scan,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }
+        vk_input(vk_code, key_up, is_extended_vk(vk_code))
     }
 
     pub fn dispatch_winlogon_unlock_text_win32(
@@ -777,17 +1176,11 @@ mod windows_impl {
                 modifiers,
                 down,
             } => {
-                if let Some(chord) = translate_key_chord(*mac_keycode, *modifiers) {
-                    if *down {
-                        if chord.modifiers.is_empty() {
-                            send_inputs(&[vk_input(chord.key, false, chord.is_extended)]);
-                        } else {
-                            send_chord_tap(&chord);
-                        }
-                    } else if chord.modifiers.is_empty() {
-                        send_inputs(&[vk_input(chord.key, true, chord.is_extended)]);
-                    }
-                }
+                let actions = keyboard_state()
+                    .lock()
+                    .map(|mut tracker| tracker.process_key(*mac_keycode, *modifiers, *down))
+                    .unwrap_or_default();
+                send_key_actions(&actions);
             }
             InputEvent::TextCommit { text, .. } => {
                 let units = encode_unicode_units(text);
@@ -993,5 +1386,101 @@ mod tests {
                 "expected '{ch:?}' to NOT use hardware VK"
             );
         }
+    }
+
+    #[test]
+    fn keyboard_state_tracker_preserves_explicit_modifier_holds_and_releases_chords_cleanly() {
+        use crate::keymap::{mac_modifiers, vk};
+
+        let mut tracker = KeyboardStateTracker::new();
+
+        // 1. Hardware keyboard holds Shift (mac_keycode 56), taps Right (124) twice, releases Shift.
+        assert_eq!(
+            tracker.process_key(56, mac_modifiers::SHIFT, true),
+            vec![KeyAction {
+                vk: vk::LSHIFT,
+                key_up: false,
+                is_extended: false
+            }]
+        );
+        assert_eq!(
+            tracker.process_key(124, mac_modifiers::SHIFT, true),
+            vec![KeyAction {
+                vk: vk::RIGHT,
+                key_up: false,
+                is_extended: true
+            }]
+        );
+        assert_eq!(
+            tracker.process_key(124, mac_modifiers::SHIFT, false),
+            vec![KeyAction {
+                vk: vk::RIGHT,
+                key_up: true,
+                is_extended: true
+            }]
+        );
+        assert_eq!(
+            tracker.process_key(56, 0, false),
+            vec![KeyAction {
+                vk: vk::LSHIFT,
+                key_up: true,
+                is_extended: false
+            }]
+        );
+
+        // 2. Soft shortcut button sends Cmd+Q (mac_keycode 12 -> Alt+F4) and releases key even
+        //    if modifiers already cleared before key-up.
+        assert_eq!(
+            tracker.process_key(12, mac_modifiers::COMMAND, true),
+            vec![
+                KeyAction {
+                    vk: vk::LMENU,
+                    key_up: false,
+                    is_extended: false
+                },
+                KeyAction {
+                    vk: vk::F4,
+                    key_up: false,
+                    is_extended: false
+                },
+            ]
+        );
+        assert_eq!(
+            tracker.process_key(12, 0, false),
+            vec![
+                KeyAction {
+                    vk: vk::F4,
+                    key_up: true,
+                    is_extended: false
+                },
+                KeyAction {
+                    vk: vk::LMENU,
+                    key_up: true,
+                    is_extended: false
+                },
+            ]
+        );
+
+        // 3. Disconnect releases every held key and modifier cleanly.
+        let _ = tracker.process_key(8, mac_modifiers::COMMAND, true);
+        let released = tracker.release_all();
+        assert!(released.contains(&KeyAction {
+            vk: b'C' as u16,
+            key_up: true,
+            is_extended: false
+        }));
+        assert!(released.contains(&KeyAction {
+            vk: vk::LCONTROL,
+            key_up: true,
+            is_extended: false
+        }));
+        assert!(tracker.release_all().is_empty());
+    }
+
+    #[test]
+    fn win32_input_worker_spawns_and_joins_cleanly() {
+        let worker = Win32InputWorker::spawn();
+        worker.release_all_keys();
+        drop(worker);
     }
 }
