@@ -2,7 +2,6 @@
 
 #[cfg(target_os = "android")]
 mod android_jni;
-#[cfg(target_os = "android")]
 mod android_ndk_codec;
 
 use std::ffi::{CStr, c_char, c_void};
@@ -56,7 +55,14 @@ impl CallbackCtx {
 struct ActiveSessionSlot {
     session: Arc<VelaSession>,
     video_tx: mpsc::UnboundedSender<(VideoFrameHeader, Bytes)>,
+    cursor_tx: mpsc::UnboundedSender<(CursorUpdateHeader, Bytes)>,
     abr: Arc<Mutex<AbrController>>,
+}
+
+/// Returns true when the peer label represents a USB-C wired bridge connection (client-side
+/// `"usb:wired"` or server-side loopback `127.0.0.1:<port>` / `[::1]:<port>`).
+fn is_usb_or_loopback_remote(remote: &str) -> bool {
+    remote.starts_with("usb:") || remote.starts_with("127.0.0.1:") || remote.starts_with("[::1]:")
 }
 
 pub struct VelaServerHandle {
@@ -193,6 +199,8 @@ pub unsafe extern "C" fn vela_server_start_ex(
                 let remote = session.remote_label();
                 let (video_tx, mut video_rx) =
                     mpsc::unbounded_channel::<(VideoFrameHeader, Bytes)>();
+                let (cursor_tx, mut cursor_rx) =
+                    mpsc::unbounded_channel::<(CursorUpdateHeader, Bytes)>();
                 // Fresh per-session ABR controller (never carries stale WAN/phone RTT across clients).
                 let session_abr = Arc::new(Mutex::new(AbrController::new(20_000)));
                 let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
@@ -204,6 +212,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     *guard = Some(ActiveSessionSlot {
                         session: session.clone(),
                         video_tx,
+                        cursor_tx,
                         abr: session_abr.clone(),
                     });
                 }
@@ -244,12 +253,25 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     }
                 });
 
+                // Strictly ordered per-session cursor update pump so rapid 120Hz cursor position
+                // and shape updates never reorder across Tokio worker threads.
+                let cursor_sess = session.clone();
+                let cursor_handle = tokio::spawn(async move {
+                    while let Some((hdr, png)) = cursor_rx.recv().await {
+                        if cursor_sess.send_cursor_update(hdr, png).await.is_err()
+                            && cursor_sess.is_closed()
+                        {
+                            break;
+                        }
+                    }
+                });
+
                 // Periodic RTT -> ABR loop for this session (only emits when target bitrate/fps
                 // actually changes, avoiding 4Hz VideoToolbox rate-control resets).
                 let abr_sess = session.clone();
                 let abr_ctrl = session_abr.clone();
                 let abr_last = last_abr_emitted.clone();
-                let remote_is_usb = remote.starts_with("usb:");
+                let remote_is_usb = is_usb_or_loopback_remote(&remote);
                 let abr_handle = tokio::spawn(async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(250));
                     let mut ultra_low_rtt_boosted = false;
@@ -351,6 +373,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                 }
 
                 video_handle.abort();
+                cursor_handle.abort();
                 abr_handle.abort();
                 fast_input_handle.abort();
                 file_handle.abort();
@@ -747,12 +770,12 @@ pub unsafe extern "C" fn vela_server_send_cursor_update(
         return false;
     }
     let h = unsafe { &*handle };
-    let Some(sess) = h
+    let Some(cursor_tx) = h
         .active_session
         .lock()
         .unwrap()
         .as_ref()
-        .map(|s| s.session.clone())
+        .map(|s| s.cursor_tx.clone())
     else {
         return false;
     };
@@ -772,10 +795,7 @@ pub unsafe extern "C" fn vela_server_send_cursor_update(
         shape_hash,
         img_len: png.len() as u32,
     };
-    h.rt.spawn(async move {
-        let _ = sess.send_cursor_update(hdr, png).await;
-    });
-    true
+    cursor_tx.send((hdr, png)).is_ok()
 }
 
 /// Dynamically updates the active session's ABR frame-rate and bitrate ceilings
@@ -1399,5 +1419,16 @@ mod tests {
         });
 
         unsafe { vela_server_stop(handle) };
+    }
+
+    #[test]
+    fn usb_or_loopback_remote_detection_covers_bridge_and_excludes_lan_p2p() {
+        assert!(is_usb_or_loopback_remote("usb:wired"));
+        assert!(is_usb_or_loopback_remote("127.0.0.1:64509"));
+        assert!(is_usb_or_loopback_remote("[::1]:47891"));
+        assert!(!is_usb_or_loopback_remote("192.168.1.50:47890"));
+        assert!(!is_usb_or_loopback_remote("10.0.0.2:47890"));
+        assert!(!is_usb_or_loopback_remote("p2p:direct:abcd1234"));
+        assert!(!is_usb_or_loopback_remote("p2p:relay:abcd1234"));
     }
 }

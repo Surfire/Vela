@@ -2067,6 +2067,7 @@ mod tests {
         let p2p_id = server
             .p2p_endpoint_id()
             .expect("p2p endpoint id must be present");
+        let server_fp = server.fingerprint_hex();
         assert!(!p2p_id.is_empty());
 
         // Allocate and immediately drop a UDP socket to get an unreachable loopback port.
@@ -2156,7 +2157,7 @@ mod tests {
 
         let (client, label, _fp) = connect_race_with_p2p(
             &[unreachable_addr],
-            None,
+            Some(&server_fp),
             Some(&p2p_id),
             true,
             None,
@@ -2213,6 +2214,7 @@ mod tests {
             .await
             .expect("bind server with p2p");
         let p2p_id = server.p2p_endpoint_id().unwrap();
+        let server_fp = server.fingerprint_hex();
 
         let srv_task = tokio::spawn(async move {
             let session = server.accept().await.expect("accept");
@@ -2231,10 +2233,16 @@ mod tests {
             server.close();
         });
 
-        let (client, label, _) =
-            connect_race_with_p2p(&[], None, Some(&p2p_id), true, None, Duration::from_secs(5))
-                .await
-                .expect("empty candidates with p2p enabled must connect immediately");
+        let (client, label, _) = connect_race_with_p2p(
+            &[],
+            Some(&server_fp),
+            Some(&p2p_id),
+            true,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("empty candidates with p2p enabled must connect immediately");
         assert!(label.starts_with("p2p:direct:"));
         client
             .send_control(&ControlMessage::Ping { ts_us: 1 })
