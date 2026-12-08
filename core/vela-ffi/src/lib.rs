@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -69,36 +69,59 @@ fn copy_c_string(src: &str, out_buf: *mut c_char, out_len: usize) -> usize {
     n
 }
 
-/// Wrapper around `tokio::runtime::Runtime` that shuts down cleanly in the background on `Drop`
-/// so stopping a handle from UI/main threads or inside callbacks never blocks or panics.
-pub(crate) struct SafeRuntime(Option<Runtime>);
+/// Wrapper around `tokio::runtime::Runtime` that shuts down cleanly with a bounded timeout on
+/// normal threads (ensuring in-flight tasks/callbacks finish before `stop`/`disconnect` returns),
+/// falling back to `shutdown_background()` only if invoked re-entrantly from inside a Tokio worker.
+pub(crate) struct SafeRuntime(RwLock<Option<Runtime>>);
 
 impl SafeRuntime {
     pub(crate) fn new(rt: Runtime) -> Self {
-        Self(Some(rt))
+        Self(RwLock::new(Some(rt)))
     }
 
-    pub(crate) fn as_ref(&self) -> Option<&Runtime> {
-        self.0.as_ref()
+    pub(crate) fn handle(&self) -> Option<tokio::runtime::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let rt = self.0.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rt) = rt {
+            if tokio::runtime::Handle::try_current().is_err() {
+                rt.shutdown_timeout(Duration::from_millis(250));
+            } else {
+                rt.shutdown_background();
+            }
+        }
     }
 }
 
 impl Drop for SafeRuntime {
     fn drop(&mut self) {
-        if let Some(rt) = self.0.take() {
-            rt.shutdown_background();
-        }
+        self.shutdown();
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CallbackCtx {
     cb: VelaHostEventCallback,
     userdata: usize, // store raw pointer as usize for Send+Sync across tokio tasks
+    stopped: Arc<AtomicBool>,
+    callback_gate: Arc<RwLock<()>>,
 }
 
 impl CallbackCtx {
     fn emit(&self, kind: u32, bytes: &[u8]) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let _read_guard = self.callback_gate.read().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         (self.cb)(
             self.userdata as *mut c_void,
             kind,
@@ -132,6 +155,8 @@ struct VelaServerInner {
     active_session: Arc<Mutex<Option<ActiveSessionSlot>>>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
+    callback_gate: Arc<RwLock<()>>,
     fingerprint: String,
     p2p_endpoint_id: Option<String>,
     port: u16,
@@ -282,9 +307,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
         let active_session: Arc<Mutex<Option<ActiveSessionSlot>>> = Arc::new(Mutex::new(None));
         let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let download_dir_notify = Arc::new(Notify::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let callback_gate = Arc::new(RwLock::new(()));
         let cb = CallbackCtx {
             cb: callback,
             userdata: userdata as usize,
+            stopped: stopped.clone(),
+            callback_gate: callback_gate.clone(),
         };
 
         // Non-blocking accept loop: spawn each incoming handshake & mutual-auth check so an
@@ -298,7 +327,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                 let sess_slot = sess_slot.clone();
                 let dl_dir_slot = dl_dir_slot.clone();
                 let dl_notify = dl_notify.clone();
-                let cb = cb;
+                let cb = cb.clone();
                 tokio::spawn(async move {
                     // `incoming.accept()` cryptographically verifies mTLS / P2P peer identity and
                     // enforces `AuthorizedClientsStore` + `Hello.pairing_token` BEFORE returning.
@@ -398,6 +427,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     let video_sess = session.clone();
                     let video_abr = session_abr.clone();
                     let video_last_abr = last_abr_emitted.clone();
+                    let video_cb = cb.clone();
                     let video_handle = tokio::spawn(async move {
                         while let Some((header, data)) = video_rx.recv().await {
                             if let Ok(stalled) = video_sess.send_video_frame(header, data).await
@@ -427,9 +457,9 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                         rtt.as_secs_f64() * 1000.0,
                                         path
                                     );
-                                    cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                                    video_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
                                 }
-                                cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
+                                video_cb.emit(VELA_EVENT_REQUEST_KEYFRAME, &[]);
                             }
                         }
                     });
@@ -451,6 +481,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     let abr_sess = session.clone();
                     let abr_ctrl = session_abr.clone();
                     let abr_last = last_abr_emitted.clone();
+                    let abr_cb = cb.clone();
                     let remote_is_usb = is_usb_or_loopback_remote(&remote);
                     let mut last_path = remote.clone();
                     let abr_handle = tokio::spawn(async move {
@@ -503,23 +534,25 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                     rtt.as_secs_f64() * 1000.0,
                                     cur_path
                                 );
-                                cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
+                                abr_cb.emit(VELA_EVENT_ABR_UPDATE, json.as_bytes());
                             }
                         }
                     });
 
                     // High-rate zero-JSON binary FastInput receive loop (uni-stream + QUIC datagrams)
                     let fast_sess = session.clone();
+                    let fast_cb = cb.clone();
                     let fast_input_handle = tokio::spawn(async move {
                         let mut wire = [0u8; FastInputPacket::WIRE_LEN];
                         while let Ok(pkt) = fast_sess.recv_fast_input().await {
                             pkt.encode(&mut wire);
-                            cb.emit(VELA_EVENT_FAST_INPUT, &wire);
+                            fast_cb.emit(VELA_EVENT_FAST_INPUT, &wire);
                         }
                     });
 
                     // Background incoming file transfer loop (activates once download_dir is set)
                     let file_sess = session.clone();
+                    let file_cb = cb.clone();
                     let file_handle = tokio::spawn(async move {
                         loop {
                             let maybe_dir = dl_dir_slot
@@ -539,7 +572,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                         "sha256_hex": sha256_hex,
                                     });
                                     if let Ok(json) = serde_json::to_vec(&payload) {
-                                        cb.emit(VELA_EVENT_FILE_RECEIVED, &json);
+                                        file_cb.emit(VELA_EVENT_FILE_RECEIVED, &json);
                                     }
                                 }
                                 Err(_) => {
@@ -606,6 +639,8 @@ pub unsafe extern "C" fn vela_server_start_ex(
             active_session,
             download_dir,
             download_dir_notify,
+            stopped,
+            callback_gate,
             fingerprint,
             p2p_endpoint_id,
             port,
@@ -857,7 +892,7 @@ pub unsafe extern "C" fn vela_server_send_file(
         let Some(h) = lookup_server_handle(handle) else {
             return false;
         };
-        let Some(rt) = h.rt.as_ref() else {
+        let Some(rt_handle) = h.rt.handle() else {
             return false;
         };
         let Some((sess, control_tx)) = h
@@ -870,7 +905,7 @@ pub unsafe extern "C" fn vela_server_send_file(
             return false;
         };
 
-        rt.spawn(async move {
+        rt_handle.spawn(async move {
             let _ = control_tx
                 .send(ControlMessage::FileProgress {
                     transfer_id,
@@ -1182,7 +1217,8 @@ pub unsafe extern "C" fn vela_server_set_target_fps_cap(
 }
 
 /// Stops a server handle returned by `vela_server_start*`, removing it from the thread-safe handle
-/// table and tearing down resources without UAF or blocking UI threads. Double-stop is a safe no-op.
+/// table, gating and draining all in-flight C callbacks so `userdata` is guaranteed never accessed
+/// after return, and shutting down the runtime cleanly. Double-stop is a safe no-op.
 ///
 /// # Safety
 /// `handle` may be null or any value previously returned by `vela_server_start*`.
@@ -1192,6 +1228,7 @@ pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
         let Some(h) = remove_server_handle(handle) else {
             return;
         };
+        h.stopped.store(true, Ordering::Release);
         if let Some(slot) = h
             .active_session
             .lock()
@@ -1201,6 +1238,12 @@ pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
             slot.session.close();
         }
         h.server.close();
+        // When invoked from a normal non-Tokio thread, wait for any in-flight `CallbackCtx::emit`
+        // call to exit before returning so the caller can immediately free `userdata` without UAF.
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _drain = h.callback_gate.write().unwrap_or_else(|e| e.into_inner());
+        }
+        h.rt.shutdown();
         drop(h);
     });
 }
@@ -2183,6 +2226,129 @@ mod tests {
         // Reset back to ephemeral for isolation
         assert!(unsafe { vela_client_set_identity_dir(std::ptr::null()) });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_stop_guarantees_zero_callbacks_after_return_under_active_traffic() {
+        use vela_protocol::FastInputOp;
+
+        struct StopRaceState {
+            connected: AtomicBool,
+            stopped_returned: AtomicBool,
+            callbacks_before_stop: AtomicUsize,
+            callbacks_after_stop: AtomicUsize,
+        }
+
+        extern "C" fn race_cb(userdata: *mut c_void, kind: u32, _data: *const u8, _len: usize) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const StopRaceState) };
+            if st.stopped_returned.load(Ordering::Acquire) {
+                st.callbacks_after_stop.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            st.callbacks_before_stop.fetch_add(1, Ordering::SeqCst);
+            if kind == VELA_EVENT_CLIENT_CONNECTED {
+                st.connected.store(true, Ordering::SeqCst);
+            } else if kind == VELA_EVENT_FAST_INPUT {
+                // Simulate a brief host-side callback execution window during teardown.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let state = Arc::new(StopRaceState {
+            connected: AtomicBool::new(false),
+            stopped_returned: AtomicBool::new(false),
+            callbacks_before_stop: AtomicUsize::new(0),
+            callbacks_after_stop: AtomicUsize::new(0),
+        });
+        let state_ptr = Arc::as_ptr(&state) as *mut c_void;
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle =
+            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), race_cb, state_ptr) };
+        assert!(!handle.is_null());
+
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let client_done = Arc::new(AtomicBool::new(false));
+        let client_done_bg = client_done.clone();
+        let state_bg = state.clone();
+        let client_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            rt.block_on(async {
+                let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                    .await
+                    .expect("connect");
+                let _ = client
+                    .send_control(&ControlMessage::Ping { ts_us: 1 })
+                    .await;
+                for _ in 0..50 {
+                    if state_bg.connected.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Flood control & fast-input traffic continuously while server stops.
+                let mut i = 0u64;
+                while !client_done_bg.load(Ordering::Relaxed) {
+                    i += 1;
+                    let _ = client
+                        .send_fast_input(FastInputPacket {
+                            op: FastInputOp::PointerDelta as u8,
+                            flags: 0,
+                            aux: 0,
+                            f0: 1.0,
+                            f1: -1.0,
+                            f2: 0.0,
+                            f3: 0.0,
+                            f4: 0.0,
+                        })
+                        .await;
+                    if i.is_multiple_of(4) {
+                        let _ = client
+                            .send_control(&ControlMessage::Ping { ts_us: i })
+                            .await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                client.close();
+            });
+        });
+
+        // Wait until traffic is actively firing callbacks before stopping server mid-stream.
+        for _ in 0..200 {
+            if state.callbacks_before_stop.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.callbacks_before_stop.load(Ordering::SeqCst) >= 1);
+
+        unsafe { vela_server_stop(handle) };
+        state.stopped_returned.store(true, Ordering::Release);
+
+        // Give any leaked background tasks a generous window to expose a UAF callback bug.
+        std::thread::sleep(Duration::from_millis(80));
+        client_done.store(true, Ordering::Relaxed);
+        client_thread.join().unwrap();
+
+        assert_eq!(
+            state.callbacks_after_stop.load(Ordering::SeqCst),
+            0,
+            "ZERO callbacks may ever execute after vela_server_stop returns"
+        );
     }
 
     #[test]

@@ -695,11 +695,11 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeRe
         let Some(h) = lookup_client_handle(handle) else {
             return JNI_FALSE;
         };
-        let Some(rt) = h.rt.as_ref() else {
+        let Some(rt_handle) = h.rt.handle() else {
             return JNI_FALSE;
         };
         let sess = h.session.clone();
-        rt.spawn(async move {
+        rt_handle.spawn(async move {
             let _ = sess.rebind_network().await;
         });
         JNI_TRUE
@@ -859,7 +859,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
         let Some(h) = lookup_client_handle(handle) else {
             return JNI_FALSE;
         };
-        let Some(rt) = h.rt.as_ref() else {
+        let Some(rt_handle) = h.rt.handle() else {
             return JNI_FALSE;
         };
         let path_str = read_jstring_opt(&mut env, &file_path);
@@ -884,7 +884,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
         let cb_ids = h.cb_ids;
         let sess = h.session.clone();
         let control_tx = h.control_tx.clone();
-        rt.spawn(async move {
+        rt_handle.spawn(async move {
             let start_msg = ControlMessage::FileProgress {
                 transfer_id: xfer_id,
                 bytes_done: 0,
@@ -1097,6 +1097,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDi
             dec.request_shutdown();
         }
         h.session.close();
+        h.rt.shutdown();
         drop(h);
     });
 }
@@ -1591,6 +1592,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbDi
             return;
         };
         h.client.close();
+        h._rt.shutdown();
         drop(h);
     });
 }
