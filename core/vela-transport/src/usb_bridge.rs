@@ -6,11 +6,16 @@
 //!   `SAFE_QUIC_MAX_UDP_PAYLOAD = 1120`).
 //! - `TCP_NODELAY` is enabled on both ends so small ACKs and 24-byte `FastInputPacket` frames
 //!   are never delayed by Nagle's algorithm.
+//! - `UsbBridgeClient` notifies the attached QUIC session immediately on TCP EOF (cable unplug)
+//!   so reconnect/failover triggers in milliseconds instead of waiting for QUIC's 20s idle timeout.
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, watch};
@@ -36,6 +41,34 @@ fn normalize_local_udp_target(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+fn bind_reusable_loopback_listener(tcp_port: u16) -> Result<std::net::TcpListener, std::io::Error> {
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+    const RETRY_DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
+    let mut attempt = 0usize;
+    loop {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let _ = sock.set_reuse_address(true);
+        let _ = sock.set_nonblocking(true);
+        match sock.bind(&bind_addr.into()) {
+            Ok(()) => {
+                sock.listen(128)?;
+                return Ok(sock.into());
+            }
+            Err(e)
+                if attempt < RETRY_DELAYS_MS.len()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::AddrInUse | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                    ) =>
+            {
+                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Host-side loopback TCP -> local UDP proxy for USB-C wired QUIC connections.
 pub struct UsbBridgeServer {
     port: u16,
@@ -44,14 +77,13 @@ pub struct UsbBridgeServer {
 }
 
 impl UsbBridgeServer {
-    /// Binds `127.0.0.1:{tcp_port}` (pass `0` for an ephemeral port in tests) and forwards
-    /// length-prefixed UDP datagrams bidirectionally to `target_udp_addr`.
+    /// Binds `127.0.0.1:{tcp_port}` (pass `0` for an ephemeral port in tests) with `SO_REUSEADDR`
+    /// and transient bind retry, forwarding length-prefixed UDP datagrams bidirectionally to
+    /// `target_udp_addr`.
     ///
     /// Must be called from within a Tokio runtime context.
     pub fn bind(tcp_port: u16, target_udp_addr: SocketAddr) -> Result<Self, std::io::Error> {
-        let std_listener =
-            std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], tcp_port)))?;
-        std_listener.set_nonblocking(true)?;
+        let std_listener = bind_reusable_loopback_listener(tcp_port)?;
         let port = std_listener.local_addr()?.port();
         let listener = TcpListener::from_std(std_listener)?;
         let target = normalize_local_udp_target(target_udp_addr);
@@ -64,13 +96,33 @@ impl UsbBridgeServer {
                     _ = shutdown_loop.notified() => break,
                     res = listener.accept() => res,
                 };
-                let Ok((tcp, _peer)) = accepted else {
-                    break;
-                };
-                let conn_shutdown = shutdown_loop.clone();
-                tokio::spawn(async move {
-                    let _ = run_server_bridge_conn(tcp, target, conn_shutdown).await;
-                });
+                match accepted {
+                    Ok((tcp, _peer)) => {
+                        let conn_shutdown = shutdown_loop.clone();
+                        tokio::spawn(async move {
+                            let _ = run_server_bridge_conn(tcp, target, conn_shutdown).await;
+                        });
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock
+                                | ErrorKind::Interrupted
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        // Brief backoff on transient descriptor exhaustion (EMFILE/ENFILE) instead
+                        // of permanently killing the USB bridge accept loop.
+                        tokio::select! {
+                            _ = shutdown_loop.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        }
+                    }
+                }
             }
         });
 
@@ -177,6 +229,8 @@ async fn run_server_bridge_conn(
 pub struct UsbBridgeClient {
     local_udp_addr: SocketAddr,
     shutdown: Arc<Notify>,
+    eof_reached: Arc<AtomicBool>,
+    eof_notify: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -205,6 +259,10 @@ impl UsbBridgeClient {
 
         let shutdown = Arc::new(Notify::new());
         let shutdown_task = shutdown.clone();
+        let eof_reached = Arc::new(AtomicBool::new(false));
+        let eof_reached_task = eof_reached.clone();
+        let eof_notify = Arc::new(Notify::new());
+        let eof_notify_task = eof_notify.clone();
         let (peer_tx, peer_rx) = watch::channel::<Option<SocketAddr>>(None);
 
         let task = tokio::spawn(async move {
@@ -271,10 +329,14 @@ impl UsbBridgeClient {
                 }
             };
 
-            tokio::select! {
-                _ = shutdown_task.notified() => {}
-                _ = udp_to_tcp => {}
-                _ = tcp_to_udp => {}
+            let unexpected_eof = tokio::select! {
+                _ = shutdown_task.notified() => false,
+                _ = udp_to_tcp => true,
+                _ = tcp_to_udp => true,
+            };
+            if unexpected_eof {
+                eof_reached_task.store(true, Ordering::Release);
+                eof_notify_task.notify_waiters();
             }
         });
 
@@ -283,6 +345,8 @@ impl UsbBridgeClient {
             Self {
                 local_udp_addr,
                 shutdown,
+                eof_reached,
+                eof_notify,
                 task,
             },
         ))
@@ -291,11 +355,65 @@ impl UsbBridgeClient {
     pub fn local_udp_addr(&self) -> SocketAddr {
         self.local_udp_addr
     }
+
+    /// Returns a `Notify` that fires immediately if the underlying loopback TCP tunnel hits EOF
+    /// or breaks (e.g. USB-C cable unplugged) so QUIC closes immediately instead of hanging 20s.
+    pub fn eof_notify(&self) -> Arc<Notify> {
+        self.eof_notify.clone()
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof_reached.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for UsbBridgeClient {
     fn drop(&mut self) {
         self.shutdown.notify_waiters();
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usb_bridge_client_notifies_immediately_on_tcp_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let accept_and_drop = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(tcp);
+        });
+
+        let (_udp_addr, client) = UsbBridgeClient::connect(port).await.unwrap();
+        let notify = client.eof_notify();
+        if !client.is_eof() {
+            tokio::time::timeout(Duration::from_millis(500), notify.notified())
+                .await
+                .expect("UsbBridgeClient must signal EOF immediately when TCP peer drops");
+        }
+        assert!(client.is_eof());
+        accept_and_drop.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_server_binds_with_reuseaddr_and_rebinds_cleanly() {
+        let dummy_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = dummy_udp.local_addr().unwrap();
+
+        let srv1 = UsbBridgeServer::bind(0, udp_addr).unwrap();
+        let port = srv1.port();
+        assert_ne!(port, 0);
+        drop(srv1);
+        tokio::task::yield_now().await;
+
+        // Immediately rebinding the same port must succeed cleanly with SO_REUSEADDR + retry.
+        let srv2 = UsbBridgeServer::bind(port, udp_addr).unwrap();
+        assert_eq!(srv2.port(), port);
+        srv2.close();
     }
 }

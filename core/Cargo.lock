@@ -3358,6 +3358,7 @@ dependencies = [
  "rand 0.8.8",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3365,11 +3366,16 @@ name = "vela-transport"
 version = "0.3.0"
 dependencies = [
  "bytes",
+ "getrandom 0.2.17",
  "iroh",
+ "noq-proto",
  "quinn",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

@@ -1,15 +1,18 @@
 //! Pure-Rust `iroh` P2P NAT traversal & relay transport for Vela.
 //!
-//! Provides Ed25519 identity persistence (`p2p_secret.key`), custom relay URL support,
+//! Provides Ed25519 identity persistence (`p2p_secret.key` / `p2p_client_secret.key`),
+//! custom relay URL support, BBRv3 congestion control, QUIC datagrams, and
 //! NAT hole-punching + encrypted relay fallback over QUIC without any Go runtime or
 //! Android `VpnService` conflict.
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use noq_proto::congestion::Bbr3Config;
 use vela_protocol::SAFE_QUIC_MAX_UDP_PAYLOAD;
 
 use crate::TransportError;
@@ -33,6 +36,7 @@ pub unsafe fn install_android_jni_context(
 }
 
 const P2P_SECRET_KEY_FILENAME: &str = "p2p_secret.key";
+const P2P_CLIENT_SECRET_KEY_FILENAME: &str = "p2p_client_secret.key";
 
 #[cfg(test)]
 fn test_memory_lookup() -> &'static iroh::address_lookup::memory::MemoryLookup {
@@ -68,21 +72,21 @@ impl Drop for CloseOnDropEndpoint {
     }
 }
 
-/// Loads a persistent 32-byte Ed25519 `SecretKey` from `<cert_dir>/p2p_secret.key`,
-/// or generates and saves one (`0600` permissions on Unix).
-/// When `cert_dir` is `None`, generates an ephemeral key in memory.
-pub fn load_or_generate_secret_key(cert_dir: Option<&Path>) -> Result<SecretKey, TransportError> {
+fn load_or_generate_secret_key_named(
+    cert_dir: Option<&Path>,
+    filename: &str,
+) -> Result<SecretKey, TransportError> {
     let Some(dir) = cert_dir else {
         return Ok(SecretKey::generate());
     };
 
     fs::create_dir_all(dir)?;
-    let key_path = dir.join(P2P_SECRET_KEY_FILENAME);
+    let key_path = dir.join(filename);
     if key_path.exists() {
         let raw = fs::read(&key_path)?;
         let arr: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
             TransportError::P2p(format!(
-                "invalid {P2P_SECRET_KEY_FILENAME} length: expected 32 bytes, got {}",
+                "invalid {filename} length: expected 32 bytes, got {}",
                 v.len()
             ))
         })?;
@@ -91,24 +95,22 @@ pub fn load_or_generate_secret_key(cert_dir: Option<&Path>) -> Result<SecretKey,
 
     let key = SecretKey::generate();
     let bytes = key.to_bytes();
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&key_path)?;
-        f.write_all(&bytes)?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(&key_path, bytes)?;
-    }
-
+    crate::tls::write_private_file(&key_path, &bytes)?;
     Ok(key)
+}
+
+/// Loads a persistent 32-byte Ed25519 `SecretKey` from `<cert_dir>/p2p_secret.key`,
+/// or generates and saves one (`0600` permissions on Unix).
+/// When `cert_dir` is `None`, generates an ephemeral key in memory.
+pub fn load_or_generate_secret_key(cert_dir: Option<&Path>) -> Result<SecretKey, TransportError> {
+    load_or_generate_secret_key_named(cert_dir, P2P_SECRET_KEY_FILENAME)
+}
+
+/// Loads or generates the client's persistent Ed25519 `SecretKey` from
+/// `<client_identity_dir>/p2p_client_secret.key` (or ephemeral if unset).
+pub fn load_or_generate_client_secret_key() -> Result<SecretKey, TransportError> {
+    let dir = crate::tls::client_identity_dir();
+    load_or_generate_secret_key_named(dir.as_deref(), P2P_CLIENT_SECRET_KEY_FILENAME)
 }
 
 /// Validates and parses an optional custom relay URL (`https://...` or `http://...`).
@@ -137,6 +139,9 @@ fn build_p2p_transport_config() -> QuicTransportConfig {
         .initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD)
         .min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD)
         .mtu_discovery_config(None)
+        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        .datagram_send_buffer_size(64 * 1024)
         .keep_alive_interval(Duration::from_secs(5))
         .max_concurrent_uni_streams(256u32.into())
         .max_concurrent_bidi_streams(16u32.into());
@@ -198,28 +203,61 @@ pub async fn bind_p2p_server(
     Ok(endpoint)
 }
 
-/// Classifies an active `iroh` P2P connection path into `"p2p:direct:<short_id>"`
-/// or `"p2p:relay:<short_id>"`.
-pub fn classify_p2p_path(conn: &Connection) -> String {
-    let short_id = conn.remote_id().fmt_short();
+/// Returns `true` when the currently selected `iroh` path is a direct IP/UDP hole-punched path
+/// rather than a relayed path (evaluated live so Relay -> Direct upgrades are reflected immediately).
+pub fn is_p2p_direct(conn: &Connection) -> bool {
     let paths = conn.paths();
     let chosen = paths
         .iter()
         .find(|p| p.is_selected())
         .or_else(|| paths.iter().next());
-    if chosen.is_some_and(|p| p.is_ip()) {
+    chosen.is_some_and(|p| p.is_ip())
+}
+
+/// Classifies an active `iroh` P2P connection path live into `"p2p:direct:<short_id>"`
+/// or `"p2p:relay:<short_id>"`.
+pub fn classify_p2p_path(conn: &Connection) -> String {
+    let short_id = conn.remote_id().fmt_short();
+    if is_p2p_direct(conn) {
         format!("p2p:direct:{short_id}")
     } else {
         format!("p2p:relay:{short_id}")
     }
 }
 
-/// Dials a remote Vela Host by its `EndpointId` over `iroh` P2P (with optional custom relay URL).
-/// Returns `(client_endpoint, connection, path_label)` where `path_label` is
-/// `"p2p:direct:<short_id>"` or `"p2p:relay:<short_id>"`.
+/// Extracts cumulative `(lost_packets, sent_packets, congestion_events)` for an `iroh` connection.
+pub fn p2p_path_stats(conn: &Connection) -> (u64, u64, u64) {
+    let conn_stats = conn.stats();
+    let paths = conn.paths();
+    let chosen = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next());
+    let congestion_events = chosen.map(|p| p.stats().congestion_events).unwrap_or(0);
+    (
+        conn_stats.lost_packets,
+        conn_stats.sent_packets,
+        congestion_events,
+    )
+}
+
+/// Dials a remote Vela Host by its `EndpointId` over `iroh` P2P (with optional custom relay URL),
+/// using the persistent client P2P Ed25519 identity when `client_identity_dir` is configured.
+/// Cryptographically verifies `conn.remote_id() == expected_endpoint_id`.
 pub async fn dial_p2p(
     endpoint_id_str: &str,
     custom_relay_url: Option<&str>,
+    timeout: Duration,
+) -> Result<(Endpoint, Connection, String), TransportError> {
+    let secret_key = load_or_generate_client_secret_key()?;
+    dial_p2p_with_key(endpoint_id_str, custom_relay_url, secret_key, timeout).await
+}
+
+/// Dials a remote Vela Host over `iroh` P2P with an explicit client Ed25519 `SecretKey`.
+pub async fn dial_p2p_with_key(
+    endpoint_id_str: &str,
+    custom_relay_url: Option<&str>,
+    client_secret_key: SecretKey,
     timeout: Duration,
 ) -> Result<(Endpoint, Connection, String), TransportError> {
     crate::tls::install_crypto_provider();
@@ -229,7 +267,9 @@ pub async fn dial_p2p(
         .map_err(|e| TransportError::P2p(format!("invalid P2P endpoint ID: {e}")))?;
     let relay_url = parse_custom_relay_url(custom_relay_url)?;
 
-    let mut builder = Endpoint::builder(presets::N0).transport_config(build_p2p_transport_config());
+    let mut builder = Endpoint::builder(presets::N0)
+        .secret_key(client_secret_key)
+        .transport_config(build_p2p_transport_config());
     if let Some(ref url) = relay_url {
         builder = builder.relay_mode(RelayMode::custom([url.clone()]));
     }
@@ -268,6 +308,19 @@ pub async fn dial_p2p(
             return Err(TransportError::P2p("P2P handshake timed out".into()));
         }
     };
+
+    // Cryptographically verify peer EndpointId matches the requested host identity.
+    if conn.remote_id() != endpoint_id {
+        conn.close(401u32.into(), b"peer_id_mismatch");
+        if let Some(ep) = guard.take() {
+            ep.close().await;
+        }
+        return Err(TransportError::Tls(format!(
+            "P2P remote EndpointId mismatch: expected {}, got {}",
+            endpoint_id,
+            conn.remote_id()
+        )));
+    }
 
     let path_label = classify_p2p_path(&conn);
     let owned_ep = guard.take().unwrap_or(endpoint);

@@ -28,6 +28,8 @@ typedef void (*VelaHostEventCallback)(
 );
 
 /// Starts the QUIC server on `bind_addr` (e.g. "0.0.0.0:47890") with persistent cert in `cert_dir`.
+/// When `cert_dir` is non-NULL and non-empty, mutual peer authentication (`authorized_clients.json`
+/// + `Hello.pairing_token`) is enforced by default.
 VelaServerHandle *vela_server_start(
     const char *bind_addr,
     const char *cert_dir,
@@ -46,19 +48,51 @@ VelaServerHandle *vela_server_start_ex(
     void *userdata
 );
 
-/// Copies the 64-char SHA-256 hex certificate fingerprint into `out_buf`. Returns bytes written.
+/// Copies the 64-char SHA-256 hex certificate fingerprint into `out_buf` (NUL-terminated).
+/// Returns bytes written (excluding NUL), or 0 on error.
 size_t vela_server_fingerprint(const VelaServerHandle *handle, char *out_buf, size_t out_len);
 
 /// Copies the server's `iroh` P2P EndpointId into `out_buf` (NUL-terminated).
 /// Returns bytes written, or 0 if P2P is disabled.
 size_t vela_server_p2p_endpoint_id(const VelaServerHandle *handle, char *out_buf, size_t out_len);
 
+/// Copies the server's active pairing token into `out_buf` (NUL-terminated).
+/// Returns bytes written, or 0 on invalid handle/buffer.
+size_t vela_server_pairing_token(const VelaServerHandle *handle, char *out_buf, size_t out_len);
+
+/// Rotates the server's pairing token to a fresh cryptographically random secret.
+/// Previously enrolled peers remain authorized via `authorized_clients.json`.
+/// If `out_buf` is non-NULL and `out_len > 0`, copies the new NUL-terminated token and returns bytes written.
+size_t vela_server_rotate_pairing_token(
+    const VelaServerHandle *handle,
+    char *out_buf,
+    size_t out_len
+);
+
+/// Enables or disables mutual peer authentication enforcement on this server handle.
+bool vela_server_set_auth_policy(const VelaServerHandle *handle, bool enforced);
+
+/// Configures the persistent directory for client Ed25519 mTLS (`client_cert.der`/`client_key.der`)
+/// and P2P (`p2p_client_secret.key`) identities. Passing NULL/empty switches to an ephemeral identity.
+bool vela_client_set_identity_dir(const char *dir_path);
+
+/// Copies the active client Ed25519 TLS certificate SHA-256 hex fingerprint into `out_buf` (NUL-terminated).
+size_t vela_client_fingerprint(char *out_buf, size_t out_len);
+
+/// Authorizes an incoming file transfer (`transfer_id`, up to `max_size_bytes <= 512 MiB`) for the
+/// current active session before `accept_file_stream` writes any bytes to disk.
+bool vela_server_authorize_file_transfer(
+    const VelaServerHandle *handle,
+    uint64_t transfer_id,
+    uint64_t max_size_bytes
+);
+
 /// Sets the destination directory for incoming peer file transfers.
-/// When set, incoming file streams emit `VELA_EVENT_FILE_RECEIVED` JSON payloads.
+/// When set, incoming file streams (bounded to 512 MiB) emit `VELA_EVENT_FILE_RECEIVED` JSON payloads.
 bool vela_server_set_file_download_dir(const VelaServerHandle *handle, const char *dir_path);
 
-/// Streams a local file to the active connected client over a secondary bidi QUIC stream,
-/// emitting `FileProgress` control messages at start and completion.
+/// Asynchronously streams a local file to the active connected client over a secondary bidi QUIC stream,
+/// emitting `FileProgress` control messages at start and completion. Returns true if transfer was scheduled.
 bool vela_server_send_file(
     const VelaServerHandle *handle,
     uint64_t transfer_id,
@@ -68,12 +102,15 @@ bool vela_server_send_file(
 /// Returns the actual bound UDP port (useful when binding to port 0).
 uint16_t vela_server_port(const VelaServerHandle *handle);
 
-/// Sends a JSON-encoded ControlMessage to the active connected client.
+/// Enqueues a JSON-encoded ControlMessage onto the active session's strictly ordered FIFO control pump.
+/// Returns true if accepted into the bounded queue; actual QUIC transmission happens asynchronously.
 bool vela_server_send_control_json(const VelaServerHandle *handle, const uint8_t *json_utf8, size_t len);
 
-/// Sends an encoded video frame (Annex-B H.264/HEVC) on a dedicated QUIC uni-stream.
+/// Enqueues an encoded video frame (Annex-B H.264/HEVC) onto the active session's strictly ordered
+/// FIFO QUIC Stream-per-Frame sender pump.
 /// codec: 1 = H264, 2 = HEVC; flags: 0x01 = KEYFRAME, 0x02 = DISPOSABLE, 0x04 = TEN_BIT, 0x08 = CHROMA_444.
-/// Returns true if a reference frame stalled (>120ms) and caller should force an IDR keyframe.
+/// Returns true if the frame was enqueued for asynchronous transmission. Reference-frame stalls
+/// (>200ms) are signaled asynchronously via `VELA_EVENT_REQUEST_KEYFRAME` and `VELA_EVENT_ABR_UPDATE`.
 bool vela_server_send_video(
     const VelaServerHandle *handle,
     uint32_t gop_id,
@@ -87,7 +124,8 @@ bool vela_server_send_video(
     size_t payload_len
 );
 
-/// Sends a crisp lossless/Q95 4:4:4 still overlay image (format: 1=WebP, 2=PNG, 3=JPEG).
+/// Enqueues a crisp lossless/Q95 4:4:4 still overlay image (format: 1=WebP, 2=PNG, 3=JPEG)
+/// asynchronously at lower QUIC priority than live video. Returns true if enqueued.
 bool vela_server_send_still(
     const VelaServerHandle *handle,
     uint32_t gop_id,
@@ -99,7 +137,8 @@ bool vela_server_send_still(
     size_t payload_len
 );
 
-/// Sends an encoded audio frame (codec: 1=Opus, 2=PCM16) on a dedicated QUIC uni-stream.
+/// Enqueues an encoded audio frame (codec: 1=Opus, 2=PCM16) onto the active session's strictly
+/// ordered FIFO audio pump. Returns true if accepted into the bounded queue.
 bool vela_server_send_audio_frame(
     const VelaServerHandle *handle,
     uint32_t seq,
@@ -111,8 +150,9 @@ bool vela_server_send_audio_frame(
     size_t len
 );
 
-/// Sends a client-rendered cursor update (position/visibility + optional PNG bitmap) over the
-/// persistent `0x06` uni-stream. `png_bytes` may be NULL when `png_len == 0`.
+/// Enqueues a client-rendered cursor update (position/visibility + optional PNG bitmap) onto the
+/// active session's ordered cursor pump (position-only updates use QUIC datagrams when available;
+/// PNG shape updates use the reliable `0x06` uni-stream). `png_bytes` may be NULL when `png_len == 0`.
 bool vela_server_send_cursor_update(
     const VelaServerHandle *handle,
     bool visible,
@@ -134,7 +174,8 @@ bool vela_server_set_target_fps_cap(
     uint32_t max_bitrate_kbps
 );
 
-/// Stops the QUIC server and frees all resources.
+/// Stops the QUIC server, removes the handle from the thread-safe registry, and tears down
+/// asynchronously without blocking caller threads or causing UAF on concurrent calls.
 void vela_server_stop(VelaServerHandle *handle);
 
 #ifdef __cplusplus

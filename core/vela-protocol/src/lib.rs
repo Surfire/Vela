@@ -49,6 +49,10 @@ pub enum ProtocolError {
     UnknownStillFormat(u8),
     #[error("unknown fast input op: {0}")]
     UnknownFastInputOp(u8),
+    #[error("unknown datagram kind: 0x{0:02x}")]
+    UnknownDatagramKind(u8),
+    #[error("invalid datagram payload: {0}")]
+    InvalidDatagram(&'static str),
     #[error("control message too large: {0} bytes")]
     MessageTooLarge(usize),
     #[error("postcard error: {0}")]
@@ -450,6 +454,106 @@ impl CursorUpdateHeader {
     }
 }
 
+/// First byte discriminator on QUIC unreliable datagrams (`RFC 9221`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramKind {
+    FastInput = 0x15,
+    CursorPosition = 0x16,
+}
+
+impl TryFrom<u8> for DatagramKind {
+    type Error = ProtocolError;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0x15 => Ok(Self::FastInput),
+            0x16 => Ok(Self::CursorPosition),
+            _ => Err(ProtocolError::UnknownDatagramKind(v)),
+        }
+    }
+}
+
+/// Sequence-numbered 29-byte QUIC unreliable datagram carrying a coalesced high-rate
+/// `FastInputPacket` (pointer move/delta or continuous stylus motion).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastInputDatagram {
+    pub seq: u32,
+    pub packet: FastInputPacket,
+}
+
+impl FastInputDatagram {
+    pub const WIRE_LEN: usize = 1 + 4 + FastInputPacket::WIRE_LEN;
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) {
+        dst[0] = DatagramKind::FastInput as u8;
+        dst[1..5].copy_from_slice(&self.seq.to_be_bytes());
+        let mut pkt_buf = [0u8; FastInputPacket::WIRE_LEN];
+        self.packet.encode(&mut pkt_buf);
+        dst[5..Self::WIRE_LEN].copy_from_slice(&pkt_buf);
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::FastInput {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let seq = u32::from_be_bytes([src[1], src[2], src[3], src[4]]);
+        let pkt_bytes: &[u8; FastInputPacket::WIRE_LEN] = src[5..Self::WIRE_LEN]
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidDatagram("fast input length mismatch"))?;
+        let packet = FastInputPacket::decode(pkt_bytes)?;
+        Ok(Self { seq, packet })
+    }
+}
+
+/// Sequence-numbered 35-byte QUIC unreliable datagram carrying a position-only cursor update
+/// (`img_len == 0`). Cursor PNG shape changes MUST stay on the reliable `0x06` uni-stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorPositionDatagram {
+    pub seq: u32,
+    pub header: CursorUpdateHeader,
+}
+
+impl CursorPositionDatagram {
+    pub const WIRE_LEN: usize = 1 + 4 + CursorUpdateHeader::WIRE_LEN;
+
+    pub fn encode(&self, dst: &mut [u8; Self::WIRE_LEN]) {
+        dst[0] = DatagramKind::CursorPosition as u8;
+        dst[1..5].copy_from_slice(&self.seq.to_be_bytes());
+        let mut hdr = self.header;
+        hdr.img_len = 0;
+        let mut buf = BytesMut::with_capacity(CursorUpdateHeader::WIRE_LEN);
+        hdr.encode(&mut buf);
+        dst[5..Self::WIRE_LEN].copy_from_slice(&buf);
+    }
+
+    pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
+        if src.len() < Self::WIRE_LEN {
+            return Err(ProtocolError::TruncatedHeader {
+                expected: Self::WIRE_LEN,
+                actual: src.len(),
+            });
+        }
+        if DatagramKind::try_from(src[0])? != DatagramKind::CursorPosition {
+            return Err(ProtocolError::UnknownDatagramKind(src[0]));
+        }
+        let seq = u32::from_be_bytes([src[1], src[2], src[3], src[4]]);
+        let header = CursorUpdateHeader::decode_body(&src[5..Self::WIRE_LEN])?;
+        if header.img_len != 0 {
+            return Err(ProtocolError::InvalidDatagram(
+                "cursor position datagram cannot carry PNG image bytes",
+            ));
+        }
+        Ok(Self { seq, header })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Orientation {
     Portrait,
@@ -558,6 +662,12 @@ pub enum ControlMessage {
         scale: u8,
         orientation: Orientation,
         prefer_codec: VideoCodec,
+        /// Optional one-time/host pairing token to enroll this client's cryptographic identity.
+        #[serde(default)]
+        pairing_token: Option<String>,
+        /// Optional stable human/app client identifier recorded in the host's authorized store.
+        #[serde(default)]
+        client_id: Option<String>,
     },
     HelloAck {
         protocol_version: u16,
@@ -811,6 +921,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Portrait,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             },
             ControlMessage::SetOrientation {
                 orientation: Orientation::Landscape,
@@ -1172,5 +1284,72 @@ mod tests {
             let parsed = decode_control(&wire[4..]).unwrap();
             assert_eq!(parsed, m);
         }
+    }
+
+    #[test]
+    fn hello_pairing_token_and_client_id_roundtrip() {
+        let msg = ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "Pixel 9".into(),
+            width: 1280,
+            height: 2856,
+            scale: 2,
+            orientation: Orientation::Portrait,
+            prefer_codec: VideoCodec::Hevc,
+            pairing_token: Some("pair-tok-1234".into()),
+            client_id: Some("pixel9-main".into()),
+        };
+        let wire = encode_control(&msg).unwrap();
+        assert_eq!(decode_control(&wire[4..]).unwrap(), msg);
+    }
+
+    #[test]
+    fn datagram_fast_input_and_cursor_position_roundtrip() {
+        let fast_dg = FastInputDatagram {
+            seq: 42,
+            packet: FastInputPacket {
+                op: FastInputOp::PointerDelta as u8,
+                flags: 0,
+                aux: 0,
+                f0: 5.5,
+                f1: -3.25,
+                f2: 0.0,
+                f3: 0.0,
+                f4: 0.0,
+            },
+        };
+        let mut fast_wire = [0u8; FastInputDatagram::WIRE_LEN];
+        fast_dg.encode(&mut fast_wire);
+        assert_eq!(fast_wire.len(), 29);
+        assert_eq!(fast_wire[0], DatagramKind::FastInput as u8);
+        assert_eq!(FastInputDatagram::decode(&fast_wire).unwrap(), fast_dg);
+
+        let cur_dg = CursorPositionDatagram {
+            seq: 99,
+            header: CursorUpdateHeader {
+                visible: true,
+                hot_x: 4,
+                hot_y: 8,
+                width: 24,
+                height: 24,
+                x_norm: 0.35,
+                y_norm: 0.65,
+                shape_hash: 0x1234_5678,
+                img_len: 0,
+            },
+        };
+        let mut cur_wire = [0u8; CursorPositionDatagram::WIRE_LEN];
+        cur_dg.encode(&mut cur_wire);
+        assert_eq!(cur_wire.len(), 35);
+        assert_eq!(cur_wire[0], DatagramKind::CursorPosition as u8);
+        assert_eq!(CursorPositionDatagram::decode(&cur_wire).unwrap(), cur_dg);
+
+        // Corrupt has_image + img_len in CursorPositionDatagram must be rejected
+        cur_wire[6] = 1; // has_image
+        cur_wire[31..35].copy_from_slice(&16u32.to_be_bytes());
+        assert!(matches!(
+            CursorPositionDatagram::decode(&cur_wire),
+            Err(ProtocolError::InvalidDatagram(_))
+        ));
     }
 }

@@ -10,28 +10,34 @@ pub mod p2p;
 pub mod tls;
 pub mod usb_bridge;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use quinn::{Endpoint, IdleTimeout, TransportConfig};
+use quinn::{Endpoint, EndpointConfig, IdleTimeout, TransportConfig};
 use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
-    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorUpdateHeader,
-    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD,
-    StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_control, encode_control,
+    AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage, CursorPositionDatagram,
+    CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp, FastInputPacket,
+    FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD, StillFrameHeader,
+    UniStreamKind, VideoFrameHeader, decode_control, encode_control,
 };
 
-pub use abr::{AbrAction, AbrController};
+pub use abr::{AbrAction, AbrController, TransportStatsSample};
 pub use p2p::VELA_P2P_ALPN;
-pub use tls::{HostIdentity, format_fingerprint_hex, parse_fingerprint_hex, sha256_fingerprint};
+pub use tls::{
+    AuthorizedClientRecord, AuthorizedClientsStore, ClientIdentity, HostAuthManager, HostIdentity,
+    client_identity_dir, default_client_identity, format_fingerprint_hex, parse_fingerprint_hex,
+    set_client_identity_dir, sha256_fingerprint,
+};
 pub use usb_bridge::{
     DEFAULT_USB_BRIDGE_PORT, MAX_USB_BRIDGE_PACKET_BYTES, UsbBridgeClient, UsbBridgeServer,
 };
@@ -43,16 +49,24 @@ pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
 /// Max out-of-order video frames buffered within a GOP to heal minor Wi-Fi/120fps stream
 /// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
 pub const MAX_VIDEO_REORDER_FRAMES: usize = 16;
+/// Max time `VideoReorderBuffer` waits on a missing frame before skipping the gap (prevents 16-frame stalls).
+pub const VIDEO_REORDER_TIMEOUT: Duration = Duration::from_millis(12);
 /// Max bytes accepted for a single video/still stream payload (16 MiB safety bound).
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Max bytes accepted for a single audio packet payload (64 KiB safety bound).
 pub const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
 /// Max bytes accepted for a single client-rendered cursor PNG payload (256 KiB safety bound).
 pub const MAX_CURSOR_IMAGE_BYTES: usize = 256 * 1024;
+/// Hard ceiling on incoming peer file transfers accepted by `accept_file_stream` (512 MiB).
+pub const MAX_INCOMING_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Streaming chunk size for secondary bidi QUIC file transfers (64 KiB; never buffers whole files).
 pub const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// 1-byte acknowledgment written by file receiver when stream size & write succeed.
 pub const FILE_STREAM_ACK_OK: u8 = 0x01;
+
+/// Authorization hook invoked inside `accept_file_stream` with `(transfer_id, size_bytes)`
+/// BEFORE any temporary file is created on disk.
+pub type FileTransferAuthorizer = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +74,8 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum TransportError {
     #[error("TLS error: {0}")]
     Tls(String),
+    #[error("unauthorized peer: {0}")]
+    Unauthorized(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("QUIC connect error: {0}")]
@@ -105,7 +121,10 @@ impl Drop for OwnedP2pEndpoint {
 
 #[derive(Clone)]
 enum QuicConn {
-    Direct(quinn::Connection),
+    Direct {
+        conn: quinn::Connection,
+        client_endpoint: Option<quinn::Endpoint>,
+    },
     P2p {
         conn: iroh::endpoint::Connection,
         owned_endpoint: Option<Arc<OwnedP2pEndpoint>>,
@@ -125,8 +144,8 @@ enum QuicRecvStream {
 impl QuicConn {
     async fn open_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), TransportError> {
         match self {
-            Self::Direct(c) => {
-                let (s, r) = c.open_bi().await?;
+            Self::Direct { conn, .. } => {
+                let (s, r) = conn.open_bi().await?;
                 Ok((QuicSendStream::Direct(s), QuicRecvStream::Direct(r)))
             }
             Self::P2p { conn, .. } => {
@@ -141,8 +160,8 @@ impl QuicConn {
 
     async fn accept_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), TransportError> {
         match self {
-            Self::Direct(c) => {
-                let (s, r) = c.accept_bi().await?;
+            Self::Direct { conn, .. } => {
+                let (s, r) = conn.accept_bi().await?;
                 Ok((QuicSendStream::Direct(s), QuicRecvStream::Direct(r)))
             }
             Self::P2p { conn, .. } => {
@@ -157,7 +176,7 @@ impl QuicConn {
 
     async fn open_uni(&self) -> Result<QuicSendStream, TransportError> {
         match self {
-            Self::Direct(c) => Ok(QuicSendStream::Direct(c.open_uni().await?)),
+            Self::Direct { conn, .. } => Ok(QuicSendStream::Direct(conn.open_uni().await?)),
             Self::P2p { conn, .. } => {
                 let s = conn
                     .open_uni()
@@ -170,7 +189,7 @@ impl QuicConn {
 
     async fn accept_uni(&self) -> Result<QuicRecvStream, TransportError> {
         match self {
-            Self::Direct(c) => Ok(QuicRecvStream::Direct(c.accept_uni().await?)),
+            Self::Direct { conn, .. } => Ok(QuicRecvStream::Direct(conn.accept_uni().await?)),
             Self::P2p { conn, .. } => {
                 let r = conn
                     .accept_uni()
@@ -181,9 +200,37 @@ impl QuicConn {
         }
     }
 
+    fn max_datagram_size(&self) -> Option<usize> {
+        match self {
+            Self::Direct { conn, .. } => conn.max_datagram_size(),
+            Self::P2p { conn, .. } => conn.max_datagram_size(),
+        }
+    }
+
+    fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+        match self {
+            Self::Direct { conn, .. } => conn
+                .send_datagram(data)
+                .map_err(|e| TransportError::Tls(format!("send_datagram failed: {e}"))),
+            Self::P2p { conn, .. } => conn
+                .send_datagram(data)
+                .map_err(|e| TransportError::P2p(format!("send_datagram failed: {e}"))),
+        }
+    }
+
+    async fn read_datagram(&self) -> Result<Bytes, TransportError> {
+        match self {
+            Self::Direct { conn, .. } => Ok(conn.read_datagram().await?),
+            Self::P2p { conn, .. } => conn
+                .read_datagram()
+                .await
+                .map_err(|e| TransportError::P2p(format!("read_datagram failed: {e}"))),
+        }
+    }
+
     fn rtt(&self) -> Duration {
         match self {
-            Self::Direct(c) => c.rtt(),
+            Self::Direct { conn, .. } => conn.rtt(),
             Self::P2p { conn, .. } => {
                 let paths = conn.paths();
                 paths
@@ -196,9 +243,20 @@ impl QuicConn {
         }
     }
 
+    /// Returns cumulative `(lost_packets, sent_packets, congestion_events)`.
+    fn stats_snapshot(&self) -> (u64, u64, u64) {
+        match self {
+            Self::Direct { conn, .. } => {
+                let p = conn.stats().path;
+                (p.lost_packets, p.sent_packets, p.congestion_events)
+            }
+            Self::P2p { conn, .. } => p2p::p2p_path_stats(conn),
+        }
+    }
+
     fn remote_address(&self) -> SocketAddr {
         match self {
-            Self::Direct(c) => c.remote_address(),
+            Self::Direct { conn, .. } => normalize_mapped_v4(conn.remote_address()),
             Self::P2p { conn, .. } => {
                 let paths = conn.paths();
                 let chosen = paths
@@ -208,7 +266,7 @@ impl QuicConn {
                 if let Some(path) = chosen
                     && let iroh::TransportAddr::Ip(addr) = path.remote_addr()
                 {
-                    return *addr;
+                    return normalize_mapped_v4(*addr);
                 }
                 SocketAddr::from(([0, 0, 0, 0], 0))
             }
@@ -217,31 +275,79 @@ impl QuicConn {
 
     fn remote_label(&self) -> String {
         match self {
-            Self::Direct(c) => c.remote_address().to_string(),
+            Self::Direct { conn, .. } => normalize_mapped_v4(conn.remote_address()).to_string(),
             Self::P2p { conn, .. } => p2p::classify_p2p_path(conn),
+        }
+    }
+
+    fn is_p2p_direct(&self) -> bool {
+        match self {
+            Self::Direct { .. } => false,
+            Self::P2p { conn, .. } => p2p::is_p2p_direct(conn),
+        }
+    }
+
+    fn peer_auth_id(&self) -> Option<String> {
+        match self {
+            Self::Direct { conn, .. } => tls::extract_peer_client_fingerprint(conn)
+                .map(|fp| format!("tls:{}", format_fingerprint_hex(&fp))),
+            Self::P2p { conn, .. } => Some(format!("p2p:{}", conn.remote_id())),
+        }
+    }
+
+    async fn rebind_network(&self) -> Result<(), TransportError> {
+        match self {
+            Self::Direct {
+                client_endpoint: Some(ep),
+                ..
+            } => {
+                let prefer_v6 = ep.local_addr().map(|a| a.is_ipv6()).unwrap_or(true);
+                let (sock, _) = create_client_udp_socket(prefer_v6)?;
+                ep.rebind(sock)?;
+                Ok(())
+            }
+            Self::Direct {
+                client_endpoint: None,
+                ..
+            } => Ok(()),
+            Self::P2p {
+                owned_endpoint: Some(ep),
+                ..
+            } => {
+                ep.0.network_change().await;
+                Ok(())
+            }
+            Self::P2p {
+                owned_endpoint: None,
+                ..
+            } => Ok(()),
         }
     }
 
     fn is_closed(&self) -> bool {
         match self {
-            Self::Direct(c) => c.close_reason().is_some(),
+            Self::Direct { conn, .. } => conn.close_reason().is_some(),
             Self::P2p { conn, .. } => conn.close_reason().is_some(),
         }
     }
 
-    fn close(&self) {
+    fn close_with_code(&self, code: u32, reason: &[u8]) {
         match self {
-            Self::Direct(c) => c.close(0u32.into(), b"bye"),
+            Self::Direct { conn, .. } => conn.close(code.into(), reason),
             Self::P2p {
                 conn,
                 owned_endpoint,
             } => {
-                conn.close(0u32.into(), b"bye");
+                conn.close(code.into(), reason);
                 if let Some(ep) = owned_endpoint {
                     ep.close_async();
                 }
             }
         }
+    }
+
+    fn close(&self) {
+        self.close_with_code(0, b"bye");
     }
 }
 
@@ -350,6 +456,40 @@ impl QuicRecvStream {
     }
 }
 
+fn normalize_mapped_v4(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::from((v4, v6.port()))
+            } else {
+                SocketAddr::V6(v6)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Creates a dual-stack `[::]:0` UDP socket (`IPV6_V6ONLY = false`) so one client endpoint can
+/// roam seamlessly between IPv4 Wi-Fi and IPv6 5G cellular, falling back to `0.0.0.0:0` when the
+/// host kernel disables IPv6.
+fn create_client_udp_socket(
+    prefer_dual_stack: bool,
+) -> std::io::Result<(std::net::UdpSocket, bool)> {
+    if prefer_dual_stack
+        && let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+        && sock.set_only_v6(false).is_ok()
+    {
+        let bind_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        if sock.bind(&bind_v6.into()).is_ok() {
+            return Ok((sock.into(), true));
+        }
+    }
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let bind_v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    sock.bind(&bind_v4.into())?;
+    Ok((sock.into(), false))
+}
+
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
@@ -361,14 +501,31 @@ fn build_transport_config() -> Arc<TransportConfig> {
     if let Ok(timeout) = IdleTimeout::try_from(Duration::from_secs(20)) {
         cfg.max_idle_timeout(Some(timeout));
     }
+    cfg.datagram_receive_buffer_size(Some(64 * 1024));
+    cfg.datagram_send_buffer_size(64 * 1024);
     cfg.max_concurrent_uni_streams(512u32.into());
     cfg.max_concurrent_bidi_streams(16u32.into());
     Arc::new(cfg)
 }
 
+async fn read_control_frame(recv: &mut QuicRecvStream) -> Result<ControlMessage, TransportError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_CONTROL_MSG_BYTES {
+        return Err(TransportError::Protocol(
+            vela_protocol::ProtocolError::MessageTooLarge(len),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await?;
+    Ok(decode_control(&body)?)
+}
+
 pub struct VelaServer {
     endpoint: Endpoint,
     identity: HostIdentity,
+    auth: Arc<HostAuthManager>,
     p2p_endpoint: Option<iroh::Endpoint>,
     usb_bridge: Option<UsbBridgeServer>,
 }
@@ -378,21 +535,28 @@ enum IncomingKind {
     P2p(iroh::endpoint::Incoming),
 }
 
-/// Pending QUIC incoming client connection awaiting TLS + Stream-0 setup.
-pub struct IncomingClient(IncomingKind);
+/// Pending QUIC incoming client connection awaiting TLS + Stream-0 + mutual auth verification.
+pub struct IncomingClient {
+    kind: IncomingKind,
+    auth: Arc<HostAuthManager>,
+}
 
 impl IncomingClient {
-    /// Completes the QUIC/TLS handshake and opens the bidirectional control stream.
+    /// Completes the QUIC/TLS handshake, opens Stream-0, and enforces host mutual peer
+    /// authentication BEFORE constructing `VelaSession` or spawning any media/input demuxers.
     /// Bounded by a 10-second handshake timeout so stalled/aborted peers never leak tasks.
     pub async fn accept(self) -> Result<VelaSession, TransportError> {
-        let conn = match self.0 {
+        let conn = match self.kind {
             IncomingKind::Direct(inc) => {
                 let c = tokio::time::timeout(Duration::from_secs(10), inc)
                     .await
                     .map_err(|_| {
                         TransportError::Tls("incoming QUIC handshake timed out".into())
                     })??;
-                QuicConn::Direct(c)
+                QuicConn::Direct {
+                    conn: c,
+                    client_endpoint: None,
+                }
             }
             IncomingKind::P2p(inc) => {
                 let c = tokio::time::timeout(Duration::from_secs(10), inc)
@@ -407,21 +571,99 @@ impl IncomingClient {
                 }
             }
         };
-        let (ctrl_send, ctrl_recv) =
+        let (ctrl_send, mut ctrl_recv) =
             tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
                 .await
                 .map_err(|_| TransportError::Tls("incoming control stream timed out".into()))??;
-        Ok(VelaSession::new(conn, ctrl_send, ctrl_recv))
+
+        let peer_auth_id = conn.peer_auth_id();
+        let mut prefetched_control: Option<ControlMessage> = None;
+
+        if self.auth.is_enforced() {
+            let Some(ref peer_id) = peer_auth_id else {
+                conn.close_with_code(401, b"missing_client_identity");
+                return Err(TransportError::Unauthorized(
+                    "peer presented no verifiable cryptographic identity".into(),
+                ));
+            };
+            if !self.auth.is_authorized(peer_id) {
+                // Peer is not yet enrolled: require the very first control frame to be `Hello`
+                // carrying a valid host `pairing_token` BEFORE admitting the session.
+                let first_msg = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_control_frame(&mut ctrl_recv),
+                )
+                .await
+                {
+                    Ok(Ok(msg)) => msg,
+                    Ok(Err(e)) => {
+                        conn.close_with_code(401, b"auth_read_failed");
+                        return Err(TransportError::Unauthorized(format!(
+                            "failed reading pairing Hello: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        conn.close_with_code(401, b"auth_timeout");
+                        return Err(TransportError::Unauthorized(
+                            "timed out waiting for Hello pairing_token".into(),
+                        ));
+                    }
+                };
+
+                let enrolled = match &first_msg {
+                    ControlMessage::Hello {
+                        pairing_token: Some(token),
+                        client_id,
+                        client_name,
+                        ..
+                    } => self.auth.verify_token_and_enroll(
+                        peer_id,
+                        token,
+                        client_id.clone(),
+                        Some(client_name.clone()),
+                    )?,
+                    _ => false,
+                };
+
+                if !enrolled {
+                    conn.close_with_code(401, b"unauthorized");
+                    return Err(TransportError::Unauthorized(format!(
+                        "peer {peer_id} not authorized and did not provide a valid pairing_token"
+                    )));
+                }
+                prefetched_control = Some(first_msg);
+            }
+        }
+
+        Ok(VelaSession::new(
+            conn,
+            ctrl_send,
+            ctrl_recv,
+            prefetched_control,
+            peer_auth_id,
+        ))
     }
 }
 
 impl VelaServer {
     pub fn bind(bind_addr: SocketAddr, cert_dir: Option<&Path>) -> Result<Self, TransportError> {
+        // Real persistent hosts (`cert_dir.is_some()`) enforce mutual auth by default;
+        // ephemeral loopback servers (`cert_dir.is_none()`) start unenforced for ergonomic unit tests
+        // and can enable enforcement anytime via `set_auth_enforced(true)`.
+        Self::bind_with_auth_policy(bind_addr, cert_dir, cert_dir.is_some())
+    }
+
+    pub fn bind_with_auth_policy(
+        bind_addr: SocketAddr,
+        cert_dir: Option<&Path>,
+        auth_enforced: bool,
+    ) -> Result<Self, TransportError> {
         tls::install_crypto_provider();
         let identity = match cert_dir {
             Some(dir) => HostIdentity::load_or_generate(dir)?,
             None => HostIdentity::generate_ephemeral()?,
         };
+        let auth = Arc::new(HostAuthManager::new(cert_dir, auth_enforced)?);
         let mut server_config = tls::build_server_config(&identity)?;
         server_config.transport_config(build_transport_config());
 
@@ -439,6 +681,7 @@ impl VelaServer {
         Ok(Self {
             endpoint,
             identity,
+            auth,
             p2p_endpoint: None,
             usb_bridge,
         })
@@ -466,6 +709,26 @@ impl VelaServer {
         Ok(server)
     }
 
+    pub fn auth(&self) -> &Arc<HostAuthManager> {
+        &self.auth
+    }
+
+    pub fn pairing_token(&self) -> String {
+        self.auth.pairing_token()
+    }
+
+    pub fn rotate_pairing_token(&self) -> Result<String, TransportError> {
+        self.auth.rotate_pairing_token()
+    }
+
+    pub fn is_auth_enforced(&self) -> bool {
+        self.auth.is_enforced()
+    }
+
+    pub fn set_auth_enforced(&self, enforced: bool) {
+        self.auth.set_enforced(enforced);
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
         Ok(self.endpoint.local_addr()?)
     }
@@ -488,19 +751,29 @@ impl VelaServer {
     /// Races both direct `quinn` and `iroh` P2P endpoints when P2P is enabled.
     /// Returns `None` only when the server endpoint itself has been closed.
     pub async fn accept_incoming(&self) -> Option<IncomingClient> {
+        let auth = self.auth.clone();
         if let Some(p2p_ep) = &self.p2p_endpoint {
             tokio::select! {
-                direct = self.endpoint.accept() => direct.map(|inc| IncomingClient(IncomingKind::Direct(inc))),
+                direct = self.endpoint.accept() => direct.map(|inc| IncomingClient {
+                    kind: IncomingKind::Direct(inc),
+                    auth,
+                }),
                 p2p_inc = p2p_ep.accept() => match p2p_inc {
-                    Some(inc) => Some(IncomingClient(IncomingKind::P2p(inc))),
-                    None => self.endpoint.accept().await.map(|inc| IncomingClient(IncomingKind::Direct(inc))),
+                    Some(inc) => Some(IncomingClient {
+                        kind: IncomingKind::P2p(inc),
+                        auth,
+                    }),
+                    None => self.endpoint.accept().await.map(|inc| IncomingClient {
+                        kind: IncomingKind::Direct(inc),
+                        auth,
+                    }),
                 },
             }
         } else {
-            self.endpoint
-                .accept()
-                .await
-                .map(|inc| IncomingClient(IncomingKind::Direct(inc)))
+            self.endpoint.accept().await.map(|inc| IncomingClient {
+                kind: IncomingKind::Direct(inc),
+                auth,
+            })
         }
     }
 
@@ -754,7 +1027,6 @@ pub async fn connect_race_with_p2p_and_usb(
         let usb_done = usb_done.clone();
         let direct_all_failed = direct_all_failed.clone();
         let remaining_direct = remaining_direct.clone();
-        let pinned_passthrough = pinned_raw.unwrap_or_default();
         handles.push(tokio::spawn(async move {
             if has_direct && remaining_direct.load(Ordering::Acquire) > 0 {
                 // Tier 3: P2P starts at +350ms, or immediately if all direct candidates already failed.
@@ -775,13 +1047,7 @@ pub async fn connect_race_with_p2p_and_usb(
                     }
                 }
             }
-            let res = connect_single_p2p(
-                &p2p_id,
-                relay_owned.as_deref(),
-                connect_timeout,
-                pinned_passthrough,
-            )
-            .await;
+            let res = connect_single_p2p(&p2p_id, relay_owned.as_deref(), connect_timeout).await;
             let _ = tx
                 .send(res.map_err(|e| format!("p2p({p2p_id}): {e}")))
                 .await;
@@ -815,53 +1081,107 @@ async fn connect_single_usb(
     Ok((session, "usb:wired".to_string(), fp_hex))
 }
 
+/// Connects directly to `addr` presenting an explicit Ed25519 `ClientIdentity` (useful for
+/// multi-client auth tests and callers managing per-profile client identities).
+pub async fn connect_direct_with_identity(
+    addr: SocketAddr,
+    pinned_fp_hex: Option<&str>,
+    client_identity: &ClientIdentity,
+    timeout: Duration,
+) -> Result<(VelaSession, SocketAddr, String), TransportError> {
+    tls::install_crypto_provider();
+    let pinned = match pinned_fp_hex {
+        Some(hex) if !hex.trim().is_empty() => Some(
+            parse_fingerprint_hex(hex)
+                .map_err(|e| TransportError::Tls(format!("invalid pinned fingerprint: {e}")))?,
+        ),
+        _ => None,
+    };
+    connect_single_with_identity(addr, pinned, Some(client_identity), timeout).await
+}
+
 async fn connect_single(
     addr: SocketAddr,
     pinned: Option<[u8; 32]>,
     timeout: Duration,
 ) -> Result<(VelaSession, SocketAddr, String), TransportError> {
-    let bind_addr: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
+    connect_single_with_identity(addr, pinned, None, timeout).await
+}
+
+async fn connect_single_with_identity(
+    addr: SocketAddr,
+    pinned: Option<[u8; 32]>,
+    explicit_identity: Option<&ClientIdentity>,
+    timeout: Duration,
+) -> Result<(VelaSession, SocketAddr, String), TransportError> {
+    // Bind a dual-stack `[::]:0` socket (`IPV6_V6ONLY = false`) with transparent IPv4 fallback so
+    // one QUIC endpoint can migrate cleanly across IPv4 Wi-Fi and IPv6 5G cellular.
+    let (udp_sock, is_dual_stack_v6) = create_client_udp_socket(true)?;
+    let mut endpoint = Endpoint::new(
+        EndpointConfig::default(),
+        None,
+        udp_sock,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let (mut client_config, observed_fp) = match explicit_identity {
+        Some(id) => tls::build_client_config_with_identity(pinned, id)?,
+        None => tls::build_client_config(pinned)?,
     };
-    let mut endpoint = Endpoint::client(bind_addr)?;
-    let (mut client_config, observed_fp) = tls::build_client_config(pinned)?;
     client_config.transport_config(build_transport_config());
     endpoint.set_default_client_config(client_config);
 
-    let connecting = endpoint.connect(addr, "vela.local")?;
+    let dial_addr = match (is_dual_stack_v6, addr) {
+        (true, SocketAddr::V4(v4)) => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => addr,
+    };
+    let connecting = endpoint.connect(dial_addr, "vela.local")?;
     let conn = tokio::time::timeout(timeout, connecting)
         .await
         .map_err(|_| TransportError::Tls("QUIC handshake timed out".into()))??;
 
-    let qconn = QuicConn::Direct(conn);
+    let qconn = QuicConn::Direct {
+        conn,
+        client_endpoint: Some(endpoint),
+    };
     let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
     let fp_hex = observed_fp
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .map(|b| format_fingerprint_hex(&b))
         .unwrap_or_default();
 
-    Ok((VelaSession::new(qconn, ctrl_send, ctrl_recv), addr, fp_hex))
+    let peer_auth_id = qconn.peer_auth_id();
+    Ok((
+        VelaSession::new(qconn, ctrl_send, ctrl_recv, None, peer_auth_id),
+        addr,
+        fp_hex,
+    ))
 }
 
 async fn connect_single_p2p(
     endpoint_id_str: &str,
     custom_relay_url: Option<&str>,
     timeout: Duration,
-    pinned_passthrough: String,
 ) -> Result<(VelaSession, String, String), TransportError> {
     let (ep, conn, path_label) = p2p::dial_p2p(endpoint_id_str, custom_relay_url, timeout).await?;
+    let verified_peer_id = format!("p2p:{}", conn.remote_id());
     let qconn = QuicConn::P2p {
         conn,
         owned_endpoint: Some(Arc::new(OwnedP2pEndpoint(ep))),
     };
     let (ctrl_send, ctrl_recv) = qconn.open_bi().await?;
     Ok((
-        VelaSession::new(qconn, ctrl_send, ctrl_recv),
+        VelaSession::new(
+            qconn,
+            ctrl_send,
+            ctrl_recv,
+            None,
+            Some(verified_peer_id.clone()),
+        ),
         path_label,
-        pinned_passthrough,
+        verified_peer_id,
     ))
 }
 
@@ -895,22 +1215,124 @@ struct SendVideoState {
     in_flight: Vec<InFlightStream>,
 }
 
+/// RAII guard guaranteeing that any aborted/cancelled video `QuicSendStream` explicitly emits
+/// QUIC `RESET_STREAM(1)` instead of implicitly finishing a truncated stream on `Drop`.
+struct ResetOnDropStream(Option<QuicSendStream>);
+
+impl ResetOnDropStream {
+    fn new(stream: QuicSendStream) -> Self {
+        Self(Some(stream))
+    }
+
+    async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+        if let Some(s) = self.0.as_mut() {
+            s.write_all(buf).await
+        } else {
+            Err(TransportError::Closed)
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.finish();
+        }
+    }
+
+    fn reset(&mut self, code: u32) {
+        if let Some(mut s) = self.0.take() {
+            s.reset(code);
+        }
+    }
+}
+
+impl Drop for ResetOnDropStream {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.reset(1);
+        }
+    }
+}
+
 /// Small bounded GOP-aware reorder buffer that heals minor Wi-Fi/QUIC uni-stream reordering
-/// (e.g. a small P-frame arriving 0.5ms ahead of a larger preceding frame) so IPPP decoders
-/// always receive frames in strict monotonic `(gop_id, frame_id)` order.
+/// (e.g. a small P-frame arriving 0.5ms ahead of a larger preceding frame) while ensuring:
+/// - Dropped disposable frames skip with **0ms stall** when stream reset is observed.
+/// - Any other missing frame times out after `VIDEO_REORDER_TIMEOUT` (12ms) instead of stalling
+///   for 16 frames.
 #[derive(Default)]
 struct VideoReorderBuffer {
     latest_gop: u32,
     next_expected_frame: Option<u32>,
     buffered: BTreeMap<(u32, u32), (VideoFrameHeader, Bytes)>,
+    dropped_disposable: BTreeSet<(u32, u32)>,
+    gap_started_at: Option<Instant>,
 }
 
 impl VideoReorderBuffer {
+    fn advance_over_dropped_disposable(&mut self) {
+        while let Some(expected) = self.next_expected_frame {
+            if self.dropped_disposable.remove(&(self.latest_gop, expected)) {
+                self.next_expected_frame = Some(expected.wrapping_add(1));
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn refresh_gap_timer(&mut self, now: Instant) {
+        if self.buffered.is_empty() {
+            self.gap_started_at = None;
+        } else if self.gap_started_at.is_none() {
+            self.gap_started_at = Some(now);
+        }
+    }
+
+    fn mark_disposable_dropped(&mut self, gop_id: u32, frame_id: u32) {
+        if gop_id < self.latest_gop {
+            return;
+        }
+        self.dropped_disposable.insert((gop_id, frame_id));
+        if gop_id == self.latest_gop {
+            self.advance_over_dropped_disposable();
+        }
+    }
+
     fn pop_ready(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
+        self.advance_over_dropped_disposable();
         let expected = self.next_expected_frame?;
         let ready = self.buffered.remove(&(self.latest_gop, expected))?;
         self.next_expected_frame = Some(expected.wrapping_add(1));
+        self.advance_over_dropped_disposable();
+        if self.buffered.is_empty() {
+            self.gap_started_at = None;
+        }
         Some(ready)
+    }
+
+    fn next_gap_deadline(&self) -> Option<Instant> {
+        if self.buffered.is_empty() {
+            return None;
+        }
+        self.gap_started_at.map(|t| t + VIDEO_REORDER_TIMEOUT)
+    }
+
+    fn pop_timed_out(&mut self, now: Instant) -> Option<(VideoFrameHeader, Bytes)> {
+        if let Some(ready) = self.pop_ready() {
+            return Some(ready);
+        }
+        let started = self.gap_started_at?;
+        if now.saturating_duration_since(started) < VIDEO_REORDER_TIMEOUT {
+            return None;
+        }
+        let ((gop, fid), item) = self.buffered.pop_first()?;
+        self.latest_gop = gop;
+        self.next_expected_frame = Some(fid.wrapping_add(1));
+        self.advance_over_dropped_disposable();
+        self.gap_started_at = if self.buffered.is_empty() {
+            None
+        } else {
+            Some(now)
+        };
+        Some(item)
     }
 
     fn should_accept_header(&self, header: &VideoFrameHeader) -> bool {
@@ -929,8 +1351,18 @@ impl VideoReorderBuffer {
         true
     }
 
+    #[cfg(test)]
     fn push(
         &mut self,
+        header: VideoFrameHeader,
+        payload: Bytes,
+    ) -> Option<(VideoFrameHeader, Bytes)> {
+        self.push_at(Instant::now(), header, payload)
+    }
+
+    fn push_at(
+        &mut self,
+        now: Instant,
         header: VideoFrameHeader,
         payload: Bytes,
     ) -> Option<(VideoFrameHeader, Bytes)> {
@@ -941,8 +1373,16 @@ impl VideoReorderBuffer {
             let key_fid = header.frame_id;
             self.buffered
                 .retain(|&(g, f), _| g == new_gop && f > key_fid);
+            self.dropped_disposable
+                .retain(|&(g, f)| g == new_gop && f > key_fid);
             self.latest_gop = new_gop;
             self.next_expected_frame = Some(key_fid.wrapping_add(1));
+            self.advance_over_dropped_disposable();
+            self.gap_started_at = if self.buffered.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
             return Some((header, payload));
         }
 
@@ -951,13 +1391,19 @@ impl VideoReorderBuffer {
         }
 
         if header.gop_id == self.latest_gop {
+            self.advance_over_dropped_disposable();
             match self.next_expected_frame {
                 None => {
                     self.next_expected_frame = Some(header.frame_id.wrapping_add(1));
+                    self.advance_over_dropped_disposable();
                     return Some((header, payload));
                 }
                 Some(expected) if header.frame_id == expected => {
                     self.next_expected_frame = Some(expected.wrapping_add(1));
+                    self.advance_over_dropped_disposable();
+                    if self.buffered.is_empty() {
+                        self.gap_started_at = None;
+                    }
                     return Some((header, payload));
                 }
                 Some(expected) if header.frame_id < expected => {
@@ -968,17 +1414,35 @@ impl VideoReorderBuffer {
         }
 
         // Either an out-of-order P-frame in the current GOP or a delta from a newer GOP that beat
-        // its IDR by a fraction of a millisecond. Buffer briefly up to MAX_VIDEO_REORDER_FRAMES.
+        // its IDR by a fraction of a millisecond. Buffer briefly up to MAX_VIDEO_REORDER_FRAMES
+        // (and at most VIDEO_REORDER_TIMEOUT = 12ms).
         self.buffered
             .insert((header.gop_id, header.frame_id), (header, payload));
+        self.refresh_gap_timer(now);
         if self.buffered.len() > MAX_VIDEO_REORDER_FRAMES
             && let Some(((gop, fid), item)) = self.buffered.pop_first()
         {
             self.latest_gop = gop;
             self.next_expected_frame = Some(fid.wrapping_add(1));
+            self.advance_over_dropped_disposable();
+            self.gap_started_at = if self.buffered.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
             return Some(item);
         }
         None
+    }
+}
+
+fn is_newer_dgram_seq(seq: u32, last: Option<u32>) -> bool {
+    match last {
+        None => true,
+        Some(prev) => {
+            let diff = seq.wrapping_sub(prev);
+            diff != 0 && diff < (u32::MAX / 2)
+        }
     }
 }
 
@@ -986,42 +1450,66 @@ struct MediaReceivers {
     audio_rx: mpsc::Receiver<(AudioFrameHeader, Bytes)>,
     video_rx: mpsc::Receiver<(VideoFrameHeader, Bytes)>,
     still_rx: mpsc::Receiver<(StillFrameHeader, Bytes)>,
+    disposable_skip_rx: mpsc::Receiver<(u32, u32)>,
     audio_open: bool,
     video_open: bool,
     still_open: bool,
+    disposable_skip_open: bool,
 }
 
 /// Active bidirectional QUIC session (shared symmetric API for Mac Host and Android Client,
 /// unified transparently across USB-C wired bridge, direct `quinn` QUIC, and `iroh` P2P).
 pub struct VelaSession {
     conn: QuicConn,
+    peer_auth_id: Option<String>,
+    prefetched_control: Mutex<Option<ControlMessage>>,
     ctrl_send: Mutex<QuicSendStream>,
     ctrl_recv: Mutex<QuicRecvStream>,
     fast_input_send: Mutex<Option<QuicSendStream>>,
     cursor_send: Mutex<Option<QuicSendStream>>,
+    fast_input_dgram_seq: AtomicU32,
+    cursor_dgram_seq: AtomicU32,
+    last_stylus_flags: std::sync::Mutex<Option<u8>>,
+    last_cursor_state: std::sync::Mutex<Option<(bool, u64)>>,
     send_video_state: Mutex<SendVideoState>,
     recv_video_order: Mutex<VideoReorderBuffer>,
+    skipped_disposable_ids: std::sync::Mutex<Vec<(u32, u32)>>,
     latest_video_gop: Arc<AtomicU32>,
     media_rx: Mutex<MediaReceivers>,
     fast_input_rx: Mutex<mpsc::Receiver<FastInputPacket>>,
     cursor_rx: Mutex<mpsc::Receiver<(CursorUpdateHeader, Bytes)>>,
+    file_authorizer: std::sync::Mutex<Option<FileTransferAuthorizer>>,
     demux_task: tokio::task::AbortHandle,
+    dgram_task: tokio::task::AbortHandle,
+    usb_eof_task: Option<tokio::task::AbortHandle>,
     _usb_bridge: Option<UsbBridgeClient>,
 }
 
 impl Drop for VelaSession {
     fn drop(&mut self) {
         self.demux_task.abort();
+        self.dgram_task.abort();
+        if let Some(h) = self.usb_eof_task.take() {
+            h.abort();
+        }
+        self.conn.close();
     }
 }
 
 impl VelaSession {
-    fn new(conn: QuicConn, ctrl_send: QuicSendStream, ctrl_recv: QuicRecvStream) -> Self {
+    fn new(
+        conn: QuicConn,
+        ctrl_send: QuicSendStream,
+        ctrl_recv: QuicRecvStream,
+        prefetched_control: Option<ControlMessage>,
+        peer_auth_id: Option<String>,
+    ) -> Self {
         let (audio_tx, audio_rx) = mpsc::channel(64);
         let (video_tx, video_rx) = mpsc::channel(32);
         let (still_tx, still_rx) = mpsc::channel(8);
+        let (disposable_skip_tx, disposable_skip_rx) = mpsc::channel(64);
         let (fast_input_tx, fast_input_rx) = mpsc::channel(256);
-        let (cursor_tx, cursor_rx) = mpsc::channel(32);
+        let (cursor_tx, cursor_rx) = mpsc::channel(64);
         let latest_video_gop = Arc::new(AtomicU32::new(0));
 
         // Single concurrent uni-stream accept/demux loop: immediately spawns lightweight readers
@@ -1029,6 +1517,8 @@ impl VelaSession {
         // CursorUpdate (0x06), or FastInput (0x05).
         let demux_conn = conn.clone();
         let demux_latest_gop = latest_video_gop.clone();
+        let uni_fast_input_tx = fast_input_tx.clone();
+        let uni_cursor_tx = cursor_tx.clone();
         let demux_handle = tokio::spawn(async move {
             loop {
                 let mut uni = match demux_conn.accept_uni().await {
@@ -1038,8 +1528,9 @@ impl VelaSession {
                 let audio_tx = audio_tx.clone();
                 let video_tx = video_tx.clone();
                 let still_tx = still_tx.clone();
-                let fast_input_tx = fast_input_tx.clone();
-                let cursor_tx = cursor_tx.clone();
+                let disposable_skip_tx = disposable_skip_tx.clone();
+                let fast_input_tx = uni_fast_input_tx.clone();
+                let cursor_tx = uni_cursor_tx.clone();
                 let latest_gop = demux_latest_gop.clone();
                 tokio::spawn(async move {
                     let mut kind_byte = [0u8; 1];
@@ -1064,10 +1555,19 @@ impl VelaSession {
                                 uni.stop(0);
                                 return;
                             }
-                            let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
-                                return;
-                            };
-                            let _ = video_tx.send((header, Bytes::from(body))).await;
+                            match uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await {
+                                Ok(body) => {
+                                    let _ = video_tx.send((header, Bytes::from(body))).await;
+                                }
+                                Err(_) => {
+                                    // If a disposable non-reference frame stream was reset mid-flight,
+                                    // notify the reorder buffer immediately for 0ms zero-stall skip.
+                                    if header.is_disposable() {
+                                        let _ = disposable_skip_tx
+                                            .try_send((header.gop_id, header.frame_id));
+                                    }
+                                }
+                            }
                         }
                         UniStreamKind::StillFrame => {
                             let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
@@ -1136,31 +1636,87 @@ impl VelaSession {
             }
         });
 
+        // Concurrent QUIC unreliable datagram receive loop for 120Hz coalesced pointer/stylus
+        // motion and position-only cursor updates (with sequence filtering to prevent out-of-order
+        // cursor jumps).
+        let dgram_conn = conn.clone();
+        let dgram_handle = tokio::spawn(async move {
+            let mut last_fast_seq: Option<u32> = None;
+            let mut last_cursor_seq: Option<u32> = None;
+            while let Ok(dgram) = dgram_conn.read_datagram().await {
+                let Some(&kind_byte) = dgram.first() else {
+                    continue;
+                };
+                match DatagramKind::try_from(kind_byte) {
+                    Ok(DatagramKind::FastInput) => {
+                        if let Ok(dg) = FastInputDatagram::decode(&dgram)
+                            && is_newer_dgram_seq(dg.seq, last_fast_seq)
+                        {
+                            last_fast_seq = Some(dg.seq);
+                            let _ = fast_input_tx.try_send(dg.packet);
+                        }
+                    }
+                    Ok(DatagramKind::CursorPosition) => {
+                        if let Ok(dg) = CursorPositionDatagram::decode(&dgram)
+                            && is_newer_dgram_seq(dg.seq, last_cursor_seq)
+                        {
+                            last_cursor_seq = Some(dg.seq);
+                            let _ = cursor_tx.try_send((dg.header, Bytes::new()));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+
         Self {
             conn,
+            peer_auth_id,
+            prefetched_control: Mutex::new(prefetched_control),
             ctrl_send: Mutex::new(ctrl_send),
             ctrl_recv: Mutex::new(ctrl_recv),
             fast_input_send: Mutex::new(None),
             cursor_send: Mutex::new(None),
+            fast_input_dgram_seq: AtomicU32::new(1),
+            cursor_dgram_seq: AtomicU32::new(1),
+            last_stylus_flags: std::sync::Mutex::new(None),
+            last_cursor_state: std::sync::Mutex::new(None),
             send_video_state: Mutex::new(SendVideoState::default()),
             recv_video_order: Mutex::new(VideoReorderBuffer::default()),
+            skipped_disposable_ids: std::sync::Mutex::new(Vec::new()),
             latest_video_gop,
             media_rx: Mutex::new(MediaReceivers {
                 audio_rx,
                 video_rx,
                 still_rx,
+                disposable_skip_rx,
                 audio_open: true,
                 video_open: true,
                 still_open: true,
+                disposable_skip_open: true,
             }),
             fast_input_rx: Mutex::new(fast_input_rx),
             cursor_rx: Mutex::new(cursor_rx),
+            file_authorizer: std::sync::Mutex::new(None),
             demux_task: demux_handle.abort_handle(),
+            dgram_task: dgram_handle.abort_handle(),
+            usb_eof_task: None,
             _usb_bridge: None,
         }
     }
 
     fn attach_usb_bridge(&mut self, bridge: UsbBridgeClient) {
+        let conn = self.conn.clone();
+        let eof_notify = bridge.eof_notify();
+        if bridge.is_eof() {
+            conn.close_with_code(0, b"usb_bridge_eof");
+        } else {
+            let watcher = tokio::spawn(async move {
+                eof_notify.notified().await;
+                conn.close_with_code(0, b"usb_bridge_eof");
+            });
+            self.usb_eof_task = Some(watcher.abort_handle());
+        }
         self._usb_bridge = Some(bridge);
     }
 
@@ -1168,14 +1724,58 @@ impl VelaSession {
         self.conn.rtt()
     }
 
+    /// Returns cumulative `(lost_packets, sent_packets, congestion_events)` from QUIC stats.
+    pub fn connection_stats_snapshot(&self) -> (u64, u64, u64) {
+        self.conn.stats_snapshot()
+    }
+
+    /// Returns the cryptographically verified peer identity (`"tls:<64hex>"` or `"p2p:<id>"`).
+    pub fn peer_auth_id(&self) -> Option<&str> {
+        self.peer_auth_id.as_deref()
+    }
+
     pub fn remote_address(&self) -> SocketAddr {
         self.conn.remote_address()
     }
 
-    /// Human-readable peer endpoint label: `"ip:port"` for direct QUIC, or
+    /// Live peer endpoint label: `"ip:port"` for direct QUIC, or dynamically refreshed
     /// `"p2p:direct:<short_id>"` / `"p2p:relay:<short_id>"` for `iroh` P2P.
     pub fn remote_label(&self) -> String {
         self.conn.remote_label()
+    }
+
+    /// Live check for whether an `iroh` P2P connection has upgraded from relay to direct UDP.
+    pub fn is_p2p_direct(&self) -> bool {
+        self.conn.is_p2p_direct()
+    }
+
+    /// Rebinds the underlying client UDP socket (direct QUIC) or notifies `iroh` of a network
+    /// interface transition (Wi-Fi <-> 5G cellular roaming) for seamless QUIC migration.
+    pub async fn rebind_network(&self) -> Result<(), TransportError> {
+        self.conn.rebind_network().await
+    }
+
+    /// Installs an authorization callback invoked by `accept_file_stream` with
+    /// `(transfer_id, size_bytes)` before any temp file is created on disk.
+    pub fn set_file_transfer_authorizer<F>(&self, authorizer: F)
+    where
+        F: Fn(u64, u64) -> bool + Send + Sync + 'static,
+    {
+        *self
+            .file_authorizer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(authorizer));
+    }
+
+    /// Drains any confirmed disposable `(gop_id, frame_id)` drops observed by the stream demuxer
+    /// so downstream hardware decoders (e.g. `NdkVideoDecoder`) skip them without requesting IDRs.
+    pub fn take_skipped_disposable_frames(&self) -> Vec<(u32, u32)> {
+        std::mem::take(
+            &mut *self
+                .skipped_disposable_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1194,18 +1794,11 @@ impl VelaSession {
     }
 
     pub async fn recv_control(&self) -> Result<ControlMessage, TransportError> {
-        let mut recv = self.ctrl_recv.lock().await;
-        let mut len_buf = [0u8; 4];
-        recv.read_exact(&mut len_buf).await?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len > MAX_CONTROL_MSG_BYTES {
-            return Err(TransportError::Protocol(
-                vela_protocol::ProtocolError::MessageTooLarge(len),
-            ));
+        if let Some(prefetched) = self.prefetched_control.lock().await.take() {
+            return Ok(prefetched);
         }
-        let mut body = vec![0u8; len];
-        recv.read_exact(&mut body).await?;
-        Ok(decode_control(&body)?)
+        let mut recv = self.ctrl_recv.lock().await;
+        read_control_frame(&mut recv).await
     }
 
     /// Sends one encoded video frame on its own QUIC unidirectional stream with GOP-epoch fencing.
@@ -1263,14 +1856,18 @@ impl VelaSession {
         // Open the QUIC unidirectional stream sequentially and assign strictly decreasing
         // priority per frame_id so QUIC always finishes transmitting frame N before frame N+1
         // instead of round-robinning small P-frames ahead of a larger IDR/P-frame at 120fps.
-        let mut uni = self.conn.open_uni().await?;
-        let video_priority = -(header.frame_id.min(i32::MAX as u32) as i32);
+        // Clamp below `i32::MAX / 2` so `StillFrame` (`-(i32::MAX / 2)`) stays strictly lower priority.
+        let uni = self.conn.open_uni().await?;
+        let video_priority = -(header.frame_id.min((i32::MAX / 2 - 1) as u32) as i32);
         uni.set_priority(video_priority);
         let handle = tokio::spawn(async move {
-            if uni.write_all(&head).await.is_ok() && uni.write_all(&payload).await.is_ok() {
-                uni.finish();
+            // `ResetOnDropStream` ensures that if this task is aborted (stalled disposable frame
+            // or obsolete GOP), QUIC explicitly sends `RESET_STREAM(1)` instead of an implicit FIN.
+            let mut guard = ResetOnDropStream::new(uni);
+            if guard.write_all(&head).await.is_ok() && guard.write_all(&payload).await.is_ok() {
+                guard.finish();
             } else {
-                uni.reset(1);
+                guard.reset(1);
             }
         });
 
@@ -1284,7 +1881,8 @@ impl VelaSession {
         Ok(needs_idr)
     }
 
-    /// Sends a lossless/high-quality 4:4:4 still overlay image (Hybrid Still-Sharpness).
+    /// Sends a lossless/high-quality 4:4:4 still overlay image (Hybrid Still-Sharpness) at a QUIC
+    /// stream priority strictly below live video (`-(i32::MAX / 2)`) so it never starves 120fps video.
     pub async fn send_still_frame(
         &self,
         header: StillFrameHeader,
@@ -1293,6 +1891,7 @@ impl VelaSession {
         let mut head = BytesMut::with_capacity(1 + StillFrameHeader::WIRE_LEN);
         header.encode(&mut head);
         let mut uni = self.conn.open_uni().await?;
+        uni.set_priority(-(i32::MAX / 2));
         uni.write_all(&head).await?;
         uni.write_all(&payload).await?;
         uni.finish();
@@ -1410,6 +2009,33 @@ impl VelaSession {
         let mut hdr_buf = [0u8; FileStreamHeader::WIRE_LEN];
         recv.read_exact(&mut hdr_buf).await?;
         let header = FileStreamHeader::decode_body(&hdr_buf)?;
+
+        if header.size_bytes > MAX_INCOMING_FILE_BYTES {
+            let _ = send.write_all(&[0x00]).await;
+            send.finish();
+            recv.stop(1);
+            return Err(TransportError::FileTransfer(format!(
+                "file size {} exceeds maximum allowed {} bytes",
+                header.size_bytes, MAX_INCOMING_FILE_BYTES
+            )));
+        }
+
+        let authorizer = self
+            .file_authorizer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(auth) = authorizer
+            && !auth(header.transfer_id, header.size_bytes)
+        {
+            let _ = send.write_all(&[0x00]).await;
+            send.finish();
+            recv.stop(1);
+            return Err(TransportError::FileTransfer(format!(
+                "incoming file transfer {} ({} bytes) was not authorized",
+                header.transfer_id, header.size_bytes
+            )));
+        }
 
         let dest_owned = dest_dir.to_path_buf();
         let transfer_id = header.transfer_id;
@@ -1536,8 +2162,46 @@ impl VelaSession {
         ))
     }
 
-    /// Sends a fixed 24-byte `FastInputPacket` over the persistent `0x05` uni-stream (zero JSON).
+    /// Sends a fixed 24-byte `FastInputPacket`:
+    /// - Coalesced high-rate `PointerMove`, `PointerDelta`, and steady-state `Stylus` motion use
+    ///   sequence-numbered QUIC unreliable datagrams when supported by the peer (zero head-of-line
+    ///   blocking at 120Hz), falling back gracefully to the reliable `0x05` uni-stream.
+    /// - Stylus contact/button flag transitions and `Scroll` events stay on the reliable `0x05`
+    ///   uni-stream so button/contact/phase edges are never dropped.
     pub async fn send_fast_input(&self, pkt: FastInputPacket) -> Result<(), TransportError> {
+        let use_datagram = match pkt.op_kind() {
+            Ok(FastInputOp::PointerMove) | Ok(FastInputOp::PointerDelta) => true,
+            Ok(FastInputOp::Stylus) => {
+                let mut guard = self
+                    .last_stylus_flags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let steady_motion = *guard == Some(pkt.flags);
+                *guard = Some(pkt.flags);
+                steady_motion
+            }
+            _ => false,
+        };
+
+        if use_datagram
+            && self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|max| max >= FastInputDatagram::WIRE_LEN)
+        {
+            let seq = self.fast_input_dgram_seq.fetch_add(1, Ordering::Relaxed);
+            let dg = FastInputDatagram { seq, packet: pkt };
+            let mut wire = [0u8; FastInputDatagram::WIRE_LEN];
+            dg.encode(&mut wire);
+            if self
+                .conn
+                .send_datagram(Bytes::copy_from_slice(&wire))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
         let mut wire = [0u8; FastInputPacket::WIRE_LEN];
         pkt.encode(&mut wire);
         let mut guard = self.fast_input_send.lock().await;
@@ -1556,7 +2220,7 @@ impl VelaSession {
         Ok(())
     }
 
-    /// Receives the next 24-byte `FastInputPacket` from the concurrent uni-stream demuxer.
+    /// Receives the next 24-byte `FastInputPacket` from the concurrent uni-stream/datagram demuxer.
     pub async fn recv_fast_input(&self) -> Result<FastInputPacket, TransportError> {
         self.fast_input_rx
             .lock()
@@ -1566,7 +2230,10 @@ impl VelaSession {
             .ok_or(TransportError::Closed)
     }
 
-    /// Sends a `CursorUpdateHeader` + optional PNG bitmap over the persistent `0x06` uni-stream.
+    /// Sends a `CursorUpdateHeader` + optional PNG bitmap:
+    /// - Position-only updates (`png.is_empty()`) use sequence-numbered QUIC unreliable datagrams
+    ///   when supported by the peer (falling back gracefully to the reliable `0x06` uni-stream).
+    /// - Cursor PNG shape updates (`!png.is_empty()`) ALWAYS travel over the reliable `0x06` uni-stream.
     pub async fn send_cursor_update(
         &self,
         mut hdr: CursorUpdateHeader,
@@ -1578,6 +2245,45 @@ impl VelaSession {
             ));
         }
         hdr.img_len = png.len() as u32;
+
+        // Pure position-only motion (same visibility & shape_hash, no PNG) travels over
+        // sequence-numbered QUIC datagrams for zero HOL blocking; PNG shapes and visibility/shape
+        // transitions stay on the reliable `0x06` uni-stream so edges are never lost.
+        let use_datagram = if png.is_empty() {
+            let mut st = self
+                .last_cursor_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let steady_pos = *st == Some((hdr.visible, hdr.shape_hash));
+            *st = Some((hdr.visible, hdr.shape_hash));
+            steady_pos
+        } else {
+            *self
+                .last_cursor_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((hdr.visible, hdr.shape_hash));
+            false
+        };
+
+        if use_datagram
+            && self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|max| max >= CursorPositionDatagram::WIRE_LEN)
+        {
+            let seq = self.cursor_dgram_seq.fetch_add(1, Ordering::Relaxed);
+            let dg = CursorPositionDatagram { seq, header: hdr };
+            let mut wire = [0u8; CursorPositionDatagram::WIRE_LEN];
+            dg.encode(&mut wire);
+            if self
+                .conn
+                .send_datagram(Bytes::copy_from_slice(&wire))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
         let mut buf = BytesMut::with_capacity(CursorUpdateHeader::WIRE_LEN + png.len());
         hdr.encode(&mut buf);
         if !png.is_empty() {
@@ -1610,17 +2316,36 @@ impl VelaSession {
     }
 
     /// Receives the next valid media frame (AudioFrame with strict priority, VideoFrame through
-    /// `VideoReorderBuffer`, or StillFrame) from the concurrent uni-stream demuxer.
+    /// `VideoReorderBuffer` with 0ms disposable-drop skip + 12ms gap timeout, or StillFrame) from
+    /// the concurrent uni-stream demuxer.
     pub async fn recv_media(&self) -> Result<ReceivedMedia, TransportError> {
-        // Fast path: drain any already-buffered consecutive video frame immediately.
-        if let Some((header, payload)) = self.recv_video_order.lock().await.pop_ready() {
-            return Ok(ReceivedMedia::Video { header, payload });
+        // Fast path: drain any already-buffered consecutive or timed-out video frame immediately.
+        {
+            let mut order = self.recv_video_order.lock().await;
+            if let Some((header, payload)) = order
+                .pop_ready()
+                .or_else(|| order.pop_timed_out(Instant::now()))
+            {
+                self.latest_video_gop
+                    .store(order.latest_gop, Ordering::Release);
+                return Ok(ReceivedMedia::Video { header, payload });
+            }
         }
 
         let mut rx_guard = self.media_rx.lock().await;
         let rx = &mut *rx_guard;
         loop {
+            let gap_deadline = self.recv_video_order.lock().await.next_gap_deadline();
             if !rx.audio_open && !rx.video_open && !rx.still_open {
+                // Flush any remaining buffered video frame before reporting Closed.
+                if let Some((header, payload)) = self
+                    .recv_video_order
+                    .lock()
+                    .await
+                    .pop_timed_out(Instant::now() + VIDEO_REORDER_TIMEOUT)
+                {
+                    return Ok(ReceivedMedia::Video { header, payload });
+                }
                 return Err(TransportError::Closed);
             }
             tokio::select! {
@@ -1633,6 +2358,27 @@ impl VelaSession {
                         None => rx.audio_open = false,
                     }
                 }
+                res = rx.disposable_skip_rx.recv(), if rx.disposable_skip_open => {
+                    match res {
+                        Some((gop_id, frame_id)) => {
+                            self.skipped_disposable_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((gop_id, frame_id));
+                            let mut order = self.recv_video_order.lock().await;
+                            order.mark_disposable_dropped(gop_id, frame_id);
+                            if let Some((ready_hdr, ready_payload)) = order.pop_ready() {
+                                self.latest_video_gop
+                                    .store(order.latest_gop, Ordering::Release);
+                                return Ok(ReceivedMedia::Video {
+                                    header: ready_hdr,
+                                    payload: ready_payload,
+                                });
+                            }
+                        }
+                        None => rx.disposable_skip_open = false,
+                    }
+                }
                 res = rx.video_rx.recv(), if rx.video_open => {
                     match res {
                         Some((header, payload)) => {
@@ -1640,7 +2386,7 @@ impl VelaSession {
                             if !order.should_accept_header(&header) {
                                 continue;
                             }
-                            let ready = order.push(header, payload);
+                            let ready = order.push_at(Instant::now(), header, payload);
                             self.latest_video_gop
                                 .store(order.latest_gop, Ordering::Release);
                             if let Some((ready_hdr, ready_payload)) = ready {
@@ -1651,6 +2397,23 @@ impl VelaSession {
                             }
                         }
                         None => rx.video_open = false,
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = gap_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if gap_deadline.is_some() => {
+                    let mut order = self.recv_video_order.lock().await;
+                    if let Some((ready_hdr, ready_payload)) = order.pop_timed_out(Instant::now()) {
+                        self.latest_video_gop
+                            .store(order.latest_gop, Ordering::Release);
+                        return Ok(ReceivedMedia::Video {
+                            header: ready_hdr,
+                            payload: ready_payload,
+                        });
                     }
                 }
                 res = rx.still_rx.recv(), if rx.still_open => {
@@ -1759,6 +2522,8 @@ mod tests {
                 scale: 2,
                 orientation: Orientation::Portrait,
                 prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
             })
             .await
             .unwrap();
@@ -2546,16 +3311,22 @@ mod tests {
             .await
             .unwrap();
 
-        let (c1, png1) = client.recv_cursor_update().await.expect("cursor 1");
-        assert!(c1.visible);
-        assert_eq!(c1.shape_hash, 0x1122_3344_5566_7788);
-        assert_eq!(&png1[..], b"\x89PNGDATA");
-
-        let (c2, png2) = client.recv_cursor_update().await.expect("cursor 2");
-        assert!(c2.visible);
-        assert_eq!(c2.img_len, 0);
-        assert!(png2.is_empty());
-        assert!((c2.x_norm - 0.45).abs() < 1e-6);
+        let mut got_png_cursor = false;
+        let mut got_pos_cursor = false;
+        for _ in 0..2 {
+            let (c, png) = client.recv_cursor_update().await.expect("cursor update");
+            assert!(c.visible);
+            assert_eq!(c.shape_hash, 0x1122_3344_5566_7788);
+            if !png.is_empty() {
+                assert_eq!(&png[..], b"\x89PNGDATA");
+                got_png_cursor = true;
+            } else {
+                assert_eq!(c.img_len, 0);
+                assert!((c.x_norm - 0.45).abs() < 1e-6);
+                got_pos_cursor = true;
+            }
+        }
+        assert!(got_png_cursor && got_pos_cursor);
 
         let mut got_video = false;
         let mut got_audio = false;
@@ -2577,5 +3348,502 @@ mod tests {
 
         client.close();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutual_auth_rejects_unauthorized_peer_and_enrolls_via_pairing_token() {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "vela_mtls_auth_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&cert_dir);
+
+        let server =
+            Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), Some(&cert_dir)).unwrap());
+        assert!(
+            server.is_auth_enforced(),
+            "persistent host with cert_dir MUST enforce mutual auth by default"
+        );
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let initial_token = server.pairing_token();
+
+        let client_a_id = ClientIdentity::generate_ephemeral().unwrap();
+        let client_b_id = ClientIdentity::generate_ephemeral().unwrap();
+
+        let active_peer = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+        let rejected_count = Arc::new(AtomicUsize::new(0));
+        let srv = server.clone();
+        let active_peer_srv = active_peer.clone();
+        let rejected_srv = rejected_count.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Some(inc) = srv.accept_incoming().await {
+                let active_peer = active_peer_srv.clone();
+                let rejected = rejected_srv.clone();
+                tokio::spawn(async move {
+                    let session = match inc.accept().await {
+                        Ok(s) => s,
+                        Err(_) => {
+                            rejected.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    };
+                    *active_peer.lock().unwrap_or_else(|e| e.into_inner()) =
+                        session.peer_auth_id().map(str::to_string);
+                    while let Ok(msg) = session.recv_control().await {
+                        match msg {
+                            ControlMessage::Hello { .. } => {
+                                let _ = session
+                                    .send_control(&ControlMessage::HelloAck {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        host_name: "AuthMac".into(),
+                                        display_width: 1280,
+                                        display_height: 720,
+                                        scale: 2,
+                                        orientation: Orientation::Landscape,
+                                        active_codec: VideoCodec::Hevc,
+                                    })
+                                    .await;
+                            }
+                            ControlMessage::Ping { ts_us } => {
+                                let _ = session
+                                    .send_control(&ControlMessage::Pong {
+                                        ts_us,
+                                        rtt_us: 100,
+                                        fps: 60,
+                                        bitrate_kbps: 20_000,
+                                    })
+                                    .await;
+                            }
+                            ControlMessage::Disconnect => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Unauthorized client B with wrong token is rejected
+        let (bad_b, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_b_id, Duration::from_secs(2))
+                .await
+                .unwrap();
+        bad_b
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "Intruder".into(),
+                width: 1000,
+                height: 1000,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some("wrong-token".into()),
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), bad_b.recv_control())
+                .await
+                .unwrap()
+                .is_err(),
+            "unauthorized client MUST be closed by host"
+        );
+
+        // 2. Client A pairs with valid pairing_token -> enrolled and Hello replayed cleanly
+        let (good_a, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_a_id, Duration::from_secs(2))
+                .await
+                .unwrap();
+        good_a
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "AuthorizedPhone".into(),
+                width: 1260,
+                height: 2800,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(initial_token.clone()),
+                client_id: Some("phone-a".into()),
+            })
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), good_a.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack, ControlMessage::HelloAck { .. }));
+
+        let expected_a_peer = format!("tls:{}", client_a_id.fingerprint_hex());
+        assert_eq!(
+            active_peer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref(),
+            Some(expected_a_peer.as_str())
+        );
+
+        // 3. Unauthorized client B tries to connect while A is active -> rejected & CANNOT displace A
+        let (bad_b2, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_b_id, Duration::from_secs(2))
+                .await
+                .unwrap();
+        bad_b2
+            .send_control(&ControlMessage::Ping { ts_us: 999 })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), bad_b2.recv_control())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        // Client A's active session is completely undisturbed!
+        good_a
+            .send_control(&ControlMessage::Ping { ts_us: 77 })
+            .await
+            .unwrap();
+        let pong_a = tokio::time::timeout(Duration::from_secs(2), good_a.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pong_a, ControlMessage::Pong { ts_us: 77, .. }));
+        assert_eq!(
+            active_peer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref(),
+            Some(expected_a_peer.as_str())
+        );
+        good_a.close();
+
+        // 4. Rotate pairing token: old token no longer enrolls B, while enrolled A reconnects WITHOUT token!
+        let new_token = server.rotate_pairing_token().unwrap();
+        assert_ne!(new_token, initial_token);
+
+        let (bad_b3, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_b_id, Duration::from_secs(2))
+                .await
+                .unwrap();
+        bad_b3
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "StaleToken".into(),
+                width: 1000,
+                height: 1000,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(initial_token),
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), bad_b3.recv_control())
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let (reconn_a, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_a_id, Duration::from_secs(2))
+                .await
+                .unwrap();
+        reconn_a
+            .send_control(&ControlMessage::Ping { ts_us: 88 })
+            .await
+            .unwrap();
+        let pong_reconn = tokio::time::timeout(Duration::from_secs(2), reconn_a.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            pong_reconn,
+            ControlMessage::Pong { ts_us: 88, .. }
+        ));
+        reconn_a.close();
+
+        assert!(rejected_count.load(Ordering::SeqCst) >= 3);
+        server.close();
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[tokio::test]
+    async fn p2p_verifies_remote_identity_instead_of_echoing_unverified_passthrough() {
+        let server = VelaServer::bind_with_p2p("127.0.0.1:0".parse().unwrap(), None, true, None)
+            .await
+            .expect("bind server with p2p");
+        let p2p_id = server.p2p_endpoint_id().unwrap();
+        let decoy_fp = "11".repeat(32);
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept p2p");
+            let ping = sess.recv_control().await.unwrap();
+            assert!(matches!(ping, ControlMessage::Ping { ts_us: 1 }));
+            sess.send_control(&ControlMessage::Pong {
+                ts_us: 1,
+                rtt_us: 50,
+                fps: 60,
+                bitrate_kbps: 10_000,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            server.close();
+        });
+
+        let (client, _label, verified_id) = connect_race_with_p2p(
+            &[],
+            Some(&decoy_fp),
+            Some(&p2p_id),
+            true,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("p2p connect");
+        assert_ne!(
+            verified_id, decoy_fp,
+            "P2P MUST NEVER echo unverified pinned_passthrough"
+        );
+        assert_eq!(verified_id, format!("p2p:{p2p_id}"));
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let pong = client.recv_control().await.unwrap();
+        assert!(matches!(pong, ControlMessage::Pong { ts_us: 1, .. }));
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn video_reorder_buffer_skips_disposable_in_0ms_and_times_out_in_12ms() {
+        let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: frame_id as u64 * 8_333,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::default();
+        assert_eq!(
+            buf.push_at(
+                t0,
+                make(1, 1, VIDEO_FLAG_KEYFRAME),
+                Bytes::from_static(b"idr")
+            )
+            .unwrap()
+            .0
+            .frame_id,
+            1
+        );
+
+        // Frame 3 arrives while disposable frame 2 is missing -> buffers briefly
+        assert!(
+            buf.push_at(t0, make(1, 3, 0), Bytes::from_static(b"p3"))
+                .is_none()
+        );
+        // Sender resets disposable frame 2 -> 0ms skip immediately releases frame 3!
+        buf.mark_disposable_dropped(1, 2);
+        let f3 = buf
+            .pop_ready()
+            .expect("disposable skip must release frame 3 immediately with 0ms stall");
+        assert_eq!(f3.0.frame_id, 3);
+        assert!(buf.next_gap_deadline().is_none());
+
+        // Now frame 5 arrives while frame 4 is missing (no reset signal):
+        assert!(
+            buf.push_at(t0, make(1, 5, 0), Bytes::from_static(b"p5"))
+                .is_none()
+        );
+        assert!(buf.pop_timed_out(t0 + Duration::from_millis(5)).is_none());
+        let f5 = buf
+            .pop_timed_out(t0 + VIDEO_REORDER_TIMEOUT)
+            .expect("12ms reorder timeout must release frame 5 without waiting 16 frames");
+        assert_eq!(f5.0.frame_id, 5);
+    }
+
+    #[test]
+    fn datagram_sequence_filter_rejects_stale_and_handles_wraparound() {
+        assert!(is_newer_dgram_seq(1, None));
+        assert!(is_newer_dgram_seq(2, Some(1)));
+        assert!(!is_newer_dgram_seq(1, Some(1)));
+        assert!(!is_newer_dgram_seq(1, Some(2)));
+        assert!(is_newer_dgram_seq(0, Some(u32::MAX)));
+        assert!(!is_newer_dgram_seq(u32::MAX, Some(0)));
+    }
+
+    #[tokio::test]
+    async fn accept_file_stream_enforces_512mib_cap_and_offer_authorizer() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "vela_file_auth_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dst_dir = temp_root.join("dst");
+        let src_file = temp_root.join("small.bin");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(&src_file, b"secret-file-body").unwrap();
+
+        let dst_srv = dst_dir.clone();
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept");
+            let _ = sess.recv_control().await.unwrap();
+            // Only authorize transfer_id == 42
+            sess.set_file_transfer_authorizer(|xfer_id, _size| xfer_id == 42);
+
+            // 1. Unauthorized transfer_id 99 must be rejected BEFORE creating any file on disk
+            let err1 = sess
+                .accept_file_stream(&dst_srv)
+                .await
+                .expect_err("unauthorized file stream must fail");
+            assert!(err1.to_string().contains("not authorized"), "got {err1}");
+
+            // 2. Oversized declared file (> 512 MiB) must be rejected BEFORE creating any file
+            let err2 = sess
+                .accept_file_stream(&dst_srv)
+                .await
+                .expect_err("oversized file stream must fail");
+            assert!(err2.to_string().contains("exceeds maximum"), "got {err2}");
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+
+        // Attempt 1: unauthorized transfer_id = 99
+        assert!(client.send_file_stream(99, &src_file).await.is_err());
+
+        // Attempt 2: manually send header claiming MAX_INCOMING_FILE_BYTES + 1 with authorized id 42
+        let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
+        let mut head = BytesMut::new();
+        FileStreamHeader {
+            transfer_id: 42,
+            size_bytes: MAX_INCOMING_FILE_BYTES + 1,
+        }
+        .encode(&mut head);
+        send.write_all(&head).await.unwrap();
+        send.finish();
+        let mut ack = [0u8; 1];
+        recv.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack[0], 0x00);
+
+        srv_task.await.unwrap();
+        // Verify ZERO temp files were created in dst_dir!
+        assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 0);
+        client.close();
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn usb_bridge_eof_closes_quic_session_immediately_and_rebind_works() {
+        // 1. USB bridge EOF immediately terminates QUIC session (no 20s idle timeout hang!)
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let bridge_port = server.usb_bridge_port().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap();
+            let _ = sess.recv_control().await.unwrap();
+            let _ = ready_tx.send(());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Drop ONLY the USB bridge (simulating cable unplug without QUIC CONNECTION_CLOSE)
+            if let Some(b) = &server.usb_bridge {
+                b.close();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            server.close();
+        });
+
+        let (client, label, _) = connect_race_with_p2p_and_usb(
+            &[],
+            Some(&fp),
+            None,
+            false,
+            None,
+            Some(bridge_port),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(label, "usb:wired");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        ready_rx.await.unwrap();
+
+        let closed_err = tokio::time::timeout(Duration::from_millis(800), client.recv_control())
+            .await
+            .expect("USB TCP EOF MUST close QUIC session within <800ms (no 20s hang!)");
+        assert!(closed_err.is_err());
+        srv_task.await.unwrap();
+
+        // 2. Client dual-stack socket rebind keeps direct QUIC session alive across network changes
+        let server2 = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr2 = server2.local_addr().unwrap();
+        let fp2 = server2.fingerprint_hex();
+        let srv2_task = tokio::spawn(async move {
+            let sess = server2.accept().await.unwrap();
+            for _ in 0..2 {
+                if let Ok(ControlMessage::Ping { ts_us }) = sess.recv_control().await {
+                    let _ = sess
+                        .send_control(&ControlMessage::Pong {
+                            ts_us,
+                            rtt_us: 100,
+                            fps: 60,
+                            bitrate_kbps: 20_000,
+                        })
+                        .await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server2.close();
+        });
+
+        let (c2, _, _) = connect_race(&[addr2], Some(&fp2), Duration::from_secs(3))
+            .await
+            .unwrap();
+        c2.send_control(&ControlMessage::Ping { ts_us: 10 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            c2.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 10, .. }
+        ));
+        c2.rebind_network().await.expect("rebind_network");
+        c2.send_control(&ControlMessage::Ping { ts_us: 20 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), c2.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Pong { ts_us: 20, .. }
+        ));
+        c2.close();
+        srv2_task.await.unwrap();
     }
 }
