@@ -15,7 +15,7 @@ use vela_protocol::{
     AppIconEntry, AudioFrameHeader, CursorUpdateHeader, FastInputPacket, InputEvent, VideoCodec,
     WindowInfo, WindowThumbnailEntry,
 };
-use vela_transport::VelaServer;
+use vela_transport::{TransportError, VelaServer};
 use vela_win::audio::WasapiLoopbackController;
 use vela_win::capture::{
     CaptureConfig, CaptureControl, CaptureExtras, CapturePipeline, EncodedStillFrame,
@@ -45,6 +45,8 @@ use vela_win::windows_mgr::interaction::{
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SESSION_AGENT_MUTEX_NAME: &str = r"Global\VelaWinSessionAgent";
+const SERVICE_STATE_MAX_AGE_MS: u64 = 15_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOptions {
@@ -149,6 +151,128 @@ fn acquire_single_instance_guard(mutex_name: &str) -> Result<Option<SingleInstan
     {
         let _ = mutex_name;
         Ok(Some(SingleInstanceGuard {}))
+    }
+}
+
+/// Checks whether a live `VelaHostService` `--session-agent` currently holds the global mutex.
+///
+/// Treats both an opened handle and `ERROR_ACCESS_DENIED` as active because a `LocalSystem`-owned
+/// `Global\` mutex resolves by name before DACL checks from standard interactive user processes.
+fn is_session_agent_running() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+        use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+        use windows::core::{HRESULT, HSTRING};
+
+        // Standard Win32 `SYNCHRONIZE` access right (`0x0010_0000`).
+        const SYNCHRONIZE_ACCESS: SYNCHRONIZATION_ACCESS_RIGHTS =
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+        let wide = HSTRING::from(SESSION_AGENT_MUTEX_NAME);
+        match unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, false, &wide) } {
+            Ok(handle) => {
+                if !handle.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                }
+                true
+            }
+            Err(err) => err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_addr_in_use(err: &TransportError) -> bool {
+    matches!(err, TransportError::Io(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// Removes `service-state.json` on drop when the `SYSTEM` session agent shuts down.
+struct ServiceStateCleanupGuard(bool);
+
+impl Drop for ServiceStateCleanupGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            config::remove_service_state();
+        }
+    }
+}
+
+/// Waits briefly for a freshly spawned `--session-agent` to write `service-state.json`, falling
+/// back to local host placeholders (populated automatically on the 2s companion refresh tick).
+fn wait_for_initial_service_state(fallback_port: u16) -> config::ServiceRuntimeState {
+    for attempt in 0..10 {
+        if let Some(state) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS) {
+            return state;
+        }
+        if attempt < 9 && is_session_agent_running() {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        } else {
+            break;
+        }
+    }
+    let host_name = pairing::detect_host_name();
+    let (lan_ip, tailscale_ip) = pairing::detect_local_ipv4s();
+    let vdd_driver = vela_win::ui_window::format_vdd_driver_label(
+        vela_win::display::vdd::detect_installed_vdd_driver(),
+    )
+    .to_string();
+    config::ServiceRuntimeState {
+        host_name,
+        lan_ip,
+        tailscale_ip,
+        port: fallback_port,
+        fingerprint: String::new(),
+        p2p_endpoint_id: String::new(),
+        vdd_driver,
+        connected: false,
+        client_name: String::new(),
+        rtt_ms: 0,
+        bitrate_kbps: 0,
+        updated_unix_ms: 0,
+    }
+}
+
+fn run_service_companion_ui(
+    rt: tokio::runtime::Runtime,
+    cfg: HostConfig,
+    initial_state: config::ServiceRuntimeState,
+    start_hidden: bool,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
+        let config_arc = Arc::new(RwLock::new(cfg));
+        let companion_state = Arc::new(RwLock::new(initial_state));
+        let (host_clip_tx, _) = broadcast::channel::<String>(4);
+        let (_status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
+        windows_shell::run_service_companion_shell(
+            rt.handle().clone(),
+            companion_state,
+            config_arc,
+            prefer_virtual_flag,
+            host_clip_tx,
+            status_rx,
+            start_hidden,
+        )?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cfg, start_hidden);
+        info!(
+            "Running Vela Service Companion Viewer (port={}, fp={}...); press Ctrl+C to exit.",
+            initial_state.port,
+            &initial_state.fingerprint[..initial_state.fingerprint.len().min(16)]
+        );
+        rt.block_on(async {
+            let _ = tokio::signal::ctrl_c().await;
+        });
+        Ok(())
     }
 }
 
@@ -631,10 +755,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let is_service_agent = opts.session_agent || service::is_running_as_system();
+    let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
+
     // Single-instance coordination for `--session-agent` (prevents duplicate SYSTEM agents during
     // rapid console/RDP session transitions).
     let _instance_guard = if opts.session_agent {
-        match acquire_single_instance_guard(r"Global\VelaWinSessionAgent")? {
+        match acquire_single_instance_guard(SESSION_AGENT_MUTEX_NAME)? {
             Some(guard) => Some(guard),
             None => {
                 info!("Another Vela --session-agent instance is already active; exiting cleanly.");
@@ -645,18 +772,29 @@ fn main() -> Result<()> {
         None
     };
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    // When `VelaHostService` (`--session-agent`) is already active, launch the desktop GUI in
+    // read-only Service Companion Viewer mode instead of crashing with UDP AddrInUse.
+    if is_normal_gui && is_session_agent_running() {
+        let svc_state = wait_for_initial_service_state(cfg.port);
+        info!(
+            "Active VelaHostService session agent detected; opening Service Companion Viewer (port={}).",
+            svc_state.port
+        );
+        return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden);
+    }
+
     let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
     let vdd = Arc::new(VirtualDisplayManager::new());
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-
     let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
-    let cert_dir = config::default_cert_dir();
+    let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
         let trimmed = cfg.custom_relay_url.trim();
         if trimmed.is_empty() {
@@ -665,7 +803,7 @@ fn main() -> Result<()> {
             Some(trimmed.to_string())
         }
     };
-    let server = Arc::new(rt.block_on(async {
+    let bind_res = rt.block_on(async {
         match VelaServer::bind_with_p2p(
             bind_addr,
             Some(&cert_dir),
@@ -675,25 +813,40 @@ fn main() -> Result<()> {
         .await
         {
             Ok(srv) => Ok(srv),
-            Err(err) if cfg.p2p_enabled => {
+            Err(err) if cfg.p2p_enabled && !is_addr_in_use(&err) => {
                 warn!("iroh P2P bind failed ({err}); falling back to direct QUIC listener");
                 VelaServer::bind(bind_addr, Some(&cert_dir))
             }
             Err(err) => Err(err),
         }
-    })?);
+    });
+    let server = match bind_res {
+        Ok(srv) => Arc::new(srv),
+        Err(err) if is_normal_gui && is_addr_in_use(&err) => {
+            if let Some(svc_state) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS) {
+                info!(
+                    "UDP :{} is already bound by VelaHostService; opening Service Companion Viewer.",
+                    svc_state.port
+                );
+                return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden);
+            }
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let fp = server.fingerprint_hex();
     let p2p_endpoint_id = server.p2p_endpoint_id().unwrap_or_default();
     let actual_port = server.local_addr()?.port();
     info!(
-        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={})",
+        "Vela Windows Host {APP_VERSION} listening on UDP :{actual_port} (lan={lan_ip}, fp={}..., p2p={}, system={}, cert_dir={})",
         &fp[..16],
         if p2p_endpoint_id.is_empty() {
             "off"
         } else {
             &p2p_endpoint_id[..p2p_endpoint_id.len().min(12)]
         },
-        service::is_running_as_system()
+        service::is_running_as_system(),
+        cert_dir.display()
     );
 
     let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
@@ -716,6 +869,68 @@ fn main() -> Result<()> {
         Arc::clone(&vdd),
         host_clip_tx.clone(),
     ));
+
+    let _service_state_cleanup = ServiceStateCleanupGuard(is_service_agent);
+    let service_state_task = if is_service_agent {
+        let vdd_driver = vela_win::ui_window::format_vdd_driver_label(
+            vela_win::display::vdd::detect_installed_vdd_driver(),
+        )
+        .to_string();
+        let build_state = {
+            let host_name = host_name.clone();
+            let lan_ip = lan_ip.clone();
+            let ts_ip = ts_ip.clone();
+            let fp = fp.clone();
+            let p2p_endpoint_id = p2p_endpoint_id.clone();
+            move |snap: &SessionStatusSnapshot| config::ServiceRuntimeState {
+                host_name: host_name.clone(),
+                lan_ip: lan_ip.clone(),
+                tailscale_ip: ts_ip.clone(),
+                port: actual_port,
+                fingerprint: fp.clone(),
+                p2p_endpoint_id: p2p_endpoint_id.clone(),
+                vdd_driver: vdd_driver.clone(),
+                connected: snap.connected,
+                client_name: snap.client_name.clone(),
+                rtt_ms: snap.rtt_ms,
+                bitrate_kbps: snap.bitrate_kbps,
+                updated_unix_ms: config::current_unix_ms(),
+            }
+        };
+        let initial = build_state(&status_rx.borrow());
+        if let Err(err) = config::write_service_state(&initial) {
+            warn!("failed to write initial service-state.json: {err:#}");
+        }
+        let mut state_rx = status_rx.clone();
+        Some(rt.spawn(async move {
+            let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            heartbeat.tick().await;
+            loop {
+                tokio::select! {
+                    changed = state_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let snap = state_rx.borrow().clone();
+                        let state = build_state(&snap);
+                        if let Err(err) = config::write_service_state(&state) {
+                            warn!("failed to update service-state.json: {err:#}");
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        let snap = state_rx.borrow().clone();
+                        let state = build_state(&snap);
+                        if let Err(err) = config::write_service_state(&state) {
+                            warn!("failed to refresh service-state.json heartbeat: {err:#}");
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let server_bg = Arc::clone(&server);
     let platform_bg = Arc::clone(&platform);
@@ -747,6 +962,12 @@ fn main() -> Result<()> {
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
+        if let Some(task) = service_state_task {
+            task.abort();
+        }
+        if is_service_agent {
+            config::remove_service_state();
+        }
         let _ = vdd.restore_and_release();
         server.close();
         return Ok(());
@@ -768,6 +989,12 @@ fn main() -> Result<()> {
             status_rx,
             opts.start_hidden,
         )?;
+        if let Some(task) = service_state_task {
+            task.abort();
+        }
+        if is_service_agent {
+            config::remove_service_state();
+        }
         let _ = vdd.restore_and_release();
         server.close();
     }
@@ -779,6 +1006,12 @@ fn main() -> Result<()> {
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
+        if let Some(task) = service_state_task {
+            task.abort();
+        }
+        if is_service_agent {
+            config::remove_service_state();
+        }
         let _ = vdd.restore_and_release();
         server.close();
     }
@@ -788,7 +1021,7 @@ fn main() -> Result<()> {
 
 #[cfg(windows)]
 mod windows_shell {
-    use super::APP_VERSION;
+    use super::{APP_VERSION, SERVICE_STATE_MAX_AGE_MS};
     use anyhow::{Context, Result};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -796,7 +1029,7 @@ mod windows_shell {
     use std::sync::{Arc, RwLock, mpsc};
     use tokio::sync::{broadcast, watch};
     use vela_win::clipboard;
-    use vela_win::config::{self, HostConfig};
+    use vela_win::config::{self, HostConfig, ServiceRuntimeState};
     use vela_win::display;
     use vela_win::display::vdd::detect_installed_vdd_driver;
     use vela_win::pairing::PairingPayload;
@@ -825,6 +1058,18 @@ mod windows_shell {
     const WM_VELA_UI_MSG: u32 = WM_APP + 2;
     const WM_VELA_STATUS_CHANGED: u32 = WM_APP + 3;
 
+    struct EffectiveHostIdentity {
+        host_name: String,
+        lan_ip: String,
+        ts_ip: String,
+        port: u16,
+        fp: String,
+        p2p_endpoint_id: String,
+        vdd_driver: String,
+        session: SessionStatusSnapshot,
+        service_mode_active: bool,
+    }
+
     struct ShellState {
         host_name: String,
         lan_ip: String,
@@ -832,6 +1077,7 @@ mod windows_shell {
         port: u16,
         fp: String,
         p2p_endpoint_id: String,
+        companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -843,52 +1089,111 @@ mod windows_shell {
     }
 
     impl ShellState {
+        fn refresh_companion_state_now(&self) {
+            if let Some(ref shared) = self.companion_state
+                && let Some(fresh) = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS)
+                && let Ok(mut guard) = shared.write()
+            {
+                *guard = fresh;
+            }
+        }
+
+        fn effective_identity(&self) -> EffectiveHostIdentity {
+            let vdd_kind = detect_installed_vdd_driver();
+            let fallback_vdd = format_vdd_driver_label(vdd_kind).to_string();
+            if let Some(ref shared) = self.companion_state {
+                let svc = shared.read().map(|s| s.clone()).unwrap_or_default();
+                let vdd_driver = if svc.vdd_driver.trim().is_empty() {
+                    fallback_vdd
+                } else {
+                    svc.vdd_driver
+                };
+                EffectiveHostIdentity {
+                    host_name: svc.host_name,
+                    lan_ip: svc.lan_ip,
+                    ts_ip: svc.tailscale_ip,
+                    port: svc.port,
+                    fp: svc.fingerprint,
+                    p2p_endpoint_id: svc.p2p_endpoint_id,
+                    vdd_driver,
+                    session: SessionStatusSnapshot {
+                        connected: svc.connected,
+                        client_name: svc.client_name,
+                        remote_addr: String::new(),
+                        rtt_ms: svc.rtt_ms,
+                        bitrate_kbps: svc.bitrate_kbps,
+                        audio_streaming: false,
+                    },
+                    service_mode_active: true,
+                }
+            } else {
+                EffectiveHostIdentity {
+                    host_name: self.host_name.clone(),
+                    lan_ip: self.lan_ip.clone(),
+                    ts_ip: self.ts_ip.clone(),
+                    port: self.port,
+                    fp: self.fp.clone(),
+                    p2p_endpoint_id: self.p2p_endpoint_id.clone(),
+                    vdd_driver: fallback_vdd,
+                    session: self.status_rx.borrow().clone(),
+                    service_mode_active: service::is_running_as_system(),
+                }
+            }
+        }
+
         fn build_snapshot(&self) -> HostToUi {
-            let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+            let mut cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+            let id = self.effective_identity();
+            if self.companion_state.is_some() && id.port != 0 {
+                cfg.port = id.port;
+            }
             let pairing = PairingPayload::new(
-                &self.host_name,
-                &self.lan_ip,
-                &self.ts_ip,
-                self.port,
-                &self.fp,
-                &self.p2p_endpoint_id,
+                &id.host_name,
+                &id.lan_ip,
+                &id.ts_ip,
+                id.port,
+                &id.fp,
+                &id.p2p_endpoint_id,
             );
             let pairing_json = pairing.to_json();
-            let qr_svg = pairing.to_qr_svg().unwrap_or_default();
+            let qr_svg = if id.fp.is_empty() {
+                String::new()
+            } else {
+                pairing.to_qr_svg().unwrap_or_default()
+            };
             let disp = display::probe_displays(cfg.prefer_virtual_display);
-            let session = self.status_rx.borrow().clone();
             let vdd_kind = detect_installed_vdd_driver();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
-                host_name: self.host_name.clone(),
-                lan_ip: self.lan_ip.clone(),
-                tailscale_ip: self.ts_ip.clone(),
-                fingerprint: self.fp.clone(),
+                host_name: id.host_name,
+                lan_ip: id.lan_ip,
+                tailscale_ip: id.ts_ip,
+                fingerprint: id.fp,
                 pairing_json,
                 qr_svg,
                 config: cfg,
                 display: disp,
-                session,
+                session: id.session,
                 virtual_display_guide_url: vdd_kind.guide_url().to_string(),
-                vdd_driver: format_vdd_driver_label(vdd_kind).to_string(),
-                service_mode_active: service::is_running_as_system(),
+                vdd_driver: id.vdd_driver,
+                service_mode_active: id.service_mode_active,
             }
         }
 
         fn tray_menu_state(&self) -> TrayMenuState {
             let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
             let is_zh = cfg.language != "en";
-            let sess = self.status_rx.borrow().clone();
-            let status_line = if sess.connected {
+            let id = self.effective_identity();
+            let status_line = if id.session.connected {
                 if is_zh {
-                    format!("已连接 · {}", sess.client_name)
+                    format!("已连接 · {}", id.session.client_name)
                 } else {
-                    format!("Connected · {}", sess.client_name)
+                    format!("Connected · {}", id.session.client_name)
                 }
             } else if is_zh {
-                format!("等待扫码连接 · :{}", self.port)
+                format!("等待扫码连接 · :{}", id.port)
             } else {
-                format!("Ready to Pair · :{}", self.port)
+                format!("Ready to Pair · :{}", id.port)
             };
             let disp = display::probe_displays(cfg.prefer_virtual_display);
             let detail_line = Some(if disp.has_virtual_display {
@@ -913,6 +1218,7 @@ mod windows_shell {
         fn handle_ui_command(&self, cmd: UiToHost) {
             match cmd {
                 UiToHost::RequestState | UiToHost::RefreshDisplays => {
+                    self.refresh_companion_state_now();
                     self.ui_window.send_to_ui(&self.build_snapshot());
                 }
                 UiToHost::SaveConfig { mut config } => {
@@ -941,13 +1247,15 @@ mod windows_shell {
                     }
                 }
                 UiToHost::CopyPairingJson => {
+                    self.refresh_companion_state_now();
+                    let id = self.effective_identity();
                     let pairing = PairingPayload::new(
-                        &self.host_name,
-                        &self.lan_ip,
-                        &self.ts_ip,
-                        self.port,
-                        &self.fp,
-                        &self.p2p_endpoint_id,
+                        &id.host_name,
+                        &id.lan_ip,
+                        &id.ts_ip,
+                        id.port,
+                        &id.fp,
+                        &id.p2p_endpoint_id,
                     );
                     let ok = clipboard::write_clipboard_text_transient(&pairing.to_json()).is_ok();
                     self.ui_window.send_to_ui(&HostToUi::Toast {
@@ -996,6 +1304,65 @@ mod windows_shell {
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         start_hidden: bool,
     ) -> Result<()> {
+        run_shell_inner(
+            rt_handle,
+            host_name,
+            lan_ip,
+            ts_ip,
+            port,
+            fp,
+            p2p_endpoint_id,
+            None,
+            config,
+            prefer_virtual_flag,
+            host_clip_tx,
+            status_rx,
+            start_hidden,
+        )
+    }
+
+    pub fn run_service_companion_shell(
+        rt_handle: tokio::runtime::Handle,
+        companion_state: Arc<RwLock<ServiceRuntimeState>>,
+        config: Arc<RwLock<HostConfig>>,
+        prefer_virtual_flag: Arc<AtomicBool>,
+        host_clip_tx: broadcast::Sender<String>,
+        status_rx: watch::Receiver<SessionStatusSnapshot>,
+        start_hidden: bool,
+    ) -> Result<()> {
+        run_shell_inner(
+            rt_handle,
+            String::new(),
+            String::new(),
+            String::new(),
+            0,
+            String::new(),
+            String::new(),
+            Some(companion_state),
+            config,
+            prefer_virtual_flag,
+            host_clip_tx,
+            status_rx,
+            start_hidden,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_shell_inner(
+        rt_handle: tokio::runtime::Handle,
+        host_name: String,
+        lan_ip: String,
+        ts_ip: String,
+        port: u16,
+        fp: String,
+        p2p_endpoint_id: String,
+        companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
+        config: Arc<RwLock<HostConfig>>,
+        prefer_virtual_flag: Arc<AtomicBool>,
+        host_clip_tx: broadcast::Sender<String>,
+        status_rx: watch::Receiver<SessionStatusSnapshot>,
+        start_hidden: bool,
+    ) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -1028,6 +1395,7 @@ mod windows_shell {
         }
         .context("CreateWindowExW failed for VelaWinHostShell")?;
 
+        let is_companion = companion_state.is_some();
         let (ui_tx, ui_rx) = mpsc::channel();
         let state = Rc::new(ShellState {
             host_name,
@@ -1036,6 +1404,7 @@ mod windows_shell {
             port,
             fp,
             p2p_endpoint_id,
+            companion_state,
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -1051,23 +1420,71 @@ mod windows_shell {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
         }
 
-        let _ = clipboard::register_clipboard_listener(hwnd);
+        if !is_companion {
+            let _ = clipboard::register_clipboard_listener(hwnd);
+        }
         if let Err(err) = state.tray.borrow_mut().install(hwnd, WM_VELA_TRAY) {
             tracing::warn!("System tray icon install failed: {err}");
         }
 
-        // Push live session connect/disconnect/RTT updates directly into the Win32 shell thread.
-        let mut status_watch = state.status_rx.clone();
+        // Push live session updates (local server watch or 2s SYSTEM service state poller) into the UI thread.
         let hwnd_raw = hwnd.0 as isize;
-        let status_pump = rt_handle.spawn(async move {
-            while status_watch.changed().await.is_ok() {
-                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                unsafe {
-                    let _ =
-                        PostMessageW(Some(target), WM_VELA_STATUS_CHANGED, WPARAM(0), LPARAM(0));
+        let status_pump = if let Some(ref comp) = state.companion_state {
+            let comp_bg = Arc::clone(comp);
+            rt_handle.spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let fresh = config::read_fresh_service_state(SERVICE_STATE_MAX_AGE_MS);
+                    let changed = if let Ok(mut guard) = comp_bg.write() {
+                        match fresh {
+                            Some(next) if !guard.same_visible_state(&next) => {
+                                *guard = next;
+                                true
+                            }
+                            None if guard.connected => {
+                                guard.connected = false;
+                                guard.client_name.clear();
+                                guard.rtt_ms = 0;
+                                guard.bitrate_kbps = 0;
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VELA_STATUS_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 }
-            }
-        });
+            })
+        } else {
+            let mut status_watch = state.status_rx.clone();
+            rt_handle.spawn(async move {
+                while status_watch.changed().await.is_ok() {
+                    let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_VELA_STATUS_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            })
+        };
 
         if !start_hidden {
             let _ = state.ui_window.show(
@@ -1089,7 +1506,9 @@ mod windows_shell {
         }
 
         status_pump.abort();
-        clipboard::unregister_clipboard_listener(hwnd);
+        if !is_companion {
+            clipboard::unregister_clipboard_listener(hwnd);
+        }
         state.ui_window.close();
         state.tray.borrow_mut().remove();
         unsafe {
@@ -1113,7 +1532,9 @@ mod windows_shell {
         let state = unsafe { &*ptr };
         match msg {
             WM_CLIPBOARDUPDATE => {
-                if let Some(text) = clipboard::read_clipboard_text_if_safe() {
+                if state.companion_state.is_none()
+                    && let Some(text) = clipboard::read_clipboard_text_if_safe()
+                {
                     let _ = state.host_clip_tx.send(text);
                 }
                 LRESULT(0)
@@ -1248,5 +1669,20 @@ mod tests {
             }
         );
         assert!(parse_cli_args(args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn detects_addr_in_use_transport_error_accurately() {
+        let in_use = TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "address in use",
+        ));
+        let denied = TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(is_addr_in_use(&in_use));
+        assert!(!is_addr_in_use(&denied));
+        assert!(!is_addr_in_use(&TransportError::Closed));
     }
 }

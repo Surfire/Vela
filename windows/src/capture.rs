@@ -568,6 +568,42 @@ impl CapturePipeline {
     }
 }
 
+/// Delay before retrying WGC/Media Foundation pipeline startup after failure (e.g. locked desktop).
+pub const CAPTURE_START_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+/// Delay before recreating the capture pipeline after consecutive frame errors (e.g. desktop switch / monitor lost).
+pub const CAPTURE_RECOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+/// Interruptible sleep slice used while waiting to retry/recover capture startup.
+pub const CAPTURE_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+/// Number of consecutive `poll_encoded_frame` errors that triggers dropping and restarting the pipeline.
+pub const CAPTURE_CONSECUTIVE_ERROR_THRESHOLD: u32 = 3;
+
+/// Returns `true` on the first failed start attempt and every 10th retry so lock-screen retry loops do not spam logs.
+pub fn should_log_capture_retry(attempt: u32) -> bool {
+    attempt == 1 || (attempt > 0 && attempt.is_multiple_of(10))
+}
+
+/// Returns `true` when `consecutive_errors` has reached [`CAPTURE_CONSECUTIVE_ERROR_THRESHOLD`].
+pub fn should_restart_pipeline_after_error(consecutive_errors: u32) -> bool {
+    consecutive_errors >= CAPTURE_CONSECUTIVE_ERROR_THRESHOLD
+}
+
+/// Sleeps up to `total` in short `slice` increments, waking immediately if `is_cancelled()` becomes true.
+fn sleep_interruptible(
+    total: std::time::Duration,
+    slice: std::time::Duration,
+    is_cancelled: impl Fn() -> bool,
+) {
+    let step = slice.max(std::time::Duration::from_millis(1));
+    let deadline = std::time::Instant::now() + total;
+    while !is_cancelled() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(step));
+    }
+}
+
 /// Spawns a dedicated background capture+encode OS thread feeding encoded frames into `tx`
 /// until `control.stop()` is called or `tx` closes.
 pub fn spawn_capture_loop(
@@ -581,6 +617,9 @@ pub fn spawn_capture_loop(
 /// Spawns a dedicated background capture+encode OS thread supporting [`CaptureExtras`] (10-bit
 /// P010 HEVC & device-targeted monitor capture) and optional 250ms idle lossless PNG still-frame
 /// emission on `still_tx` with zero GPU readback during active motion.
+///
+/// Automatically retries startup while the desktop is locked/unavailable and recycles the
+/// pipeline after consecutive frame errors (such as lock/unlock desktop switches or monitor loss).
 pub fn spawn_capture_loop_with_still(
     config: CaptureConfig,
     extras: CaptureExtras,
@@ -591,138 +630,187 @@ pub fn spawn_capture_loop_with_still(
     std::thread::Builder::new()
         .name("vela-win-capture".to_string())
         .spawn(move || {
-            let mut pipeline = match CapturePipeline::start_with_extras(config.clone(), extras) {
-                Ok(p) => p,
-                Err(err) => {
-                    tracing::error!("[vela-win-capture] failed to start capture pipeline: {err:#}");
-                    return;
-                }
-            };
-            let (ew, eh) = pipeline.active_dimensions();
-            tracing::info!(
-                "[vela-win-capture] started {}x{} codec={:?} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
-                ew,
-                eh,
-                pipeline.active_codec(),
-                pipeline.is_ten_bit(),
-                pipeline.is_hardware_encoder(),
-                pipeline.is_gpu_zero_copy(),
-                still_tx.is_some(),
-                control.target_fps()
-            );
-
-            let mut last_kf_gen: u64 = 0;
-            let mut last_hide_cursor = config.hide_cursor;
-            let mut last_bitrate_kbps = config.bitrate_kbps;
             let mut sent_frames: u64 = 0;
             let mut sent_stills: u64 = 0;
-            let mut stats_window_start = std::time::Instant::now();
-            let mut stats_frames: u64 = 0;
-            let mut still_debouncer = StillFrameDebouncer::new();
+            let mut start_failures: u32 = 0;
+            let mut last_kf_gen: u64 = 0;
 
             while !control.is_stopped() && !video_tx.is_closed() {
-                let tick_start = std::time::Instant::now();
-                let target_fps = control.target_fps();
-                let frame_budget = std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
-
-                let hide_cursor = control.hide_cursor();
-                if hide_cursor != last_hide_cursor {
-                    pipeline.set_hide_cursor(hide_cursor);
-                    last_hide_cursor = hide_cursor;
-                }
-
-                let desired_kbps = control.target_bitrate_kbps();
-                let delta_pct = (desired_kbps.abs_diff(last_bitrate_kbps) * 100)
-                    / last_bitrate_kbps.max(1);
-                if delta_pct >= 15 {
-                    pipeline.set_bitrate_kbps(desired_kbps);
-                    last_bitrate_kbps = desired_kbps;
-                }
-
-                let cur_kf_gen = control.keyframe_generation();
-                let force_kf = cur_kf_gen != last_kf_gen;
-
-                match pipeline.poll_encoded_frame(force_kf) {
-                    Ok(Some(frame)) => {
-                        if force_kf && frame.header.is_keyframe() {
-                            last_kf_gen = cur_kf_gen;
+                let mut pipeline =
+                    match CapturePipeline::start_with_extras(config.clone(), extras.clone()) {
+                        Ok(p) => {
+                            if start_failures > 0 {
+                                tracing::info!(
+                                    "[vela-win-capture] capture pipeline recovered after {start_failures} failed start attempt(s)"
+                                );
+                                start_failures = 0;
+                            }
+                            p
                         }
-                        still_debouncer.on_motion_frame(
-                            frame.header.gop_id,
-                            frame.header.frame_id,
-                            std::time::Instant::now(),
-                        );
-                        sent_frames += 1;
-                        stats_frames += 1;
-                        if sent_frames == 1 {
-                            tracing::info!(
-                                "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} bytes={}",
+                        Err(err) => {
+                            start_failures = start_failures.saturating_add(1);
+                            if should_log_capture_retry(start_failures) {
+                                tracing::warn!(
+                                    "[vela-win-capture] failed to start capture pipeline (attempt {start_failures}); retrying in {}ms: {err:#}",
+                                    CAPTURE_START_RETRY_DELAY.as_millis()
+                                );
+                            }
+                            sleep_interruptible(
+                                CAPTURE_START_RETRY_DELAY,
+                                CAPTURE_RETRY_SLICE,
+                                || control.is_stopped() || video_tx.is_closed(),
+                            );
+                            continue;
+                        }
+                    };
+
+                let (ew, eh) = pipeline.active_dimensions();
+                tracing::info!(
+                    "[vela-win-capture] started {}x{} codec={:?} ten_bit={} hw={} gpu_zero_copy={} still_overlay={} target_fps={}",
+                    ew,
+                    eh,
+                    pipeline.active_codec(),
+                    pipeline.is_ten_bit(),
+                    pipeline.is_hardware_encoder(),
+                    pipeline.is_gpu_zero_copy(),
+                    still_tx.is_some(),
+                    control.target_fps()
+                );
+
+                let mut last_hide_cursor = config.hide_cursor;
+                let mut last_bitrate_kbps = config.bitrate_kbps;
+                let mut stats_window_start = std::time::Instant::now();
+                let mut stats_frames: u64 = 0;
+                let mut still_debouncer = StillFrameDebouncer::new();
+                let mut consecutive_errors: u32 = 0;
+                let mut needs_recovery = false;
+
+                while !control.is_stopped() && !video_tx.is_closed() {
+                    let tick_start = std::time::Instant::now();
+                    let target_fps = control.target_fps();
+                    let frame_budget =
+                        std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
+
+                    let hide_cursor = control.hide_cursor();
+                    if hide_cursor != last_hide_cursor {
+                        pipeline.set_hide_cursor(hide_cursor);
+                        last_hide_cursor = hide_cursor;
+                    }
+
+                    let desired_kbps = control.target_bitrate_kbps();
+                    let delta_pct = (desired_kbps.abs_diff(last_bitrate_kbps) * 100)
+                        / last_bitrate_kbps.max(1);
+                    if delta_pct >= 15 {
+                        pipeline.set_bitrate_kbps(desired_kbps);
+                        last_bitrate_kbps = desired_kbps;
+                    }
+
+                    let cur_kf_gen = control.keyframe_generation();
+                    let force_kf = cur_kf_gen != last_kf_gen;
+
+                    match pipeline.poll_encoded_frame(force_kf) {
+                        Ok(Some(frame)) => {
+                            consecutive_errors = 0;
+                            if force_kf && frame.header.is_keyframe() {
+                                last_kf_gen = cur_kf_gen;
+                            }
+                            still_debouncer.on_motion_frame(
                                 frame.header.gop_id,
                                 frame.header.frame_id,
-                                frame.header.is_keyframe(),
-                                frame.header.is_ten_bit(),
-                                frame.payload.len()
+                                std::time::Instant::now(),
                             );
+                            sent_frames += 1;
+                            stats_frames += 1;
+                            if sent_frames == 1 {
+                                tracing::info!(
+                                    "[vela-win-capture] first frame emitted: gop={} id={} keyframe={} ten_bit={} bytes={}",
+                                    frame.header.gop_id,
+                                    frame.header.frame_id,
+                                    frame.header.is_keyframe(),
+                                    frame.header.is_ten_bit(),
+                                    frame.payload.len()
+                                );
+                            }
+                            if video_tx.blocking_send(frame).is_err() {
+                                break;
+                            }
                         }
-                        if video_tx.blocking_send(frame).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        if let Some(stx) = still_tx.as_ref()
-                            && !stx.is_closed()
-                            && let Some((gop_id, frame_id)) =
-                                still_debouncer.should_emit_still(std::time::Instant::now())
-                        {
-                            match pipeline.capture_still_frame(gop_id, frame_id) {
-                                Ok(Some(still)) => {
-                                    sent_stills += 1;
-                                    tracing::debug!(
-                                        "[vela-win-capture] emitted 250ms still PNG: gop={} id={} {}x{} bytes={}",
-                                        still.header.gop_id,
-                                        still.header.frame_id,
-                                        still.header.width,
-                                        still.header.height,
-                                        still.payload.len()
-                                    );
-                                    let _ = stx.try_send(still);
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    tracing::debug!(
-                                        "[vela-win-capture] still PNG skipped: {err:#}"
-                                    );
+                        Ok(None) => {
+                            consecutive_errors = 0;
+                            if let Some(stx) = still_tx.as_ref()
+                                && !stx.is_closed()
+                                && let Some((gop_id, frame_id)) =
+                                    still_debouncer.should_emit_still(std::time::Instant::now())
+                            {
+                                match pipeline.capture_still_frame(gop_id, frame_id) {
+                                    Ok(Some(still)) => {
+                                        sent_stills += 1;
+                                        tracing::debug!(
+                                            "[vela-win-capture] emitted 250ms still PNG: gop={} id={} {}x{} bytes={}",
+                                            still.header.gop_id,
+                                            still.header.frame_id,
+                                            still.header.width,
+                                            still.header.height,
+                                            still.payload.len()
+                                        );
+                                        let _ = stx.try_send(still);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            "[vela-win-capture] still PNG skipped: {err:#}"
+                                        );
+                                    }
                                 }
                             }
                         }
+                        Err(err) => {
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            if should_restart_pipeline_after_error(consecutive_errors) {
+                                tracing::warn!(
+                                    "[vela-win-capture] {consecutive_errors} consecutive frame errors; recycling pipeline in {}ms: {err:#}",
+                                    CAPTURE_RECOVER_DELAY.as_millis()
+                                );
+                                last_kf_gen = 0;
+                                needs_recovery = true;
+                                break;
+                            }
+                            tracing::warn!(
+                                "[vela-win-capture] frame error ({consecutive_errors}/{CAPTURE_CONSECUTIVE_ERROR_THRESHOLD}): {err:#}"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!("[vela-win-capture] frame error: {err:#}");
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+
+                    if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
+                        if stats_frames > 0 {
+                            let secs = stats_window_start.elapsed().as_secs_f64();
+                            tracing::debug!(
+                                "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
+                                stats_frames as f64 / secs,
+                                target_fps,
+                                last_bitrate_kbps,
+                                sent_frames,
+                                sent_stills
+                            );
+                        }
+                        stats_window_start = std::time::Instant::now();
+                        stats_frames = 0;
+                    }
+
+                    let elapsed = tick_start.elapsed();
+                    if elapsed < frame_budget {
+                        let remain = frame_budget - elapsed;
+                        // Sleep in short slices when >2ms remains so stop/keyframe responds instantly.
+                        std::thread::sleep(remain.min(std::time::Duration::from_millis(4)));
                     }
                 }
 
-                if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
-                    if stats_frames > 0 {
-                        let secs = stats_window_start.elapsed().as_secs_f64();
-                        tracing::debug!(
-                            "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
-                            stats_frames as f64 / secs,
-                            target_fps,
-                            last_bitrate_kbps,
-                            sent_frames,
-                            sent_stills
-                        );
-                    }
-                    stats_window_start = std::time::Instant::now();
-                    stats_frames = 0;
-                }
-
-                let elapsed = tick_start.elapsed();
-                if elapsed < frame_budget {
-                    let remain = frame_budget - elapsed;
-                    // Sleep in short slices when >2ms remains so stop/keyframe responds instantly.
-                    std::thread::sleep(remain.min(std::time::Duration::from_millis(4)));
+                drop(pipeline);
+                if needs_recovery && !control.is_stopped() && !video_tx.is_closed() {
+                    sleep_interruptible(CAPTURE_RECOVER_DELAY, CAPTURE_RETRY_SLICE, || {
+                        control.is_stopped() || video_tx.is_closed()
+                    });
                 }
             }
 
@@ -2605,5 +2693,54 @@ mod tests {
             assert!(capture_gdi_desktop_bgra().is_err());
             assert!(capture_gdi_still_frame(1, 1).is_err());
         }
+    }
+
+    #[test]
+    fn capture_retry_logging_and_consecutive_error_thresholds_work_as_designed() {
+        assert!(!should_log_capture_retry(0));
+        assert!(should_log_capture_retry(1));
+        for attempt in 2..=9 {
+            assert!(!should_log_capture_retry(attempt));
+        }
+        assert!(should_log_capture_retry(10));
+        for attempt in 11..=19 {
+            assert!(!should_log_capture_retry(attempt));
+        }
+        assert!(should_log_capture_retry(20));
+        assert!(should_log_capture_retry(100));
+
+        assert_eq!(CAPTURE_CONSECUTIVE_ERROR_THRESHOLD, 3);
+        assert!(!should_restart_pipeline_after_error(0));
+        assert!(!should_restart_pipeline_after_error(1));
+        assert!(!should_restart_pipeline_after_error(2));
+        assert!(should_restart_pipeline_after_error(3));
+        assert!(should_restart_pipeline_after_error(4));
+
+        // Interruptible sleep must return immediately when already cancelled.
+        let started = std::time::Instant::now();
+        sleep_interruptible(CAPTURE_START_RETRY_DELAY, CAPTURE_RETRY_SLICE, || true);
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn spawn_capture_loop_keeps_retrying_until_stopped_cleanly() {
+        let control = CaptureControl::new(60, 20_000, false);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let handle = spawn_capture_loop_with_still(
+            CaptureConfig::default(),
+            CaptureExtras::default(),
+            Arc::clone(&control),
+            tx,
+            None,
+        );
+        // Thread stays alive in the retry backoff rather than exiting permanently on first start failure.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!handle.is_finished());
+
+        let stop_at = std::time::Instant::now();
+        control.stop();
+        handle.join().expect("capture thread should exit cleanly");
+        assert!(stop_at.elapsed() < std::time::Duration::from_millis(250));
     }
 }

@@ -193,9 +193,163 @@ pub fn default_config_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
-/// Returns `%APPDATA%\Vela\certs` for persistent host TLS identity storage.
+/// Returns `%ProgramData%\Vela` on Windows, falling back to [`app_data_dir()`] on non-Windows.
+pub fn program_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("ProgramData")
+            && !pd.is_empty()
+        {
+            return PathBuf::from(pd).join("Vela");
+        }
+        if let Some(all_users) = std::env::var_os("ALLUSERSPROFILE")
+            && !all_users.is_empty()
+        {
+            return PathBuf::from(all_users).join("Vela");
+        }
+        PathBuf::from(r"C:\ProgramData").join("Vela")
+    }
+    #[cfg(not(windows))]
+    {
+        app_data_dir()
+    }
+}
+
+/// Returns `%APPDATA%\Vela\certs` for persistent host TLS identity storage (user mode).
 pub fn default_cert_dir() -> PathBuf {
     app_data_dir().join("certs")
+}
+
+/// Returns `%ProgramData%\Vela\certs` when running as `LocalSystem` (`is_system == true`) so
+/// `VelaHostService` persists its TLS certificate & P2P identity outside `systemprofile`, and
+/// [`default_cert_dir()`] otherwise.
+pub fn active_cert_dir(is_system: bool) -> PathBuf {
+    if is_system {
+        program_data_dir().join("certs")
+    } else {
+        default_cert_dir()
+    }
+}
+
+/// Returns `%ProgramData%\Vela\service-state.json` on Windows (or `app_data_dir()/service-state.json`
+/// on non-Windows) where the `SYSTEM` session agent publishes live pairing & connection metadata
+/// for the interactive desktop GUI companion viewer.
+pub fn service_state_path() -> PathBuf {
+    program_data_dir().join("service-state.json")
+}
+
+/// Live runtime state published by `VelaHostService --session-agent` for the desktop GUI companion viewer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRuntimeState {
+    pub host_name: String,
+    pub lan_ip: String,
+    pub tailscale_ip: String,
+    pub port: u16,
+    pub fingerprint: String,
+    pub p2p_endpoint_id: String,
+    pub vdd_driver: String,
+    pub connected: bool,
+    pub client_name: String,
+    pub rtt_ms: u32,
+    pub bitrate_kbps: u32,
+    pub updated_unix_ms: u64,
+}
+
+impl ServiceRuntimeState {
+    /// Returns `true` when `updated_unix_ms` is non-zero and within `max_age_ms` of `now_unix_ms`.
+    pub fn is_fresh_at(&self, now_unix_ms: u64, max_age_ms: u64) -> bool {
+        self.updated_unix_ms > 0 && now_unix_ms.saturating_sub(self.updated_unix_ms) <= max_age_ms
+    }
+
+    /// Compares all UI-visible fields while ignoring heartbeat timestamp refreshes.
+    pub fn same_visible_state(&self, other: &Self) -> bool {
+        self.host_name == other.host_name
+            && self.lan_ip == other.lan_ip
+            && self.tailscale_ip == other.tailscale_ip
+            && self.port == other.port
+            && self.fingerprint == other.fingerprint
+            && self.p2p_endpoint_id == other.p2p_endpoint_id
+            && self.vdd_driver == other.vdd_driver
+            && self.connected == other.connected
+            && self.client_name == other.client_name
+            && self.rtt_ms == other.rtt_ms
+            && self.bitrate_kbps == other.bitrate_kbps
+    }
+}
+
+/// Returns the current wall-clock timestamp in Unix milliseconds.
+pub fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Atomically writes `state` (temp file + rename, creating parent directories) to `path`.
+pub fn write_service_state_to(path: &Path, state: &ServiceRuntimeState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create service state directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let json =
+        serde_json::to_string_pretty(state).context("failed to serialize ServiceRuntimeState")?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, format!("{json}\n"))
+        .with_context(|| format!("failed to write temp service state {}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+            if let Err(retry_err) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(retry_err).with_context(|| {
+                    format!(
+                        "failed to replace service state {} after retry ({err})",
+                        path.display()
+                    )
+                });
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!("failed to move temp service state to {}", path.display())
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `state` to [`service_state_path()`].
+pub fn write_service_state(state: &ServiceRuntimeState) -> Result<()> {
+    write_service_state_to(&service_state_path(), state)
+}
+
+/// Reads [`ServiceRuntimeState`] from `path`, returning `Some` only when the file parses cleanly
+/// and its `updated_unix_ms` timestamp is within `max_age_ms` of the current time.
+pub fn read_fresh_service_state_from(path: &Path, max_age_ms: u64) -> Option<ServiceRuntimeState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let state: ServiceRuntimeState = serde_json::from_str(&raw).ok()?;
+    state
+        .is_fresh_at(current_unix_ms(), max_age_ms)
+        .then_some(state)
+}
+
+/// Reads [`ServiceRuntimeState`] from [`service_state_path()`] if fresh within `max_age_ms`.
+pub fn read_fresh_service_state(max_age_ms: u64) -> Option<ServiceRuntimeState> {
+    read_fresh_service_state_from(&service_state_path(), max_age_ms)
+}
+
+/// Removes the service state file at `path` if it exists (best-effort cleanup on agent shutdown).
+pub fn remove_service_state_at(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// Removes [`service_state_path()`] if it exists (best-effort cleanup on agent shutdown).
+pub fn remove_service_state() {
+    remove_service_state_at(&service_state_path());
 }
 
 /// Returns the default incoming file-transfer directory (`%USERPROFILE%\Downloads\Vela`).
@@ -392,5 +546,78 @@ mod tests {
         let path = temp_config_path("missing");
         let loaded = HostConfig::load_from(&path).unwrap();
         assert_eq!(loaded, HostConfig::default());
+    }
+
+    #[test]
+    fn service_runtime_state_json_roundtrip_and_freshness_check() {
+        let dir = temp_config_path("service-state")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let state_path = dir.join("service-state.json");
+        assert!(read_fresh_service_state_from(&state_path, 15_000).is_none());
+
+        let now = current_unix_ms();
+        let fresh = ServiceRuntimeState {
+            host_name: "DESKTOP-VELA".to_string(),
+            lan_ip: "192.168.1.42".to_string(),
+            tailscale_ip: "100.64.0.10".to_string(),
+            port: DEFAULT_PORT,
+            fingerprint: "ab".repeat(32),
+            p2p_endpoint_id: "node1234567890".to_string(),
+            vdd_driver: "SudoVDA".to_string(),
+            connected: true,
+            client_name: "Pixel Tablet".to_string(),
+            rtt_ms: 4,
+            bitrate_kbps: 28_000,
+            updated_unix_ms: now,
+        };
+        write_service_state_to(&state_path, &fresh).unwrap();
+
+        let loaded = read_fresh_service_state_from(&state_path, 15_000).expect("fresh state");
+        assert_eq!(loaded, fresh);
+        assert!(loaded.same_visible_state(&ServiceRuntimeState {
+            updated_unix_ms: now + 5_000,
+            ..fresh.clone()
+        }));
+        assert!(!loaded.same_visible_state(&ServiceRuntimeState {
+            connected: false,
+            ..fresh.clone()
+        }));
+
+        // Stale state beyond max_age_ms must be rejected.
+        let stale = ServiceRuntimeState {
+            updated_unix_ms: now.saturating_sub(30_000),
+            ..fresh.clone()
+        };
+        write_service_state_to(&state_path, &stale).unwrap();
+        assert!(read_fresh_service_state_from(&state_path, 15_000).is_none());
+        assert!(read_fresh_service_state_from(&state_path, 60_000).is_some());
+
+        // Zero timestamp is never considered fresh.
+        let zero_ts = ServiceRuntimeState {
+            updated_unix_ms: 0,
+            ..fresh
+        };
+        write_service_state_to(&state_path, &zero_ts).unwrap();
+        assert!(read_fresh_service_state_from(&state_path, 60_000).is_none());
+
+        remove_service_state_at(&state_path);
+        assert!(!state_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_cert_dir_separates_system_and_user_modes() {
+        assert_eq!(active_cert_dir(false), default_cert_dir());
+        assert_eq!(active_cert_dir(true), program_data_dir().join("certs"));
+        assert_eq!(
+            service_state_path(),
+            program_data_dir().join("service-state.json")
+        );
+        #[cfg(windows)]
+        {
+            assert_ne!(active_cert_dir(true), active_cert_dir(false));
+        }
     }
 }
