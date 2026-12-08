@@ -221,7 +221,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     public func teardownVirtualDisplayNow() {
         cursorTracker.stop()
-        Task { await self.capturePipeline?.stop() }
+        _ = capturePipeline?.enqueueStop()
         inputEngine.returnAllPulledWindows()
         displayManager.teardownNow()
     }
@@ -233,9 +233,10 @@ public final class HostSessionController: @unchecked Sendable {
         removeAppActivationObserver()
         removeScreenLockObservers()
         if let pipe = capturePipeline {
+            let stopTask = pipe.enqueueStop()
             let sem = DispatchSemaphore(value: 0)
             Task {
-                await pipe.stop()
+                await stopTask.value
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 2.0)
@@ -283,7 +284,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clipboardSync?.stopMonitoring()
                 self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
-                Task { await self.capturePipeline?.stop() }
+                _ = self.capturePipeline?.enqueueStop()
                 let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
                     if shouldAutoReturn {
@@ -407,18 +408,21 @@ public final class HostSessionController: @unchecked Sendable {
         capturePipeline?.dynamicMaxBitrateKbps = maxKbps
         _ = VelaV03FFILoader.setTargetFpsCap(handle: serverHandle, maxFps: UInt8(clamping: fps), maxBitrateKbps: maxKbps)
         syncCursorTrackerState()
+        guard let startTask = capturePipeline?.enqueueStart(
+            displayID: target.displayID,
+            width: target.width,
+            height: target.height,
+            codec: target.codec,
+            targetFps: fps,
+            colorMode: colorMode,
+            hideCursor: hideCursor
+        ) else { return }
         Task {
             do {
-                try await self.capturePipeline?.start(
-                    displayID: target.displayID,
-                    width: target.width,
-                    height: target.height,
-                    codec: target.codec,
-                    targetFps: fps,
-                    colorMode: colorMode,
-                    hideCursor: hideCursor
-                )
-                print("[vela-host] Streaming display \(target.displayID) at \(target.width)x\(target.height) \(fps)Hz (\(target.codec.rawValue), mode=\(colorMode.rawValue), hideCursor=\(hideCursor))")
+                let started = try await startTask.value
+                if started {
+                    print("[vela-host] Streaming display \(target.displayID) at \(target.width)x\(target.height) \(fps)Hz (\(target.codec.rawValue), mode=\(colorMode.rawValue), hideCursor=\(hideCursor))")
+                }
             } catch {
                 print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
             }
@@ -913,7 +917,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.workQueue.async {
                 print("[vela-host] Screen locked; pausing capture & notifying connected client")
                 self.cursorTracker.stop()
-                Task { await self.capturePipeline?.stop() }
+                _ = self.capturePipeline?.enqueueStop()
                 if self.isClientConnected {
                     self.emitCurrentScreenLockStateImmediate(locked: true)
                 }

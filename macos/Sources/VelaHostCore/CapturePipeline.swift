@@ -110,6 +110,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     private var stream: SCStream?
     private var compressionSession: VTCompressionSession?
+    private var lifecycleGeneration: UInt64 = 0
+    private var lifecycleTailTask: Task<Void, Never>?
     private var codec: VelaVideoCodec = .hevc
     private var width: UInt16 = 1260
     private var height: UInt16 = 2800
@@ -194,6 +196,176 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         super.init()
     }
 
+    private func isGenerationCurrent(_ gen: UInt64) -> Bool {
+        stateLock.withLock { lifecycleGeneration == gen }
+    }
+
+    /// Stops any currently installed `SCStream` and invalidates the active `VTCompressionSession`
+    /// without advancing `lifecycleGeneration`. Called strictly inside serialized lifecycle tasks.
+    private func stopActiveResources() async {
+        let oldStream: SCStream? = stateLock.withLock {
+            let s = stream
+            stream = nil
+            return s
+        }
+        if let oldStream {
+            try? await oldStream.stopCapture()
+        }
+        audioEncoder.reset()
+        teardownEncoder()
+    }
+
+    /// Core serialized start-lifecycle engine shared by `enqueueStart(...)` and unit tests.
+    /// Synchronously reserves the next generation token and chains onto `lifecycleTailTask` BEFORE
+    /// returning, preventing cooperative-executor reordering, concurrent starts, or leaked streams.
+    internal func enqueueSerializedLifecycleStart<Resource: Sendable>(
+        prepare: @escaping @Sendable (_ isCurrent: @escaping @Sendable () -> Bool) async throws -> Resource?,
+        activate: @escaping @Sendable (Resource) -> Void,
+        startResource: @escaping @Sendable (Resource) async throws -> Void,
+        cleanup: @escaping @Sendable (Resource) async -> Void
+    ) -> Task<Bool, Error> {
+        stateLock.withLock {
+            lifecycleGeneration &+= 1
+            let myGen = lifecycleGeneration
+            let prevTask = lifecycleTailTask
+            let runner = Task<Bool, Error> { [weak self] in
+                await prevTask?.value
+                guard let self, self.isGenerationCurrent(myGen) else {
+                    return false
+                }
+
+                await self.stopActiveResources()
+                guard self.isGenerationCurrent(myGen) else {
+                    return false
+                }
+
+                guard let resource = try await prepare({ [weak self] in
+                    self?.isGenerationCurrent(myGen) ?? false
+                }) else {
+                    return false
+                }
+                guard self.isGenerationCurrent(myGen) else {
+                    await cleanup(resource)
+                    return false
+                }
+
+                activate(resource)
+                do {
+                    try await startResource(resource)
+                } catch {
+                    await cleanup(resource)
+                    throw error
+                }
+
+                guard self.isGenerationCurrent(myGen) else {
+                    await cleanup(resource)
+                    return false
+                }
+                return true
+            }
+            lifecycleTailTask = Task<Void, Never> {
+                _ = try? await runner.value
+            }
+            return runner
+        }
+    }
+
+    /// Synchronously enqueues a serialized capture start so callers on a serial dispatch queue
+    /// preserve exact FIFO ordering and automatically supersede any older in-flight start.
+    @discardableResult
+    public func enqueueStart(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        targetFps: Int = 60,
+        colorMode: VelaVideoColorMode = .sdr8Bit420,
+        hideCursor: Bool = false
+    ) -> Task<Bool, Error> {
+        let clampedFps = max(30, min(120, targetFps))
+        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+
+        struct PreparedCapture: @unchecked Sendable {
+            let stream: SCStream
+            let resolvedMode: VelaVideoColorMode
+        }
+
+        return enqueueSerializedLifecycleStart(
+            prepare: { [weak self] isCurrent -> PreparedCapture? in
+                guard let self, isCurrent() else { return nil }
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard isCurrent() else { return nil }
+                guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+                    throw NSError(domain: "VelaCapture", code: -1, userInfo: [NSLocalizedDescriptionKey: "Display \(displayID) not found in SCShareableContent"])
+                }
+
+                self.stateLock.withLock {
+                    self.codec = codec
+                    self.width = width
+                    self.height = height
+                    self.targetFps = clampedFps
+                    self.hideCursorStorage = hideCursor
+                    self.gopId &+= 1
+                    self.frameId = 0
+                    self.forceNextKeyframe = true
+                    self.loggedFirstKeyframe = false
+                }
+
+                let resolvedMode = try self.configureEncoder(
+                    width: Int32(width),
+                    height: Int32(height),
+                    codec: codec,
+                    colorMode: requestedMode
+                )
+                self.stateLock.withLock {
+                    self.activeColorModeStorage = resolvedMode
+                }
+
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let config = SCStreamConfiguration()
+                config.width = Int(width)
+                config.height = Int(height)
+                config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+                config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
+                config.showsCursor = !hideCursor
+                config.queueDepth = 3
+                // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
+                config.colorSpaceName = Self.preferredColorSpaceName
+                // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
+                config.capturesAudio = true
+                config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
+                config.channelCount = Int(AudioCaptureEncoder.targetChannels)
+                config.excludesCurrentProcessAudio = true
+
+                self.audioEncoder.reset()
+                let scStream = SCStream(filter: filter, configuration: config, delegate: self)
+                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
+                try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
+                return PreparedCapture(stream: scStream, resolvedMode: resolvedMode)
+            },
+            activate: { [weak self] prepared in
+                self?.stateLock.withLock {
+                    self?.stream = prepared.stream
+                    self?.activeColorModeStorage = prepared.resolvedMode
+                }
+            },
+            startResource: { prepared in
+                try await prepared.stream.startCapture()
+            },
+            cleanup: { [weak self] prepared in
+                self?.stateLock.withLock {
+                    if self?.stream === prepared.stream {
+                        self?.stream = nil
+                    }
+                }
+                try? await prepared.stream.stopCapture()
+                self?.audioEncoder.reset()
+                self?.teardownEncoder()
+            }
+        )
+    }
+
+    @discardableResult
     public func start(
         displayID: CGDirectDisplayID,
         width: UInt16,
@@ -202,78 +374,35 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         targetFps: Int = 60,
         colorMode: VelaVideoColorMode = .sdr8Bit420,
         hideCursor: Bool = false
-    ) async throws {
-        await stop()
-
-        let clampedFps = max(30, min(120, targetFps))
-        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
-
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-            throw NSError(domain: "VelaCapture", code: -1, userInfo: [NSLocalizedDescriptionKey: "Display \(displayID) not found in SCShareableContent"])
-        }
-
-        stateLock.withLock {
-            self.codec = codec
-            self.width = width
-            self.height = height
-            self.targetFps = clampedFps
-            self.hideCursorStorage = hideCursor
-            self.gopId &+= 1
-            self.frameId = 0
-            self.forceNextKeyframe = true
-            self.loggedFirstKeyframe = false
-        }
-
-        let resolvedMode = try configureEncoder(
-            width: Int32(width),
-            height: Int32(height),
+    ) async throws -> Bool {
+        try await enqueueStart(
+            displayID: displayID,
+            width: width,
+            height: height,
             codec: codec,
-            colorMode: requestedMode
-        )
+            targetFps: targetFps,
+            colorMode: colorMode,
+            hideCursor: hideCursor
+        ).value
+    }
+
+    /// Synchronously invalidates any in-flight start and enqueues a serialized stop.
+    @discardableResult
+    public func enqueueStop() -> Task<Void, Never> {
         stateLock.withLock {
-            self.activeColorModeStorage = resolvedMode
-        }
-
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-        let config = SCStreamConfiguration()
-        config.width = Int(width)
-        config.height = Int(height)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-        config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
-        config.showsCursor = !hideCursor
-        config.queueDepth = 3
-        // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
-        config.colorSpaceName = Self.preferredColorSpaceName
-        // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
-        config.capturesAudio = true
-        config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
-        config.channelCount = Int(AudioCaptureEncoder.targetChannels)
-        config.excludesCurrentProcessAudio = true
-
-        audioEncoder.reset()
-        let scStream = SCStream(filter: filter, configuration: config, delegate: self)
-        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-        try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try await scStream.startCapture()
-
-        stateLock.withLock {
-            self.stream = scStream
+            lifecycleGeneration &+= 1
+            let prevTask = lifecycleTailTask
+            let runner = Task<Void, Never> { [weak self] in
+                await prevTask?.value
+                await self?.stopActiveResources()
+            }
+            lifecycleTailTask = runner
+            return runner
         }
     }
 
     public func stop() async {
-        let oldStream: SCStream? = stateLock.withLock {
-            let s = stream
-            stream = nil
-            return s
-        }
-
-        if let oldStream {
-            try? await oldStream.stopCapture()
-        }
-        audioEncoder.reset()
-        teardownEncoder()
+        await enqueueStop().value
     }
 
     public func requestKeyframe() {
@@ -452,7 +581,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         if type == .audio {
-            guard isAudioEnabled else { return }
+            let allowAudio: Bool = stateLock.withLock { self.stream === stream && audioEnabled }
+            guard allowAudio else { return }
             audioEncoder.process(sampleBuffer: sampleBuffer)
             return
         }
@@ -471,7 +601,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         stateLock.lock()
-        guard let session = compressionSession else {
+        guard self.stream === stream, let session = compressionSession else {
             stateLock.unlock()
             return
         }
@@ -500,14 +630,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         idlePolishWorkItem?.cancel()
         lastPixelBuffer = pixelBuffer
         lastFramePts = pts
-        let polishWork = DispatchWorkItem { [weak self] in
-            guard let self, let buf = self.lastPixelBuffer else { return }
+        let polishWork = DispatchWorkItem { [weak self, weak stream] in
+            guard let self, let expectedStream = stream, let buf = self.lastPixelBuffer else { return }
             let basePts = self.lastFramePts
             self.lastPixelBuffer = nil
             self.idlePolishWorkItem = nil
 
             self.stateLock.lock()
-            let activeSession = self.compressionSession
+            let activeSession = (self.stream === expectedStream) ? self.compressionSession : nil
             self.stateLock.unlock()
             guard let activeSession else { return }
 

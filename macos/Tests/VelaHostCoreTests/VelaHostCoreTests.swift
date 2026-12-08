@@ -1849,4 +1849,160 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertFalse(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.1.50", ifaceName: "en0"))
         XCTAssertFalse(VelaPairingInfo.isLikelyUsbEthernetIPv4("192.168.42.129", ifaceName: "utun3"))
     }
+
+    /// Regression test for defect #1: concurrent `Hello` (60Hz 8-bit) + `ClientCapabilities` (120Hz 10-bit)
+    /// starts must serialize strictly, discard superseded starts, clean up any in-flight stream resource
+    /// with zero leaks, and never let an older start overwrite a newer start or survive a `stop()`.
+    func testCapturePipelineSerializedStartSupersedesStaleConcurrentStartsWithoutLeak() async throws {
+        final class StreamTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var prepared: [String] = []
+            var activated: [String] = []
+            var cleanedUp: [String] = []
+            var activeLabel: String?
+            var concurrentActiveCount = 0
+            var maxConcurrentActiveCount = 0
+
+            func recordPrepare(_ label: String) {
+                lock.withLock { prepared.append(label) }
+            }
+
+            func recordActivate(_ label: String) {
+                lock.withLock {
+                    activated.append(label)
+                    activeLabel = label
+                    concurrentActiveCount += 1
+                    maxConcurrentActiveCount = max(maxConcurrentActiveCount, concurrentActiveCount)
+                }
+            }
+
+            func recordCleanup(_ label: String) {
+                lock.withLock {
+                    cleanedUp.append(label)
+                    if activeLabel == label {
+                        activeLabel = nil
+                    }
+                    if concurrentActiveCount > 0 {
+                        concurrentActiveCount -= 1
+                    }
+                }
+            }
+        }
+
+        final class AsyncGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var released = false
+            private var continuation: CheckedContinuation<Void, Never>?
+
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let immediate: Bool = lock.withLock {
+                        if released { return true }
+                        continuation = cont
+                        return false
+                    }
+                    if immediate { cont.resume() }
+                }
+            }
+
+            func release() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    released = true
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+        }
+
+        let pipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        let tracker = StreamTracker()
+
+        // Gate so Start #1 pauses right inside its async `prepare` (modeling `SCShareableContent`),
+        // while Start #2 (intermediate) and Start #3 (final 120Hz 10-bit) are enqueued concurrently.
+        let start1EnteredPrepare = XCTestExpectation(description: "Start #1 entered prepare")
+        let gate1 = AsyncGate()
+
+        let task1 = pipeline.enqueueSerializedLifecycleStart(
+            prepare: { _ -> String? in
+                tracker.recordPrepare("60Hz-8bit")
+                start1EnteredPrepare.fulfill()
+                await gate1.wait()
+                return "60Hz-8bit"
+            },
+            activate: { label in tracker.recordActivate(label) },
+            startResource: { _ in },
+            cleanup: { label in tracker.recordCleanup(label) }
+        )
+
+        await fulfillment(of: [start1EnteredPrepare], timeout: 2.0)
+
+        // Enqueue an intermediate start (#2) and final 120Hz 10-bit start (#3) while #1 is suspended.
+        let task2 = pipeline.enqueueSerializedLifecycleStart(
+            prepare: { _ -> String? in
+                tracker.recordPrepare("120Hz-8bit-intermediate")
+                return "120Hz-8bit-intermediate"
+            },
+            activate: { label in tracker.recordActivate(label) },
+            startResource: { _ in },
+            cleanup: { label in tracker.recordCleanup(label) }
+        )
+        let task3 = pipeline.enqueueSerializedLifecycleStart(
+            prepare: { _ -> String? in
+                tracker.recordPrepare("120Hz-10bit")
+                return "120Hz-10bit"
+            },
+            activate: { label in tracker.recordActivate(label) },
+            startResource: { _ in },
+            cleanup: { label in tracker.recordCleanup(label) }
+        )
+
+        // Release Start #1; it must observe it was superseded, clean up its prepared resource, and NEVER activate.
+        gate1.release()
+
+        let r1 = try await task1.value
+        let r2 = try await task2.value
+        let r3 = try await task3.value
+
+        XCTAssertFalse(r1, "Stale 60Hz start must report superseded (false)")
+        XCTAssertFalse(r2, "Intermediate superseded start must report superseded (false)")
+        XCTAssertTrue(r3, "Final 120Hz 10-bit start must succeed (true)")
+        XCTAssertEqual(tracker.prepared, ["60Hz-8bit", "120Hz-10bit"], "Superseded intermediate start #2 must be skipped before prepare")
+        XCTAssertEqual(tracker.activated, ["120Hz-10bit"], "Only the final 120Hz 10-bit stream may activate")
+        XCTAssertEqual(tracker.cleanedUp, ["60Hz-8bit"], "Superseded in-flight resource #1 must be cleaned up with zero leak")
+        XCTAssertEqual(tracker.activeLabel, "120Hz-10bit")
+        XCTAssertEqual(tracker.maxConcurrentActiveCount, 1)
+
+        // Now verify a start superseded mid-`startResource` by `enqueueStop()` cleans up cleanly.
+        let start4EnteredStartResource = XCTestExpectation(description: "Start #4 entered startResource")
+        let gate4 = AsyncGate()
+
+        let task4 = pipeline.enqueueSerializedLifecycleStart(
+            prepare: { _ -> String? in
+                tracker.recordPrepare("post-unlock-start")
+                return "post-unlock-start"
+            },
+            activate: { label in tracker.recordActivate(label) },
+            startResource: { _ in
+                start4EnteredStartResource.fulfill()
+                await gate4.wait()
+            },
+            cleanup: { label in tracker.recordCleanup(label) }
+        )
+
+        await fulfillment(of: [start4EnteredStartResource], timeout: 2.0)
+        let stopTask = pipeline.enqueueStop()
+        gate4.release()
+
+        let r4 = try await task4.value
+        await stopTask.value
+
+        XCTAssertFalse(r4, "Start superseded mid-startCapture by stop() must report superseded (false)")
+        XCTAssertTrue(tracker.cleanedUp.contains("post-unlock-start"), "Stream started just before stop() must be cleaned up immediately")
+        XCTAssertNil(tracker.activeLabel, "Active stream must be nil after stop()")
+    }
 }
