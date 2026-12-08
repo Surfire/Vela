@@ -120,6 +120,7 @@ import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.video.FrameSurfacePresenter
 import app.vela.android.video.RemoteCursorOverlayView
+import app.vela.android.video.VideoDecodeRouteState
 import app.vela.android.video.VideoViewportRect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -163,10 +164,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         supportsHevc444 = false,
         supportsStylus = true
     )
-    @Volatile
-    private var ndkVideoActive: Boolean = false
-    @Volatile
-    private var currentVideoSurface: Surface? = null
+    private val videoDecodeRoute = VideoDecodeRouteState<Surface>()
     private var remoteVideoWidth: Int = 0
     private var remoteVideoHeight: Int = 0
     @Volatile
@@ -621,7 +619,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         } catch (_: Throwable) {
         }
         presenter?.setTargetRefreshHz(clampedHz.toFloat())
-        val surf = currentVideoSurface
+        val surf = videoDecodeRoute.activeSurface
         if (surf != null && surf.isValid) {
             try {
                 surf.setFrameRate(clampedHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
@@ -631,35 +629,32 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun attachActiveVideoSurface(surface: Surface) {
-        currentVideoSurface = surface
         val targetHz = effectiveTargetRefreshHz().toFloat()
         try {
             surface.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         } catch (_: Throwable) {
         }
-        if (isConnected) {
-            val attachedNdk = client.attachVideoSurface(surface)
-            if (attachedNdk) {
-                ndkVideoActive = true
-                presenter?.detachSurface()
-                mainHandler.post {
-                    videoStillOverlay?.visibility = View.GONE
-                    if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && !isMacLocked) {
-                        hasFirstFrame = true
-                    }
+        val attachedNdk = videoDecodeRoute.onSurfaceAvailable(
+            surface = surface,
+            tryAttachNdk = isConnected,
+            attachNdk = { client.attachVideoSurface(it) }
+        )
+        if (attachedNdk) {
+            presenter?.detachSurface()
+            mainHandler.post {
+                videoStillOverlay?.visibility = View.GONE
+                if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && !isMacLocked) {
+                    hasFirstFrame = true
                 }
-                client.requestKeyframe()
-                return
             }
+            client.requestKeyframe()
+            return
         }
-        ndkVideoActive = false
         presenter?.attachSurface(surface)
     }
 
     private fun detachActiveVideoSurface() {
-        currentVideoSurface = null
-        if (ndkVideoActive) {
-            ndkVideoActive = false
+        if (videoDecodeRoute.onSurfaceDestroyed()) {
             client.detachVideoSurface()
         }
         presenter?.detachSurface()
@@ -2287,7 +2282,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             lastSentPortrait = spec.isPortrait
             isPortrait = spec.isPortrait
 
-            currentVideoSurface?.takeIf { it.isValid }?.let { surface ->
+            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
                 attachActiveVideoSurface(surface)
             }
 
@@ -2312,8 +2307,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             hasFirstFrame = false
-            if (ndkVideoActive) {
-                ndkVideoActive = false
+            if (videoDecodeRoute.onDisconnected()) {
                 client.detachVideoSurface()
             }
             videoCursorOverlay?.clearShapes()
@@ -2331,8 +2325,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             isConnected = false
             lastError = error
-            if (ndkVideoActive) {
-                ndkVideoActive = false
+            if (videoDecodeRoute.onDisconnected()) {
                 client.detachVideoSurface()
             }
             videoCursorOverlay?.clearShapes()
@@ -2359,9 +2352,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         if (videoColorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
                             client.sendVideoQuality(videoColorMode)
                         }
-                        if (ndkVideoActive && w > 0 && h > 0 && !hasFirstFrame) {
+                        if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !hasFirstFrame) {
                             mainHandler.postDelayed({
-                                if (ndkVideoActive && isConnected && !isMacLocked) {
+                                if (videoDecodeRoute.ndkActive && isConnected && !isMacLocked) {
                                     hasFirstFrame = true
                                 }
                             }, 120L)
@@ -2646,7 +2639,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 rfbFrameBitmap = null
                                 rfbError = ""
                                 showRfbUnlockUi = false
-                                if (ndkVideoActive) {
+                                if (videoDecodeRoute.ndkActive) {
                                     client.requestKeyframe()
                                     hasFirstFrame = true
                                 }
@@ -3036,6 +3029,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         flags: Int,
         payload: ByteArray
     ) {
+        val fallback = videoDecodeRoute.onKotlinVideoFrame { it.isValid }
+        if (fallback.shouldDetachNdk) {
+            android.util.Log.w("Vela", "NDK video decoder fell back to Kotlin MediaCodec; re-attaching surface")
+            client.detachVideoSurface()
+            presenter?.setTargetRefreshHz(effectiveTargetRefreshHz().toFloat())
+            fallback.surfaceToReattachToKotlin?.let { surf ->
+                val isKeyframe = (flags and 0x01) != 0
+                presenter?.attachSurface(surf, requestKeyframe = !isKeyframe)
+            }
+            if (width > 0 && height > 0) {
+                mainHandler.post { updateRemoteVideoSize(width, height) }
+            }
+        }
         if (!hasFirstFrame) {
             mainHandler.post { hasFirstFrame = true }
         }
@@ -3055,7 +3061,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
         // In NDK zero-GC mode, Kotlin onVideoFrame isn't invoked to hide stillOverlayView on motion,
         // so never cover the live NDK SurfaceView with a static BitmapOverlay.
-        if (!ndkVideoActive) {
+        if (!videoDecodeRoute.ndkActive) {
             presenter?.submitStillFrame(gopId, frameId, width, height, payload)
         }
     }
@@ -3259,8 +3265,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         toastHideRunnable?.let { mainHandler.removeCallbacks(it) }
         inputDispatcher?.release()
         inputDispatcher = null
-        if (ndkVideoActive) {
-            ndkVideoActive = false
+        if (videoDecodeRoute.onSurfaceDestroyed()) {
             client.detachVideoSurface()
         }
         videoCursorOverlay?.clearShapes()

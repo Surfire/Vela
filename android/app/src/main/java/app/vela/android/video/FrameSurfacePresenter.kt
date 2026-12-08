@@ -157,6 +157,63 @@ internal class BoundedVideoFrameQueue(private val maxFrames: Int = 8) {
     fun pollFirst(): PendingVideoFrame? = deque.removeFirstOrNull()
 }
 
+internal data class VideoFallbackAction<S>(
+    val shouldDetachNdk: Boolean,
+    val surfaceToReattachToKotlin: S?
+)
+
+/**
+ * Pure JVM-testable, thread-safe state machine coordinating Surface ownership between
+ * the NDK Zero-GC AMediaCodec path and the Kotlin [FrameSurfacePresenter] fallback path.
+ * Ensures an NDK→Kotlin fallback atomically clears NDK ownership and re-attaches the live
+ * Surface to [FrameSurfacePresenter] before decoding the fallback frame (no black screen).
+ */
+internal class VideoDecodeRouteState<S : Any> {
+    @Volatile
+    var ndkActive: Boolean = false
+        private set
+
+    @Volatile
+    var activeSurface: S? = null
+        private set
+
+    @Synchronized
+    fun onSurfaceAvailable(surface: S, tryAttachNdk: Boolean, attachNdk: (S) -> Boolean): Boolean {
+        activeSurface = surface
+        if (tryAttachNdk && attachNdk(surface)) {
+            ndkActive = true
+            return true
+        }
+        ndkActive = false
+        return false
+    }
+
+    @Synchronized
+    fun onSurfaceDestroyed(): Boolean {
+        activeSurface = null
+        val wasNdk = ndkActive
+        ndkActive = false
+        return wasNdk
+    }
+
+    @Synchronized
+    fun onDisconnected(): Boolean {
+        val wasNdk = ndkActive
+        ndkActive = false
+        return wasNdk
+    }
+
+    @Synchronized
+    fun onKotlinVideoFrame(isSurfaceValid: (S) -> Boolean): VideoFallbackAction<S> {
+        if (!ndkActive) {
+            return VideoFallbackAction(shouldDetachNdk = false, surfaceToReattachToKotlin = null)
+        }
+        ndkActive = false
+        val surf = activeSurface?.takeIf(isSurfaceValid)
+        return VideoFallbackAction(shouldDetachNdk = true, surfaceToReattachToKotlin = surf)
+    }
+}
+
 /**
  * Computes aspect-preserving preview thumbnail dimensions scaled to at most [maxWidth] px wide.
  */
@@ -256,7 +313,7 @@ class FrameSurfacePresenter(
         }
     }
 
-    fun attachSurface(newSurface: Surface) {
+    fun attachSurface(newSurface: Surface, requestKeyframe: Boolean = true) {
         if (released.get()) return
         decodeHandler.post {
             if (released.get()) return@post
@@ -271,10 +328,14 @@ class FrameSurfacePresenter(
                     releaseCodecLocked()
                 }
                 waitingForKeyframe = true
-                onRequestKeyframe()
+                if (requestKeyframe) {
+                    onRequestKeyframe()
+                }
             } else if (codec == null) {
                 waitingForKeyframe = true
-                onRequestKeyframe()
+                if (requestKeyframe) {
+                    onRequestKeyframe()
+                }
             }
         }
     }
