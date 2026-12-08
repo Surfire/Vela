@@ -28,6 +28,16 @@ public enum VelaScrollPhase: String, Sendable {
     case changed = "Changed"
     case ended = "Ended"
     case momentum = "Momentum"
+
+    /// Decodes the binary `FastInputPacket` scroll `flags` byte matching Android `VelaNativeClient.sendFastScroll`.
+    public static func fromFastInputFlag(_ flag: UInt8) -> VelaScrollPhase {
+        switch flag {
+        case 1: return .momentum
+        case 2: return .ended
+        case 3: return .began
+        default: return .changed
+        }
+    }
 }
 
 /// Binary fast-input operation codes (`UniStreamKind::FastInput = 0x05`, `VELA_EVENT_FAST_INPUT = 7`).

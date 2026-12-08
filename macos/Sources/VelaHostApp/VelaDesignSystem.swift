@@ -38,10 +38,10 @@ struct VelaPalette {
     var wellBorder: Color { isDark ? Color.white.opacity(0.07) : Color(hex: 0x1C1917, opacity: 0.065) }
     var hairline: Color { isDark ? Color.white.opacity(0.08) : Color(hex: 0x1C1917, opacity: 0.075) }
 
-    // Typography
+    // Typography (WCAG AA >= 4.6:1 contrast across Light Warm-Paper & Warm-Dark surfaces)
     var inkPrimary: Color { isDark ? Color(hex: 0xF4F4F6) : Color(hex: 0x1C1917) }
     var inkSecondary: Color { isDark ? Color(hex: 0xA9A9B4) : Color(hex: 0x57534E) }
-    var inkTertiary: Color { isDark ? Color(hex: 0x7B7B86) : Color(hex: 0x87817B) }
+    var inkTertiary: Color { isDark ? Color(hex: 0x92929E) : Color(hex: 0x6B655F) }
 
     // Sidebar Active State
     var navActiveBg: Color { isDark ? Color(hex: 0x2E3037) : Color(hex: 0x1C1917) }
@@ -93,10 +93,10 @@ enum VelaTheme {
     static let wellBorder = dynamic(light: 0x1C1917, lightAlpha: 0.065, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let hairline = dynamic(light: 0x1C1917, lightAlpha: 0.075, dark: 0xFFFFFF, darkAlpha: 0.08)
 
-    // Typography
+    // Typography (WCAG AA >= 4.6:1)
     static let inkPrimary = dynamic(light: 0x1C1917, dark: 0xF4F4F6)
     static let inkSecondary = dynamic(light: 0x57534E, dark: 0xA9A9B4)
-    static let inkTertiary = dynamic(light: 0x87817B, dark: 0x7B7B86)
+    static let inkTertiary = dynamic(light: 0x6B655F, dark: 0x92929E)
 
     // Accents & Semantic
     static let accent = dynamic(light: 0x0F91AB, dark: 0x2AD1E3)
@@ -113,10 +113,12 @@ enum VelaTheme {
     static var sidebarNSColor: NSColor { dynamicNSColor(light: 0xF5F2ED, dark: 0x161618) }
     static var canvasNSColor: NSColor { dynamicNSColor(light: 0xFAF8F5, dark: 0x1C1C1F) }
 
-    // Geometry
+    // Geometry & Motion
     static let cornerSM: CGFloat = 6
     static let cornerMD: CGFloat = 9
     static let cornerLG: CGFloat = 12
+    static let springSnappy: Animation = .spring(response: 0.24, dampingFraction: 0.84)
+    static let springSmooth: Animation = .spring(response: 0.30, dampingFraction: 0.86)
 }
 
 // MARK: - Vela Origami Wing-Sail Emblem (13 Facets from docs/brand/vela-logo.svg)
@@ -369,7 +371,7 @@ struct VelaSwitch: View {
     var body: some View {
         Button {
             guard !disabled else { return }
-            withAnimation(.easeInOut(duration: 0.16)) {
+            withAnimation(VelaTheme.springSnappy) {
                 isOn.toggle()
             }
         } label: {
@@ -410,7 +412,7 @@ struct VelaSegmentedPicker<Option: Hashable & Identifiable>: View {
             ForEach(options) { option in
                 let isSelected = option == selection
                 Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
+                    withAnimation(VelaTheme.springSnappy) {
                         selection = option
                     }
                 } label: {
@@ -440,7 +442,7 @@ struct VelaSegmentedPicker<Option: Hashable & Identifiable>: View {
     }
 }
 
-// MARK: - Lumen-Faithful "用爱和 Gemini 打造" Colophon
+// MARK: - Editorial "用爱和 Gemini 打造" Colophon
 
 struct VelaLoveGeminiColophon: View {
     @Environment(\.colorScheme) private var colorScheme

@@ -123,6 +123,8 @@ struct VelaSettingsRootView: View {
         }
         .frame(width: 660, height: 516)
         .background(palette.canvasBg)
+        .animation(VelaTheme.springSmooth, value: navigation.selectedTab)
+        .animation(VelaTheme.springSmooth, value: model.connectedClient)
     }
 
     // MARK: - Sidebar
@@ -185,7 +187,9 @@ struct VelaSettingsRootView: View {
         let hasUpdateDot = (tab == .about || tab == .general) && model.updateStore.hasAvailableUpdate
 
         return Button {
-            navigation.selectedTab = tab
+            withAnimation(VelaTheme.springSmooth) {
+                navigation.selectedTab = tab
+            }
         } label: {
             HStack(spacing: 9) {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
@@ -343,7 +347,7 @@ private struct VelaGeneralSettingsTab: View {
                             Text("双向剪贴板同步（防历史污染）")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("仅在客户端连接期间同步文本与图片；写入剪贴板自动附带 TransientType 标记，不污染 Lumen / Paste 历史。")
+                            Text("仅在客户端连接期间同步文本与图片；写入剪贴板自动附带 TransientType 标记，不污染系统或第三方剪贴板历史管理器。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -521,7 +525,7 @@ private struct VelaNetworkSettingsTab: View {
             VelaEditorialCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 9) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(VelaTheme.springSmooth) {
                             showP2PAdvanced.toggle()
                         }
                     } label: {
@@ -595,7 +599,7 @@ private struct VelaNetworkSettingsTab: View {
                 VelaEditorialCard(padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                            withAnimation(VelaTheme.springSmooth) {
                                 showTailscaleGuide.toggle()
                             }
                         } label: {

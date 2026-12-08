@@ -4,6 +4,12 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+@_silgen_name("CGCursorIsVisible")
+private func _velaCGCursorIsVisible() -> Int32
+
+@_silgen_name("CGSCurrentCursorSeed")
+private func _velaCGSCurrentCursorSeed() -> Int32
+
 /// Snapshot of the macOS system cursor ready for binary `CursorUpdate` emission.
 public struct VelaCursorUpdate: Sendable, Equatable {
     public let visible: Bool
@@ -40,21 +46,168 @@ public struct VelaCursorUpdate: Sendable, Equatable {
     }
 }
 
-/// Lightweight 120Hz cursor position & shape separation tracker.
+/// Pixel-content memoization key for cursor sprites (never uses transient `ObjectIdentifier`
+/// pointers because `NSCursor.currentSystem` returns a fresh autoreleased wrapper on every call).
+public struct CursorContentMemoKey: Hashable, Sendable {
+    public let pixelHash: UInt64
+    public let hotXBits: UInt64
+    public let hotYBits: UInt64
+    public let widthBits: UInt64
+    public let heightBits: UInt64
+
+    public init(pixelHash: UInt64, hotSpot: NSPoint, imageSize: NSSize) {
+        self.pixelHash = pixelHash
+        self.hotXBits = Double(hotSpot.x).bitPattern
+        self.hotYBits = Double(hotSpot.y).bitPattern
+        self.widthBits = Double(imageSize.width).bitPattern
+        self.heightBits = Double(imageSize.height).bitPattern
+    }
+}
+
+/// Cached rasterized cursor shape snapshot.
+public struct CachedCursorShape: Sendable, Equatable {
+    public let shapeHash: UInt64
+    public let width: UInt16
+    public let height: UInt16
+    public let hotX: UInt16
+    public let hotY: UInt16
+    public let pngBytes: Data
+
+    public init(
+        shapeHash: UInt64,
+        width: UInt16,
+        height: UInt16,
+        hotX: UInt16,
+        hotY: UInt16,
+        pngBytes: Data
+    ) {
+        self.shapeHash = shapeHash
+        self.width = width
+        self.height = height
+        self.hotX = hotX
+        self.hotY = hotY
+        self.pngBytes = pngBytes
+    }
+}
+
+/// MainActor-isolated cursor shape memoizer gated by `CGSCurrentCursorSeed()` and deduplicated
+/// by raw bitmap content hash (`CursorContentMemoKey`).
+/// - When `seed` is unchanged: 0 `NSCursor.currentSystem` lookups and 0 PNG encodes.
+/// - When `seed` changes back to a previously seen sprite (e.g. Arrow -> I-Beam -> Arrow):
+///   matches by bitmap content hash with 0 PNG re-encodes and 0 stale-pointer collision risk.
+@MainActor
+public final class CursorShapeMemoizer {
+    private var lastSeed: Int32?
+    private var lastShape: CachedCursorShape?
+    private var contentCache: [CursorContentMemoKey: CachedCursorShape] = [:]
+    private let maxEntries: Int
+    public private(set) var cursorFetchCount: Int = 0
+    public private(set) var rasterizeCount: Int = 0
+
+    public init(maxEntries: Int = 32) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    public func shape(forSeed seed: Int32, cursorProvider: () -> NSCursor?) -> CachedCursorShape? {
+        if let lastSeed, lastSeed == seed, let lastShape {
+            return lastShape
+        }
+        cursorFetchCount += 1
+        guard let cursor = cursorProvider() else {
+            return lastShape
+        }
+        let image = cursor.image
+        let hotSpot = cursor.hotSpot
+
+        if let pixelHash = Self.pixelContentHash(for: image) {
+            let contentKey = CursorContentMemoKey(pixelHash: pixelHash, hotSpot: hotSpot, imageSize: image.size)
+            if let hit = contentCache[contentKey] {
+                lastSeed = seed
+                lastShape = hit
+                return hit
+            }
+            rasterizeCount += 1
+            guard let snap = CursorOverlayTracker.rasterizeCursorImage(image, hotSpot: hotSpot) else {
+                return nil
+            }
+            let entry = CachedCursorShape(
+                shapeHash: snap.shapeHash,
+                width: snap.width,
+                height: snap.height,
+                hotX: snap.hotX,
+                hotY: snap.hotY,
+                pngBytes: snap.pngBytes
+            )
+            if contentCache.count >= maxEntries, let firstKey = contentCache.keys.first {
+                contentCache.removeValue(forKey: firstKey)
+            }
+            contentCache[contentKey] = entry
+            lastSeed = seed
+            lastShape = entry
+            return entry
+        }
+
+        // Fallback if CGImage raw pixel bytes cannot be read directly: still rasterize safely.
+        rasterizeCount += 1
+        guard let snap = CursorOverlayTracker.rasterizeCursorImage(image, hotSpot: hotSpot) else {
+            return nil
+        }
+        let entry = CachedCursorShape(
+            shapeHash: snap.shapeHash,
+            width: snap.width,
+            height: snap.height,
+            hotX: snap.hotX,
+            hotY: snap.hotY,
+            pngBytes: snap.pngBytes
+        )
+        lastSeed = seed
+        lastShape = entry
+        return entry
+    }
+
+    public func clear() {
+        lastSeed = nil
+        lastShape = nil
+        contentCache.removeAll(keepingCapacity: true)
+    }
+
+    private static func pixelContentHash(for image: NSImage) -> UInt64? {
+        var proposed = NSRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
+              let provider = cgImage.dataProvider,
+              let rawData = provider.data
+        else { return nil }
+
+        let length = CFDataGetLength(rawData)
+        guard length > 0, let bytes = CFDataGetBytePtr(rawData) else { return nil }
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01b3
+        let dims: [UInt64] = [
+            UInt64(cgImage.width),
+            UInt64(cgImage.height),
+            UInt64(cgImage.bytesPerRow),
+            UInt64(cgImage.bitsPerPixel),
+        ]
+        for v in dims {
+            hash ^= v
+            hash &*= prime
+        }
+        for i in 0..<length {
+            hash ^= UInt64(bytes[i])
+            hash &*= prime
+        }
+        return hash
+    }
+}
+
+/// Lightweight 120Hz cursor position & shape separation tracker with idle backoff and MainActor shape memoization.
 /// Runs ONLY while explicitly started for clients that advertise `supports_client_cursor == true`.
 /// Produces 0% idle network traffic when neither cursor position nor shape has changed.
 public final class CursorOverlayTracker: @unchecked Sendable {
     public static let maxCursorDimension: Int = 64
-    private static let pollIntervalNs: UInt64 = 8_333_333 // ~120Hz (8.33ms)
-
-    private struct CachedShape: Sendable {
-        let shapeHash: UInt64
-        let width: UInt16
-        let height: UInt16
-        let hotX: UInt16
-        let hotY: UInt16
-        let pngBytes: Data
-    }
+    private static let activePollIntervalNs: UInt64 = 8_333_333 // ~120Hz (8.33ms)
+    private static let idlePollIntervalNs: UInt64 = 100_000_000 // 10Hz idle backoff
+    private static let idleBackoffThresholdTicks: Int = 30 // ~250ms without motion
 
     private let pollQueue = DispatchQueue(label: "app.vela.cursor.tracker", qos: .userInteractive)
     private let lock = NSLock()
@@ -68,11 +221,15 @@ public final class CursorOverlayTracker: @unchecked Sendable {
     private var lastXNorm: Float = -1
     private var lastYNorm: Float = -1
     private var lastSentShapeHash: UInt64 = 0
+    private var lastObservedCursorSeed: Int32?
     private var tickCount: UInt64 = 0
+    private var consecutiveIdleTicks: Int = 0
+    private var isBackedOff: Bool = false
 
     // Latest shape snapshot sampled safely on MainActor
-    private var latestShape: CachedShape?
+    private var latestShape: CachedCursorShape?
     private var shapeRefreshInFlight = false
+    @MainActor private var shapeMemoizer: CursorShapeMemoizer?
 
     public init() {}
 
@@ -172,17 +329,22 @@ public final class CursorOverlayTracker: @unchecked Sendable {
             self.lastXNorm = -1
             self.lastYNorm = -1
             self.lastSentShapeHash = 0
+            self.lastObservedCursorSeed = nil
             self.tickCount = 0
-            self.requestShapeRefreshIfNeeded()
+            self.consecutiveIdleTicks = 0
+            self.isBackedOff = false
+            let initialSeed = _velaCGSCurrentCursorSeed()
+            self.lastObservedCursorSeed = initialSeed
+            self.requestShapeRefreshIfNeeded(seed: initialSeed)
 
             let t = DispatchSource.makeTimerSource(flags: [.strict], queue: self.pollQueue)
             t.schedule(
                 deadline: .now(),
-                repeating: .nanoseconds(Int(Self.pollIntervalNs)),
+                repeating: .nanoseconds(Int(Self.activePollIntervalNs)),
                 leeway: .microseconds(500)
             )
             t.setEventHandler { [weak self] in
-                self?.pollTick()
+                self?.pollTick(forceActiveCadence: false)
             }
             self.lock.withLock {
                 guard self.isRunning else {
@@ -209,7 +371,37 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         oldTimer?.cancel()
     }
 
-    private func requestShapeRefreshIfNeeded() {
+    /// Immediately pushes the latest cursor position when FastInput moves the pointer and
+    /// restores 120Hz active polling cadence out of idle backoff.
+    public func notifyPointerMoved() {
+        let running = lock.withLock { isRunning }
+        guard running else { return }
+        pollQueue.async { [weak self] in
+            self?.pollTick(forceActiveCadence: true)
+        }
+    }
+
+    private func rescheduleTimerOnPollQueue(backedOff: Bool) {
+        guard isBackedOff != backedOff else { return }
+        let activeTimer = lock.withLock { timer }
+        guard let activeTimer else { return }
+        isBackedOff = backedOff
+        if backedOff {
+            activeTimer.schedule(
+                deadline: .now() + .nanoseconds(Int(Self.idlePollIntervalNs)),
+                repeating: .nanoseconds(Int(Self.idlePollIntervalNs)),
+                leeway: .milliseconds(10)
+            )
+        } else {
+            activeTimer.schedule(
+                deadline: .now() + .nanoseconds(Int(Self.activePollIntervalNs)),
+                repeating: .nanoseconds(Int(Self.activePollIntervalNs)),
+                leeway: .microseconds(500)
+            )
+        }
+    }
+
+    private func requestShapeRefreshIfNeeded(seed: Int32) {
         let shouldDispatch: Bool = lock.withLock {
             guard isRunning, !shapeRefreshInFlight else { return false }
             shapeRefreshInFlight = true
@@ -219,18 +411,15 @@ public final class CursorOverlayTracker: @unchecked Sendable {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            var rendered: CachedShape?
-            if let cursor = NSCursor.currentSystem {
-                if let snap = Self.rasterizeCursorImage(cursor.image, hotSpot: cursor.hotSpot) {
-                    rendered = CachedShape(
-                        shapeHash: snap.shapeHash,
-                        width: snap.width,
-                        height: snap.height,
-                        hotX: snap.hotX,
-                        hotY: snap.hotY,
-                        pngBytes: snap.pngBytes
-                    )
-                }
+            let memoizer: CursorShapeMemoizer
+            if let existing = self.shapeMemoizer {
+                memoizer = existing
+            } else {
+                memoizer = CursorShapeMemoizer()
+                self.shapeMemoizer = memoizer
+            }
+            let rendered = memoizer.shape(forSeed: seed) {
+                NSCursor.currentSystem
             }
             self.lock.withLock {
                 if let rendered {
@@ -241,7 +430,7 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         }
     }
 
-    private func pollTick() {
+    private func pollTick(forceActiveCadence: Bool) {
         let (running, boundsProvider, callback, shape) = lock.withLock {
             (isRunning, displayBoundsProvider, onUpdate, latestShape)
         }
@@ -249,7 +438,8 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         guard let loc = CGEvent(source: nil)?.location else { return }
 
         let bounds = boundsProvider()
-        let visible = bounds.width > 0 && bounds.height > 0 && bounds.contains(loc)
+        let systemCursorVisible = _velaCGCursorIsVisible() != 0
+        let visible = systemCursorVisible && bounds.width > 0 && bounds.height > 0 && bounds.contains(loc)
         let xNorm: Float
         let yNorm: Float
         if visible {
@@ -261,15 +451,31 @@ public final class CursorOverlayTracker: @unchecked Sendable {
         }
 
         tickCount &+= 1
-        // Refresh cursor sprite at ~30Hz while visible (or immediately on first entry) without blocking 120Hz position loop.
+        // Gate shape refresh on CGSCurrentCursorSeed() so idle polls skip MainActor, NSCursor.currentSystem,
+        // and PNG encoding completely until WindowServer actually changes the cursor sprite.
         if visible && (tickCount % 4 == 0 || shape == nil) {
-            requestShapeRefreshIfNeeded()
+            let currentSeed = _velaCGSCurrentCursorSeed()
+            if shape == nil || currentSeed != lastObservedCursorSeed {
+                lastObservedCursorSeed = currentSeed
+                requestShapeRefreshIfNeeded(seed: currentSeed)
+            }
         }
 
         let shapeHash = shape?.shapeHash ?? 0
         let posChanged = abs(xNorm - lastXNorm) > 1e-4 || abs(yNorm - lastYNorm) > 1e-4
         let visChanged = (lastVisible != visible)
         let shapeChanged = visible && shapeHash != 0 && shapeHash != lastSentShapeHash
+
+        if visChanged || (visible && posChanged) || shapeChanged || forceActiveCadence {
+            consecutiveIdleTicks = 0
+            rescheduleTimerOnPollQueue(backedOff: false)
+        } else {
+            consecutiveIdleTicks += 1
+            if consecutiveIdleTicks >= Self.idleBackoffThresholdTicks {
+                rescheduleTimerOnPollQueue(backedOff: true)
+            }
+            return
+        }
 
         guard visChanged || (visible && posChanged) || shapeChanged else {
             return

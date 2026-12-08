@@ -11,18 +11,69 @@ private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowId: UnsafeMut
 /// Non-intrusive Input, 3-Tier Unicode Injection, Window Pull/Return, and 80ms-Fused On-Demand AX Engine.
 /// Strictly obeys macOS Single-Seat reality via Kernel HID Idle Gate (`secondsSinceLastEventType`).
 public final class InputAndAXEngine: @unchecked Sendable {
+    /// Snapshot captured on Focus-Borrow mouse-down and restored on mouse-up.
+    public struct FocusBorrowSnapshot: @unchecked Sendable {
+        public let cursorPosition: CGPoint
+        public let previousApp: NSRunningApplication?
+
+        public init(cursorPosition: CGPoint, previousApp: NSRunningApplication?) {
+            self.cursorPosition = cursorPosition
+            self.previousApp = previousApp
+        }
+    }
+
+    /// Routing decision produced by `planTextInjection(...)`.
+    public enum TextInjectionRoute: Equatable, Sendable {
+        case axSelectedText(text: String)
+        case cgEventUnicode(text: String)
+        case transientClipboardPaste(text: String)
+    }
+
+    /// Pure state transition describing tablet proximity enter/exit events around a stylus packet.
+    public struct StylusProximityTransition: Equatable, Sendable {
+        public let emitExitFirst: Bool
+        public let exitPointerType: Int64
+        public let emitEnter: Bool
+        public let enterPointerType: Int64
+        public let emitExitAfter: Bool
+        public let nowInProximity: Bool
+        public let nowIsEraser: Bool
+    }
+
+    /// All physical HID event types monitored by the macOS single-seat kernel idle gate.
+    public static let physicalHidEventTypes: [CGEventType] = [
+        .keyDown,
+        .mouseMoved,
+        .leftMouseDown,
+        .scrollWheel,
+        .rightMouseDown,
+        .otherMouseDown,
+        .leftMouseDragged,
+        .flagsChanged,
+    ]
+
     private let axQueue = DispatchQueue(label: "app.vela.ax.serial", qos: .userInitiated)
     private let stateLock = NSLock()
     /// Isolated private CGEventSource posted to `.cgSessionEventTap` so Vela's own synthetic
     /// mouse/keyboard events never reset kernel `.hidSystemState` physical idle telemetry.
     private let syntheticEventSource = CGEventSource(stateID: .privateState)
+    private let hidIdleProvider: @Sendable () -> TimeInterval
 
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
+    /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
+    public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
     private var pressedMouseButton: VelaMouseButton?
+    private var rejectedMouseButtons: Set<VelaMouseButton> = []
+    private var semanticHandledButtons: Set<VelaMouseButton> = []
+    private var pressedKeycodes: Set<UInt16> = []
+    private var focusBorrowSnapshot: FocusBorrowSnapshot?
     private var isStylusDown: Bool = false
     private var isStylusBarrelDown: Bool = false
+    private var isStylusInProximity: Bool = false
+    private var isStylusEraser: Bool = false
+    private var isScrollInMomentum: Bool = false
     private var lastPinchZoomUptime: TimeInterval = 0
     public static let pinchZoomDebounceIntervalSec: TimeInterval = 0.12
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
@@ -85,14 +136,48 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return chunks
     }
 
-    public init() {}
+    public init(hidIdleProvider: (@Sendable () -> TimeInterval)? = nil) {
+        self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+    }
 
-    /// Kernel-anchored HID idle telemetry: returns true when Mac physical keyboard/mouse was used within `thresholdSec`.
+    /// Computes the minimum idle time in seconds across all physical Mac HID event types.
+    public static func localPhysicalHidIdleSeconds() -> TimeInterval {
+        var minIdle: TimeInterval = .greatestFiniteMagnitude
+        for eventType in physicalHidEventTypes {
+            let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: eventType)
+            if idle < minIdle {
+                minIdle = idle
+            }
+        }
+        return minIdle
+    }
+
+    /// Pure threshold evaluation helper for HID idle samples.
+    public static func isHidActive(idleSamples: [TimeInterval], thresholdSec: Double = 1.5) -> Bool {
+        guard let minIdle = idleSamples.min() else { return false }
+        return minIdle < thresholdSec
+    }
+
+    /// Kernel-anchored HID idle telemetry: returns true when Mac physical keyboard/mouse/scroll/modifiers
+    /// were used within `thresholdSec`.
     public func isMacPhysicalHidActive(thresholdSec: Double = 1.5) -> Bool {
-        let kbIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
-        let mouseMoveIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
-        let mouseClickIdle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown)
-        return min(kbIdle, min(mouseMoveIdle, mouseClickIdle)) < thresholdSec
+        hidIdleProvider() < thresholdSec
+    }
+
+    /// Records a Focus-Borrow snapshot on mouse-down so mouse-up restores the pre-click cursor & app.
+    public func beginFocusBorrowSnapshot(cursorPosition: CGPoint, previousApp: NSRunningApplication?) {
+        stateLock.withLock {
+            focusBorrowSnapshot = FocusBorrowSnapshot(cursorPosition: cursorPosition, previousApp: previousApp)
+        }
+    }
+
+    /// Atomically consumes and clears the stored Focus-Borrow snapshot on mouse-up.
+    public func consumeFocusBorrowSnapshot() -> FocusBorrowSnapshot? {
+        stateLock.withLock {
+            let snap = focusBorrowSnapshot
+            focusBorrowSnapshot = nil
+            return snap
+        }
     }
 
     public func isAccessibilityTrusted() -> Bool {
@@ -126,10 +211,19 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let prev = pressedMouseButton
         let wasStylusDown = isStylusDown
         let wasStylusBarrel = isStylusBarrelDown
+        let wasInProximity = isStylusInProximity
+        let wasEraser = isStylusEraser
         let pt = virtualCursorPos
         pressedMouseButton = nil
+        rejectedMouseButtons.removeAll()
+        semanticHandledButtons.removeAll()
+        pressedKeycodes.removeAll()
+        focusBorrowSnapshot = nil
         isStylusDown = false
         isStylusBarrelDown = false
+        isStylusInProximity = false
+        isStylusEraser = false
+        isScrollInMomentum = false
         stateLock.unlock()
 
         if let prev {
@@ -152,6 +246,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 ev.setDoubleValueField(.tabletEventPointPressure, value: 0.0)
                 ev.post(tap: .cgSessionEventTap)
             }
+        }
+        if wasInProximity {
+            postStylusProximityEvent(at: pt, entering: false, pointerType: wasEraser ? 3 : 1)
         }
     }
 
@@ -212,20 +309,68 @@ public final class InputAndAXEngine: @unchecked Sendable {
             stateLock.unlock()
         }
 
+        // If mouse-up belongs to a non-forceBorrow mouse-down that was rejected (or already handled semantically),
+        // handle it cleanly without posting a stray CGEvent or triggering focus probes.
+        // Never let stale `rejectedMouseButtons` suppress an explicit `forceBorrow && !down` release/restore.
+        if !down {
+            if forceBorrow {
+                stateLock.withLock {
+                    _ = rejectedMouseButtons.remove(button)
+                    _ = semanticHandledButtons.remove(button)
+                }
+            } else {
+                let disposition: Int = stateLock.withLock {
+                    if rejectedMouseButtons.remove(button) != nil { return -1 }
+                    if semanticHandledButtons.remove(button) != nil { return 1 }
+                    return 0
+                }
+                if disposition == -1 { return false }
+                if disposition == 1 { return true }
+            }
+        }
+
         // If Mac physical HID is active and caller didn't explicitly confirm Focus-Borrow:
-        // try Mode A pure AXPress on mouse-down; if unavailable, notify phone cleanly instead of stealing focus mid-typing!
+        // try Mode A pure AXPress on left mouse-down; if unavailable, notify phone cleanly instead of stealing focus mid-typing!
         if !forceBorrow && isMacPhysicalHidActive() {
-            if button == .left && down {
-                if trySemanticPressSync(at: pt) {
+            if down {
+                if button == .left && trySemanticPressSync(at: pt) {
+                    stateLock.withLock {
+                        _ = rejectedMouseButtons.remove(button)
+                        _ = semanticHandledButtons.insert(button)
+                    }
                     return true
+                }
+                stateLock.withLock {
+                    _ = semanticHandledButtons.remove(button)
+                    _ = rejectedMouseButtons.insert(button)
                 }
                 return false
             }
-            return true
+            let wasHeld: Bool = stateLock.withLock { pressedMouseButton == button }
+            if !wasHeld {
+                return false
+            }
         }
 
-        let prevCursor = CGEvent(source: nil)?.location
-        let prevApp = forceBorrow ? NSWorkspace.shared.frontmostApplication : nil
+        // Clear any stale prior rejection/semantic flags whenever a real mouse-down is accepted
+        // (including `confirmFocusBorrow` with `forceBorrow: true`).
+        if down {
+            stateLock.withLock {
+                _ = rejectedMouseButtons.remove(button)
+                _ = semanticHandledButtons.remove(button)
+            }
+        }
+
+        // Snapshot pre-click cursor & frontmost app strictly on forceBorrow mouse-down BEFORE posting the click,
+        // so mouse-up restores the pre-click desktop state rather than sampling the post-click virtual display state.
+        if forceBorrow && down {
+            if let prevCursor = CGEvent(source: nil)?.location {
+                beginFocusBorrowSnapshot(
+                    cursorPosition: prevCursor,
+                    previousApp: NSWorkspace.shared.frontmostApplication
+                )
+            }
+        }
 
         let (mType, mBtn): (CGEventType, CGMouseButton) = {
             switch (button, down) {
@@ -257,26 +402,150 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        if forceBorrow && !down, let prevCursor {
+        if forceBorrow && !down, let snap = consumeFocusBorrowSnapshot() {
             // Brief focus borrow finished: restore previous app & cursor only if physical mouse didn't move.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
                 guard let self, !self.isMacPhysicalHidActive(thresholdSec: 0.25) else { return }
-                prevApp?.activate(options: [])
-                CGWarpMouseCursorPosition(prevCursor)
+                snap.previousApp?.activate(options: [])
+                CGWarpMouseCursorPosition(snap.cursorPosition)
             }
         }
         return true
     }
 
-    public func handleScroll(xNorm: Double, yNorm: Double, dx: Double, dy: Double, displayBounds: CGRect) {
+    /// Maps `VelaScrollPhase` onto macOS CoreGraphics `CGScrollPhase` and `CGMomentumScrollPhase`
+    /// fields so native inertial & rubber-band scrolling works smoothly in AppKit/WebKit/Electron.
+    public static func scrollPhaseFields(
+        for phase: VelaScrollPhase,
+        wasMomentum: Bool
+    ) -> (scrollPhase: Int64, momentumPhase: Int64, nowMomentum: Bool) {
+        switch phase {
+        case .began:
+            return (Int64(CGScrollPhase.began.rawValue), Int64(CGMomentumScrollPhase.none.rawValue), false)
+        case .changed:
+            return (Int64(CGScrollPhase.changed.rawValue), Int64(CGMomentumScrollPhase.none.rawValue), false)
+        case .ended:
+            if wasMomentum {
+                return (0, Int64(CGMomentumScrollPhase.end.rawValue), false)
+            }
+            return (Int64(CGScrollPhase.ended.rawValue), Int64(CGMomentumScrollPhase.none.rawValue), false)
+        case .momentum:
+            let mPhase: CGMomentumScrollPhase = wasMomentum ? .continuous : .begin
+            return (0, Int64(mPhase.rawValue), true)
+        }
+    }
+
+    public func handleScroll(
+        xNorm: Double,
+        yNorm: Double,
+        dx: Double,
+        dy: Double,
+        phase: VelaScrollPhase = .changed,
+        displayBounds: CGRect
+    ) {
         guard !isMacPhysicalHidActive() else { return }
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
+        let phaseSpec: (scrollPhase: Int64, momentumPhase: Int64, nowMomentum: Bool) = stateLock.withLock {
+            let spec = Self.scrollPhaseFields(for: phase, wasMomentum: isScrollInMomentum)
+            isScrollInMomentum = spec.nowMomentum
+            return spec
+        }
         if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.post(tap: .cgSessionEventTap)
         }
         if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
+            scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: phaseSpec.scrollPhase)
+            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: phaseSpec.momentumPhase)
             scroll.post(tap: .cgSessionEventTap)
         }
+    }
+
+    /// Computes tablet proximity enter/exit transitions for stylus approach, pen/eraser flip, and lift.
+    public static func stylusProximityTransition(
+        wasInProximity: Bool,
+        wasEraser: Bool,
+        flags: UInt8
+    ) -> StylusProximityTransition {
+        let isDown = (flags & VelaStylusFlags.down) != 0
+        let isHover = (flags & VelaStylusFlags.hover) != 0
+        let isEraser = (flags & VelaStylusFlags.eraser) != 0
+        let isActive = isDown || isHover
+        let prevPointerType: Int64 = wasEraser ? 3 : 1
+        let curPointerType: Int64 = isEraser ? 3 : 1
+
+        if isActive {
+            if !wasInProximity {
+                return StylusProximityTransition(
+                    emitExitFirst: false,
+                    exitPointerType: prevPointerType,
+                    emitEnter: true,
+                    enterPointerType: curPointerType,
+                    emitExitAfter: false,
+                    nowInProximity: true,
+                    nowIsEraser: isEraser
+                )
+            }
+            if wasEraser != isEraser {
+                return StylusProximityTransition(
+                    emitExitFirst: true,
+                    exitPointerType: prevPointerType,
+                    emitEnter: true,
+                    enterPointerType: curPointerType,
+                    emitExitAfter: false,
+                    nowInProximity: true,
+                    nowIsEraser: isEraser
+                )
+            }
+            return StylusProximityTransition(
+                emitExitFirst: false,
+                exitPointerType: prevPointerType,
+                emitEnter: false,
+                enterPointerType: curPointerType,
+                emitExitAfter: false,
+                nowInProximity: true,
+                nowIsEraser: isEraser
+            )
+        }
+
+        if wasInProximity {
+            return StylusProximityTransition(
+                emitExitFirst: false,
+                exitPointerType: prevPointerType,
+                emitEnter: false,
+                enterPointerType: curPointerType,
+                emitExitAfter: true,
+                nowInProximity: false,
+                nowIsEraser: false
+            )
+        }
+        return StylusProximityTransition(
+            emitExitFirst: false,
+            exitPointerType: prevPointerType,
+            emitEnter: false,
+            enterPointerType: curPointerType,
+            emitExitAfter: false,
+            nowInProximity: false,
+            nowIsEraser: false
+        )
+    }
+
+    private func postStylusProximityEvent(at pt: CGPoint, entering: Bool, pointerType: Int64) {
+        guard let ev = CGEvent(
+            mouseEventSource: syntheticEventSource,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: pt,
+            mouseButton: .left
+        ) else { return }
+        ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletProximity.rawValue))
+        ev.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
+        ev.setIntegerValueField(.tabletProximityEventPointerType, value: pointerType)
+        ev.setIntegerValueField(.tabletProximityEventDeviceID, value: 1)
+        ev.setIntegerValueField(.tabletProximityEventVendorID, value: 0x5645)
+        ev.setIntegerValueField(.tabletProximityEventTabletID, value: 1)
+        ev.setIntegerValueField(.tabletProximityEventPointerID, value: pointerType == 3 ? 2 : 1)
+        ev.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x0FFF)
+        ev.post(tap: .cgSessionEventTap)
     }
 
     /// Computes the macOS mouse/tablet CGEvent transition for a native stylus packet.
@@ -311,8 +580,36 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return (.mouseMoved, .left, false, false)
     }
 
-    /// Posts native macOS `CGEvent` tablet-point stylus events with pressure, tilt, hover,
-    /// barrel button, and eraser metadata while strictly obeying the macOS physical HID idle gate.
+    /// Pure HID gate policy for stylus packets:
+    /// - When Mac physical HID is idle, all stylus packets proceed.
+    /// - When Mac physical HID is active, NEVER start a new proximity enter, hover, or pen-down
+    ///   (nor mutate internal stylus state); ONLY allow releasing an already-active stroke or exiting
+    ///   already-active proximity so macOS is never left with a stuck drag or stuck proximity state.
+    public static func shouldProcessStylusPacket(
+        hidActive: Bool,
+        wasDown: Bool,
+        wasBarrel: Bool,
+        wasInProximity: Bool,
+        nowDown: Bool,
+        nowBarrel: Bool,
+        nowInProximity: Bool
+    ) -> Bool {
+        if !hidActive {
+            return true
+        }
+        let releasingContact = (wasDown && !nowDown) || (wasBarrel && !nowBarrel)
+        let exitingProximity = wasInProximity && !nowInProximity
+        return releasingContact || exitingProximity
+    }
+
+    /// Snapshot of internal stylus tracking state for deterministic unit testing.
+    public var stylusDebugState: (down: Bool, barrel: Bool, inProximity: Bool, isEraser: Bool) {
+        stateLock.withLock { (isStylusDown, isStylusBarrelDown, isStylusInProximity, isStylusEraser) }
+    }
+
+    /// Posts native macOS `CGEvent` tablet-proximity and tablet-point stylus events with pressure,
+    /// tilt, hover, barrel button, and eraser metadata while strictly obeying the macOS physical HID idle gate.
+    @discardableResult
     public func handleStylus(
         xNorm: Double,
         yNorm: Double,
@@ -321,44 +618,94 @@ public final class InputAndAXEngine: @unchecked Sendable {
         tiltY: Float,
         flags: UInt8,
         displayBounds: CGRect
-    ) {
+    ) -> Bool {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
-        stateLock.lock()
-        virtualCursorPos = pt
-        let wasDown = isStylusDown
-        let wasBarrel = isStylusBarrelDown
-        let transition = Self.stylusEventTransition(wasDown: wasDown, wasBarrel: wasBarrel, flags: flags)
-        isStylusDown = transition.nowDown
-        isStylusBarrelDown = transition.nowBarrel
-        stateLock.unlock()
+        let hidActive = isMacPhysicalHidActive()
 
-        guard !isMacPhysicalHidActive() else { return }
+        let decision: (
+            proceed: Bool,
+            transition: (eventType: CGEventType, button: CGMouseButton, nowDown: Bool, nowBarrel: Bool),
+            proxTransition: StylusProximityTransition
+        ) = stateLock.withLock {
+            let wasDown = isStylusDown
+            let wasBarrel = isStylusBarrelDown
+            let wasInProx = isStylusInProximity
+            let wasEraser = isStylusEraser
+            let transition = Self.stylusEventTransition(wasDown: wasDown, wasBarrel: wasBarrel, flags: flags)
+            let proxTransition = Self.stylusProximityTransition(wasInProximity: wasInProx, wasEraser: wasEraser, flags: flags)
 
-        guard let ev = CGEvent(
+            let proceed = Self.shouldProcessStylusPacket(
+                hidActive: hidActive,
+                wasDown: wasDown,
+                wasBarrel: wasBarrel,
+                wasInProximity: wasInProx,
+                nowDown: transition.nowDown,
+                nowBarrel: transition.nowBarrel,
+                nowInProximity: proxTransition.nowInProximity
+            )
+            guard proceed else {
+                return (false, transition, proxTransition)
+            }
+
+            virtualCursorPos = pt
+            isStylusDown = transition.nowDown
+            isStylusBarrelDown = transition.nowBarrel
+            isStylusInProximity = proxTransition.nowInProximity
+            isStylusEraser = proxTransition.nowIsEraser
+            return (true, transition, proxTransition)
+        }
+
+        guard decision.proceed else { return false }
+        let transition = decision.transition
+        let proxTransition = decision.proxTransition
+
+        if proxTransition.emitExitFirst {
+            postStylusProximityEvent(at: pt, entering: false, pointerType: proxTransition.exitPointerType)
+        }
+        if proxTransition.emitEnter {
+            postStylusProximityEvent(at: pt, entering: true, pointerType: proxTransition.enterPointerType)
+        }
+
+        if let ev = CGEvent(
             mouseEventSource: syntheticEventSource,
             mouseType: transition.eventType,
             mouseCursorPosition: pt,
             mouseButton: transition.button
-        ) else { return }
+        ) {
+            let clampedPressure = Double(max(0.0, min(1.0, pressure)))
+            let clampedTiltX = Double(max(-1.0, min(1.0, tiltX)))
+            let clampedTiltY = Double(max(-1.0, min(1.0, tiltY)))
+            let isDown = (flags & VelaStylusFlags.down) != 0
+            let isBarrel = (flags & VelaStylusFlags.barrel) != 0
+            let isEraser = (flags & VelaStylusFlags.eraser) != 0
 
-        let clampedPressure = Double(max(0.0, min(1.0, pressure)))
-        let clampedTiltX = Double(max(-1.0, min(1.0, tiltX)))
-        let clampedTiltY = Double(max(-1.0, min(1.0, tiltY)))
-        let isDown = (flags & VelaStylusFlags.down) != 0
-        let isBarrel = (flags & VelaStylusFlags.barrel) != 0
-        let isEraser = (flags & VelaStylusFlags.eraser) != 0
+            ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
+            ev.setDoubleValueField(.tabletEventPointPressure, value: isDown ? clampedPressure : 0.0)
+            ev.setDoubleValueField(.tabletEventTiltX, value: clampedTiltX)
+            ev.setDoubleValueField(.tabletEventTiltY, value: clampedTiltY)
+            let buttonMask: Int64 = (isDown ? 1 : 0) | (isBarrel ? 2 : 0) | (isEraser ? 4 : 0)
+            ev.setIntegerValueField(.tabletEventPointButtons, value: buttonMask)
+            ev.post(tap: .cgSessionEventTap)
+        }
 
-        ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
-        ev.setDoubleValueField(.tabletEventPointPressure, value: isDown ? clampedPressure : 0.0)
-        ev.setDoubleValueField(.tabletEventTiltX, value: clampedTiltX)
-        ev.setDoubleValueField(.tabletEventTiltY, value: clampedTiltY)
-        let buttonMask: Int64 = (isDown ? 1 : 0) | (isBarrel ? 2 : 0) | (isEraser ? 4 : 0)
-        ev.setIntegerValueField(.tabletEventPointButtons, value: buttonMask)
-        ev.post(tap: .cgSessionEventTap)
+        if proxTransition.emitExitAfter {
+            postStylusProximityEvent(at: pt, entering: false, pointerType: proxTransition.exitPointerType)
+        }
+        return true
     }
 
-    public func handleKey(macKeycode: UInt16, modifiers: UInt32, down: Bool) {
-        guard let ev = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: CGKeyCode(macKeycode), keyDown: down) else { return }
+    @discardableResult
+    public func handleKey(macKeycode: UInt16, modifiers: UInt32, down: Bool, forceBorrow: Bool = false) -> Bool {
+        if down {
+            guard forceBorrow || !isMacPhysicalHidActive() else { return false }
+            stateLock.withLock { _ = pressedKeycodes.insert(macKeycode) }
+        } else {
+            let wasPressed: Bool = stateLock.withLock { pressedKeycodes.remove(macKeycode) != nil }
+            guard wasPressed || forceBorrow || !isMacPhysicalHidActive() else { return false }
+        }
+        guard let ev = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: CGKeyCode(macKeycode), keyDown: down) else {
+            return false
+        }
         var flags: CGEventFlags = []
         if (modifiers & 0x01) != 0 { flags.insert(.maskShift) }
         if (modifiers & 0x02) != 0 { flags.insert(.maskControl) }
@@ -366,6 +713,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if (modifiers & 0x08) != 0 { flags.insert(.maskCommand) }
         ev.flags = flags
         ev.post(tap: .cgSessionEventTap)
+        return true
     }
 
     // MARK: - Spaces Switching & Pinch Zoom
@@ -397,12 +745,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     /// Switches macOS Spaces via native `⌃→` (direction > 0) or `⌃←` (direction < 0) posted to `.cghidEventTap`.
-    /// When `displayBounds` is provided and physical HID is idle, positions the cursor on the target display
-    /// without focus ping-pong, and explicitly clears modifier flags after posting.
-    public func switchSpace(direction: Int8, displayBounds: CGRect? = nil) {
-        guard let keycode = Self.spaceSwitchKeycode(for: direction) else { return }
+    /// Gated on macOS physical HID idle unless `forceBorrow == true`.
+    @discardableResult
+    public func switchSpace(direction: Int8, displayBounds: CGRect? = nil, forceBorrow: Bool = false) -> Bool {
+        guard let keycode = Self.spaceSwitchKeycode(for: direction) else { return false }
+        guard forceBorrow || !isMacPhysicalHidActive() else { return false }
 
-        if let bounds = displayBounds, bounds.width > 0, bounds.height > 0, !isMacPhysicalHidActive() {
+        if let bounds = displayBounds, bounds.width > 0, bounds.height > 0 {
             let pt = currentVirtualCursorPoint(in: bounds)
             if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                 move.post(tap: .cgSessionEventTap)
@@ -423,6 +772,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             clearFlags.flags = []
             clearFlags.post(tap: .cghidEventTap)
         }
+        return true
     }
 
     /// Positions the pointer at `(xNorm, yNorm)` on the virtual display and synthesizes `⌘=` (zoom in)
@@ -462,10 +812,43 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     // MARK: - 3-Tier Unicode Text Injection (Fixes ALL Chinese Android IME Issues!)
 
+    /// Pure routing planner for 3-tier Unicode text injection.
+    /// Multiline terminal text (when `bracketedPasteIfMultiline` is enabled) is normalized to `\n`
+    /// and routed cleanly via Tier 3 `TransientClipboard` + `Cmd+V` (WITHOUT literal `\u{1B}[200~`
+    /// escape prefixes, since macOS terminals natively bracket `Cmd+V` pastes).
+    public static func planTextInjection(
+        text: String,
+        bundleId: String,
+        bracketedPasteIfMultiline: Bool,
+        canUseAX: Bool
+    ) -> TextInjectionRoute {
+        let isTerminal = isTerminalBundleId(bundleId)
+        let isMultiline = text.contains("\n") || text.contains("\r")
+        if isTerminal && bracketedPasteIfMultiline && isMultiline {
+            let cleaned = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            return .transientClipboardPaste(text: cleaned)
+        }
+        if canUseAX && !shouldSkipAXTextInsert(bundleId: bundleId) && text.count <= 200 {
+            return .axSelectedText(text: text)
+        }
+        if text.utf16.count <= 100 {
+            return .cgEventUnicode(text: text)
+        }
+        return .transientClipboardPaste(text: text)
+    }
+
+    /// Pure guard ensuring saved clipboard contents are only restored if the user did not copy
+    /// something new during the 180ms transient paste window.
+    public static func shouldRestoreClipboard(currentChangeCount: Int, expectedChangeCount: Int) -> Bool {
+        currentChangeCount == expectedChangeCount
+    }
+
     /// Injects arbitrary UTF-8 (Chinese, English, Emoji, symbols) from Android IME or Voice Capsule.
     /// Level 1: AXSelectedText on native AppKit/SwiftUI fields (zero clipboard, zero focus steal).
     /// Level 2: Native `CGEventKeyboardSetUnicodeString` (chunked <=20 UTF-16 units, works in Terminal/VS Code/Chrome with ZERO clipboard pollution!).
-    /// Level 3: Atomic `NSPasteboard` with `org.nspasteboard.TransientType` only for bulk >100-char pastes.
+    /// Level 3: Atomic `NSPasteboard` with `org.nspasteboard.TransientType` + `Cmd+V` for multiline terminal pastes or bulk >100-char pastes.
     public func injectUnicodeText(_ text: String, bracketedPasteIfMultiline: Bool) {
         guard !text.isEmpty else { return }
 
@@ -474,9 +857,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let frontmostBundleId = frontApp?.bundleIdentifier ?? ""
 
         // Query the actual focused AX element on the 80ms-fused serial queue so non-activating
-        // LSUIElement floating panels (Lumen, Spotlight, Raycast, Alfred) are identified by their
+        // LSUIElement floating panels (Spotlight, Raycast, Alfred) are identified by their
         // true focused PID rather than the underlying frontmostApplication.
-        let axOutcome: (focusedPid: pid_t, effectiveBundleId: String, didBracket: Bool, safeText: String, insertedViaAX: Bool) = axQueue.sync {
+        let axOutcome: (focusedPid: pid_t, effectiveBundleId: String, route: TextInjectionRoute, insertedViaAX: Bool) = axQueue.sync {
             var focusedEl: AXUIElement?
             var focusedPid: pid_t = 0
             var focusedBundleId = ""
@@ -497,57 +880,60 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
 
             let effectiveBundleId = !focusedBundleId.isEmpty ? focusedBundleId : frontmostBundleId
-            let isTerminal = Self.isTerminalBundleId(effectiveBundleId)
-
-            // Safety invariant: sanitize bare \r/\n in terminal when bracketedPasteIfMultiline is enabled
-            // so voice/IME commits can never accidentally execute an unconfirmed shell command.
-            let didBracket = isTerminal && bracketedPasteIfMultiline && (text.contains("\n") || text.contains("\r"))
-            let safeText: String
-            if didBracket {
-                let cleaned = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-                safeText = "\u{1B}[200~" + cleaned + "\u{1B}[201~"
-            } else {
-                safeText = text
-            }
-
-            // Level 1: Try AXSelectedText directly on the actual focused element for native non-excluded apps.
-            var insertedViaAX = false
-            if let el = focusedEl,
-               !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId),
-               safeText.count <= 200 {
+            var canUseAX = false
+            if let el = focusedEl, !Self.shouldSkipAXTextInsert(bundleId: effectiveBundleId) {
                 var settable = DarwinBoolean(false)
                 if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
-                   settable.boolValue,
-                   AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, safeText as CFTypeRef) == .success {
+                   settable.boolValue {
+                    canUseAX = true
+                }
+            }
+
+            let planned = Self.planTextInjection(
+                text: text,
+                bundleId: effectiveBundleId,
+                bracketedPasteIfMultiline: bracketedPasteIfMultiline,
+                canUseAX: canUseAX
+            )
+
+            var insertedViaAX = false
+            if case let .axSelectedText(payload) = planned, let el = focusedEl {
+                if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
                     insertedViaAX = true
                 }
             }
 
-            return (focusedPid, effectiveBundleId, didBracket, safeText, insertedViaAX)
+            return (focusedPid, effectiveBundleId, planned, insertedViaAX)
         }
 
-        let utf16Count = axOutcome.safeText.utf16.count
         let logBundleId = axOutcome.effectiveBundleId.isEmpty ? "unknown" : axOutcome.effectiveBundleId
 
         if axOutcome.insertedViaAX {
-            print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(utf16Count) bundleId=\(logBundleId) bracketed=\(axOutcome.didBracket)")
+            print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(text.utf16.count) bundleId=\(logBundleId)")
             return
         }
 
-        // Non-activating LSUIElement panels (Lumen, Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
+        // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
         // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
         let directTargetPid: pid_t = (axOutcome.focusedPid > 0 && axOutcome.focusedPid != frontmostPid) ? axOutcome.focusedPid : 0
 
-        // Level 2: Native macOS CGEventKeyboardSetUnicodeString (zero clipboard impact!)
-        if utf16Count <= 100 {
-            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(utf16Count) bundleId=\(logBundleId) targetPid=\(directTargetPid) bracketed=\(axOutcome.didBracket)")
-            postUnicodeCGEvents(axOutcome.safeText, targetPid: directTargetPid)
-            return
+        switch axOutcome.route {
+        case let .transientClipboardPaste(payload):
+            print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+            pasteWithTransientClipboard(payload, targetPid: directTargetPid)
+        case let .cgEventUnicode(payload):
+            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+            postUnicodeCGEvents(payload, targetPid: directTargetPid)
+        case let .axSelectedText(payload):
+            // AX set failed after planning; fall back to Tier 2 or Tier 3 cleanly.
+            if payload.utf16.count <= 100 {
+                print("[vela-input] injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                postUnicodeCGEvents(payload, targetPid: directTargetPid)
+            } else {
+                print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                pasteWithTransientClipboard(payload, targetPid: directTargetPid)
+            }
         }
-
-        // Level 3: Atomic TransientType Clipboard Paste for large text payloads (>100 UTF-16 units)
-        print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(utf16Count) bundleId=\(logBundleId) targetPid=\(directTargetPid) bracketed=\(axOutcome.didBracket)")
-        pasteWithTransientClipboard(axOutcome.safeText, targetPid: directTargetPid)
     }
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
@@ -583,8 +969,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
             pb.clearContents()
             pb.setString(text, forType: .string)
-            // Mark transient so clipboard history managers (Lumen/Paste) ignore this temporary transfer
+            // Mark transient so clipboard history managers ignore this temporary transfer
             pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            let expectedChangeCount = pb.changeCount
 
             // Synthesize Cmd+V (keycode 9 = 'v')
             if let down = CGEvent(keyboardEventSource: self.syntheticEventSource, virtualKey: 9, keyDown: true),
@@ -600,13 +987,20 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
             }
 
-            // Restore original clipboard after target app consumes paste
+            // Restore original clipboard after target app consumes paste ONLY if clipboard was not modified externally.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                guard Self.shouldRestoreClipboard(currentChangeCount: pb.changeCount, expectedChangeCount: expectedChangeCount) else {
+                    return
+                }
                 pb.clearContents()
-                for dict in savedItems {
+                let restoredItems: [NSPasteboardItem] = savedItems.compactMap { dict in
+                    guard !dict.isEmpty else { return nil }
                     let item = NSPasteboardItem()
                     for (t, d) in dict { item.setData(d, forType: t) }
-                    pb.writeObjects([item])
+                    return item
+                }
+                if !restoredItems.isEmpty {
+                    pb.writeObjects(restoredItems)
                 }
             }
         }
@@ -1219,12 +1613,21 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    private func nextWindowGeneration(for windowId: UInt32) -> UInt64 {
+        windowGenerations.nextGeneration(for: windowId)
+    }
+
+    private func isCurrentWindowGeneration(_ gen: UInt64, for windowId: UInt32) -> Bool {
+        windowGenerations.isCurrent(gen, for: windowId)
+    }
+
     /// Spaced 3-step cross-display placement (`POS -> 80ms -> SIZE -> 80ms -> POS`):
     /// Qt6/WeChat on macOS reverts `AXPosition` to its stale pre-move origin whenever `AXSize` is
     /// written immediately or overflows the target display's visible height (macOS 27 menu bar is 30pt).
-    /// Spacing each step by 80ms and ALWAYS ending on `AXPosition` guarantees 1st-attempt landing
-    /// across 1x<->2x displays and tiled split-screen states.
+    /// Uses per-window generation tokens to cancel overlapping pull/restore timers and waits for
+    /// `AXFullScreen == false` before issuing cross-display moves.
     private func pullWindowOnAxQueue(windowId: UInt32, virtualBounds: CGRect) {
+        let gen = nextWindowGeneration(for: windowId)
         guard let info = windowInfoSnapshot(windowId: windowId) else { return }
         guard let axWin = findAXWindow(pid: info.pid, windowId: windowId, nearFrame: info.frame) else { return }
 
@@ -1234,18 +1637,68 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        // Exit native full-screen or minimized state before moving across displays
-        var fsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success,
-           let isFs = fsRef as? Bool, isFs {
-            AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanFalse)
-        }
         var minRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minRef) == .success,
            let isMin = minRef as? Bool, isMin {
             AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
 
+        // Exit native full-screen and wait for AXFullScreen == false before moving across displays.
+        var fsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWin, "AXFullScreen" as CFString, &fsRef) == .success,
+           let isFs = fsRef as? Bool, isFs {
+            AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanFalse)
+            waitForFullScreenExitThenMove(
+                windowId: windowId,
+                pid: info.pid,
+                virtualBounds: virtualBounds,
+                generation: gen,
+                remainingAttempts: 10
+            )
+            return
+        }
+
+        executePullPlacementSteps(windowId: windowId, pid: info.pid, axWin: axWin, virtualBounds: virtualBounds, generation: gen)
+    }
+
+    private func waitForFullScreenExitThenMove(
+        windowId: UInt32,
+        pid: pid_t,
+        virtualBounds: CGRect,
+        generation gen: UInt64,
+        remainingAttempts: Int
+    ) {
+        axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self,
+                  self.isCurrentWindowGeneration(gen, for: windowId),
+                  self.isWindowStillPulled(windowId) else { return }
+            let curFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+            guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: curFrame) else { return }
+            var fsRef: CFTypeRef?
+            let stillFullScreen = (AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success)
+                && ((fsRef as? Bool) == true)
+            if stillFullScreen && remainingAttempts > 1 {
+                self.waitForFullScreenExitThenMove(
+                    windowId: windowId,
+                    pid: pid,
+                    virtualBounds: virtualBounds,
+                    generation: gen,
+                    remainingAttempts: remainingAttempts - 1
+                )
+                return
+            }
+            self.executePullPlacementSteps(windowId: windowId, pid: pid, axWin: win, virtualBounds: virtualBounds, generation: gen)
+        }
+    }
+
+    private func executePullPlacementSteps(
+        windowId: UInt32,
+        pid: pid_t,
+        axWin: AXUIElement,
+        virtualBounds: CGRect,
+        generation gen: UInt64
+    ) {
+        guard isCurrentWindowGeneration(gen, for: windowId), isWindowStillPulled(windowId) else { return }
         // macOS menu bar is 30pt on virtual displays; reserve 34pt top + 2pt bottom safety margin
         // so `targetPos.y + targetSize.height <= virtualBounds.maxY` never triggers display rejection.
         let topInset: CGFloat = 34
@@ -1254,27 +1707,33 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         // Step 1 (t=0ms): Move position to virtual display FIRST (breaks tiling & triggers 1x->2x scale update)
         setAXPosition(axWin, targetPos)
-        bringWindowToFront(pid: info.pid, axWin: axWin)
+        bringWindowToFront(pid: pid, axWin: axWin)
 
         // Step 2 (t=80ms): Fit size to virtual display usable bounds
         axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self, self.isWindowStillPulled(windowId) else { return }
+            guard let self,
+                  self.isCurrentWindowGeneration(gen, for: windowId),
+                  self.isWindowStillPulled(windowId) else { return }
             let curFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
-            guard let win = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: curFrame) else { return }
+            guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: curFrame) else { return }
             self.setAXSize(win, targetSize)
 
             // Step 3 (t=160ms): Always end on AXPosition + unconditional frontmost elevation
             // so Qt/WeChat/Electron cannot bounce back or stay buried under another full-screen app.
             self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, self.isWindowStillPulled(windowId) else { return }
+                guard let self,
+                      self.isCurrentWindowGeneration(gen, for: windowId),
+                      self.isWindowStillPulled(windowId) else { return }
                 let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
-                guard let win2 = self.findAXWindow(pid: info.pid, windowId: windowId, nearFrame: cur2) else { return }
+                guard let win2 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur2) else { return }
                 self.setAXPosition(win2, targetPos)
-                self.bringWindowToFront(pid: info.pid, axWin: win2)
+                self.bringWindowToFront(pid: pid, axWin: win2)
 
                 // Step 4 (t=320ms): Final position guard + unconditional Z-order raise
                 self.axQueue.asyncAfter(deadline: .now() + 0.16) { [weak self] in
-                    guard let self, self.isWindowStillPulled(windowId),
+                    guard let self,
+                          self.isCurrentWindowGeneration(gen, for: windowId),
+                          self.isWindowStillPulled(windowId),
                           let post = self.windowInfoSnapshot(windowId: windowId),
                           let finalWin = self.findAXWindow(pid: post.pid, windowId: windowId, nearFrame: post.frame) else { return }
                     if !Self.isWindowFrameOnDisplay(post.frame, displayBounds: virtualBounds) {
@@ -1301,11 +1760,40 @@ public final class InputAndAXEngine: @unchecked Sendable {
         restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
     }
 
-    public func returnAllPulledWindows() {
+    public func returnAllPulledWindows(synchronous: Bool = false) {
         stateLock.lock()
         let all = pulledWindowOriginalFrames
         pulledWindowOriginalFrames.removeAll()
         stateLock.unlock()
+        guard !all.isEmpty else { return }
+        if synchronous {
+            guard AXIsProcessTrusted() else {
+                for (windowId, _) in all {
+                    _ = nextWindowGeneration(for: windowId)
+                }
+                return
+            }
+            let gens = all.keys.map { ($0, nextWindowGeneration(for: $0)) }
+            let genMap = Dictionary(uniqueKeysWithValues: gens)
+            axQueue.sync {
+                for (windowId, saved) in all {
+                    guard let gen = genMap[windowId], self.isCurrentWindowGeneration(gen, for: windowId) else { continue }
+                    let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
+                    guard let win = self.findAXWindow(pid: saved.pid, windowId: windowId, nearFrame: currentFrame) else { continue }
+                    if let cur = currentFrame,
+                       cur.width > saved.frame.width + 2 || cur.height > saved.frame.height + 2 {
+                        self.setAXSize(win, CGSize(
+                            width: min(cur.width, saved.frame.width),
+                            height: min(cur.height, saved.frame.height)
+                        ))
+                    }
+                    self.setAXPosition(win, saved.frame.origin)
+                    self.setAXSize(win, saved.frame.size)
+                    self.setAXPosition(win, saved.frame.origin)
+                }
+            }
+            return
+        }
         for (windowId, saved) in all {
             restoreWindow(windowId: windowId, pid: saved.pid, originalFrame: saved.frame)
         }
@@ -1322,9 +1810,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
     }
 
     private func restoreWindow(windowId: UInt32, pid: pid_t, originalFrame: CGRect) {
+        let gen = nextWindowGeneration(for: windowId)
         guard AXIsProcessTrusted() else { return }
         axQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
             let currentFrame = self.windowInfoSnapshot(windowId: windowId)?.frame
             guard let win = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: currentFrame) else { return }
 
@@ -1340,13 +1829,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
             self.setAXPosition(win, originalFrame.origin)
 
             self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self else { return }
+                guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
                 let cur2 = self.windowInfoSnapshot(windowId: windowId)?.frame
                 guard let win2 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur2) else { return }
                 self.setAXSize(win2, originalFrame.size)
 
                 self.axQueue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.isCurrentWindowGeneration(gen, for: windowId) else { return }
                     let cur3 = self.windowInfoSnapshot(windowId: windowId)?.frame
                     guard let win3 = self.findAXWindow(pid: pid, windowId: windowId, nearFrame: cur3) else { return }
                     self.setAXPosition(win3, originalFrame.origin)
@@ -1371,9 +1860,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }
 
-        // Pass 2: Fallback proximity match against window frame if available
+        // Pass 2: Fallback proximity match against window frame ONLY for windows whose CGWindowID
+        // could not be resolved (never match an AX window known to have a different CGWindowID).
         if let nearFrame {
             for win in wins {
+                var axWid: CGWindowID = 0
+                if _AXUIElementGetWindow(win, &axWid) == .success && axWid != 0 && axWid != windowId {
+                    continue
+                }
                 var posRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
                    let posVal = posRef,
@@ -1387,6 +1881,6 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }
 
-        return wins.first
+        return nil
     }
 }

@@ -388,16 +388,18 @@ final class VelaHostCoreTests: XCTestCase {
 
         let encoded = try XCTUnwrap(CapturePipeline.encodeStillImage(cgImage))
         XCTAssertGreaterThan(encoded.data.count, 100)
-        XCTAssertLessThan(encoded.data.count, 500 * 1024, "Expected compact still frame <500KB, got \(encoded.data.count) bytes")
+        XCTAssertLessThan(encoded.data.count, 500 * 1024, "Expected compact lossless still frame <500KB, got \(encoded.data.count) bytes")
         if CapturePipeline.supportsWebPEncoding {
             XCTAssertEqual(encoded.format, 1)
             XCTAssertEqual(encoded.formatName, "WebP")
         } else {
-            XCTAssertEqual(encoded.format, 3)
-            XCTAssertEqual(encoded.formatName, "JPEG")
-            // Verify valid JPEG SOI header (0xFF 0xD8)
-            XCTAssertEqual(encoded.data[0], 0xFF)
-            XCTAssertEqual(encoded.data[1], 0xD8)
+            XCTAssertEqual(encoded.format, 2)
+            XCTAssertEqual(encoded.formatName, "PNG")
+            // Verify valid PNG magic header (89 50 4E 47)
+            XCTAssertEqual(encoded.data[0], 0x89)
+            XCTAssertEqual(encoded.data[1], 0x50)
+            XCTAssertEqual(encoded.data[2], 0x4E)
+            XCTAssertEqual(encoded.data[3], 0x47)
         }
     }
 
@@ -914,12 +916,25 @@ final class VelaHostCoreTests: XCTestCase {
 
     func testCapturePipelineColorSpaceBitrateAndStillOverlayInvariants() throws {
         XCTAssertEqual(CapturePipeline.preferredColorSpaceName as String, CGColorSpace.sRGB as String)
+        XCTAssertEqual(CapturePipeline.wideGamutColorSpaceName as String, CGColorSpace.displayP3 as String)
+        XCTAssertEqual(CapturePipeline.colorSpaceName(for: .sdr8Bit420, codec: .hevc) as String, CGColorSpace.sRGB as String)
+        XCTAssertEqual(CapturePipeline.colorSpaceName(for: .hdr10Bit420, codec: .hevc) as String, CGColorSpace.displayP3 as String)
+        XCTAssertEqual(CapturePipeline.colorSpaceName(for: .chroma444, codec: .hevc) as String, CGColorSpace.displayP3 as String)
+        XCTAssertEqual(CapturePipeline.colorSpaceName(for: .hdr10Bit420, codec: .h264) as String, CGColorSpace.sRGB as String)
         XCTAssertEqual(CapturePipeline.initialBitrateKbps, 20_000)
         XCTAssertEqual(CapturePipeline.minBitrateKbps, 2_000)
         XCTAssertEqual(CapturePipeline.maxBitrateKbps, 25_000)
+        XCTAssertEqual(CapturePipeline.maxFrameDelayCount, 0)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 600)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 10.0)
-        XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled)
+        XCTAssertEqual(CapturePipeline.idleStillDelayMs, 250)
+        XCTAssertTrue(CapturePipeline.autoStillOverlayEnabled)
+
+        // Verify DataRateLimits (~1.35x AverageBitRate bytes/sec over 1.0s)
+        let limits = CapturePipeline.dataRateLimits(forBitrateKbps: 20_000)
+        XCTAssertEqual(limits.count, 2)
+        XCTAssertEqual(limits[0].intValue, 3_375_000)
+        XCTAssertEqual(limits[1].doubleValue, 1.0, accuracy: 0.001)
 
         // Verify bitrate clamping floor (2_000) and ceiling (25_000)
         XCTAssertEqual(CapturePipeline.clampBitrateKbps(500), 2_000)
@@ -989,6 +1004,8 @@ final class VelaHostCoreTests: XCTestCase {
             defer { VTCompressionSessionInvalidate(hevcSession) }
             let hevcVuiStatuses = CapturePipeline.applyUnifiedColorProperties(to: hevcSession)
             XCTAssertEqual(hevcVuiStatuses, [noErr, noErr, noErr])
+            let p3VuiStatuses = CapturePipeline.applyColorProperties(to: hevcSession, colorMode: .hdr10Bit420, codec: .hevc)
+            XCTAssertEqual(p3VuiStatuses, [noErr, noErr, noErr])
         }
     }
 
@@ -2207,5 +2224,648 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertFalse(HostSessionController.isVirtualDisplayActive(displayID: mainId, mainDisplayID: mainId, bounds: validBounds))
         XCTAssertFalse(HostSessionController.isVirtualDisplayActive(displayID: virtualId, mainDisplayID: mainId, bounds: .zero))
         XCTAssertTrue(HostSessionController.isVirtualDisplayActive(displayID: virtualId, mainDisplayID: mainId, bounds: validBounds))
+
+        // 6. Verify allowedPids restricts auto-follow strictly to active/just-launched PIDs
+        let backgroundApp = AutoFollowWindowCandidate(
+            windowId: 8001,
+            pid: 888,
+            appName: "BackgroundHelper",
+            bundleId: "com.example.bg",
+            bounds: CGRect(x: 100, y: 100, width: 800, height: 600),
+            isOnVirtualDisplay: false
+        )
+        let activeAppWin = AutoFollowWindowCandidate(
+            windowId: 8002,
+            pid: 500,
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            bounds: CGRect(x: 120, y: 120, width: 1000, height: 700),
+            isOnVirtualDisplay: false
+        )
+        let pidRestricted = HostSessionController.selectAutoFollowWindowIds(
+            candidates: [backgroundApp, activeAppWin],
+            knownWindowIds: [],
+            isVirtualDisplayActive: true,
+            remoteInputAgeSec: 0.3,
+            localPhysicalHidIdleSec: 3.0,
+            hostPid: 9999,
+            allowedPids: [500]
+        )
+        XCTAssertEqual(pidRestricted, [8002])
+    }
+
+    // MARK: - Wave 1 Regressions: Focus-Borrow, HID Gate, Terminal Paste, Audio PTS/Ring, Cursor Memo, Updater
+
+    func testFocusBorrowMouseDownSnapshotAndConsumeLifecycle() {
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 })
+        XCTAssertNil(engine.consumeFocusBorrowSnapshot())
+
+        let preClickCursor = CGPoint(x: 312.5, y: 488.0)
+        engine.beginFocusBorrowSnapshot(cursorPosition: preClickCursor, previousApp: nil)
+
+        // Mouse-up consumes the exact pre-click snapshot once and clears it.
+        let consumed = engine.consumeFocusBorrowSnapshot()
+        XCTAssertEqual(consumed?.cursorPosition, preClickCursor)
+        XCTAssertNil(engine.consumeFocusBorrowSnapshot())
+
+        // resetPressedButtons also clears any pending Focus-Borrow snapshot.
+        engine.beginFocusBorrowSnapshot(cursorPosition: CGPoint(x: 10, y: 20), previousApp: nil)
+        engine.resetPressedButtons()
+        XCTAssertNil(engine.consumeFocusBorrowSnapshot())
+    }
+
+    func testHidGateEventTypesKeySpaceSwitchAndRejectedMouseUpSuppression() {
+        // Verify all 8 physical HID event types are monitored
+        let expected: Set<CGEventType> = [
+            .keyDown,
+            .mouseMoved,
+            .leftMouseDown,
+            .scrollWheel,
+            .rightMouseDown,
+            .otherMouseDown,
+            .leftMouseDragged,
+            .flagsChanged,
+        ]
+        XCTAssertEqual(Set(InputAndAXEngine.physicalHidEventTypes), expected)
+
+        // Boundary check: any single active event (<1.5s) activates HID gate
+        XCTAssertTrue(InputAndAXEngine.isHidActive(idleSamples: [10.0, 5.0, 1.49], thresholdSec: 1.5))
+        XCTAssertFalse(InputAndAXEngine.isHidActive(idleSamples: [10.0, 5.0, 1.50], thresholdSec: 1.5))
+
+        // Active physical HID blocks handleKey, switchSpace, and pointerButton down + matching mouse-up
+        final class HidClock: @unchecked Sendable {
+            private let lock = NSLock()
+            var idleSec: TimeInterval = 0.2
+            func read() -> TimeInterval { lock.withLock { idleSec } }
+            func set(_ v: TimeInterval) { lock.withLock { idleSec = v } }
+        }
+        let clock = HidClock()
+        let engine = InputAndAXEngine(hidIdleProvider: { clock.read() })
+        let bounds = CGRect(x: 1920, y: 0, width: 1000, height: 800)
+
+        XCTAssertTrue(engine.isMacPhysicalHidActive())
+        XCTAssertFalse(engine.handleKey(macKeycode: 0, modifiers: 0, down: true))
+        XCTAssertFalse(engine.handleKey(macKeycode: 0, modifiers: 0, down: false))
+        XCTAssertFalse(engine.switchSpace(direction: 1, displayBounds: bounds))
+
+        // Right mouse-down rejected while HID active; even if HID goes idle before mouse-up,
+        // mouse-up MUST still return false so caller suppresses recordRemoteInput & editable probe!
+        XCTAssertFalse(engine.handlePointerButton(xNorm: 0.5, yNorm: 0.5, button: .right, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: false))
+        clock.set(5.0)
+        XCTAssertFalse(engine.handlePointerButton(xNorm: 0.5, yNorm: 0.5, button: .right, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: false))
+    }
+
+    func testTerminalMultilinePasteRoutesToTransientClipboardWithoutEscapePrefixes() {
+        let multiline = "git status\r\necho hello\rls -la"
+        let termRoute = InputAndAXEngine.planTextInjection(
+            text: multiline,
+            bundleId: "com.apple.Terminal",
+            bracketedPasteIfMultiline: true,
+            canUseAX: false
+        )
+        XCTAssertEqual(termRoute, .transientClipboardPaste(text: "git status\necho hello\nls -la"))
+        if case let .transientClipboardPaste(payload) = termRoute {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+            XCTAssertFalse(payload.contains("\r"))
+        } else {
+            XCTFail("Expected .transientClipboardPaste for multiline terminal text")
+        }
+
+        // Single-line terminal input stays on Tier 2 CGEventUnicode (zero clipboard impact)
+        let singleLineTerm = InputAndAXEngine.planTextInjection(
+            text: "ls -la",
+            bundleId: "com.mitchellh.ghostty",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(singleLineTerm, .cgEventUnicode(text: "ls -la"))
+
+        // Native AppKit short text uses Tier 1 AXSelectedText
+        let nativeRoute = InputAndAXEngine.planTextInjection(
+            text: "你好世界",
+            bundleId: "com.apple.Notes",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(nativeRoute, .axSelectedText(text: "你好世界"))
+
+        // Clipboard restore guard verifies pb.changeCount == expectedChangeCount
+        XCTAssertTrue(InputAndAXEngine.shouldRestoreClipboard(currentChangeCount: 42, expectedChangeCount: 42))
+        XCTAssertFalse(InputAndAXEngine.shouldRestoreClipboard(currentChangeCount: 43, expectedChangeCount: 42))
+    }
+
+    func testStylusProximityAndScrollPhaseMappingAndPingLatency() {
+        // Stylus approach -> steady -> eraser flip -> lift
+        let enterPen = InputAndAXEngine.stylusProximityTransition(wasInProximity: false, wasEraser: false, flags: VelaStylusFlags.hover)
+        XCTAssertTrue(enterPen.emitEnter)
+        XCTAssertEqual(enterPen.enterPointerType, 1)
+        XCTAssertFalse(enterPen.emitExitFirst)
+        XCTAssertFalse(enterPen.emitExitAfter)
+        XCTAssertTrue(enterPen.nowInProximity)
+
+        let steadyDown = InputAndAXEngine.stylusProximityTransition(wasInProximity: true, wasEraser: false, flags: VelaStylusFlags.down)
+        XCTAssertFalse(steadyDown.emitEnter)
+        XCTAssertFalse(steadyDown.emitExitFirst)
+        XCTAssertFalse(steadyDown.emitExitAfter)
+
+        let flipEraser = InputAndAXEngine.stylusProximityTransition(wasInProximity: true, wasEraser: false, flags: VelaStylusFlags.down | VelaStylusFlags.eraser)
+        XCTAssertTrue(flipEraser.emitExitFirst)
+        XCTAssertEqual(flipEraser.exitPointerType, 1)
+        XCTAssertTrue(flipEraser.emitEnter)
+        XCTAssertEqual(flipEraser.enterPointerType, 3)
+        XCTAssertTrue(flipEraser.nowIsEraser)
+
+        let lift = InputAndAXEngine.stylusProximityTransition(wasInProximity: true, wasEraser: true, flags: 0)
+        XCTAssertTrue(lift.emitExitAfter)
+        XCTAssertEqual(lift.exitPointerType, 3)
+        XCTAssertFalse(lift.nowInProximity)
+
+        // Scroll phase mapping + FastInput flag decoding
+        XCTAssertEqual(VelaScrollPhase.fromFastInputFlag(3), .began)
+        XCTAssertEqual(VelaScrollPhase.fromFastInputFlag(0), .changed)
+        XCTAssertEqual(VelaScrollPhase.fromFastInputFlag(2), .ended)
+        XCTAssertEqual(VelaScrollPhase.fromFastInputFlag(1), .momentum)
+
+        let began = InputAndAXEngine.scrollPhaseFields(for: .began, wasMomentum: false)
+        XCTAssertEqual(began.scrollPhase, Int64(CGScrollPhase.began.rawValue))
+        XCTAssertEqual(began.momentumPhase, Int64(CGMomentumScrollPhase.none.rawValue))
+        XCTAssertFalse(began.nowMomentum)
+
+        let momBegin = InputAndAXEngine.scrollPhaseFields(for: .momentum, wasMomentum: false)
+        XCTAssertEqual(momBegin.momentumPhase, Int64(CGMomentumScrollPhase.begin.rawValue))
+        XCTAssertTrue(momBegin.nowMomentum)
+
+        let momCont = InputAndAXEngine.scrollPhaseFields(for: .momentum, wasMomentum: true)
+        XCTAssertEqual(momCont.momentumPhase, Int64(CGMomentumScrollPhase.continuous.rawValue))
+
+        let momEnd = InputAndAXEngine.scrollPhaseFields(for: .ended, wasMomentum: true)
+        XCTAssertEqual(momEnd.momentumPhase, Int64(CGMomentumScrollPhase.end.rawValue))
+        XCTAssertFalse(momEnd.nowMomentum)
+
+        // Ping processing microsecond computation
+        XCTAssertEqual(HostSessionController.computePingProcessingUs(arrivedNs: 1_000_000, respondedNs: 1_250_000), 250)
+        XCTAssertEqual(HostSessionController.computePingProcessingUs(arrivedNs: 1_000_000, respondedNs: 1_000_200), 1)
+    }
+
+    func testAudioCaptureEncoderPtsDriftResetOnSilenceGapAndRingWraparound() {
+        final class PtsSink: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ptsList: [UInt64] = []
+            func append(_ pts: UInt64) { lock.withLock { ptsList.append(pts) } }
+            var values: [UInt64] { lock.withLock { ptsList } }
+        }
+
+        let sink = PtsSink()
+        let encoder = AudioCaptureEncoder(preferOpus: false) { _, ptsUs, _, _, _, _ in
+            sink.append(ptsUs)
+        }
+
+        // Feed 25 consecutive 512-frame chunks (non-960-aligned) to force multiple ring-buffer wraparounds.
+        let chunkFrames = 512
+        let chunkFloats = [Float](repeating: 0.1, count: chunkFrames * 2)
+        var cursorFrames: UInt64 = 0
+        for _ in 0..<25 {
+            let ptsUs = 1_000_000 + (cursorFrames * 1_000_000) / 48_000
+            encoder.processInterleavedFloat32(samples: chunkFloats, ptsUs: ptsUs)
+            cursorFrames += UInt64(chunkFrames)
+        }
+
+        let preGap = sink.values
+        XCTAssertEqual(preGap.count, (25 * 512) / 960) // 13 packets, 320 leftover frames in ring
+        for i in 1..<preGap.count {
+            let delta = Int64(preGap[i]) - Int64(preGap[i - 1])
+            XCTAssertTrue(abs(delta - 20_000) <= 50, "Expected ~20ms PTS step without drift, got \(delta)us")
+        }
+
+        // Now inject a 250ms silence gap (>40ms threshold) while 320 frames remain in the ring buffer.
+        // Encoder must discard stale partial frames and re-anchor cleanly to 5_000_000us!
+        let postGapPts: UInt64 = 5_000_000
+        let fullPacketFloats = [Float](repeating: 0.2, count: AudioCaptureEncoder.framesPerPacket * 2)
+        encoder.processInterleavedFloat32(samples: fullPacketFloats, ptsUs: postGapPts)
+
+        let allPts = sink.values
+        XCTAssertEqual(allPts.count, preGap.count + 1)
+        XCTAssertEqual(allPts.last, postGapPts)
+    }
+
+    @MainActor
+    func testCursorOverlayTrackerShapeMemoizerEliminatesIdlePngCompression() throws {
+        func makeSolidImage(size: CGFloat, color: NSColor) -> NSImage {
+            let img = NSImage(size: NSSize(width: size, height: size))
+            img.lockFocus()
+            color.setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: size, height: size)).fill()
+            img.unlockFocus()
+            return img
+        }
+
+        let imgA1 = makeSolidImage(size: 24, color: .white)
+        let imgA2 = makeSolidImage(size: 24, color: .white) // Distinct object, identical pixels
+        let imgB = makeSolidImage(size: 32, color: .black)
+        let imgSameSizeDiffColor = makeSolidImage(size: 24, color: .systemRed)
+
+        let cursorA1 = NSCursor(image: imgA1, hotSpot: NSPoint(x: 2, y: 2))
+        let cursorA2 = NSCursor(image: imgA2, hotSpot: NSPoint(x: 2, y: 2))
+        let cursorB = NSCursor(image: imgB, hotSpot: NSPoint(x: 8, y: 8))
+        let cursorRed = NSCursor(image: imgSameSizeDiffColor, hotSpot: NSPoint(x: 2, y: 2))
+        let memoizer = CursorShapeMemoizer()
+
+        let first = try XCTUnwrap(memoizer.shape(forSeed: 100) { cursorA1 })
+        XCTAssertEqual(memoizer.cursorFetchCount, 1)
+        XCTAssertEqual(memoizer.rasterizeCount, 1)
+
+        // 30 repeated idle polls on the same CGSCurrentCursorSeed() MUST incur 0 cursor fetches & 0 PNG encodes!
+        for _ in 0..<30 {
+            let hit = try XCTUnwrap(memoizer.shape(forSeed: 100) {
+                XCTFail("Idle poll with unchanged seed must never fetch NSCursor.currentSystem")
+                return cursorA2
+            })
+            XCTAssertEqual(hit, first)
+        }
+        XCTAssertEqual(memoizer.cursorFetchCount, 1)
+        XCTAssertEqual(memoizer.rasterizeCount, 1)
+
+        // Switching seed to cursorB rasterizes once
+        let second = try XCTUnwrap(memoizer.shape(forSeed: 101) { cursorB })
+        XCTAssertNotEqual(second.shapeHash, first.shapeHash)
+        XCTAssertEqual(memoizer.cursorFetchCount, 2)
+        XCTAssertEqual(memoizer.rasterizeCount, 2)
+
+        // New seed returning a fresh NSCursor wrapper with identical pixels to cursorA hits bitmap-content cache (0 PNG encode)
+        let backToA = try XCTUnwrap(memoizer.shape(forSeed: 102) { cursorA2 })
+        XCTAssertEqual(backToA, first)
+        XCTAssertEqual(memoizer.cursorFetchCount, 3)
+        XCTAssertEqual(memoizer.rasterizeCount, 2)
+
+        // Same size (24x24) & hotspot (2,2) but different bitmap content MUST rasterize cleanly (zero collision)
+        let redSnap = try XCTUnwrap(memoizer.shape(forSeed: 103) { cursorRed })
+        XCTAssertNotEqual(redSnap.shapeHash, first.shapeHash)
+        XCTAssertEqual(memoizer.cursorFetchCount, 4)
+        XCTAssertEqual(memoizer.rasterizeCount, 3)
+    }
+
+    func testStylusHidGateDoesNotMutateStateOnBlockedEntryAndStillReleasesActiveStroke() {
+        final class HidClock: @unchecked Sendable {
+            private let lock = NSLock()
+            var idleSec: TimeInterval = 0.1
+            func read() -> TimeInterval { lock.withLock { idleSec } }
+            func set(_ v: TimeInterval) { lock.withLock { idleSec = v } }
+        }
+
+        let clock = HidClock()
+        let engine = InputAndAXEngine(hidIdleProvider: { clock.read() })
+        let bounds = CGRect(x: 1920, y: 0, width: 1000, height: 800)
+
+        // 1. Approaching/touching while physical HID is active MUST be blocked without mutating internal stylus state
+        XCTAssertFalse(engine.handleStylus(xNorm: 0.5, yNorm: 0.5, pressure: 0.0, tiltX: 0, tiltY: 0, flags: VelaStylusFlags.hover, displayBounds: bounds))
+        XCTAssertFalse(engine.handleStylus(xNorm: 0.5, yNorm: 0.5, pressure: 0.8, tiltX: 0, tiltY: 0, flags: VelaStylusFlags.down, displayBounds: bounds))
+        let blockedState = engine.stylusDebugState
+        XCTAssertFalse(blockedState.down)
+        XCTAssertFalse(blockedState.inProximity)
+
+        // 2. Once physical HID idles, pen-down succeeds cleanly and enters proximity + contact
+        clock.set(3.0)
+        XCTAssertTrue(engine.handleStylus(xNorm: 0.5, yNorm: 0.5, pressure: 0.7, tiltX: 0.1, tiltY: -0.1, flags: VelaStylusFlags.down, displayBounds: bounds))
+        let activeState = engine.stylusDebugState
+        XCTAssertTrue(activeState.down)
+        XCTAssertTrue(activeState.inProximity)
+
+        // 3. If physical HID becomes active mid-stroke, further drag is blocked,
+        //    but lifting the stylus MUST still release contact & exit proximity (preventing stuck drag)!
+        clock.set(0.1)
+        XCTAssertFalse(engine.handleStylus(xNorm: 0.6, yNorm: 0.6, pressure: 0.7, tiltX: 0.1, tiltY: -0.1, flags: VelaStylusFlags.down, displayBounds: bounds))
+        XCTAssertTrue(engine.stylusDebugState.down)
+
+        XCTAssertTrue(engine.handleStylus(xNorm: 0.6, yNorm: 0.6, pressure: 0.0, tiltX: 0, tiltY: 0, flags: 0, displayBounds: bounds))
+        let releasedState = engine.stylusDebugState
+        XCTAssertFalse(releasedState.down)
+        XCTAssertFalse(releasedState.inProximity)
+    }
+
+    func testForceBorrowMouseUpNeverSuppressedByPriorRejectedMouseDown() {
+        let engine = InputAndAXEngine(hidIdleProvider: { 0.1 }) // Physical HID active
+        let bounds = CGRect(x: 1920, y: 0, width: 1000, height: 800)
+
+        // Simulate a prior rejected right mouse-down whose mouse-up was lost
+        XCTAssertFalse(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: false))
+
+        // Now confirmFocusBorrow fires forceBorrow down + up for the same button: BOTH must succeed,
+        // and the Focus-Borrow snapshot captured on down must be consumed on up!
+        XCTAssertTrue(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true))
+        XCTAssertTrue(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true))
+        XCTAssertNil(engine.consumeFocusBorrowSnapshot())
+    }
+
+    func testHostSessionControllerStopIsIdempotentAndFlushesQueuesCleanly() {
+        let controller = HostSessionController()
+        controller.stop()
+        controller.stop()
+        controller.inputEngine.returnAllPulledWindows(synchronous: true)
+    }
+
+    func testVirtualDisplayAspectAccurateSizeInMillimeters() {
+        let phonePortrait = VirtualDisplayManager.computeSizeInMillimeters(
+            logicalLong: 1200,
+            logicalShort: 540,
+            scale: 2,
+            portrait: true
+        )
+        XCTAssertLessThan(phonePortrait.width, phonePortrait.height)
+        XCTAssertEqual(phonePortrait.width / phonePortrait.height, 540.0 / 1200.0, accuracy: 0.001)
+
+        let tabletLandscape = VirtualDisplayManager.computeSizeInMillimeters(
+            logicalLong: 1400,
+            logicalShort: 900,
+            scale: 2,
+            portrait: false
+        )
+        XCTAssertGreaterThan(tabletLandscape.width, tabletLandscape.height)
+        XCTAssertEqual(tabletLandscape.width / tabletLandscape.height, 1400.0 / 900.0, accuracy: 0.001)
+    }
+
+    func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.3.0")
+
+        // Strict GitHub host allowlist
+        XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
+        XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/Vela.zip")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://evil.example.com/Vela.zip")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com.evil.com/Vela.zip")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "http://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://user:pass@github.com/Surfire/Vela/Vela.zip")!))
+
+        // Untrusted manifest URL must throw in parseAndCompareManifest
+        let validSha = String(repeating: "ab", count: 32)
+        let untrustedJSON = """
+        {
+          "version": "0.5.0",
+          "build": "5",
+          "url": "https://cdn.untrusted.invalid/Vela-0.5.0.zip",
+          "sha256": "\(validSha)",
+          "notes": "evil"
+        }
+        """
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                Data(untrustedJSON.utf8),
+                channel: .stable,
+                currentVersion: "0.3.0",
+                currentBuild: "3"
+            )
+        )
+
+        // verifyBundlePlist enforces BOTH CFBundleShortVersionString == release.version AND CFBundleVersion == release.build
+        let release = VelaReleaseManifest(
+            version: "0.5.0",
+            build: "42",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.zip")!,
+            sha256: validSha,
+            notes: ""
+        )
+        XCTAssertNoThrow(
+            try VelaUpdater.verifyBundlePlist(
+                ["CFBundleShortVersionString": "0.5.0", "CFBundleVersion": "42"],
+                matches: release
+            )
+        )
+        XCTAssertThrowsError(
+            try VelaUpdater.verifyBundlePlist(
+                ["CFBundleShortVersionString": "0.5.0", "CFBundleVersion": "41"],
+                matches: release
+            )
+        )
+        XCTAssertThrowsError(
+            try VelaUpdater.verifyBundlePlist(
+                ["CFBundleShortVersionString": "0.4.0", "CFBundleVersion": "42"],
+                matches: release
+            )
+        )
+    }
+
+    // MARK: - Wave 2 Modular Architecture: WorkspaceProfileStore, WindowOrchestrator, SessionTelemetry
+
+    func testWorkspaceProfileStorePersistencePerDeviceIsolationPermissionsAndCorruptionRecovery() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-profiles-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let storeURL = tempDir.appendingPathComponent("workspace-profiles.json", isDirectory: false)
+
+        // 1. Save distinct profiles for phone, foldable, and tablet
+        let store = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertFalse(store.didRecoverFromCorruption)
+        XCTAssertNil(store.profile(forClient: "Pixel 9 Pro"))
+
+        store.saveProfile(
+            forClient: "Pixel 9 Pro",
+            displayPlacement: .corner,
+            targetRefreshHz: 60,
+            colorMode: .sdr8Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        store.saveProfile(
+            forClient: "Xiaomi Pad 7 Ultra",
+            displayPlacement: .right,
+            targetRefreshHz: 120,
+            colorMode: .hdr10Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        store.saveProfile(
+            forClient: "Galaxy Z Fold 6",
+            displayPlacement: .left,
+            targetRefreshHz: 120,
+            colorMode: .chroma444,
+            preferredScale: 1,
+            synchronous: true
+        )
+
+        // Verify strict 0o600 POSIX permissions on persisted profile store
+        let attrs = try FileManager.default.attributesOfItem(atPath: storeURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600)
+
+        // 2. Reload from disk and verify exact per-device isolation + case/whitespace key normalization
+        let reloaded = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertFalse(reloaded.didRecoverFromCorruption)
+
+        let phone = try XCTUnwrap(reloaded.profile(forClient: "  pixel 9 PRO "))
+        XCTAssertEqual(phone.resolvedPlacement, .corner)
+        XCTAssertEqual(phone.targetRefreshHz, 60)
+        XCTAssertEqual(phone.resolvedColorMode, .sdr8Bit420)
+        XCTAssertEqual(phone.preferredScale, 2)
+
+        let tablet = try XCTUnwrap(reloaded.profile(forClient: "Xiaomi Pad 7 Ultra"))
+        XCTAssertEqual(tablet.resolvedPlacement, .right)
+        XCTAssertEqual(tablet.targetRefreshHz, 120)
+        XCTAssertEqual(tablet.resolvedColorMode, .hdr10Bit420)
+        XCTAssertEqual(tablet.preferredScale, 2)
+
+        let foldable = try XCTUnwrap(reloaded.profile(forClient: "Galaxy Z Fold 6"))
+        XCTAssertEqual(foldable.resolvedPlacement, .left)
+        XCTAssertEqual(foldable.targetRefreshHz, 120)
+        XCTAssertEqual(foldable.resolvedColorMode, .chroma444)
+        XCTAssertEqual(foldable.preferredScale, 1)
+
+        // 3. Corruption recovery: write truncated garbage JSON, ensure store recovers without crash and saves cleanly
+        try Data("{corrupt-json".utf8).write(to: storeURL, options: .atomic)
+        let recovered = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertTrue(recovered.didRecoverFromCorruption)
+        XCTAssertTrue(recovered.allProfiles().isEmpty)
+
+        recovered.saveProfile(forClient: "Pixel 9 Pro", displayPlacement: .right, targetRefreshHz: 120, synchronous: true)
+        let verifiedAfterRecovery = WorkspaceProfileStore(fileURL: storeURL)
+        XCTAssertFalse(verifiedAfterRecovery.didRecoverFromCorruption)
+        XCTAssertEqual(verifiedAfterRecovery.profile(forClient: "Pixel 9 Pro")?.resolvedPlacement, .right)
+        XCTAssertEqual(verifiedAfterRecovery.profile(forClient: "Pixel 9 Pro")?.targetRefreshHz, 120)
+    }
+
+    func testWindowOrchestratorGenerationCancellationPidAutoFollowAndIconDedup() {
+        // 1. Per-window generation token cancellation
+        let tracker = WindowOperationGenerationTracker()
+        let g1 = tracker.nextGeneration(for: 100)
+        let gOther = tracker.nextGeneration(for: 200)
+        XCTAssertTrue(tracker.isCurrent(g1, for: 100))
+        XCTAssertTrue(tracker.isCurrent(gOther, for: 200))
+
+        let g2 = tracker.nextGeneration(for: 100)
+        XCTAssertFalse(tracker.isCurrent(g1, for: 100))
+        XCTAssertTrue(tracker.isCurrent(g2, for: 100))
+        XCTAssertTrue(tracker.isCurrent(gOther, for: 200))
+
+        tracker.invalidate(windowId: 100)
+        XCTAssertFalse(tracker.isCurrent(g2, for: 100))
+        tracker.reset()
+        XCTAssertFalse(tracker.isCurrent(gOther, for: 200))
+
+        // 2. Stateful PID-correlated auto-follow & known-window deduplication
+        let orchestrator = WindowOrchestrator()
+        orchestrator.seedKnownWindows([1001])
+        orchestrator.recordRemoteInput(at: 100.0)
+        orchestrator.recordActivatedOrLaunchedPid(500)
+
+        let bgCandidate = AutoFollowWindowCandidate(
+            windowId: 2001,
+            pid: 999,
+            appName: "BackgroundApp",
+            bundleId: "com.example.bg",
+            bounds: CGRect(x: 0, y: 0, width: 900, height: 600),
+            isOnVirtualDisplay: false
+        )
+        let launchedCandidate = AutoFollowWindowCandidate(
+            windowId: 2002,
+            pid: 500,
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            bounds: CGRect(x: 50, y: 50, width: 1000, height: 700),
+            isOnVirtualDisplay: false
+        )
+
+        let firstPull = orchestrator.evaluateAutoFollow(
+            candidates: [bgCandidate, launchedCandidate],
+            isVirtualDisplayActive: true,
+            nowUptime: 100.4,
+            localPhysicalHidIdleSec: 3.0,
+            frontmostPid: 500,
+            hostPid: 42
+        )
+        XCTAssertEqual(firstPull, [2002])
+
+        // Re-running with same candidates must NOT re-pull already-known windows
+        let secondPull = orchestrator.evaluateAutoFollow(
+            candidates: [bgCandidate, launchedCandidate],
+            isVirtualDisplayActive: true,
+            nowUptime: 100.6,
+            localPhysicalHidIdleSec: 3.2,
+            frontmostPid: 500,
+            hostPid: 42
+        )
+        XCTAssertEqual(secondPull, [])
+
+        // 3. Icon deduplication across window list reconciliations
+        let win1 = VelaWindowInfo(windowId: 3001, pid: 500, appName: "Safari", bundleId: "com.apple.Safari", title: "Docs", displayIndex: 1, isOnVirtualDisplay: false)
+        let win2 = VelaWindowInfo(windowId: 3002, pid: 500, appName: "Safari", bundleId: "com.apple.Safari", title: "Mail", displayIndex: 1, isOnVirtualDisplay: false)
+        let firstReconcile = orchestrator.reconcileWindowList([win1, win2], autoFollowPending: false)
+        XCTAssertEqual(firstReconcile.missingBundleIds, ["com.apple.Safari"])
+        XCTAssertEqual(firstReconcile.pidMap["com.apple.Safari"], 500)
+
+        let secondReconcile = orchestrator.reconcileWindowList([win1, win2], autoFollowPending: false)
+        XCTAssertTrue(secondReconcile.missingBundleIds.isEmpty)
+
+        orchestrator.resetSessionState(clearIconCache: true)
+        let afterReset = orchestrator.reconcileWindowList([win1], autoFollowPending: false)
+        XCTAssertEqual(afterReset.missingBundleIds, ["com.apple.Safari"])
+    }
+
+    func testSessionTelemetryPercentilesRingWraparoundAndOptInGate() {
+        // 1. Exact nearest-rank percentiles over 1...100
+        let ring = ZeroAllocLatencyRing(capacity: 128)
+        XCTAssertEqual(ring.percentiles(), .empty)
+        for v: UInt32 in 1...100 {
+            ring.record(v)
+        }
+        let p = ring.percentiles()
+        XCTAssertEqual(p.count, 100)
+        XCTAssertEqual(p.minUs, 1)
+        XCTAssertEqual(p.p50Us, 50)
+        XCTAssertEqual(p.p95Us, 95)
+        XCTAssertEqual(p.p99Us, 99)
+        XCTAssertEqual(p.maxUs, 100)
+
+        // 2. Ring wraparound retains exact latest `capacity` samples
+        let smallRing = ZeroAllocLatencyRing(capacity: 16)
+        for v: UInt32 in 1...40 {
+            smallRing.record(v * 100)
+        }
+        let wrapped = smallRing.percentiles()
+        XCTAssertEqual(wrapped.count, 16)
+        XCTAssertEqual(wrapped.minUs, 2500)
+        XCTAssertEqual(wrapped.maxUs, 4000)
+
+        // 3. SessionTelemetry is opt-in (disabled by default = zero recording overhead)
+        let telemetry = SessionTelemetry()
+        XCTAssertFalse(telemetry.isEnabled)
+        telemetry.recordEncode(durationUs: 2400, byteCount: 16_384)
+        telemetry.recordPingProcessing(durationUs: 120)
+        telemetry.recordEncodeError()
+        let disabledSnap = telemetry.snapshot()
+        XCTAssertFalse(disabledSnap.enabled)
+        XCTAssertEqual(disabledSnap.encodedFrames, 0)
+        XCTAssertEqual(disabledSnap.encodeErrors, 0)
+        XCTAssertEqual(disabledSnap.totalEncodedBytes, 0)
+        XCTAssertEqual(disabledSnap.encodeLatencyUs, .empty)
+        XCTAssertEqual(disabledSnap.pingProcessingUs, .empty)
+
+        // 4. Enabled telemetry records encode, ping, error, and byte stats accurately and resets cleanly
+        telemetry.isEnabled = true
+        for v: UInt32 in [1200, 1500, 1800, 2100, 3500] {
+            telemetry.recordEncode(durationUs: v, byteCount: 10_000)
+        }
+        for v: UInt32 in [40, 80, 120, 200] {
+            telemetry.recordPingProcessing(durationUs: v)
+        }
+        telemetry.recordEncodeError()
+
+        let activeSnap = telemetry.snapshot()
+        XCTAssertTrue(activeSnap.enabled)
+        XCTAssertEqual(activeSnap.encodedFrames, 5)
+        XCTAssertEqual(activeSnap.encodeErrors, 1)
+        XCTAssertEqual(activeSnap.totalEncodedBytes, 50_000)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.count, 5)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.minUs, 1200)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.p50Us, 1800)
+        XCTAssertEqual(activeSnap.encodeLatencyUs.maxUs, 3500)
+        XCTAssertEqual(activeSnap.pingProcessingUs.count, 4)
+        XCTAssertEqual(activeSnap.pingProcessingUs.minUs, 40)
+        XCTAssertEqual(activeSnap.pingProcessingUs.maxUs, 200)
+
+        telemetry.reset()
+        let resetSnap = telemetry.snapshot()
+        XCTAssertEqual(resetSnap.encodedFrames, 0)
+        XCTAssertEqual(resetSnap.encodeErrors, 0)
+        XCTAssertEqual(resetSnap.totalEncodedBytes, 0)
+        XCTAssertEqual(resetSnap.encodeLatencyUs, .empty)
+        XCTAssertEqual(resetSnap.pingProcessingUs, .empty)
     }
 }

@@ -46,18 +46,20 @@ public enum VelaVideoColorMode: String, Sendable, Equatable {
 }
 
 /// Captures a target display via ScreenCaptureKit and encodes motion frames with VideoToolbox
-/// (HEVC/H.264 8-bit 4:2:0, HEVC Main10 10-bit 4:2:0, or HEVC 4:4:4 low-latency) using a
-/// unified sRGB / ITU-R BT.709 Full-Range color pipeline.
+/// (HEVC/H.264 8-bit 4:2:0 sRGB/BT.709, or HEVC Main10 / 4:4:4 Display P3 wide-gamut).
 public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     public nonisolated(unsafe) static let preferredColorSpaceName: CFString = CGColorSpace.sRGB
+    public nonisolated(unsafe) static let wideGamutColorSpaceName: CFString = CGColorSpace.displayP3
     public static let initialBitrateKbps: UInt32 = 20_000
     public static let minBitrateKbps: UInt32 = 2_000
     public static let maxBitrateKbps: UInt32 = 25_000
     public static let maxHighRefreshBitrateKbps: UInt32 = 50_000
+    public static let maxFrameDelayCount: Int = 0
+    public static let dataRateLimitBurstMultiplier: Double = 1.35
     public static let maxKeyFrameIntervalFrames: Int = 600
     public static let maxKeyFrameIntervalSeconds: Double = 10.0
-    public static let idlePolishDelayMs: Int = 140
-    public static let autoStillOverlayEnabled = false
+    public static let idleStillDelayMs: Int = 250
+    public static let autoStillOverlayEnabled = true
 
     public static let videoFlagKeyframe: UInt8 = 0x01
     public static let videoFlagDisposable: UInt8 = 0x02
@@ -73,6 +75,23 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public static func clampBitrateKbps(_ kbps: UInt32, maxKbps: UInt32) -> UInt32 {
         let upper = max(minBitrateKbps, maxKbps)
         return max(minBitrateKbps, min(upper, kbps))
+    }
+
+    /// Computes VideoToolbox `kVTCompressionPropertyKey_DataRateLimits` (`[bytesPerSec, 1.0]`)
+    /// at ~1.35x `AverageBitRate` over a 1-second window so IDR/motion bursts never stall QUIC.
+    public static func dataRateLimits(forBitrateKbps kbps: UInt32) -> [NSNumber] {
+        let clamped = max(minBitrateKbps, kbps)
+        let bytesPerSecond = max(1, Int((Double(clamped) * 1000.0 / 8.0 * dataRateLimitBurstMultiplier).rounded()))
+        return [NSNumber(value: bytesPerSecond), NSNumber(value: 1.0)]
+    }
+
+    /// Resolves the ScreenCaptureKit color space for the active codec & color mode.
+    /// Uses Display P3 for 10-bit and 4:4:4 HEVC modes, and sRGB for standard 8-bit 4:2:0 / H.264.
+    public static func colorSpaceName(for colorMode: VelaVideoColorMode, codec: VelaVideoCodec) -> CFString {
+        if codec == .hevc && (colorMode == .hdr10Bit420 || colorMode == .chroma444) {
+            return wideGamutColorSpaceName
+        }
+        return preferredColorSpaceName
     }
 
     /// Resolves the ScreenCaptureKit CVPixelBuffer format for the active codec & color mode.
@@ -101,6 +120,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     private let callbacks: EncodedVideoCallback
+    public let telemetry: SessionTelemetry?
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "app.vela.audio", qos: .userInteractive)
     private let audioEncoder: AudioCaptureEncoder
@@ -109,6 +129,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var reusableAnnexB = Data(capacity: 256 * 1024)
 
     private var stream: SCStream?
+    private var activeFilter: SCContentFilter?
     private var compressionSession: VTCompressionSession?
     private var lifecycleGeneration: UInt64 = 0
     private var lifecycleTailTask: Task<Void, Never>?
@@ -121,17 +142,19 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var activeColorModeStorage: VelaVideoColorMode = .sdr8Bit420
     private var hideCursorStorage: Bool = false
     private var audioEnabled: Bool = true
+    private var stillOverlayEnabledStorage: Bool = CapturePipeline.autoStillOverlayEnabled
+    private var encoderRecoveryInFlight: Bool = false
 
     private var gopId: UInt32 = 1
     private var frameId: UInt32 = 0
     private var forceNextKeyframe = true
     private var loggedFirstKeyframe = false
+    private var motionGeneration: UInt64 = 0
 
-    // Accessed exclusively on `captureQueue` to emit a single zero-flash HEVC polish frame
-    // shortly after motion stops, then immediately release the pixel buffer back to SCStream.
-    private var lastPixelBuffer: CVPixelBuffer?
-    private var lastFramePts: CMTime = .invalid
-    private var idlePolishWorkItem: DispatchWorkItem?
+    // Accessed exclusively on `captureQueue` to schedule a non-blocking 250ms lossless still overlay
+    // via SCScreenshotManager off SCStream's buffer pool (zero CVPixelBuffer retention!).
+    private var idleStillWorkItem: DispatchWorkItem?
+    private var idleStillTask: Task<Void, Never>?
 
     /// Returns the currently configured encoder target bitrate in kbps.
     public var currentBitrateKbps: UInt32 {
@@ -187,8 +210,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return types.contains("org.webmproject.webp")
     }()
 
-    public init(callbacks: EncodedVideoCallback) {
+    public init(callbacks: EncodedVideoCallback, telemetry: SessionTelemetry? = nil) {
         self.callbacks = callbacks
+        self.telemetry = telemetry
         let audioCallback = callbacks.onAudio
         self.audioEncoder = AudioCaptureEncoder { seq, ptsUs, sampleRate, channels, codec, data in
             audioCallback?(seq, ptsUs, sampleRate, channels, codec, data)
@@ -200,12 +224,32 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.withLock { lifecycleGeneration == gen }
     }
 
+    /// Whether automatic 250ms idle lossless `StillFrame` overlay emission is enabled.
+    public var isStillOverlayEnabled: Bool {
+        stateLock.withLock { stillOverlayEnabledStorage }
+    }
+
+    public func setStillOverlayEnabled(_ enabled: Bool) {
+        stateLock.withLock { stillOverlayEnabledStorage = enabled }
+        if !enabled {
+            captureQueue.async { [weak self] in
+                self?.idleStillWorkItem?.cancel()
+                self?.idleStillWorkItem = nil
+                self?.idleStillTask?.cancel()
+                self?.idleStillTask = nil
+            }
+        }
+    }
+
     /// Stops any currently installed `SCStream` and invalidates the active `VTCompressionSession`
     /// without advancing `lifecycleGeneration`. Called strictly inside serialized lifecycle tasks.
     private func stopActiveResources() async {
         let oldStream: SCStream? = stateLock.withLock {
             let s = stream
             stream = nil
+            activeFilter = nil
+            motionGeneration &+= 1
+            encoderRecoveryInFlight = false
             return s
         }
         if let oldStream {
@@ -287,6 +331,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         struct PreparedCapture: @unchecked Sendable {
             let stream: SCStream
+            let filter: SCContentFilter
             let resolvedMode: VelaVideoColorMode
         }
 
@@ -329,8 +374,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
                 config.showsCursor = !hideCursor
                 config.queueDepth = (clampedFps > 60) ? 6 : 4
-                // Unify capture to sRGB / ITU-R BT.709 Full-Range so VideoToolbox VUI & Android MediaCodec match 1:1
-                config.colorSpaceName = Self.preferredColorSpaceName
+                // Use Display P3 for 10-bit / 4:4:4 wide-gamut modes, sRGB for standard 8-bit 4:2:0
+                config.colorSpaceName = Self.colorSpaceName(for: resolvedMode, codec: codec)
                 // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
                 config.capturesAudio = true
                 config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
@@ -341,11 +386,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 let scStream = SCStream(filter: filter, configuration: config, delegate: self)
                 try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
                 try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
-                return PreparedCapture(stream: scStream, resolvedMode: resolvedMode)
+                return PreparedCapture(stream: scStream, filter: filter, resolvedMode: resolvedMode)
             },
             activate: { [weak self] prepared in
                 self?.stateLock.withLock {
                     self?.stream = prepared.stream
+                    self?.activeFilter = prepared.filter
                     self?.activeColorModeStorage = prepared.resolvedMode
                 }
             },
@@ -356,7 +402,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 self?.stateLock.withLock {
                     if self?.stream === prepared.stream {
                         self?.stream = nil
+                        self?.activeFilter = nil
                     }
+                    self?.motionGeneration &+= 1
                 }
                 try? await prepared.stream.stopCapture()
                 self?.audioEncoder.reset()
@@ -433,6 +481,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             if bitrateChanged {
                 let bps = Int(clampedKbps) * 1000
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+                let limits = Self.dataRateLimits(forBitrateKbps: clampedKbps)
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
             }
             if fpsChanged {
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clampedFps as CFNumber)
@@ -445,18 +495,59 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     /// so Android MediaCodec decodes identical colors to the sRGB ScreenCaptureKit source.
     @discardableResult
     public static func applyUnifiedColorProperties(to session: VTCompressionSession) -> [OSStatus] {
-        let properties: [(CFString, CFTypeRef)] = [
-            (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
-            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
-            (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
-        ]
-        return properties.map { key, value in
-            let status = VTSessionSetProperty(session, key: key, value: value)
-            if status != noErr {
-                print("[vela-capture] Warning: VTSessionSetProperty(\(key)) failed with status=\(status)")
-            }
-            return status
+        applyColorProperties(to: session, colorMode: .sdr8Bit420, codec: .hevc)
+    }
+
+    /// Applies color VUI signaling matching ScreenCaptureKit's active color space:
+    /// Display P3 (`P3_D65`) for HEVC 10-bit / 4:4:4 wide-gamut modes, and ITU-R BT.709 for SDR 8-bit 4:2:0.
+    @discardableResult
+    public static func applyColorProperties(
+        to session: VTCompressionSession,
+        colorMode: VelaVideoColorMode,
+        codec: VelaVideoCodec
+    ) -> [OSStatus] {
+        let isWideGamut = (codec == .hevc) && (colorMode == .hdr10Bit420 || colorMode == .chroma444)
+        let primaries: CFTypeRef = isWideGamut
+            ? kCVImageBufferColorPrimaries_P3_D65
+            : kCVImageBufferColorPrimaries_ITU_R_709_2
+        let matrix: CFTypeRef = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+
+        let primariesStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: primaries)
+        if primariesStatus != noErr {
+            print("[vela-capture] Warning: VTSessionSetProperty(ColorPrimaries) failed with status=\(primariesStatus)")
         }
+
+        var transferStatus: OSStatus
+        if isWideGamut {
+            transferStatus = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_TransferFunction,
+                value: kCVImageBufferTransferFunction_sRGB
+            )
+            if transferStatus != noErr {
+                transferStatus = VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_TransferFunction,
+                    value: kCVImageBufferTransferFunction_ITU_R_709_2
+                )
+            }
+        } else {
+            transferStatus = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_TransferFunction,
+                value: kCVImageBufferTransferFunction_ITU_R_709_2
+            )
+        }
+        if transferStatus != noErr {
+            print("[vela-capture] Warning: VTSessionSetProperty(TransferFunction) failed with status=\(transferStatus)")
+        }
+
+        let matrixStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: matrix)
+        if matrixStatus != noErr {
+            print("[vela-capture] Warning: VTSessionSetProperty(YCbCrMatrix) failed with status=\(matrixStatus)")
+        }
+
+        return [primariesStatus, transferStatus, matrixStatus]
     }
 
     private func createCompressionSession(
@@ -495,12 +586,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         let (curFps, curBitrate) = stateLock.withLock { (targetFps, bitrateKbps) }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: Self.maxFrameDelayCount as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: curFps as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: Self.maxKeyFrameIntervalFrames as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: Self.maxKeyFrameIntervalSeconds as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (Int(curBitrate) * 1000) as CFNumber)
-        Self.applyUnifiedColorProperties(to: session)
+        let rateLimits = Self.dataRateLimits(forBitrateKbps: curBitrate)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: rateLimits as CFArray)
+        Self.applyColorProperties(to: session, colorMode: colorMode, codec: codec)
 
         let profileStatus: OSStatus
         if codec == .hevc {
@@ -523,9 +616,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(session)
-        if colorMode != .sdr8Bit420 && prepStatus != noErr {
+        if prepStatus != noErr {
             VTCompressionSessionInvalidate(session)
-            throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(colorMode.rawValue): \(prepStatus)"])
+            throw NSError(domain: "VelaCapture", code: Int(prepStatus), userInfo: [NSLocalizedDescriptionKey: "VTCompressionSessionPrepareToEncodeFrames failed for \(codec.rawValue)/\(colorMode.rawValue): \(prepStatus)"])
         }
 
         return session
@@ -563,10 +656,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     private func teardownEncoder() {
         captureQueue.async { [weak self] in
-            self?.idlePolishWorkItem?.cancel()
-            self?.idlePolishWorkItem = nil
-            self?.lastPixelBuffer = nil
-            self?.lastFramePts = .invalid
+            self?.idleStillWorkItem?.cancel()
+            self?.idleStillWorkItem = nil
+            self?.idleStillTask?.cancel()
+            self?.idleStillTask = nil
         }
 
         stateLock.lock()
@@ -576,6 +669,39 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         if let session {
             VTCompressionSessionInvalidate(session)
+        }
+    }
+
+    fileprivate func recoverCompressionSession(reason: String, status: OSStatus) {
+        let params: (width: Int32, height: Int32, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, gen: UInt64)? = stateLock.withLock {
+            guard !encoderRecoveryInFlight, stream != nil else { return nil }
+            encoderRecoveryInFlight = true
+            return (Int32(width), Int32(height), codec, activeColorModeStorage, lifecycleGeneration)
+        }
+        guard let params else { return }
+
+        print("[vela-capture] \(reason) failed (status=\(status)); recreating VideoToolbox session + forcing IDR")
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.withLock { self.encoderRecoveryInFlight = false }
+            }
+            guard self.isGenerationCurrent(params.gen) else { return }
+            do {
+                let resolvedMode = try self.configureEncoder(
+                    width: params.width,
+                    height: params.height,
+                    codec: params.codec,
+                    colorMode: params.colorMode
+                )
+                self.stateLock.withLock {
+                    self.activeColorModeStorage = resolvedMode
+                    self.gopId &+= 1
+                    self.forceNextKeyframe = true
+                }
+            } catch {
+                print("[vela-capture] VideoToolbox session recovery failed: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -607,6 +733,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
         let forceKey = forceNextKeyframe
         forceNextKeyframe = false
+        motionGeneration &+= 1
+        let myMotionGen = motionGeneration
+        let shouldScheduleStill = Self.autoStillOverlayEnabled && stillOverlayEnabledStorage
         stateLock.unlock()
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -614,48 +743,78 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         if forceKey {
             frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
         }
-        VTCompressionSessionEncodeFrame(
+        // Zero-allocation encode-start timestamp passed via sourceFrameRefcon when opt-in telemetry is enabled.
+        let encodeStartRefcon: UnsafeMutableRawPointer?
+        if telemetry?.isEnabled == true {
+            let startUs = max(1, DispatchTime.now().uptimeNanoseconds / 1_000)
+            encodeStartRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: startUs))
+        } else {
+            encodeStartRefcon = nil
+        }
+        let encodeStatus = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
             frameProperties: frameProps,
-            sourceFrameRefcon: nil,
+            sourceFrameRefcon: encodeStartRefcon,
             infoFlagsOut: nil
         )
-
-        // Schedule a single zero-flash HEVC polish P-frame 140ms after motion settles so the
-        // final frame of a scroll/drag sharpens immediately within the identical BT.709 pipeline,
-        // then releases the pixel buffer cleanly (0 fps & 0 retained memory while idle).
-        idlePolishWorkItem?.cancel()
-        lastPixelBuffer = pixelBuffer
-        lastFramePts = pts
-        let polishWork = DispatchWorkItem { [weak self, weak stream] in
-            guard let self, let expectedStream = stream, let buf = self.lastPixelBuffer else { return }
-            let basePts = self.lastFramePts
-            self.lastPixelBuffer = nil
-            self.idlePolishWorkItem = nil
-
-            self.stateLock.lock()
-            let activeSession = (self.stream === expectedStream) ? self.compressionSession : nil
-            self.stateLock.unlock()
-            guard let activeSession else { return }
-
-            let polishPts = basePts.isValid
-                ? CMTimeAdd(basePts, CMTime(value: 1, timescale: 30))
-                : CMTime(seconds: ProcessInfo.processInfo.systemUptime, preferredTimescale: 600)
-            VTCompressionSessionEncodeFrame(
-                activeSession,
-                imageBuffer: buf,
-                presentationTimeStamp: polishPts,
-                duration: .invalid,
-                frameProperties: nil,
-                sourceFrameRefcon: nil,
-                infoFlagsOut: nil
-            )
+        if encodeStatus != noErr {
+            telemetry?.recordEncodeError()
+            recoverCompressionSession(reason: "VTCompressionSessionEncodeFrame", status: encodeStatus)
+            return
         }
-        idlePolishWorkItem = polishWork
-        captureQueue.asyncAfter(deadline: .now() + .milliseconds(Self.idlePolishDelayMs), execute: polishWork)
+
+        // Never retain SCStream's IOSurface/CVPixelBuffer across an idle timer (keeps SCStream's
+        // 4-6 frame pool completely unstarved). Instead, capture a crisp lossless StillFrame via
+        // SCScreenshotManager on a low-priority background Task once motion settles for 250ms.
+        idleStillWorkItem?.cancel()
+        idleStillWorkItem = nil
+        idleStillTask?.cancel()
+        idleStillTask = nil
+
+        guard shouldScheduleStill else { return }
+        let stillWork = DispatchWorkItem { [weak self, weak stream] in
+            guard let self, let expectedStream = stream else { return }
+            self.idleStillWorkItem = nil
+            let snap: (filter: SCContentFilter, width: UInt16, height: UInt16, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hideCursor: Bool, gopId: UInt32, frameId: UInt32)? = self.stateLock.withLock {
+                guard self.stream === expectedStream,
+                      self.motionGeneration == myMotionGen,
+                      self.stillOverlayEnabledStorage,
+                      let filter = self.activeFilter,
+                      self.frameId > 0
+                else { return nil }
+                return (filter, self.width, self.height, self.codec, self.activeColorModeStorage, self.hideCursorStorage, self.gopId, self.frameId)
+            }
+            guard let snap else { return }
+
+            let task = Task.detached(priority: .utility) { [weak self, weak expectedStream] in
+                let cfg = SCStreamConfiguration()
+                cfg.width = Int(snap.width)
+                cfg.height = Int(snap.height)
+                cfg.showsCursor = !snap.hideCursor
+                cfg.capturesAudio = false
+                cfg.colorSpaceName = Self.colorSpaceName(for: snap.colorMode, codec: snap.codec)
+
+                guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: snap.filter, configuration: cfg) else {
+                    return
+                }
+                guard !Task.isCancelled, let self, let expectedStream else { return }
+                let stillCurrent: Bool = self.stateLock.withLock {
+                    self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
+                }
+                guard stillCurrent, let encoded = Self.encodeStillImage(cgImage) else { return }
+                let finalCurrent: Bool = self.stateLock.withLock {
+                    self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
+                }
+                guard finalCurrent else { return }
+                self.callbacks.onStill(snap.gopId, snap.frameId, snap.width, snap.height, encoded.format, encoded.data)
+            }
+            self.idleStillTask = task
+        }
+        idleStillWorkItem = stillWork
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(Self.idleStillDelayMs), execute: stillWork)
     }
 
     /// Encodes a CGImage to JPEG via ImageIO at the requested lossy quality (`0.0...1.0`).
@@ -669,22 +828,17 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return jpgData as Data
     }
 
-    /// Encodes a crisp still frame preferring native WebP (`format=1`, Q94) when supported by
-    /// ImageIO, else fast compact JPEG Q93 (`format=3`), falling back to PNG (`format=2`) only
-    /// if JPEG encoding fails.
+    /// Encodes a crisp lossless still frame preferring native lossless WebP (`format=1`, quality=1.0)
+    /// when supported by ImageIO, else lossless PNG (`format=2`) for razor-sharp 4:4:4 text.
     public static func encodeStillImage(_ cgImage: CGImage) -> (format: UInt8, formatName: String, data: Data)? {
         if supportsWebPEncoding {
             let webpData = NSMutableData()
             if let dest = CGImageDestinationCreateWithData(webpData, "org.webmproject.webp" as CFString, 1, nil) {
-                CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.94] as CFDictionary)
+                CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
                 if CGImageDestinationFinalize(dest), webpData.length > 0 {
                     return (1, "WebP", webpData as Data)
                 }
             }
-        }
-
-        if let jpgData = encodeJPEG(cgImage, quality: 0.93) {
-            return (3, "JPEG", jpgData)
         }
 
         let pngData = NSMutableData()
@@ -769,7 +923,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
-    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
         else { return }
@@ -858,9 +1012,26 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             offset += nalLen
         }
 
-        let payload = reusableAnnexB
+        // Make an independent byte snapshot before unlocking so `reusableAnnexB` keeps unique CoW
+        // ownership and cannot race with concurrent VT callbacks or consumers reading `payload`.
+        let payload: Data
+        if reusableAnnexB.isEmpty {
+            payload = Data()
+        } else {
+            payload = reusableAnnexB.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return Data() }
+                return Data(bytes: base, count: raw.count)
+            }
+        }
         let payloadCount = payload.count
         annexBLock.unlock()
+
+        if let telemetry, telemetry.isEnabled, let refcon = sourceFrameRefcon {
+            let nowUs = DispatchTime.now().uptimeNanoseconds / 1_000
+            let startUs = UInt64(UInt(bitPattern: refcon))
+            let durationUs = UInt32(min(UInt64(UInt32.max), nowUs >= startUs ? (nowUs - startUs) : 0))
+            telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount)
+        }
 
         callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
         if shouldLogFirstKeyframe {
@@ -880,7 +1051,13 @@ private func vtOutputCallback(
     infoFlags: VTEncodeInfoFlags,
     sampleBuffer: CMSampleBuffer?
 ) {
-    guard status == noErr, let refcon = outputCallbackRefCon, let sampleBuffer else { return }
+    guard let refcon = outputCallbackRefCon else { return }
     let pipeline = Unmanaged<CapturePipeline>.fromOpaque(refcon).takeUnretainedValue()
-    pipeline.handleEncodedSampleBuffer(sampleBuffer)
+    if status != noErr {
+        pipeline.telemetry?.recordEncodeError()
+        pipeline.recoverCompressionSession(reason: "vtOutputCallback", status: status)
+        return
+    }
+    guard let sampleBuffer else { return }
+    pipeline.handleEncodedSampleBuffer(sampleBuffer, sourceFrameRefcon: sourceFrameRefCon)
 }

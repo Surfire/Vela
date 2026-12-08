@@ -26,6 +26,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var hasScreenRecording: Bool = false
     @Published var hasAccessibility: Bool = false
     @Published var hasScreenSharing: Bool = false
+    @Published var needsScreenRecordingRelaunch: Bool = false
     @Published var qrImage: NSImage?
     @Published var feedbackText: String?
     @Published var isQRExpanded: Bool
@@ -67,6 +68,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     private let defaults: UserDefaults
     private var lastQRPayload: String = ""
     private var feedbackTask: Task<Void, Never>?
+    private var permissionPollTask: Task<Void, Never>?
+    private var initialScreenRecordingGranted: Bool = false
 
     init(
         controller: HostSessionController,
@@ -129,6 +132,7 @@ final class VelaMenuBarViewModel: ObservableObject {
         }
 
         refreshStatus()
+        initialScreenRecordingGranted = hasScreenRecording
         bonjour.start(
             hostName: hostName,
             port: port,
@@ -201,11 +205,11 @@ final class VelaMenuBarViewModel: ObservableObject {
         hasScreenSharing: Bool = true,
         isQRExpanded: Bool = true,
         availableRelease: VelaReleaseManifest? = nil,
-        statusMessage: String? = "已是最新版本 v0.1.0-rc.1"
+        statusMessage: String? = "已是最新版本 v\(VelaUpdater.defaultVersion)"
     ) -> VelaMenuBarViewModel {
         let syntheticFp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
         let store = VelaUpdateStore.previewInstance(
-            version: "0.1.0-rc.1",
+            version: VelaUpdater.defaultVersion,
             availableRelease: availableRelease,
             statusMessage: statusMessage
         )
@@ -213,7 +217,7 @@ final class VelaMenuBarViewModel: ObservableObject {
             previewHostName: "MacBook-Pro",
             port: 47890,
             fingerprint: syntheticFp,
-            appVersion: "0.1.0-rc.1",
+            appVersion: VelaUpdater.defaultVersion,
             lanIp: lanIp,
             tailscaleIp: tailscaleIp,
             magicDNSSuffix: magicDNSSuffix,
@@ -277,23 +281,72 @@ final class VelaMenuBarViewModel: ObservableObject {
             tailscaleIp: tailscaleIp
         )
 
-        hasScreenRecording = CGPreflightScreenCaptureAccess()
-        hasAccessibility = AXIsProcessTrusted()
+        pollPermissionsOnce()
         if isRunningFromAppBundle {
             launchAtLogin = SMAppService.mainApp.status == .enabled
-        }
-
-        Task.detached(priority: .utility) { [weak self] in
-            let available = HostSessionController.isScreenSharingAvailable()
-            await MainActor.run { [weak self] in
-                self?.hasScreenSharing = available
-            }
         }
 
         let payload = pairingInfo.toQRJSONString()
         if payload != lastQRPayload || qrImage == nil {
             lastQRPayload = payload
             qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
+        }
+    }
+
+    func pollPermissionsOnce() {
+        let prevScreenRec = hasScreenRecording
+        let nowScreenRec = CGPreflightScreenCaptureAccess()
+        let nowAccessibility = AXIsProcessTrusted()
+        withAnimation(VelaTheme.springSmooth) {
+            hasScreenRecording = nowScreenRec
+            hasAccessibility = nowAccessibility
+            if !prevScreenRec && nowScreenRec && !initialScreenRecordingGranted {
+                needsScreenRecordingRelaunch = true
+            }
+        }
+
+        Task.detached(priority: .utility) { [weak self] in
+            let available = HostSessionController.isScreenSharingAvailable()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                withAnimation(VelaTheme.springSmooth) {
+                    self.hasScreenSharing = available
+                }
+            }
+        }
+    }
+
+    /// Starts 1s live TCC permission polling while the menu bar popover is visible and missing permissions > 0.
+    func startPermissionPolling() {
+        guard controller != nil else { return }
+        stopPermissionPolling()
+        guard missingPermissionCount > 0 else { return }
+        permissionPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                self.pollPermissionsOnce()
+                if self.missingPermissionCount == 0 {
+                    self.permissionPollTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    func stopPermissionPolling() {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
+    }
+
+    func relaunchForPermissions() {
+        stopPermissionPolling()
+        bonjour?.stop()
+        controller?.stop()
+        if isRunningFromAppBundle {
+            VelaUpdater.relaunchBundle(at: Bundle.main.bundleURL)
+        } else {
+            showFeedback("请在终端重新启动 vela-host 以使屏幕录制权限生效")
         }
     }
 
@@ -324,6 +377,11 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func openScreenRecordingSettings() {
+        if !hasScreenRecording {
+            withAnimation(VelaTheme.springSmooth) {
+                needsScreenRecordingRelaunch = true
+            }
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
@@ -457,6 +515,10 @@ struct VelaMenuBarPopoverView: View {
         .frame(width: 340)
         .fixedSize(horizontal: false, vertical: true)
         .background(palette.sidebarBg)
+        .animation(VelaTheme.springSmooth, value: model.connectedClient)
+        .animation(VelaTheme.springSmooth, value: model.feedbackText)
+        .animation(VelaTheme.springSmooth, value: model.missingPermissionCount)
+        .animation(VelaTheme.springSmooth, value: model.needsScreenRecordingRelaunch)
         .background(
             GeometryReader { proxy in
                 Color.clear
@@ -619,7 +681,7 @@ struct VelaMenuBarPopoverView: View {
                 // Action buttons: toggle QR + copy pairing code
                 HStack(spacing: 7) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(VelaTheme.springSmooth) {
                             model.isQRExpanded.toggle()
                         }
                     } label: {
@@ -681,7 +743,7 @@ struct VelaMenuBarPopoverView: View {
             if model.allPermissionsGranted {
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(VelaTheme.springSmooth) {
                             model.isPermissionsExpanded.toggle()
                         }
                     } label: {
@@ -713,6 +775,10 @@ struct VelaMenuBarPopoverView: View {
                         permissionRow(title: "辅助功能", granted: true, action: model.openAccessibilitySettings)
                         permissionRow(title: "屏幕共享（远程解锁）", granted: true, action: model.openScreenSharingSettings)
                     }
+                    if model.needsScreenRecordingRelaunch {
+                        VelaHairline()
+                        screenRecordingRelaunchBanner
+                    }
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -741,8 +807,36 @@ struct VelaMenuBarPopoverView: View {
                     if !model.hasScreenSharing {
                         permissionRow(title: "屏幕共享（远程解锁）", granted: false, action: model.openScreenSharingSettings)
                     }
+                    if model.needsScreenRecordingRelaunch {
+                        VelaHairline()
+                        screenRecordingRelaunchBanner
+                    }
                 }
             }
+        }
+    }
+
+    private var screenRecordingRelaunchBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.accent)
+            Text("开启屏幕录制后需重启生效")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                model.relaunchForPermissions()
+            } label: {
+                Text("立即重启")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 3.5)
+                    .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -916,7 +1010,7 @@ struct VelaMenuBarPopoverView: View {
 // MARK: - Menu Bar App Delegate
 
 @MainActor
-final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
+final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let controller: HostSessionController
     private let bonjour: VelaBonjourAdvertiser
     private let model: VelaMenuBarViewModel
@@ -954,6 +1048,7 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
 
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         let rootView = VelaMenuBarPopoverView(model: model) { [weak self] newHeight in
             guard let self, newHeight > 40 else { return }
             let target = NSSize(width: 340, height: ceil(newHeight))
@@ -967,17 +1062,24 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model.stopPermissionPolling()
         bonjour.stop()
         controller.stop()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        model.stopPermissionPolling()
     }
 
     @objc private func togglePopover(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
         if popover.isShown {
             popover.performClose(sender)
+            model.stopPermissionPolling()
         } else {
             model.refreshStatus()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            model.startPermissionPolling()
             NSApplication.shared.activate()
         }
     }
@@ -1048,9 +1150,9 @@ enum VelaUIPreviewRenderer {
 
         // 2. Popover Dark (Connected client, QR collapsed, 1 missing permission with warm amber CTA)
         let sampleUpdate = VelaReleaseManifest(
-            version: "0.1.0",
-            build: "2",
-            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.1.0/Vela-0.1.0.zip")!,
+            version: "0.3.1",
+            build: "4",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.3.1/Vela-0.3.1.zip")!,
             sha256: String(repeating: "0", count: 64),
             notes: "Stable release"
         )
@@ -1061,7 +1163,7 @@ enum VelaUIPreviewRenderer {
             hasScreenSharing: true,
             isQRExpanded: false,
             availableRelease: sampleUpdate,
-            statusMessage: "发现新版本 v0.1.0"
+            statusMessage: "发现新版本 v0.3.1"
         )
         try renderSnapshot(
             view: VelaMenuBarPopoverView(model: popoverDarkModel)
