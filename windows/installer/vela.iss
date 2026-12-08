@@ -33,6 +33,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\vela-win.exe
 UninstallDisplayName=Vela Host
+SetupIconFile=..\assets\vela.ico
 OutputDir={#MyOutputDir}
 OutputBaseFilename=Vela-{#MyAppVersion}-win64-setup
 Compression=lzma2/max

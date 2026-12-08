@@ -23,6 +23,42 @@ pub struct TrayController {
     installed: bool,
 }
 
+/// Loads the embedded Vela app icon from the executable PE resource (`IDI = 1`),
+/// falling back gracefully to `IDI_APPLICATION` in test harnesses without embedded resources.
+#[cfg(windows)]
+pub fn load_app_icon(small: bool) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+        LoadIconW, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    };
+    use windows::core::PCWSTR;
+
+    let (cx, cy) = if small {
+        unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) }
+    } else {
+        unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) }
+    };
+    if let Ok(hmod) = unsafe { GetModuleHandleW(None) } {
+        let hinst: HINSTANCE = hmod.into();
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(hinst),
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+        } && !handle.0.is_null()
+        {
+            return HICON(handle.0);
+        }
+    }
+    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+}
+
 impl TrayController {
     pub fn new() -> Self {
         Self::default()
@@ -37,10 +73,9 @@ impl TrayController {
         use windows::Win32::UI::Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
 
         self.remove();
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+        let icon = load_app_icon(true);
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,

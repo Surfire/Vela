@@ -601,10 +601,14 @@ mod windows_impl {
         static REG: OnceLock<std::result::Result<(), u32>> = OnceLock::new();
         let res = REG.get_or_init(|| {
             let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+            let icon_big = crate::tray::load_app_icon(false);
+            let icon_small = crate::tray::load_app_icon(true);
             let cls = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(ui_wnd_proc),
                 hInstance: hinstance,
+                hIcon: icon_big,
+                hIconSm: icon_small,
                 hCursor: cursor,
                 hbrBackground: HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut core::ffi::c_void),
                 lpszClassName: w!("VelaWinHostUI"),

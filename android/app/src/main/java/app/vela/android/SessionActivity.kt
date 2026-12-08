@@ -38,8 +38,10 @@ import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import app.vela.android.session.SessionBackGuard
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
@@ -304,6 +306,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var lastSentDisplayH: Int = 0
     private var lastSentPortrait: Boolean = true
     private var geometryResizeDebounce: Runnable? = null
+    private var lastBackPressMs: Long = 0L
 
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -393,6 +396,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         )
         disconnectReceiverRegistered = true
 
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    handleSessionBackPressed()
+                }
+            }
+        )
+
         setContent {
             LaunchedEffect(Unit) {
                 initiateConnect(isAutoReconnect = false)
@@ -421,6 +433,60 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     override fun finish() {
         markIntentionalDisconnect()
         super.finish()
+    }
+
+    private fun handleSessionBackPressed() {
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        val action = SessionBackGuard.decide(
+            state = SessionBackGuard.State(
+                showWindowsPasswordDialog = showWindowsPasswordDialog,
+                showShortcutEditorSheet = showShortcutEditorSheet,
+                showMoreSheet = showMoreSheet,
+                showWindowsSheet = showWindowsSheet,
+                hasVoiceCapsule = voiceCapsuleText != null,
+                hasFocusNotice = focusNotice != null,
+                isConnected = isConnected,
+                isReconnecting = isReconnecting
+            ),
+            nowMs = nowMs,
+            lastBackPressMs = lastBackPressMs
+        )
+        when (action) {
+            SessionBackGuard.Action.DISMISS_WINDOWS_PASSWORD_DIALOG -> {
+                showWindowsPasswordDialog = false
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_SHORTCUT_EDITOR -> {
+                showShortcutEditorSheet = false
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_MORE_DRAWER -> {
+                showMoreSheet = false
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_WINDOWS_DRAWER -> {
+                showWindowsSheet = false
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_VOICE_CAPSULE -> {
+                runCatching { speechRecognizer?.cancel() }
+                isListeningVoice = false
+                voiceCapsuleText = null
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_FOCUS_NOTICE -> {
+                focusNotice = null
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.WARN_PRESS_BACK_AGAIN -> {
+                lastBackPressMs = nowMs
+                showToast("再按一次返回将断开连接", SessionBackGuard.DOUBLE_BACK_WINDOW_MS)
+            }
+            SessionBackGuard.Action.DISCONNECT_AND_EXIT -> {
+                lastBackPressMs = 0L
+                finish()
+            }
+        }
     }
 
     private fun markIntentionalDisconnect() {
