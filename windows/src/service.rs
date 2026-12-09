@@ -24,6 +24,7 @@ pub const VELA_SERVICE_DESCRIPTION: &str =
 
 /// Windows Firewall rule name created during service installation.
 pub const VELA_FIREWALL_RULE_NAME: &str = "Vela Remote Desktop Host (UDP 47890)";
+pub const VELA_SERVICE_APP_FIREWALL_RULE_NAME: &str = "Vela Remote Desktop Host (Service UDP)";
 
 /// Registry policy key enabling `sas.dll!SendSAS` from Windows services.
 pub const SOFTWARE_SAS_POLICY_SUBKEY: &str =
@@ -171,6 +172,24 @@ pub fn build_firewall_netsh_args(port: u16) -> Vec<String> {
     ]
 }
 
+/// Builds `netsh advfirewall` arguments that allow inbound UDP specifically for the protected
+/// `%ProgramFiles%\Vela\vela-win.exe` service binary across Private/Domain/Public profiles so
+/// mTLS-authenticated QUIC (including FlClash Public TUN & iroh P2P ephemeral UDP) traverses cleanly.
+pub fn build_service_program_firewall_netsh_args(service_exe: &Path) -> Vec<String> {
+    vec![
+        "advfirewall".to_string(),
+        "firewall".to_string(),
+        "add".to_string(),
+        "rule".to_string(),
+        format!("name={VELA_SERVICE_APP_FIREWALL_RULE_NAME}"),
+        "dir=in".to_string(),
+        "action=allow".to_string(),
+        "protocol=UDP".to_string(),
+        format!("program={}", service_exe.display()),
+        "profile=private,domain,public".to_string(),
+    ]
+}
+
 /// Minimal session descriptor extracted from `WTSEnumerateSessionsW` for pure-Rust selection logic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WtsSessionCandidate {
@@ -313,8 +332,9 @@ mod windows_impl {
     use super::{
         SESSION_AGENT_GRACEFUL_SHUTDOWN_MS, SOFTWARE_SAS_GENERATION_ALL,
         SOFTWARE_SAS_POLICY_SUBKEY, SOFTWARE_SAS_POLICY_VALUE, ServiceSessionDecision,
-        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION, VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME,
-        WtsSessionCandidate, build_firewall_netsh_args, build_service_command_line,
+        VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME, VELA_SERVICE_DESCRIPTION,
+        VELA_SERVICE_DISPLAY, VELA_SERVICE_NAME, WtsSessionCandidate, build_firewall_netsh_args,
+        build_service_command_line, build_service_program_firewall_netsh_args,
         build_session_agent_command_line, decide_service_session_action,
         is_safe_service_binary_path, select_target_interactive_session,
         session_agent_stop_event_name, staged_service_dir, staged_service_exe_path,
@@ -556,49 +576,56 @@ mod windows_impl {
 
     fn configure_windows_firewall(allow: bool) {
         let netsh_exe = system32_executable_path("netsh.exe");
-        // Always delete any previous rule with the same name first to avoid duplicate entries.
-        let delete_res = Command::new(&netsh_exe)
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &format!("name={VELA_FIREWALL_RULE_NAME}"),
-            ])
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .output();
-        if let Err(err) = delete_res {
-            warn!(
-                "{} firewall delete rule failed to execute: {err}",
-                netsh_exe.display()
-            );
-            return;
+        // Always delete any previous rules with the same names first to avoid duplicate entries.
+        for rule_name in [VELA_FIREWALL_RULE_NAME, VELA_SERVICE_APP_FIREWALL_RULE_NAME] {
+            let delete_res = Command::new(&netsh_exe)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={rule_name}"),
+                ])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output();
+            if let Err(err) = delete_res {
+                warn!(
+                    "{} firewall delete rule '{rule_name}' failed to execute: {err}",
+                    netsh_exe.display()
+                );
+                return;
+            }
         }
 
         if allow {
-            let add_args = build_firewall_netsh_args(DEFAULT_PORT);
-            match Command::new(&netsh_exe)
-                .args(&add_args)
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    info!(
-                        "Configured Windows Firewall rule '{VELA_FIREWALL_RULE_NAME}' (profile=private,domain)"
-                    );
-                }
-                Ok(out) => {
-                    warn!(
-                        "netsh firewall add rule exited with status {:?}: {}",
-                        out.status.code(),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        "{} firewall add rule failed to execute: {err}",
-                        netsh_exe.display()
-                    );
+            let port_args = build_firewall_netsh_args(DEFAULT_PORT);
+            let app_exe = staged_service_exe_path();
+            let app_args = build_service_program_firewall_netsh_args(&app_exe);
+            for (label, add_args) in [
+                (VELA_FIREWALL_RULE_NAME, port_args),
+                (VELA_SERVICE_APP_FIREWALL_RULE_NAME, app_args),
+            ] {
+                match Command::new(&netsh_exe)
+                    .args(&add_args)
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        info!("Configured Windows Firewall rule '{label}'");
+                    }
+                    Ok(out) => {
+                        warn!(
+                            "netsh firewall add rule '{label}' exited with status {:?}: {}",
+                            out.status.code(),
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            "{} firewall add rule '{label}' failed to execute: {err}",
+                            netsh_exe.display()
+                        );
+                    }
                 }
             }
         }
@@ -1259,6 +1286,13 @@ mod tests {
         // Port 0 safely defaults back to DEFAULT_PORT.
         let fallback = build_firewall_netsh_args(0);
         assert!(fallback.contains(&format!("localport={DEFAULT_PORT}")));
+
+        let app_args = build_service_program_firewall_netsh_args(Path::new(
+            r"C:\Program Files\Vela\vela-win.exe",
+        ));
+        assert!(app_args.contains(&"protocol=UDP".to_string()));
+        assert!(app_args.contains(&r"program=C:\Program Files\Vela\vela-win.exe".to_string()));
+        assert!(app_args.contains(&"profile=private,domain,public".to_string()));
     }
 
     #[test]

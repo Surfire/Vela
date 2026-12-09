@@ -193,15 +193,22 @@
             : `${driverLabel} isolated canvas is active; Android automatically matches resolution and orientation.`;
         }
       } else {
+        const isRdpAdapter = /remote display|rdp/i.test(s.display.active_monitor_name || "");
         if (vddBadge) {
-          vddBadge.className = "badge amber";
-          vddBadge.textContent = zh ? "物理显示器" : "Physical Monitor";
+          vddBadge.className = hasDriver ? "badge green" : "badge amber";
+          vddBadge.textContent = hasDriver
+            ? (zh ? `已安装 · ${driverLabel}` : `Installed · ${driverLabel}`)
+            : (zh ? "物理显示器" : "Physical Monitor");
         }
         if (vddHint) {
           vddHint.textContent = hasDriver
-            ? (zh
-              ? `已检测到 ${driverLabel}，当前未启用独立虚拟屏，将直接镜像主物理显示器。`
-              : `${driverLabel} is installed but inactive; streaming your active physical monitor.`)
+            ? (isRdpAdapter
+              ? (zh
+                ? `已检测到 ${driverLabel}。当前处于 Windows 远程桌面 (RDP) 会话，暂用镜像画面；退出 RDP 后将自动启用独立虚拟副屏。`
+                : `${driverLabel} is installed. Windows RDP temporarily hides console virtual displays; disconnect RDP to enable the isolated virtual canvas.`)
+              : (zh
+                ? `已检测到 ${driverLabel}，连接 Android 后将按偏好自动启用独立虚拟副屏。`
+                : `${driverLabel} is installed and ready to activate an isolated virtual display upon connection.`))
             : (zh
               ? "当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。"
               : "Streaming your active physical monitor. Install a virtual display driver for a dedicated phone/tablet canvas with automatic resolution and rotation.");

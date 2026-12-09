@@ -583,9 +583,12 @@ impl IncomingClient {
 
         if self.auth.is_enforced() {
             let Some(ref peer_id) = peer_auth_id else {
-                conn.close_with_code(401, b"missing_client_identity");
+                tracing::warn!(
+                    "Rejecting peer with no mTLS client certificate (legacy v0.3 client? upgrade client to Vela v0.5+)"
+                );
+                conn.close_with_code(401, b"client_upgrade_required_v0_5");
                 return Err(TransportError::Unauthorized(
-                    "peer presented no verifiable cryptographic identity".into(),
+                    "peer presented no verifiable cryptographic identity (client upgrade to Vela v0.5+ required)".into(),
                 ));
             };
             if !self.auth.is_authorized(peer_id) {

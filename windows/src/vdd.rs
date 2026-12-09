@@ -31,6 +31,11 @@ pub const VDD_GUIDE_URL: &str = VIRTUAL_DISPLAY_GUIDE_URL;
 /// Windows registry key created/used by SudoMaker's SudoVDA driver.
 pub const SUDOVDA_REGISTRY_SUBKEY: &str = r"SOFTWARE\SudoMaker\SudoVDA";
 
+/// Windows Display Adapter Class registry key enumerating all installed display drivers
+/// (remains readable even inside RDP sessions where `EnumDisplayDevicesW` hides console adapters).
+pub const DISPLAY_CLASS_REGISTRY_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
 /// Windows standard DPI percentage ladder used by CCD relative DPI scaling.
 const WINDOWS_DPI_SCALE_STEPS: &[u32] =
     &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
@@ -339,6 +344,7 @@ pub fn detect_driver_kind(adapter_string: &str, device_id: &str) -> VddDriverKin
         || combined.contains("mtt virtual")
         || combined.contains("virtual-display-driver")
         || combined.contains("mike the tech")
+        || combined.contains("mikethetech")
     {
         return VddDriverKind::MttVdd;
     }
@@ -371,7 +377,8 @@ pub fn detect_driver_kind_from_monitors(monitors: &[MonitorDescriptor]) -> VddDr
 }
 
 /// Probes the local Windows host for installed IddCx virtual display drivers (active monitors,
-/// inactive `EnumDisplayDevicesW` adapters, and `HKLM\SOFTWARE\SudoMaker\SudoVDA` registry).
+/// inactive `EnumDisplayDevicesW` adapters, Display Class registry for RDP/detached VDDs, and
+/// `HKLM\SOFTWARE\SudoMaker\SudoVDA` registry).
 pub fn detect_installed_vdd_driver() -> VddDriverKind {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut best = detect_driver_kind_from_monitors(&enumerate_monitors());
@@ -380,6 +387,10 @@ pub fn detect_installed_vdd_driver() -> VddDriverKind {
         let adapter_kind = windows_impl::detect_driver_from_all_adapters_win32();
         if adapter_kind.priority() > best.priority() {
             best = adapter_kind;
+        }
+        let reg_class_kind = windows_impl::detect_driver_from_display_class_registry_win32();
+        if reg_class_kind.priority() > best.priority() {
+            best = reg_class_kind;
         }
         if windows_impl::has_sudovda_registry_key()
             && VddDriverKind::SudoVda.priority() > best.priority()
@@ -1079,8 +1090,9 @@ impl Drop for VirtualDisplayManager {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        DisplayModeCandidate, DisplaySnapshot, SUDOVDA_REGISTRY_SUBKEY, VddDriverKind,
-        compute_relative_dpi_scale_step, detect_driver_kind,
+        DISPLAY_CLASS_REGISTRY_SUBKEY, DisplayModeCandidate, DisplaySnapshot,
+        SUDOVDA_REGISTRY_SUBKEY, VddDriverKind, compute_relative_dpi_scale_step,
+        detect_driver_kind,
     };
     use tracing::warn;
     use windows::Win32::Devices::Display::{
@@ -1098,9 +1110,10 @@ mod windows_impl {
         ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplaySettingsExW,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_SZ, RegCloseKey,
+        RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     };
-    use windows_core::PCWSTR;
+    use windows_core::{PCWSTR, PWSTR};
 
     /// Undocumented Windows CCD device info type for querying per-monitor DPI scaling.
     const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: DISPLAYCONFIG_DEVICE_INFO_TYPE =
@@ -1154,6 +1167,104 @@ mod windows_impl {
             return true;
         }
         false
+    }
+
+    fn read_reg_sz(hkey: HKEY, value_name: &str) -> String {
+        let val_w = to_wide_null(value_name);
+        let mut buf = [0u16; 256];
+        let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                hkey,
+                PCWSTR::null(),
+                PCWSTR::from_raw(val_w.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            utf16_z_to_string(&buf)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Scans `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}` subkeys so installed
+    /// IddCx virtual display drivers (MTT VDD, SudoVDA, Parsec VDD, IddSampleDriver) are detected
+    /// reliably even inside RDP sessions or while the virtual monitor output is detached.
+    pub fn detect_driver_from_display_class_registry_win32() -> VddDriverKind {
+        let subkey = to_wide_null(DISPLAY_CLASS_REGISTRY_SUBKEY);
+        let mut class_key = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                Some(0),
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut class_key,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return VddDriverKind::None;
+        }
+
+        let mut best = VddDriverKind::None;
+        let mut idx = 0u32;
+        while idx < 128 {
+            let mut name_buf = [0u16; 64];
+            let mut name_len = name_buf.len() as u32;
+            let enum_rc = unsafe {
+                RegEnumKeyExW(
+                    class_key,
+                    idx,
+                    Some(PWSTR::from_raw(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if enum_rc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+
+            let mut dev_key = HKEY::default();
+            let open_rc = unsafe {
+                RegOpenKeyExW(
+                    class_key,
+                    PCWSTR::from_raw(name_buf.as_ptr()),
+                    Some(0),
+                    KEY_READ | KEY_WOW64_64KEY,
+                    &mut dev_key,
+                )
+            };
+            if open_rc != ERROR_SUCCESS {
+                continue;
+            }
+            let desc = read_reg_sz(dev_key, "DriverDesc");
+            let provider = read_reg_sz(dev_key, "ProviderName");
+            let matching_id = read_reg_sz(dev_key, "MatchingDeviceId");
+            unsafe {
+                let _ = RegCloseKey(dev_key);
+            }
+            if desc.is_empty() && matching_id.is_empty() {
+                continue;
+            }
+            let adapter_text = format!("{desc} {provider}");
+            let kind = detect_driver_kind(&adapter_text, &matching_id);
+            if kind.priority() > best.priority() {
+                best = kind;
+            }
+        }
+
+        unsafe {
+            let _ = RegCloseKey(class_key);
+        }
+        best
     }
 
     /// Scans all Win32 display adapters (including inactive/detached ones) to classify installed VDDs.
@@ -1568,6 +1679,10 @@ mod tests {
         );
         assert_eq!(
             detect_driver_kind("Virtual Display Driver", r"ROOT\MttVDD"),
+            VddDriverKind::MttVdd
+        );
+        assert_eq!(
+            detect_driver_kind("Virtual Display Driver MikeTheTech", r"Root\MttVDD"),
             VddDriverKind::MttVdd
         );
         assert_eq!(

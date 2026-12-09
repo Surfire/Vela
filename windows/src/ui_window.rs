@@ -202,6 +202,28 @@ pub fn open_external_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Computes a clamped, centered outer window rectangle `(x, y, width, height)` inside the target
+/// monitor's work area so the UI never overflows small, RDP, or high-DPI screens on startup.
+pub fn compute_initial_window_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    desired_outer_w: i32,
+    desired_outer_h: i32,
+) -> (i32, i32, i32, i32) {
+    let work_w = (work_right - work_left).max(320);
+    let work_h = (work_bottom - work_top).max(240);
+    let margin = 24;
+    let max_w = (work_w - margin).max(320.min(work_w));
+    let max_h = (work_h - margin).max(240.min(work_h));
+    let w = desired_outer_w.clamp(1, max_w);
+    let h = desired_outer_h.clamp(1, max_h);
+    let x = work_left + ((work_w - w) / 2).max(0);
+    let y = work_top + ((work_h - h) / 2).max(0);
+    (x, y, w, h)
+}
+
 /// Native Win32 + WebView2 window handle (no-op stub on non-Windows).
 #[derive(Default)]
 pub struct VelaUiWindow {
@@ -298,7 +320,9 @@ mod windows_impl {
     };
     use windows::Win32::System::Com::STREAM_SEEK_SET;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows::Win32::UI::HiDpi::{
+        AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+    };
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
@@ -311,10 +335,10 @@ mod windows_impl {
     };
     use windows::core::{Error, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-    const LOGICAL_W: i32 = 880;
-    const LOGICAL_H: i32 = 640;
-    const MIN_W: i32 = 720;
-    const MIN_H: i32 = 520;
+    const LOGICAL_W: i32 = 940;
+    const LOGICAL_H: i32 = 680;
+    const MIN_W: i32 = 680;
+    const MIN_H: i32 = 500;
     const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
     const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0);
     const BG_DARK_RGB: (u8, u8, u8) = (0x1C, 0x1C, 0x1F);
@@ -780,9 +804,20 @@ mod windows_impl {
             } else {
                 (0, 0, 1920, 1080)
             };
-            let (ow, oh) = outer_size(LOGICAL_W, LOGICAL_H, 96);
-            let x = wl + ((wr - wl - ow) / 2).max(0);
-            let y = wt + ((wb - wt - oh) / 2).max(0);
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let monitor_dpi =
+                if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                    .is_ok()
+                    && dpi_x >= 96
+                {
+                    dpi_x
+                } else {
+                    96
+                };
+            let (desired_w, desired_h) = outer_size(LOGICAL_W, LOGICAL_H, monitor_dpi);
+            let (x, y, ow, oh) =
+                super::compute_initial_window_rect(wl, wt, wr, wb, desired_w, desired_h);
 
             let raw_ptr = Rc::as_ptr(inner) as *const core::ffi::c_void;
             let created = unsafe {
@@ -939,6 +974,15 @@ mod windows_impl {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                let mut client = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut client);
+                }
+                if let Ok(g) = inner.webview.try_borrow()
+                    && let Some(wv) = g.as_ref()
+                {
+                    wv.resize(client.right.max(1), client.bottom.max(1));
+                }
                 LRESULT(0)
             }
             _ => {
@@ -984,6 +1028,20 @@ mod tests {
             "https://github.com/SudoMaker/SudoVDA/releases"
         ));
         assert!(!is_allowed_external_url("https://evil.example/"));
+    }
+
+    #[test]
+    fn clamps_initial_window_rect_within_small_or_high_dpi_work_area() {
+        // Fits comfortably on 1920x1040 work area at 100% DPI.
+        let (x, y, w, h) = compute_initial_window_rect(0, 0, 1920, 1040, 956, 719);
+        assert_eq!((w, h), (956, 719));
+        assert_eq!((x, y), ((1920 - 956) / 2, (1040 - 719) / 2));
+
+        // 200% DPI desired window (1912x1400) on 1800x1082 RDP work area clamps cleanly inside work area.
+        let (x2, y2, w2, h2) = compute_initial_window_rect(0, 0, 1800, 1082, 1912, 1400);
+        assert_eq!((w2, h2), (1776, 1058));
+        assert!(x2 >= 0 && y2 >= 0);
+        assert!(x2 + w2 <= 1800 && y2 + h2 <= 1082);
     }
 
     #[test]

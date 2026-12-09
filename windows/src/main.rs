@@ -1392,7 +1392,9 @@ mod windows_shell {
             let fallback_vdd = format_vdd_driver_label(vdd_kind).to_string();
             if let Some(ref shared) = self.companion_state {
                 let svc = shared.read().map(|s| s.clone()).unwrap_or_default();
-                let vdd_driver = if svc.vdd_driver.trim().is_empty() {
+                let vdd_driver = if svc.vdd_driver.trim().is_empty()
+                    || (svc.vdd_driver == "None (Mirror Mode)" && vdd_kind.is_available())
+                {
                     fallback_vdd
                 } else {
                     svc.vdd_driver

@@ -526,7 +526,11 @@ impl ClientCertVerifier for VelaClientCertVerifier {
     }
 
     fn client_auth_mandatory(&self) -> bool {
-        true
+        // Keep `offer_client_auth() == true` so all v0.5+ clients present Ed25519 certs for
+        // cryptographic mTLS 1.3; allowing TLS completion when no cert is presented lets
+        // `IncomingClient::accept()` close cleanly with code `401` (`client_upgrade_required_v0_5`)
+        // instead of an opaque TLS handshake alert against legacy v0.3 clients.
+        false
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
