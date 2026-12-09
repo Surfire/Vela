@@ -192,7 +192,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
         exit = fadeOut(),
         modifier = Modifier
             .align(Alignment.TopCenter)
-            .padding(top = topInset)
+            .padding(top = topInset, start = 12.dp, end = 12.dp)
     ) {
         Surface(
             color = VelaColors.GlassPillHigh,
@@ -218,7 +218,9 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                     text = bannerText.orEmpty(),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    color = VelaColors.TextPrimary
+                    color = VelaColors.TextPrimary,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 if (!uiState.isConnected && uiState.reconnectExhausted) {
                     if (uiState.authRejected) {
