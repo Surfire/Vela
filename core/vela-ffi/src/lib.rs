@@ -164,7 +164,7 @@ struct ActiveSessionSlot {
     cursor_tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
     abr: Arc<Mutex<AbrController>>,
-    authorized_file_transfers: Arc<Mutex<Option<HashMap<u64, u64>>>>,
+    authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 /// Returns true when the peer label represents a USB-C wired bridge connection (client-side
@@ -370,23 +370,20 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         mpsc::channel::<(CursorUpdateHeader, Bytes)>(64);
                     let (asset_tx, mut asset_rx) = mpsc::channel::<(AssetFrameHeader, Bytes)>(16);
 
-                    let authorized_file_transfers: Arc<Mutex<Option<HashMap<u64, u64>>>> =
-                        Arc::new(Mutex::new(None));
+                    // Fail-closed file transfer authorizer: every incoming `0x04` file stream MUST
+                    // be explicitly authorized via `vela_server_authorize_file_transfer` first.
+                    let authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>> =
+                        Arc::new(Mutex::new(HashMap::new()));
                     let file_auth_map = authorized_file_transfers.clone();
                     session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
-                        let mut guard = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
-                        match guard.as_mut() {
-                            None => true,
-                            Some(allowed) => {
-                                if let Some(&max_bytes) = allowed.get(&xfer_id)
-                                    && size_bytes <= max_bytes
-                                {
-                                    allowed.remove(&xfer_id);
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
+                        let mut allowed = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(&max_bytes) = allowed.get(&xfer_id)
+                            && size_bytes <= max_bytes
+                        {
+                            allowed.remove(&xfer_id);
+                            true
+                        } else {
+                            false
                         }
                     });
 
@@ -889,10 +886,8 @@ pub unsafe extern "C" fn vela_server_authorize_file_transfer(
         else {
             return false;
         };
-        let mut guard = auth_map.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(transfer_id, max_size_bytes);
+        let mut allowed = auth_map.lock().unwrap_or_else(|e| e.into_inner());
+        allowed.insert(transfer_id, max_size_bytes);
         true
     })
 }
@@ -2276,7 +2271,19 @@ mod tests {
             }
             assert!(state.connected.load(Ordering::SeqCst));
 
-            // Authorize transfer 101 explicitly via additive FFI offer-auth hook
+            // 0. Fail-closed check: unsolicited file transfer (never authorized) MUST be rejected
+            // before writing any `.part` file into `server_dl`.
+            let unauth_res = client.send_file_stream(999, &cli_src).await;
+            assert!(
+                unauth_res.is_err(),
+                "unsolicited file transfer must fail closed when not authorized"
+            );
+            assert!(
+                std::fs::read_dir(&server_dl).unwrap().next().is_none(),
+                "rejected unsolicited file stream must not leave any temp file in server_dl"
+            );
+
+            // Authorize transfer 101 explicitly via FFI offer-auth hook
             assert!(unsafe {
                 vela_server_authorize_file_transfer(handle, 101, cli_payload.len() as u64)
             });

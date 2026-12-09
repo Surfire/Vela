@@ -22,6 +22,35 @@ pub const SDDL_PROGRAM_DATA_CERTS: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// `SYSTEM` + `Administrators` full control; `Users` read & execute only.
 pub const SDDL_PROGRAM_FILES_BIN: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
+/// Returns `true` when `sid` is a valid Windows SID string (`S-1-...`, ASCII digits and `-` only).
+pub fn is_valid_windows_sid(sid: &str) -> bool {
+    let trimmed = sid.trim();
+    if !trimmed.starts_with("S-1-") {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    parts.len() >= 4
+        && parts[0] == "S"
+        && parts[1..]
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Builds a protected Windows SDDL (`D:P`) for `%ProgramData%\Vela\service-state.json`.
+///
+/// Always grants `SYSTEM` + `Administrators` full control and blocks inherited `BU` (Built-in Users)
+/// read access so other local users on a multi-user Windows host cannot read `pairing_token`.
+/// When an active interactive user SID is present, grants read-only (`FR`) solely to that SID so
+/// the logged-in user's companion GUI can display live pairing & connection state.
+pub fn service_state_sddl(interactive_user_sid: Option<&str>) -> String {
+    match interactive_user_sid.map(str::trim) {
+        Some(sid) if is_valid_windows_sid(sid) => {
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})")
+        }
+        _ => "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string(),
+    }
+}
+
 static ATOMIC_TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Release channel for automatic/manual update checks.
@@ -273,6 +302,16 @@ pub fn generate_hardened_temp_path(target: &Path) -> PathBuf {
 /// Writes `bytes` atomically to `path` using an unpredictable, exclusively created (`create_new`)
 /// sibling temp file (refusing symlinks/reparse points) followed by an atomic replace.
 pub fn write_file_atomic_hardened(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_hardened_with_sddl(path, bytes, None)
+}
+
+/// Like [`write_file_atomic_hardened`], optionally applying a protected Windows DACL (`sddl`)
+/// directly to the exclusive temp file BEFORE atomic replace so no exposure window exists.
+pub fn write_file_atomic_hardened_with_sddl(
+    path: &Path,
+    bytes: &[u8],
+    sddl: Option<&str>,
+) -> Result<()> {
     reject_if_symlink(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -323,6 +362,13 @@ pub fn write_file_atomic_hardened(path: &Path, bytes: &[u8]) -> Result<()> {
     })();
     drop(file);
     if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Some(sddl_str) = sddl
+        && let Err(err) = harden_path_dacl(&tmp_path, sddl_str)
+    {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -480,11 +526,23 @@ pub fn write_service_state_to(path: &Path, state: &ServiceRuntimeState) -> Resul
 }
 
 /// Atomically writes `state` to [`service_state_path()`], ensuring `%ProgramData%\Vela` has
-/// protected DACLs when running as `LocalSystem`.
+/// protected DACLs and restricting `service-state.json` itself to `SYSTEM`, `Administrators`,
+/// and (when logged in) the active interactive user SID — never `BU` (Built-in Users).
 pub fn write_service_state(state: &ServiceRuntimeState) -> Result<()> {
     #[cfg(windows)]
     if crate::service::is_running_as_system() {
         let _ = ensure_program_data_hardened();
+        let active_sid = windows_security::active_interactive_user_sid();
+        let sddl = service_state_sddl(active_sid.as_deref());
+        let json = serde_json::to_string_pretty(state)
+            .context("failed to serialize ServiceRuntimeState")?;
+        let path = service_state_path();
+        return write_file_atomic_hardened_with_sddl(
+            &path,
+            format!("{json}\n").as_bytes(),
+            Some(&sddl),
+        )
+        .with_context(|| format!("failed to write service state to {}", path.display()));
     }
     write_service_state_to(&service_state_path(), state)
 }
@@ -564,12 +622,12 @@ mod windows_security {
     use std::path::{Path, PathBuf};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-        SetNamedSecurityInfoW,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -582,7 +640,7 @@ mod windows_security {
     use windows::Win32::UI::Shell::{
         FOLDERID_Downloads, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
-    use windows::core::{BOOL, GUID, HRESULT, PCWSTR};
+    use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -721,6 +779,38 @@ mod windows_security {
 
     pub fn resolve_current_user_downloads_dir() -> Option<PathBuf> {
         resolve_known_folder(&FOLDERID_Downloads, None)
+    }
+
+    /// Resolves the string SID (`S-1-5-21-...`) of the currently logged-in interactive desktop
+    /// session user via `WTSQueryUserToken` + `GetTokenInformation(TokenUser)`.
+    pub fn active_interactive_user_sid() -> Option<String> {
+        let sid = active_interactive_session_id()?;
+        let mut user_token = HANDLE::default();
+        unsafe { WTSQueryUserToken(sid, &mut user_token) }.ok()?;
+        let token_guard = HandleGuard(user_token);
+
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token_guard.0, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        unsafe {
+            GetTokenInformation(
+                token_guard.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .ok()?;
+        let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut sid_pwstr = PWSTR::null();
+        unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }.ok()?;
+        let _sid_guard = LocalFreeGuard(HLOCAL(sid_pwstr.0.cast()));
+        let sid_str = unsafe { sid_pwstr.to_string() }.ok()?;
+        super::is_valid_windows_sid(&sid_str).then_some(sid_str)
     }
 }
 
@@ -998,6 +1088,29 @@ mod tests {
         assert!(SDDL_PROGRAM_FILES_BIN.starts_with("D:P"));
         assert!(SDDL_PROGRAM_FILES_BIN.contains("FRFX;;;BU"));
         assert!(!SDDL_PROGRAM_FILES_BIN.contains("FW;;;BU"));
+
+        // service-state.json: protected DACL blocking BU inheritance, scoped strictly to active user SID.
+        let lock_screen_sddl = service_state_sddl(None);
+        assert_eq!(lock_screen_sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        assert!(!lock_screen_sddl.contains(";;;BU"));
+
+        let user_sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let interactive_sddl = service_state_sddl(Some(user_sid));
+        assert_eq!(
+            interactive_sddl,
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user_sid})")
+        );
+        assert!(!interactive_sddl.contains(";;;BU"));
+        assert!(!interactive_sddl.contains(";;;WD"));
+
+        // Reject malformed/injected SID strings and fall back to SY+BA only.
+        assert_eq!(
+            service_state_sddl(Some("S-1-5-21-1)(A;;FA;;;WD")),
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+        );
+        assert!(!is_valid_windows_sid("BU"));
+        assert!(!is_valid_windows_sid("S-1-"));
+        assert!(is_valid_windows_sid(user_sid));
     }
 
     #[test]

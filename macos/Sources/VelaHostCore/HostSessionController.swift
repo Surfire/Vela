@@ -1009,21 +1009,20 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .fileProgress(transferId, bytesDone, totalBytes, done, error):
             if done {
-                let incoming = incomingFiles.removeValue(forKey: transferId)
-                let outgoing = outgoingFiles.removeValue(forKey: transferId)
-                let displayName = incoming?.filename ?? outgoing?.lastPathComponent ?? "文件 #\(transferId)"
-                if error.isEmpty {
-                    let savedDir = p2pBridge.downloadDirectory
-                    print("[vela-file] File transfer #\(transferId) completed: \(displayName) (\(bytesDone)/\(totalBytes) bytes, dir=\(savedDir))")
-                    if incoming != nil {
-                        Self.postGentleFileReceivedNotification(filename: displayName, directoryPath: savedDir)
-                        onFileTransferNotice?("已收到文件：\(displayName)")
-                    } else {
-                        onFileTransferNotice?("文件已发送：\(displayName)")
-                    }
-                } else {
+                if !error.isEmpty {
+                    let incoming = incomingFiles.removeValue(forKey: transferId)
+                    let outgoing = outgoingFiles.removeValue(forKey: transferId)
+                    let displayName = incoming?.filename ?? outgoing?.lastPathComponent ?? "文件 #\(transferId)"
                     print("[vela-file] File transfer #\(transferId) failed: \(displayName) error=\(error)")
                     onFileTransferNotice?("文件传输失败：\(error)")
+                } else if let outgoing = outgoingFiles.removeValue(forKey: transferId) {
+                    let displayName = outgoing.lastPathComponent
+                    print("[vela-file] Outgoing file transfer #\(transferId) completed: \(displayName) (\(bytesDone)/\(totalBytes) bytes)")
+                    onFileTransferNotice?("文件已发送：\(displayName)")
+                } else if let incoming = incomingFiles[transferId] {
+                    // Do NOT remove `incomingFiles[transferId]` or notify here: wait for the local
+                    // `VELA_EVENT_FILE_RECEIVED` event to verify SHA-256 and atomically rename the `.part` file.
+                    print("[vela-file] Peer reported upload complete for #\(transferId) (\(incoming.filename), \(bytesDone)/\(totalBytes) bytes); awaiting local hash verification")
                 }
             }
 
@@ -1565,11 +1564,16 @@ public final class HostSessionController: @unchecked Sendable {
         else { return }
 
         let sizeBytes = (obj["size_bytes"] as? NSNumber)?.uint64Value ?? 0
-        let actualSha = (obj["sha256_hex"] as? String ?? "").lowercased()
-        let offered = incomingFiles.removeValue(forKey: transferId)
+        let actualSha = (obj["sha256_hex"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let sourceURL = URL(fileURLWithPath: rawPath)
+        guard let offered = incomingFiles.removeValue(forKey: transferId) else {
+            try? FileManager.default.removeItem(at: sourceURL)
+            print("[vela-file] Discarded unexpected incoming file #\(transferId) without matching accepted FileOffer")
+            return
+        }
 
-        if let expectedSha = offered?.sha256Hex.lowercased(), !expectedSha.isEmpty, !actualSha.isEmpty, expectedSha != actualSha {
+        let expectedSha = offered.sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !expectedSha.isEmpty && (actualSha.isEmpty || expectedSha != actualSha) {
             try? FileManager.default.removeItem(at: sourceURL)
             print("[vela-file] SHA-256 mismatch on incoming transfer #\(transferId); discarded file")
             onFileTransferNotice?("接收文件校验失败，已自动丢弃")
@@ -1577,17 +1581,15 @@ public final class HostSessionController: @unchecked Sendable {
         }
 
         let downloadDirURL = URL(fileURLWithPath: p2pBridge.downloadDirectory, isDirectory: true)
-        let finalName = offered?.filename ?? sourceURL.lastPathComponent
+        let finalName = offered.filename
         var finalURL = sourceURL
-        if let offeredName = offered?.filename {
-            let dest = VelaP2PBridge.destinationURL(forIncomingFilename: offeredName, in: downloadDirURL)
-            if dest.path != sourceURL.path {
-                do {
-                    try FileManager.default.moveItem(at: sourceURL, to: dest)
-                    finalURL = dest
-                } catch {
-                    print("[vela-file] Kept received file at \(sourceURL.path) (rename failed: \(error))")
-                }
+        let dest = VelaP2PBridge.destinationURL(forIncomingFilename: offered.filename, in: downloadDirURL)
+        if dest.path != sourceURL.path {
+            do {
+                try FileManager.default.moveItem(at: sourceURL, to: dest)
+                finalURL = dest
+            } catch {
+                print("[vela-file] Kept received file at \(sourceURL.path) (rename failed: \(error))")
             }
         }
         print("[vela-file] Received file #\(transferId): \(finalURL.lastPathComponent) (\(sizeBytes) bytes) -> \(finalURL.path)")

@@ -159,6 +159,45 @@ begin
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VelaHostService');
 end;
 
+function IsLegacyServiceLockingAppDir(): Boolean;
+var
+  ImagePath: String;
+  AppExePath: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\VelaHostService', 'ImagePath', ImagePath) then
+    Exit;
+  AppExePath := Lowercase(ExpandConstant('{app}\vela-win.exe'));
+  Result := Pos(AppExePath, Lowercase(ImagePath)) > 0;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PsArgs: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  // Legacy v0.3.0 registered `VelaHostService` directly against `{localappdata}\Programs\Vela\vela-win.exe`.
+  // Because `LocalSystem` services cannot be closed by Inno Setup's unprivileged `CloseApplications`,
+  // stop the legacy service elevated before `[Files]` attempts to overwrite `{app}\vela-win.exe`.
+  if IsLegacyServiceLockingAppDir() then
+  begin
+    PsArgs :=
+      '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+      'Stop-Service -Name VelaHostService -Force -ErrorAction SilentlyContinue; ' +
+      '$deadline = (Get-Date).AddSeconds(10); ' +
+      'while ((Get-Date) -lt $deadline) { ' +
+      '  $svc = Get-Service -Name VelaHostService -ErrorAction SilentlyContinue; ' +
+      '  if (-not $svc -or $svc.Status -eq ''Stopped'') { break }; ' +
+      '  Start-Sleep -Milliseconds 250 ' +
+      '}"';
+    if IsAdmin() then
+      Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    else
+      ShellExec('runas', ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;

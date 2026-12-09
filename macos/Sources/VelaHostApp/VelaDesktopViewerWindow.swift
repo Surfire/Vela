@@ -228,6 +228,7 @@ final class VelaAnnexBSampleBufferDecoder {
 @MainActor
 final class VelaViewerCanvasNSView: NSView {
     let displayLayer = AVSampleBufferDisplayLayer()
+    var remoteVideoSize: CGSize = .zero
     private var trackingArea: NSTrackingArea?
 
     var onPointerMove: ((Float, Float) -> Void)?
@@ -275,12 +276,29 @@ final class VelaViewerCanvasNSView: NSView {
         trackingArea = area
     }
 
+    private static func aspectFittedVideoRect(videoSize: CGSize, in bounds: CGRect) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0,
+              videoSize.width > 0, videoSize.height > 0 else {
+            return bounds
+        }
+        let scale = min(bounds.width / videoSize.width, bounds.height / videoSize.height)
+        let fittedWidth = videoSize.width * scale
+        let fittedHeight = videoSize.height * scale
+        return CGRect(
+            x: bounds.minX + (bounds.width - fittedWidth) * 0.5,
+            y: bounds.minY + (bounds.height - fittedHeight) * 0.5,
+            width: fittedWidth,
+            height: fittedHeight
+        )
+    }
+
     private func normalizedPoint(for event: NSEvent) -> (Double, Double) {
         let loc = convert(event.locationInWindow, from: nil)
-        let w = max(1.0, Double(bounds.width))
-        let h = max(1.0, Double(bounds.height))
-        let xNorm = max(0.0, min(1.0, Double(loc.x) / w))
-        let yNorm = max(0.0, min(1.0, 1.0 - (Double(loc.y) / h)))
+        let videoRect = Self.aspectFittedVideoRect(videoSize: remoteVideoSize, in: bounds)
+        let w = max(1.0, Double(videoRect.width))
+        let h = max(1.0, Double(videoRect.height))
+        let xNorm = max(0.0, min(1.0, (Double(loc.x) - Double(videoRect.minX)) / w))
+        let yNorm = max(0.0, min(1.0, 1.0 - ((Double(loc.y) - Double(videoRect.minY)) / h)))
         return (xNorm, yNorm)
     }
 
@@ -522,6 +540,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         client = nil
         decoder.reset()
+        canvasView.remoteVideoSize = .zero
         canvasView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         isConnecting = false
         isConnected = false
@@ -536,12 +555,23 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             statusText = "已连接 · \(remote)"
 
         case let .disconnected(reason):
+            client?.disconnect()
+            client = nil
+            decoder.reset()
+            canvasView.remoteVideoSize = .zero
+            canvasView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
             isConnecting = false
             isConnected = false
             remoteResolutionText = ""
             statusText = reason.isEmpty ? "已断开连接" : "已断开 · \(reason)"
 
         case let .videoFrame(frame):
+            if frame.width > 0 && frame.height > 0 {
+                let sz = CGSize(width: Int(frame.width), height: Int(frame.height))
+                if canvasView.remoteVideoSize != sz {
+                    canvasView.remoteVideoSize = sz
+                }
+            }
             let resText = "\(frame.width)×\(frame.height) · \(frame.codec.rawValue)"
             if remoteResolutionText != resText {
                 remoteResolutionText = resText

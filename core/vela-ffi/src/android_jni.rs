@@ -191,7 +191,7 @@ struct AndroidClientHandle {
     ndk_telemetry: Arc<NdkTelemetry>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
-    authorized_file_transfers: Arc<Mutex<Option<HashMap<u64, u64>>>>,
+    authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
     cb_ref: GlobalRef,
     cb_ids: NativeCallbackIds,
 }
@@ -347,23 +347,20 @@ fn connect_impl(
     };
 
     let session = Arc::new(session);
-    let authorized_file_transfers: Arc<Mutex<Option<HashMap<u64, u64>>>> =
-        Arc::new(Mutex::new(None));
+    // Fail-closed file transfer authorizer: every incoming `0x04` file stream MUST be explicitly
+    // authorized via `nativeAuthorizeFileTransfer` after accepting a `FileOffer`.
+    let authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let file_auth_map = authorized_file_transfers.clone();
     session.set_file_transfer_authorizer(move |xfer_id, size_bytes| {
-        let mut guard = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_mut() {
-            None => true,
-            Some(allowed) => {
-                if let Some(&max_bytes) = allowed.get(&xfer_id)
-                    && size_bytes <= max_bytes
-                {
-                    allowed.remove(&xfer_id);
-                    true
-                } else {
-                    false
-                }
-            }
+        let mut allowed = file_auth_map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&max_bytes) = allowed.get(&xfer_id)
+            && size_bytes <= max_bytes
+        {
+            allowed.remove(&xfer_id);
+            true
+        } else {
+            false
         }
     });
 
@@ -840,13 +837,11 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAu
         let Some(h) = lookup_client_handle(handle) else {
             return JNI_FALSE;
         };
-        let mut guard = h
+        let mut allowed = h
             .authorized_file_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(transfer_id as u64, max_size_bytes as u64);
+        allowed.insert(transfer_id as u64, max_size_bytes as u64);
         JNI_TRUE
     })
 }

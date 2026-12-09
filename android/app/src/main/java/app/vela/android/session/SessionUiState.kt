@@ -9,7 +9,8 @@ import org.json.JSONObject
 data class PendingIncomingFileOffer(
     val transferId: Long,
     val filename: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val sha256Hex: String = ""
 )
 
 /**
