@@ -158,6 +158,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
     showRfbUnlockUi: Boolean,
     hasRfbCandidates: Boolean,
     onRetryManualReconnect: () -> Unit,
+    onReturnToHome: () -> Unit = {},
     onOpenManualRfbUnlock: () -> Unit,
     onConfirmFocusBorrow: (xNorm: Float, yNorm: Float) -> Unit,
     onDismissFocusBorrow: () -> Unit,
@@ -220,20 +221,38 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                     color = VelaColors.TextPrimary
                 )
                 if (!uiState.isConnected && uiState.reconnectExhausted) {
-                    Surface(
-                        color = VelaColors.AccentCyan,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(onClick = onRetryManualReconnect)
-                    ) {
-                        Text(
-                            text = "重新连接",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = VelaColors.OnAccent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
+                    if (uiState.authRejected) {
+                        Surface(
+                            color = VelaColors.AccentCyan,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onReturnToHome)
+                        ) {
+                            Text(
+                                text = "返回扫码",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.OnAccent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    } else {
+                        Surface(
+                            color = VelaColors.AccentCyan,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onRetryManualReconnect)
+                        ) {
+                            Text(
+                                text = "重新连接",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.OnAccent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                     if (WindowsLockUnlockPolicy.shouldAllowManualRfbUnlock(uiState.hostOs, hasRfbCandidates)) {
                         Surface(

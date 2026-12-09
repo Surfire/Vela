@@ -263,6 +263,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var rfbNextSlot: Int = 0
     @Volatile
     private var intentionalDisconnect = false
+    @Volatile
+    private var helloAckedForCurrentConn = false
     private var hasConnectedOnce = false
     private var reconnectRunnable: Runnable? = null
     private var connectGeneration = 0
@@ -609,6 +611,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     sessionStore.onInitialConnectAttempt()
                 }
             }
+            helloAckedForCurrentConn = false
             val ok = client.connectEx(
                 endpoints = connectCandidates,
                 pinnedFingerprint = effectiveFp,
@@ -1051,7 +1054,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         syncNdkVideoConfig(targetHz = clampedHz)
     }
 
-    private fun attachActiveVideoSurface(surface: Surface) {
+    private fun attachActiveVideoSurface(
+        surface: Surface,
+        allowKeyframeRequest: Boolean = helloAckedForCurrentConn
+    ) {
         val targetHz = effectiveTargetRefreshHz().toFloat()
         applySurfaceFrameRate(surface, targetHz)
         val attachedNdk = videoDecodeRoute.onSurfaceAvailable(
@@ -1069,11 +1075,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     sessionStore.onFirstFrameRendered()
                 }
             }
-            client.requestKeyframe()
+            if (allowKeyframeRequest) {
+                client.requestKeyframe()
+            }
             return
         }
         stopNdkTelemetryPolling()
-        presenter?.attachSurface(surface)
+        presenter?.attachSurface(surface, requestKeyframe = allowKeyframeRequest)
     }
 
     private fun detachActiveVideoSurface() {
@@ -1401,6 +1409,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             showRfbUnlockUi = showRfbUnlockUi,
             hasRfbCandidates = rfbCandidates.isNotEmpty(),
             onRetryManualReconnect = { retryManualReconnect() },
+            onReturnToHome = {
+                markIntentionalDisconnect()
+                finish()
+            },
             onOpenManualRfbUnlock = {
                 rfbError = ""
                 showRfbUnlockUi = true
@@ -2656,12 +2668,38 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         android.util.Log.i("Vela", "onConnected remote=$remoteAddr")
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            helloAckedForCurrentConn = false
             reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
             reconnectRunnable = null
-            val wasReconnect = hasConnectedOnce || sessionStore.current.isReconnecting
-            hasConnectedOnce = true
-            reconnectBackoff.reset()
 
+            val (cw, ch) = currentContainerSize()
+            val spec = currentTargetDisplaySpec()
+            lastSentContainerW = cw
+            lastSentContainerH = ch
+            lastSentDisplayW = spec.pixelWidth
+            lastSentDisplayH = spec.pixelHeight
+            lastSentPortrait = spec.isPortrait
+
+            // Protocol invariant: `ControlMessage::Hello` (carrying optional `pairing_token`)
+            // MUST be the very first control frame on Stream 0 so host mTLS enrollment accepts it
+            // before any surface-attach `RequestKeyframe` or telemetry messages can be queued.
+            val clientId = VelaNativeClient.getClientFingerprint()
+            val sent = client.sendHello(
+                clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                width = spec.pixelWidth,
+                height = spec.pixelHeight,
+                scale = spec.scale,
+                portrait = spec.isPortrait,
+                hevc = true,
+                pairingToken = connectPairingToken.ifBlank { null },
+                clientId = clientId
+            )
+            android.util.Log.i(
+                "Vela",
+                "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${connectPairingToken.isNotBlank()} ok=$sent"
+            )
+
+            val wasReconnect = hasConnectedOnce || sessionStore.current.isReconnecting
             val pathKind = ConnectionPathClassifier.classify(remoteAddr)
             val connectedLabel = if (wasReconnect) {
                 "已自动重连 · ${pathKind.label}"
@@ -2669,6 +2707,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 "已连接 · ${pathKind.label}"
             }
             sessionStore.onConnected(remoteAddr = remoteAddr, connectedLabel = connectedLabel)
+            sessionStore.setPortrait(spec.isPortrait)
             showToast(connectedLabel, 1800L)
             mainHandler.postDelayed({
                 if (sessionStore.current.isConnected && !intentionalDisconnect && !isDestroyed && !isFinishing) {
@@ -2678,9 +2717,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             acquireLowLatencyWifiLock()
 
             audioPlayer?.setMuted(!sessionStore.current.remoteAudioEnabled)
-            if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
-                clipboardBridge?.start()
-            }
             lifecycleScope.launch(Dispatchers.IO) {
                 client.setDownloadDir(resolveDownloadDir().absolutePath)
             }
@@ -2709,34 +2745,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
             startSessionForegroundService(remoteAddr)
 
-            val (cw, ch) = currentContainerSize()
-            val spec = currentTargetDisplaySpec()
-            lastSentContainerW = cw
-            lastSentContainerH = ch
-            lastSentDisplayW = spec.pixelWidth
-            lastSentDisplayH = spec.pixelHeight
-            lastSentPortrait = spec.isPortrait
-            sessionStore.setPortrait(spec.isPortrait)
-
             videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                attachActiveVideoSurface(surface)
+                attachActiveVideoSurface(surface, allowKeyframeRequest = false)
             }
-
-            val clientId = VelaNativeClient.getClientFingerprint()
-            val sent = client.sendHello(
-                clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                width = spec.pixelWidth,
-                height = spec.pixelHeight,
-                scale = spec.scale,
-                portrait = spec.isPortrait,
-                hevc = true,
-                pairingToken = connectPairingToken.ifBlank { null },
-                clientId = clientId
-            )
-            android.util.Log.i(
-                "Vela",
-                "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${connectPairingToken.isNotBlank()} ok=$sent"
-            )
         }
     }
 
@@ -2744,14 +2755,28 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         android.util.Log.w("Vela", "onDisconnected reason=$reason")
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            helloAckedForCurrentConn = false
             stopClientMicCapture(notifyHost = false)
             stopTelemetryPingLoop()
-            sessionStore.onDisconnected()
             if (videoDecodeRoute.onDisconnected()) {
                 client.detachVideoSurface()
             }
             videoCursorOverlay?.clearShapes()
             clipboardBridge?.stop()
+
+            if (app.vela.android.session.SessionDisconnectClassifier.isAuthRejected(reason)) {
+                reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+                reconnectRunnable = null
+                reconnectBackoff.cancel()
+                val msg = app.vela.android.session.SessionDisconnectClassifier.formatAuthRejectedMessage(
+                    reason = reason,
+                    hadPairingToken = connectPairingToken.isNotBlank()
+                )
+                sessionStore.onAuthRejected(msg)
+                return@post
+            }
+
+            sessionStore.onDisconnected()
             if (!sessionStore.current.isReconnecting) {
                 scheduleAutoReconnect()
             }
@@ -2779,6 +2804,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 val root = JSONObject(json)
                 when {
                     root.has("HelloAck") -> {
+                        helloAckedForCurrentConn = true
+                        hasConnectedOnce = true
+                        reconnectBackoff.reset()
+                        if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
+                            clipboardBridge?.start()
+                        }
                         val o = root.getJSONObject("HelloAck")
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)

@@ -333,6 +333,25 @@ impl QuicConn {
         }
     }
 
+    fn application_close_detail(&self) -> Option<(u64, String)> {
+        match self {
+            Self::Direct { conn, .. } => match conn.close_reason() {
+                Some(quinn::ConnectionError::ApplicationClosed(close)) => Some((
+                    close.error_code.into_inner(),
+                    String::from_utf8_lossy(&close.reason).into_owned(),
+                )),
+                _ => None,
+            },
+            Self::P2p { conn, .. } => match conn.close_reason() {
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => Some((
+                    close.error_code.into_inner(),
+                    String::from_utf8_lossy(&close.reason).into_owned(),
+                )),
+                _ => None,
+            },
+        }
+    }
+
     fn close_with_code(&self, code: u32, reason: &[u8]) {
         match self {
             Self::Direct { conn, .. } => conn.close(code.into(), reason),
@@ -1845,7 +1864,24 @@ impl VelaSession {
             return Ok(prefetched);
         }
         let mut recv = self.ctrl_recv.lock().await;
-        read_control_frame(&mut recv).await
+        match read_control_frame(&mut recv).await {
+            Ok(msg) => Ok(msg),
+            Err(err) => {
+                if let Some((code, reason)) = self.conn.application_close_detail() {
+                    if code == 401 {
+                        return Err(TransportError::Unauthorized(format!(
+                            "host rejected connection (401: {reason})"
+                        )));
+                    }
+                    if code != 0 {
+                        return Err(TransportError::Tls(format!(
+                            "peer closed connection ({code}: {reason})"
+                        )));
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Sends one encoded video frame on its own QUIC unidirectional stream with GOP-epoch fencing.
@@ -3560,12 +3596,15 @@ mod tests {
             })
             .await
             .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), bad_b.recv_control())
+            .await
+            .unwrap()
+            .expect_err("unauthorized client MUST be closed by host");
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), bad_b.recv_control())
-                .await
-                .unwrap()
-                .is_err(),
-            "unauthorized client MUST be closed by host"
+            matches!(err, TransportError::Unauthorized(_))
+                && err.to_string().contains("401")
+                && err.to_string().contains("unauthorized"),
+            "unauthorized peer must receive explicit 401 reason, got: {err}"
         );
 
         // 2. Client A pairs with valid pairing_token -> enrolled and Hello replayed cleanly

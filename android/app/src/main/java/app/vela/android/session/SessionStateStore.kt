@@ -97,7 +97,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 lastError = "",
-                reconnectExhausted = false
+                reconnectExhausted = false,
+                authRejected = false
             )
         }
     }
@@ -124,6 +125,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isConnected = true,
                 isReconnecting = false,
                 reconnectExhausted = false,
+                authRejected = false,
                 lastError = "",
                 connectedAddr = remoteAddr,
                 statusText = connectedLabel,
@@ -185,6 +187,25 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
+    fun onAuthRejected(message: String) {
+        _state.update {
+            it.copy(
+                isConnected = false,
+                hasFirstFrame = false,
+                isReconnecting = false,
+                reconnectExhausted = true,
+                authRejected = true,
+                micStreamingEnabled = false,
+                negotiatedColorPrimaries = null,
+                negotiatedColorTransfer = null,
+                lastError = message,
+                fileTransferBanner = null,
+                axInspectSnapshot = null,
+                statusText = message
+            )
+        }
+    }
+
     fun onAutoReconnectScheduled(attempt: Int, maxAttempts: Int) {
         _state.update {
             it.copy(
@@ -212,6 +233,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isReconnecting = true,
                 reconnectExhausted = false,
+                authRejected = false,
                 lastError = "",
                 statusText = "正在重新连接…"
             )
@@ -223,6 +245,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isReconnecting = true,
                 reconnectExhausted = false,
+                authRejected = false,
                 lastError = if (clearError) "" else it.lastError,
                 statusText = if (clearError) "$label，正在自动恢复连接…" else "$label，正在快速重连…"
             )

@@ -98,6 +98,7 @@ data class SessionUiState(
     val hasFirstFrame: Boolean = false,
     val isReconnecting: Boolean = false,
     val reconnectExhausted: Boolean = false,
+    val authRejected: Boolean = false,
     val liveFps: Int = 0,
     val liveStillActive: Boolean = false,
     val thermalThrottled: Boolean = false,
@@ -201,5 +202,33 @@ object SessionControlParser {
             text = text,
             actions = actions
         )
+    }
+}
+
+/**
+ * Classifies disconnect reasons emitted by Rust `vela-transport` / JNI so non-retriable mTLS
+ * authorization rejections stop auto-reconnect immediately with actionable user guidance.
+ */
+object SessionDisconnectClassifier {
+    fun isAuthRejected(reason: String): Boolean {
+        val lower = reason.lowercase(java.util.Locale.US)
+        return lower.contains("401") ||
+            lower.contains("unauthorized") ||
+            lower.contains("client_upgrade_required") ||
+            lower.contains("auth_timeout") ||
+            lower.contains("auth_read_failed") ||
+            lower.contains("peer_id_mismatch")
+    }
+
+    fun formatAuthRejectedMessage(reason: String, hadPairingToken: Boolean): String {
+        val lower = reason.lowercase(java.util.Locale.US)
+        return when {
+            lower.contains("client_upgrade_required") ->
+                "客户端版本过低，请升级到 Vela v0.5+ 后重新扫码配对"
+            hadPairingToken ->
+                "配对令牌已失效或被主机拒绝，请返回重新扫描主机最新二维码"
+            else ->
+                "主机已启用 v0.5 安全配对，请返回重新扫描主机二维码"
+        }
     }
 }

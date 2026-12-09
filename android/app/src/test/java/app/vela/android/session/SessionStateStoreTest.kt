@@ -205,4 +205,28 @@ class SessionStateStoreTest {
         assertNull(store.current.negotiatedColorPrimaries)
         assertNull(store.current.negotiatedColorTransfer)
     }
+
+    @Test
+    fun authRejectionClassifierAndStoreStopReconnectWithClearGuidance() {
+        assertTrue(SessionDisconnectClassifier.isAuthRejected("unauthorized peer: host rejected connection (401: unauthorized)"))
+        assertTrue(SessionDisconnectClassifier.isAuthRejected("401: client_upgrade_required_v0_5"))
+        assertFalse(SessionDisconnectClassifier.isAuthRejected("QUIC read error: connection lost"))
+
+        val noTokenMsg = SessionDisconnectClassifier.formatAuthRejectedMessage("401: unauthorized", hadPairingToken = false)
+        assertTrue(noTokenMsg.contains("扫描") && noTokenMsg.contains("二维码"))
+        val expiredTokenMsg = SessionDisconnectClassifier.formatAuthRejectedMessage("401: unauthorized", hadPairingToken = true)
+        assertTrue(expiredTokenMsg.contains("令牌") && expiredTokenMsg.contains("二维码"))
+
+        val store = SessionStateStore()
+        store.onConnected("192.168.1.62:47890", "已连接")
+        store.onAuthRejected(noTokenMsg)
+        assertFalse(store.current.isConnected)
+        assertFalse(store.current.isReconnecting)
+        assertTrue(store.current.reconnectExhausted)
+        assertTrue(store.current.authRejected)
+        assertEquals(noTokenMsg, store.current.statusText)
+
+        store.onManualReconnectStarted()
+        assertFalse(store.current.authRejected)
+    }
 }
