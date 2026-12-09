@@ -77,9 +77,19 @@ EOF
 if [[ "$VELA_SKIP_SIGN" == "1" ]]; then
     echo "[vela] Skipping code signing (VELA_SKIP_SIGN=1)."
 else
-    SIGN_IDENTITY="${VELA_CODESIGN_IDENTITY:--}"
+    LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+    DEFAULT_LOCAL_IDENTITY="Vela Local Code Signing"
+    if [[ -n "${VELA_CODESIGN_IDENTITY:-}" ]]; then
+        SIGN_IDENTITY="$VELA_CODESIGN_IDENTITY"
+    elif [[ -f "$LOGIN_KEYCHAIN" ]] && /usr/bin/security find-identity -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$DEFAULT_LOCAL_IDENTITY\""; then
+        SIGN_IDENTITY="$DEFAULT_LOCAL_IDENTITY"
+    else
+        SIGN_IDENTITY="-"
+    fi
     echo "[vela] Signing $APP_DIR (identity=$SIGN_IDENTITY)..."
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+    /usr/bin/xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
+    /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --timestamp=none --identifier "app.vela.host" "$APP_DIR"
+    /usr/bin/codesign --verify --deep --strict --all-architectures "$APP_DIR"
 fi
 
 echo "[vela] Ready: $APP_DIR"

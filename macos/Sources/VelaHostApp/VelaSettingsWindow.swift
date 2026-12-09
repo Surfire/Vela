@@ -451,7 +451,12 @@ private struct VelaGeneralSettingsTab: View {
                     }
 
                     if updateStore.isAdHocBuild {
-                        Text("当前为社区 Ad-hoc 构建，发现新版本时将打开 GitHub Releases 下载最新 DMG。")
+                        Text("当前为社区 Ad-hoc 构建，发现新版本时将打开 GitHub Releases。运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并永久保留系统权限。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if updateStore.isLocalSignerBuild {
+                        Text("已绑定本机签名证书（\(VelaUpdater.localSignerCommonName)），后续原位更新将自动重签并保留辅助功能与录屏权限。")
                             .font(.system(size: 10.5))
                             .foregroundStyle(palette.inkTertiary)
                             .fixedSize(horizontal: false, vertical: true)

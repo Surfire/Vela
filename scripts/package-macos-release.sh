@@ -31,7 +31,7 @@ trap 'rm -rf "$work"' EXIT
 app="$work/VelaHost.app"
 
 if [ "$ALLOW_UNSIGNED" = "1" ]; then
-    VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
+    VELA_CODESIGN_IDENTITY="-" VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
 else
     VELA_SKIP_SIGN=1 VELA_BUILD_APP_DIR="$app" scripts/build-macos-app.sh
     set -- --force --deep --sign "$VELA_SIGN_IDENTITY" --options runtime --timestamp

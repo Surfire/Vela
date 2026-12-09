@@ -227,6 +227,12 @@ public struct VelaUpdateError: LocalizedError, Sendable {
     }
 }
 
+public enum VelaSigningModeSummary: Equatable, Sendable {
+    case releaseSigned
+    case localSigner(String)
+    case adHoc
+}
+
 // MARK: - Transport Guard
 
 private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -250,6 +256,11 @@ private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unch
 public final class VelaUpdater: Sendable {
     public static let defaultVersion = "0.5.0"
     public static let defaultBuild = "5"
+    public static let bundleIdentifier = "app.vela.host"
+    public static let localSignerCommonName = "Vela Local Code Signing"
+    public static let localSignerCommonNames: Set<String> = [
+        "Vela Local Code Signing",
+    ]
     public static let manifestAssetName = "vela-update-macos.json"
     public static let allowedDownloadHosts: Set<String> = [
         "github.com",
@@ -295,6 +306,32 @@ public final class VelaUpdater: Sendable {
             return false
         }
         return allowedMetadataHosts.contains(host)
+    }
+
+    /// Strict pinned check for community / local-signer in-place updates so they only
+    /// accept archives hosted under the official `Surfire/Vela` GitHub Releases path.
+    public static func isPinnedOfficialReleaseURL(_ url: URL) -> Bool {
+        guard isAllowedDownloadURL(url),
+              let host = url.host?.lowercased(),
+              host == "github.com" else {
+            return false
+        }
+        return url.path.hasPrefix("/Surfire/Vela/releases/")
+    }
+
+    /// Returns `true` when `commonName` matches Vela's persistent local code-signing identity.
+    public static func isLocalSignerCommonName(_ commonName: String?) -> Bool {
+        guard let name = commonName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else {
+            return false
+        }
+        return localSignerCommonNames.contains(name)
+    }
+
+    private enum SigningMode {
+        case releaseSigned(requirement: SecRequirement, bundleId: String?)
+        case localSigner(requirement: SecRequirement, bundleId: String?, signerName: String)
+        case adHoc
     }
 
     private static let manifestByteLimit = 256 * 1024
@@ -358,10 +395,41 @@ public final class VelaUpdater: Sendable {
         return URL(string: "https://github.com/Surfire/Vela/releases/latest")!
     }
 
-    /// Returns `true` when running from a `.app` bundle with a non-ad-hoc certificate chain.
+    /// Returns `true` when running from a `.app` bundle with a non-ad-hoc certificate chain
+    /// (either Developer ID / release-signed or a persistent local code-signing identity).
     public func isStablySignedApp() -> Bool {
-        guard bundleURL.pathExtension == "app" else { return false }
-        return (try? runningSigningIdentity()) != nil
+        switch runningSigningMode() {
+        case .releaseSigned, .localSigner:
+            return true
+        case .adHoc:
+            return false
+        }
+    }
+
+    /// Returns `true` when running from a `.app` bundle signed with the local code-signing certificate.
+    public func isLocalSignerSigned() -> Bool {
+        if case .localSigner = runningSigningMode() {
+            return true
+        }
+        return false
+    }
+
+    /// Inspects the signing mode of an on-disk `.app` bundle (for diagnostics and verification).
+    public static func inspectSigningMode(at bundleURL: URL) -> VelaSigningModeSummary {
+        guard bundleURL.pathExtension == "app" else { return .adHoc }
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode else {
+            return .adHoc
+        }
+        switch signingMode(for: staticCode) {
+        case .releaseSigned:
+            return .releaseSigned
+        case let .localSigner(_, _, signerName):
+            return .localSigner(signerName)
+        case .adHoc:
+            return .adHoc
+        }
     }
 
     // MARK: - Pure Testable Manifest & Digest Helpers
@@ -520,8 +588,14 @@ public final class VelaUpdater: Sendable {
     // MARK: - Network Check
 
     public func checkForUpdates(channel: VelaUpdateChannel) async throws -> VelaUpdateCheckResult {
-        let stablySigned = isStablySignedApp()
-        let isAdHoc = !stablySigned
+        let mode = runningSigningMode()
+        let isAdHoc: Bool
+        switch mode {
+        case .releaseSigned, .localSigner:
+            isAdHoc = false
+        case .adHoc:
+            isAdHoc = true
+        }
 
         let manifestURL: URL
         switch channel {
@@ -542,7 +616,7 @@ public final class VelaUpdater: Sendable {
             ) else {
                 return VelaUpdateCheckResult(
                     release: nil,
-                    installableInPlace: stablySigned,
+                    installableInPlace: !isAdHoc,
                     isAdHocBuild: isAdHoc
                 )
             }
@@ -560,23 +634,50 @@ public final class VelaUpdater: Sendable {
             currentVersion: Self.currentAppVersion(),
             currentBuild: Self.currentAppBuild()
         )
+        let canInstall: Bool
+        switch mode {
+        case .releaseSigned:
+            canInstall = true
+        case .localSigner:
+            canInstall = candidate.map { Self.isPinnedOfficialReleaseURL($0.url) } ?? true
+        case .adHoc:
+            canInstall = false
+        }
         return VelaUpdateCheckResult(
             release: candidate,
-            installableInPlace: stablySigned,
+            installableInPlace: canInstall,
             isAdHocBuild: isAdHoc
         )
     }
 
-    // MARK: - Verified Atomic In-Place Install (Stably Signed .app Only)
+    // MARK: - Verified Atomic In-Place Install (Release-Signed or Local-Signer .app)
 
     /// Downloads the release ZIP, verifies `CryptoKit.SHA256` strictly BEFORE touching the app bundle,
-    /// validates code signature against the running app's designated requirement, and atomically swaps
-    /// the `.app` bundle with automatic rollback if post-swap verification fails.
+    /// validates (and in local-signer mode, automatically re-signs with the user's persistent local
+    /// certificate so macOS TCC preserves permissions) against the running app's designated requirement,
+    /// and atomically swaps the `.app` bundle with automatic rollback if post-swap verification fails.
     public func installInPlace(_ release: VelaReleaseManifest) async throws -> URL {
         guard bundleURL.pathExtension == "app" else {
             throw VelaUpdateError("当前非 .app 安装包运行，请前往 GitHub Releases 手动下载更新。")
         }
-        let (requirement, expectedBundleId) = try runningSigningIdentity()
+        let requirement: SecRequirement
+        let expectedBundleId: String?
+        let localSignerName: String?
+        switch runningSigningMode() {
+        case let .releaseSigned(req, bundleId):
+            requirement = req
+            expectedBundleId = bundleId
+            localSignerName = nil
+        case let .localSigner(req, bundleId, signerName):
+            guard Self.isPinnedOfficialReleaseURL(release.url) else {
+                throw VelaUpdateError("本地签名模式的原位更新仅允许从官方 GitHub Releases 下载。")
+            }
+            requirement = req
+            expectedBundleId = bundleId
+            localSignerName = signerName
+        case .adHoc:
+            throw VelaUpdateError("当前为 Ad-hoc 签名版本，请先运行 scripts/setup-local-signing.sh 绑定本机证书，或前往 GitHub Releases 手动下载更新。")
+        }
 
         guard Self.isAllowedDownloadURL(release.url) else {
             throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
@@ -625,6 +726,19 @@ public final class VelaUpdater: Sendable {
         }
 
         Self.clearQuarantine(at: stagedApp)
+        if let localSignerName {
+            let targetBundleId = expectedBundleId ?? Self.bundleIdentifier
+            try Self.verifyCommunityBundle(
+                at: stagedApp,
+                expectedBundleId: targetBundleId,
+                release: release
+            )
+            try Self.resignWithLocalSigner(
+                at: stagedApp,
+                identity: localSignerName,
+                bundleId: targetBundleId
+            )
+        }
         try Self.verifySignedBundle(
             at: stagedApp,
             requirement: requirement,
@@ -777,21 +891,34 @@ public final class VelaUpdater: Sendable {
         return fileURL
     }
 
-    private func runningSigningIdentity() throws -> (SecRequirement, String?) {
-        var running: SecCode?
-        var staticCode: SecStaticCode?
+    private static func signingMode(for staticCode: SecStaticCode) -> SigningMode {
         var requirement: SecRequirement?
-        guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
-              SecCodeCopyStaticCode(running, [], &staticCode) == errSecSuccess, let staticCode,
-              SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) == errSecSuccess, let requirement else {
-            throw VelaUpdateError("无法读取当前应用签名信息。")
-        }
-        let info = try Self.signingInfo(staticCode)
-        guard let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], !certs.isEmpty else {
-            throw VelaUpdateError("当前为 Ad-hoc 签名版本，请前往 GitHub Releases 手动下载更新。")
+        guard SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) == errSecSuccess,
+              let requirement,
+              let info = try? signingInfo(staticCode),
+              let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = certs.first else {
+            return .adHoc
         }
         let bundleId = info[kSecCodeInfoIdentifier as String] as? String
-        return (requirement, bundleId)
+        var commonName: CFString?
+        if SecCertificateCopyCommonName(leaf, &commonName) == errSecSuccess,
+           let name = commonName as String?,
+           isLocalSignerCommonName(name) {
+            return .localSigner(requirement: requirement, bundleId: bundleId, signerName: name)
+        }
+        return .releaseSigned(requirement: requirement, bundleId: bundleId)
+    }
+
+    private func runningSigningMode() -> SigningMode {
+        guard bundleURL.pathExtension == "app" else { return .adHoc }
+        var running: SecCode?
+        var staticCode: SecStaticCode?
+        guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
+              SecCodeCopyStaticCode(running, [], &staticCode) == errSecSuccess, let staticCode else {
+            return .adHoc
+        }
+        return Self.signingMode(for: staticCode)
     }
 
     private static func signingInfo(_ code: SecStaticCode) throws -> [String: Any] {
@@ -814,6 +941,58 @@ public final class VelaUpdater: Sendable {
         }
     }
 
+    /// Verifies structural code-signature integrity, Bundle Identifier, and plist version/build
+    /// of an extracted community (ad-hoc or release) `.app` before local re-signing.
+    public static func verifyCommunityBundle(
+        at url: URL,
+        expectedBundleId: String = bundleIdentifier,
+        release: VelaReleaseManifest
+    ) throws {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, validationFlags, nil) == errSecSuccess else {
+            throw VelaUpdateError("下载的 VelaHost.app 未通过 macOS 代码完整性校验。")
+        }
+        let info = try signingInfo(code)
+        let plist = info[kSecCodeInfoPList as String] as? [String: Any]
+        guard plist?["CFBundleIdentifier"] as? String == expectedBundleId else {
+            throw VelaUpdateError("下载的应用 Bundle Identifier 与预期不一致。")
+        }
+        if let actualId = info[kSecCodeInfoIdentifier as String] as? String,
+           actualId != expectedBundleId {
+            throw VelaUpdateError("下载的应用代码签名 Identifier 与预期不一致。")
+        }
+        try verifyBundlePlist(plist, matches: release)
+    }
+
+    /// Re-signs a staged `.app` bundle with the user's persistent local code-signing identity
+    /// so macOS TCC preserves Accessibility and Screen Recording permissions across in-place updates.
+    public static func resignWithLocalSigner(
+        at bundleURL: URL,
+        identity: String = localSignerCommonName,
+        bundleId: String = bundleIdentifier
+    ) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        proc.arguments = [
+            "--force",
+            "--sign", identity,
+            "--timestamp=none",
+            "--identifier", bundleId,
+            bundleURL.path,
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw VelaUpdateError("本地证书自动重签失败：\(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+    }
+
     private static func verifySignedBundle(
         at url: URL,
         requirement: SecRequirement,
@@ -833,6 +1012,27 @@ public final class VelaUpdater: Sendable {
         }
         let plist = info[kSecCodeInfoPList as String] as? [String: Any]
         try verifyBundlePlist(plist, matches: release)
+    }
+
+    /// Verifies that `candidateBundleURL` satisfies `referenceBundleURL`'s exact designated
+    /// requirement (the same check macOS TCC performs to preserve permissions across updates).
+    public static func verifyBundle(_ candidateBundleURL: URL, satisfiesDesignatedRequirementOf referenceBundleURL: URL, release: VelaReleaseManifest) throws {
+        var refCode: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(referenceBundleURL as CFURL, [], &refCode) == errSecSuccess,
+              let refCode,
+              SecCodeCopyDesignatedRequirement(refCode, [], &requirement) == errSecSuccess,
+              let requirement else {
+            throw VelaUpdateError("无法读取参考应用包的签名要求。")
+        }
+        let refInfo = try signingInfo(refCode)
+        let expectedBundleId = refInfo[kSecCodeInfoIdentifier as String] as? String
+        try verifySignedBundle(
+            at: candidateBundleURL,
+            requirement: requirement,
+            expectedBundleId: expectedBundleId,
+            release: release
+        )
     }
 
     private static func extractZipArchive(_ archive: URL, into directory: URL) throws {
@@ -929,6 +1129,7 @@ public final class VelaUpdateStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
 
     public let isAdHocBuild: Bool
+    public let isLocalSignerBuild: Bool
     public let currentVersion: String
 
     private let defaults: UserDefaults
@@ -946,6 +1147,7 @@ public final class VelaUpdateStore: ObservableObject {
         self.currentVersion = currentVersion ?? VelaUpdater.currentAppVersion()
         let stablySigned = updater.isStablySignedApp()
         self.isAdHocBuild = !stablySigned
+        self.isLocalSignerBuild = updater.isLocalSignerSigned()
         self.installableInPlace = stablySigned
 
         if let rawChannel = defaults.string(forKey: Self.channelKey),

@@ -2707,6 +2707,159 @@ final class VelaHostCoreTests: XCTestCase {
         )
     }
 
+    func testVelaUpdaterLocalSignerRecognitionAndPinnedReleaseURLs() {
+        XCTAssertEqual(VelaUpdater.bundleIdentifier, "app.vela.host")
+        XCTAssertEqual(VelaUpdater.localSignerCommonName, "Vela Local Code Signing")
+
+        // Local signer CN matching
+        XCTAssertTrue(VelaUpdater.isLocalSignerCommonName("Vela Local Code Signing"))
+        XCTAssertTrue(VelaUpdater.isLocalSignerCommonName("  Vela Local Code Signing \n"))
+        XCTAssertFalse(VelaUpdater.isLocalSignerCommonName(nil))
+        XCTAssertFalse(VelaUpdater.isLocalSignerCommonName(""))
+        XCTAssertFalse(VelaUpdater.isLocalSignerCommonName("Developer ID Application: Example"))
+        XCTAssertFalse(VelaUpdater.isLocalSignerCommonName("Lumen Local Code Signing"))
+
+        // Community / local-signer in-place updates must be pinned to official Surfire/Vela releases
+        XCTAssertTrue(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-macos-arm64.zip")!
+            )
+        )
+        XCTAssertFalse(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://github.com/OtherOrg/Vela/releases/download/v0.5.0/Vela-macos-arm64.zip")!
+            )
+        )
+        XCTAssertFalse(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://objects.githubusercontent.com/github-production-release-asset/Vela.zip")!
+            )
+        )
+        XCTAssertFalse(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "http://github.com/Surfire/Vela/releases/download/v0.5.0/Vela.zip")!
+            )
+        )
+
+        // Non-.app path reports adHoc signing mode
+        let nonAppURL = URL(fileURLWithPath: "/usr/bin/true")
+        XCTAssertEqual(VelaUpdater.inspectSigningMode(at: nonAppURL), .adHoc)
+    }
+
+    func testVelaUpdaterCommunityBundleVerificationAndLocalSignerResignRoundtrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-signing-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeMinimalBundle(name: String, version: String, build: String, signIdentity: String) throws -> URL {
+            let appURL = tempDir.appendingPathComponent("\(name).app", isDirectory: true)
+            let macosDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            try FileManager.default.createDirectory(at: macosDir, withIntermediateDirectories: true)
+            let execURL = macosDir.appendingPathComponent("VelaHost")
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: execURL)
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>CFBundleExecutable</key><string>VelaHost</string>
+                <key>CFBundleIdentifier</key><string>app.vela.host</string>
+                <key>CFBundlePackageType</key><string>APPL</string>
+                <key>CFBundleShortVersionString</key><string>\(version)</string>
+                <key>CFBundleVersion</key><string>\(build)</string>
+            </dict>
+            </plist>
+            """
+            try plist.write(
+                to: appURL.appendingPathComponent("Contents/Info.plist"),
+                atomically: true,
+                encoding: .utf8
+            )
+            let signProc = Process()
+            signProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            signProc.arguments = [
+                "--force",
+                "--sign", signIdentity,
+                "--timestamp=none",
+                "--identifier", VelaUpdater.bundleIdentifier,
+                appURL.path,
+            ]
+            signProc.standardInput = FileHandle.nullDevice
+            signProc.standardOutput = FileHandle.nullDevice
+            let errPipe = Pipe()
+            signProc.standardError = errPipe
+            try signProc.run()
+            signProc.waitUntilExit()
+            if signProc.terminationStatus != 0 {
+                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                XCTFail("codesign failed for \(name) (\(signIdentity)): \(err)")
+            }
+            return appURL
+        }
+
+        let validSha = String(repeating: "cd", count: 32)
+        let release = VelaReleaseManifest(
+            version: "0.5.1",
+            build: "6",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.5.1/Vela-macos-arm64.zip")!,
+            sha256: validSha,
+            notes: "test"
+        )
+
+        // 1. Ad-hoc community bundle passes structural integrity + plist checks, reports .adHoc
+        let candidateApp = try makeMinimalBundle(name: "Candidate", version: "0.5.1", build: "6", signIdentity: "-")
+        XCTAssertEqual(VelaUpdater.inspectSigningMode(at: candidateApp), .adHoc)
+        XCTAssertNoThrow(try VelaUpdater.verifyCommunityBundle(at: candidateApp, release: release))
+
+        // Wrong bundle ID must be rejected
+        XCTAssertThrowsError(
+            try VelaUpdater.verifyCommunityBundle(at: candidateApp, expectedBundleId: "app.other.host", release: release)
+        )
+
+        // 2. When the local code-signing certificate is installed on this Mac, verify full local-signer
+        //    re-signing and SecStaticCodeCheckValidity designated-requirement continuity across versions.
+        let findProc = Process()
+        findProc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        findProc.arguments = ["find-identity", "-p", "codesigning", "\(NSHomeDirectory())/Library/Keychains/login.keychain-db"]
+        let outPipe = Pipe()
+        findProc.standardOutput = outPipe
+        findProc.standardError = FileHandle.nullDevice
+        try findProc.run()
+        findProc.waitUntilExit()
+        let identitiesOutput = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+        guard identitiesOutput.contains("\"\(VelaUpdater.localSignerCommonName)\"") else {
+            return
+        }
+
+        let referenceApp = try makeMinimalBundle(
+            name: "InstalledOld",
+            version: "0.5.0",
+            build: "5",
+            signIdentity: VelaUpdater.localSignerCommonName
+        )
+        XCTAssertEqual(
+            VelaUpdater.inspectSigningMode(at: referenceApp),
+            .localSigner(VelaUpdater.localSignerCommonName)
+        )
+
+        // Before re-signing, the ad-hoc candidate MUST fail the installed app's designated requirement
+        XCTAssertThrowsError(
+            try VelaUpdater.verifyBundle(candidateApp, satisfiesDesignatedRequirementOf: referenceApp, release: release)
+        )
+
+        // After re-signing with the same local certificate, it MUST satisfy the exact designated requirement
+        try VelaUpdater.resignWithLocalSigner(at: candidateApp, identity: VelaUpdater.localSignerCommonName)
+        XCTAssertEqual(
+            VelaUpdater.inspectSigningMode(at: candidateApp),
+            .localSigner(VelaUpdater.localSignerCommonName)
+        )
+        XCTAssertNoThrow(
+            try VelaUpdater.verifyBundle(candidateApp, satisfiesDesignatedRequirementOf: referenceApp, release: release)
+        )
+    }
+
     // MARK: - Wave 2 Modular Architecture: WorkspaceProfileStore, WindowOrchestrator, SessionTelemetry
 
     func testWorkspaceProfileStorePersistencePerDeviceIsolationPermissionsAndCorruptionRecovery() throws {
