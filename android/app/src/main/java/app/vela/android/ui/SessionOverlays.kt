@@ -345,11 +345,13 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(notice.reason, fontSize = 13.sp, color = VelaColors.TextPrimary, modifier = Modifier.weight(1f))
-                TextButton(onClick = { onConfirmFocusBorrow(notice.xNorm, notice.yNorm) }) {
-                    Text("借用焦点", color = VelaColors.AccentCyan)
+                if (notice.xNorm >= 0f && notice.yNorm >= 0f) {
+                    TextButton(onClick = { onConfirmFocusBorrow(notice.xNorm, notice.yNorm) }) {
+                        Text("借用焦点", color = VelaColors.AccentCyan)
+                    }
                 }
                 TextButton(onClick = onDismissFocusBorrow) {
-                    Text("取消", color = VelaColors.TextSecondary)
+                    Text(if (notice.xNorm >= 0f) "取消" else "知道了", color = VelaColors.TextSecondary)
                 }
             }
         }
@@ -396,7 +398,12 @@ fun BoxScope.SessionTelemetryHudOverlay(
         } else {
             null
         }
-        val fpsLabel = if (t.stillActive) "4:4:4" else "${t.effectiveFps}fps"
+        val fpsLabel = when {
+            t.stillActive -> "4:4:4"
+            t.effectiveFps in 1..9 && t.clientFps in 1..9 -> "静止 (${t.effectiveFps}fps)"
+            t.effectiveFps == 0 -> "静止"
+            else -> "${t.effectiveFps}fps"
+        }
         val pathDotColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
 
         Surface(
@@ -762,7 +769,12 @@ fun SessionMoreSheetContent(
     val hasPulledWindows = windowsList.any { it.onVirtual }
     val pathKind = remember(uiState.connectedAddr) { ConnectionPathClassifier.classify(uiState.connectedAddr) }
     val primaryStatusLine = if (uiState.isConnected) {
-        if (!uiState.liveStillActive && uiState.liveFps > 0) "已连接 · ${uiState.liveFps}fps" else "已连接"
+        when {
+            uiState.liveStillActive -> "已连接 · 4:4:4"
+            uiState.liveFps >= 10 -> "已连接 · ${uiState.liveFps}fps"
+            uiState.liveFps > 0 -> "已连接 · 静止省电"
+            else -> "已连接"
+        }
     } else {
         uiState.statusText
     }

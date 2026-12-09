@@ -78,6 +78,7 @@ public final class HostSessionController: @unchecked Sendable {
     private var screenUnlockedObserver: NSObjectProtocol?
     private var sessionGeneration: UInt64 = 0
     private var explicitDisconnectReceived = false
+    private var lastAccessibilityWarnUptime: TimeInterval = 0
     private var isClientConnected = false
     private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
     private var pendingLockedDisplaySpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, codec: VelaVideoCodec)?
@@ -797,6 +798,21 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .pointerButton(x, y, btn, down, useCur):
             let bounds = snapshotDisplayBounds()
+            if down && !inputEngine.isAccessibilityTrusted() {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastAccessibilityWarnUptime >= 3.0 {
+                    lastAccessibilityWarnUptime = now
+                    print("[vela-host] Warning: Accessibility permission not granted; CGEvent clicks will be dropped by macOS")
+                    if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 缺少辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能 中重新勾选 Vela Host",
+                        xNorm: -1.0,
+                        yNorm: -1.0
+                    ) {
+                        sendControl(notice)
+                    }
+                }
+                return
+            }
             if down {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
@@ -805,8 +821,15 @@ public final class HostSessionController: @unchecked Sendable {
                 displayBounds: bounds, forceBorrow: false
             )
             if !ok {
-                if down, let notice = ProtocolCodec.focusRequiredNotice(reason: "Mac 物理键鼠活跃中，点此临时借用焦点", xNorm: x, yNorm: y) {
-                    sendControl(notice)
+                if down {
+                    let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+                    if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                        xNorm: targetNorm.xNorm,
+                        yNorm: targetNorm.yNorm
+                    ) {
+                        sendControl(notice)
+                    }
                 } else if !down && btn == .left {
                     // Suppress recordRemoteInput & scheduleEditableFocusProbe on mouse-up when mouse-down was rejected.
                     lastLeftDownPoint = nil

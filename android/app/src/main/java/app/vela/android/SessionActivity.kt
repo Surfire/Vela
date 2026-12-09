@@ -267,6 +267,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var helloAckedForCurrentConn = false
     private var hasConnectedOnce = false
     private var reconnectRunnable: Runnable? = null
+    private var focusNoticeDismissRunnable: Runnable? = null
     private var connectGeneration = 0
     private var connectCandidates: List<String> = emptyList()
     private var rfbCandidates: List<String> = emptyList()
@@ -2983,13 +2984,18 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                     root.has("FocusRequiredNotice") -> {
                         val o = root.getJSONObject("FocusRequiredNotice")
-                        sessionStore.setFocusNotice(
-                            FocusBorrowNotice(
-                                reason = o.optString("reason"),
-                                xNorm = o.optDouble("x_norm", 0.5).toFloat(),
-                                yNorm = o.optDouble("y_norm", 0.5).toFloat()
-                            )
+                        val notice = FocusBorrowNotice(
+                            reason = o.optString("reason"),
+                            xNorm = o.optDouble("x_norm", 0.5).toFloat(),
+                            yNorm = o.optDouble("y_norm", 0.5).toFloat()
                         )
+                        sessionStore.setFocusNotice(notice)
+                        focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+                        if (notice.xNorm >= 0f && notice.yNorm >= 0f) {
+                            val dismiss = Runnable { sessionStore.setFocusNotice(null) }
+                            focusNoticeDismissRunnable = dismiss
+                            mainHandler.postDelayed(dismiss, 4500L)
+                        }
                     }
                     root.has("WindowListResponse") -> {
                         val arr = root.getJSONObject("WindowListResponse").getJSONArray("windows")

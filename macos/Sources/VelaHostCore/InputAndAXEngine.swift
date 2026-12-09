@@ -69,6 +69,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var semanticHandledButtons: Set<VelaMouseButton> = []
     private var pressedKeycodes: Set<UInt16> = []
     private var focusBorrowSnapshot: FocusBorrowSnapshot?
+    private var lastClickUptime: TimeInterval = 0
+    private var lastClickPoint: CGPoint = .zero
+    private var lastClickButton: VelaMouseButton?
+    private var activeClickCount: Int64 = 1
     private var isStylusDown: Bool = false
     private var isStylusBarrelDown: Bool = false
     private var isStylusInProximity: Bool = false
@@ -180,6 +184,27 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Computes macOS `CGEventField.mouseEventClickState` (1=single, 2=double, 3=triple) for both
+    /// mouse-down and matching mouse-up events so AppKit/Chromium/Electron treat clicks natively.
+    public static func computeNextClickState(
+        previousUptime: TimeInterval,
+        previousPoint: CGPoint,
+        previousButton: VelaMouseButton?,
+        previousCount: Int64,
+        currentUptime: TimeInterval,
+        currentPoint: CGPoint,
+        button: VelaMouseButton,
+        maxIntervalSec: TimeInterval = 0.5,
+        maxDistancePt: CGFloat = 5.0
+    ) -> Int64 {
+        let withinTime = previousUptime > 0 && currentUptime >= previousUptime && (currentUptime - previousUptime) <= maxIntervalSec
+        let withinDist = hypot(currentPoint.x - previousPoint.x, currentPoint.y - previousPoint.y) <= maxDistancePt
+        if previousButton == button && withinTime && withinDist {
+            return min(3, max(1, previousCount + 1))
+        }
+        return 1
+    }
+
     public func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
     }
@@ -219,6 +244,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         semanticHandledButtons.removeAll()
         pressedKeycodes.removeAll()
         focusBorrowSnapshot = nil
+        lastClickUptime = 0
+        lastClickButton = nil
+        activeClickCount = 1
         isStylusDown = false
         isStylusBarrelDown = false
         isStylusInProximity = false
@@ -383,14 +411,45 @@ public final class InputAndAXEngine: @unchecked Sendable {
             }
         }()
 
-        // Direct Touch tap: snap the visible macOS cursor sprite immediately before mouse-down.
-        if !useCurrentPos && down {
-            if let moveEv = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        // Ensure macOS WindowServer & Chromium/AppKit hover/hit-test state is positioned at `pt`
+        // before mouse-down (both for Direct Touch taps and Trackpad clicks after cursor drifted).
+        if down {
+            let needsWarp: Bool
+            if !useCurrentPos {
+                needsWarp = true
+            } else if let liveLoc = CGEvent(source: nil)?.location {
+                needsWarp = hypot(liveLoc.x - pt.x, liveLoc.y - pt.y) > 2.0
+            } else {
+                needsWarp = true
+            }
+            if needsWarp, let moveEv = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                 moveEv.post(tap: .cgSessionEventTap)
             }
         }
 
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let clickState: Int64 = stateLock.withLock {
+            if down {
+                let nextCount = Self.computeNextClickState(
+                    previousUptime: lastClickUptime,
+                    previousPoint: lastClickPoint,
+                    previousButton: lastClickButton,
+                    previousCount: activeClickCount,
+                    currentUptime: nowUptime,
+                    currentPoint: pt,
+                    button: button
+                )
+                lastClickUptime = nowUptime
+                lastClickPoint = pt
+                lastClickButton = button
+                activeClickCount = nextCount
+                return nextCount
+            }
+            return max(1, activeClickCount)
+        }
+
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
             ev.post(tap: .cgSessionEventTap)
         }
 
@@ -1310,6 +1369,16 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let pt = virtualCursorPos
         stateLock.unlock()
         return displayBounds.contains(pt) ? pt : CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+    }
+
+    /// Returns the current virtual cursor's normalized `(xNorm, yNorm)` inside `displayBounds`
+    /// (or `(0.5, 0.5)` if unset).
+    public func currentVirtualCursorNormalized(in displayBounds: CGRect) -> (xNorm: Double, yNorm: Double) {
+        guard displayBounds.width > 1, displayBounds.height > 1 else { return (0.5, 0.5) }
+        let pt = currentVirtualCursorPoint(in: displayBounds)
+        let xNorm = max(0.0, min(1.0, (pt.x - displayBounds.minX) / displayBounds.width))
+        let yNorm = max(0.0, min(1.0, (pt.y - displayBounds.minY) / displayBounds.height))
+        return (xNorm, yNorm)
     }
 
     /// Returns the current virtual cursor's normalized Y inside `displayBounds` (or 0.5 if unset).

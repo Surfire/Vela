@@ -75,10 +75,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 if [[ "$VELA_SKIP_SIGN" == "1" ]]; then
-    echo "[vela] Skipping ad-hoc signing (VELA_SKIP_SIGN=1)."
+    echo "[vela] Skipping code signing (VELA_SKIP_SIGN=1)."
 else
-    echo "[vela] Ad-hoc signing $APP_DIR..."
-    codesign --force --deep --sign - "$APP_DIR"
+    SIGN_IDENTITY="${VELA_CODESIGN_IDENTITY:--}"
+    echo "[vela] Signing $APP_DIR (identity=$SIGN_IDENTITY)..."
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
 fi
 
 echo "[vela] Ready: $APP_DIR"

@@ -59,7 +59,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public static let maxKeyFrameIntervalFrames: Int = 600
     public static let maxKeyFrameIntervalSeconds: Double = 10.0
     public static let idleStillDelayMs: Int = 250
-    public static let autoStillOverlayEnabled = true
+    // Keep off by default on macOS: SCScreenshotManager.captureImage spawns a fresh SCStream
+    // (hammering replayd/TCC ~10x/s, burning CPU on PNG encode, and self-triggering a 2-3fps loop).
+    public static let autoStillOverlayEnabled = false
 
     public static let videoFlagKeyframe: UInt8 = 0x01
     public static let videoFlagDisposable: UInt8 = 0x02

@@ -930,7 +930,7 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalFrames, 600)
         XCTAssertEqual(CapturePipeline.maxKeyFrameIntervalSeconds, 10.0)
         XCTAssertEqual(CapturePipeline.idleStillDelayMs, 250)
-        XCTAssertTrue(CapturePipeline.autoStillOverlayEnabled)
+        XCTAssertFalse(CapturePipeline.autoStillOverlayEnabled, "SCScreenshotManager 250ms auto-still must stay disabled by default to prevent macOS replayd/TCC 2-3fps feedback storms")
 
         // Verify DataRateLimits (~1.35x AverageBitRate bytes/sec over 1.0s)
         let limits = CapturePipeline.dataRateLimits(forBitrateKbps: 20_000)
@@ -2554,6 +2554,68 @@ final class VelaHostCoreTests: XCTestCase {
 
         // Now confirmFocusBorrow fires forceBorrow down + up for the same button: BOTH must succeed,
         // and the Focus-Borrow snapshot captured on down must be consumed on up!
+        // Multi-click clickState computation (down + matching up, double/triple click & distance/timeout reset)
+        XCTAssertEqual(
+            InputAndAXEngine.computeNextClickState(
+                previousUptime: 0,
+                previousPoint: .zero,
+                previousButton: nil,
+                previousCount: 1,
+                currentUptime: 10.0,
+                currentPoint: CGPoint(x: 100, y: 100),
+                button: .left
+            ),
+            1
+        )
+        XCTAssertEqual(
+            InputAndAXEngine.computeNextClickState(
+                previousUptime: 10.0,
+                previousPoint: CGPoint(x: 100, y: 100),
+                previousButton: .left,
+                previousCount: 1,
+                currentUptime: 10.2,
+                currentPoint: CGPoint(x: 102, y: 101),
+                button: .left
+            ),
+            2
+        )
+        XCTAssertEqual(
+            InputAndAXEngine.computeNextClickState(
+                previousUptime: 10.2,
+                previousPoint: CGPoint(x: 102, y: 101),
+                previousButton: .left,
+                previousCount: 2,
+                currentUptime: 10.4,
+                currentPoint: CGPoint(x: 102, y: 101),
+                button: .left
+            ),
+            3
+        )
+        XCTAssertEqual(
+            InputAndAXEngine.computeNextClickState(
+                previousUptime: 10.4,
+                previousPoint: CGPoint(x: 102, y: 101),
+                previousButton: .left,
+                previousCount: 3,
+                currentUptime: 11.2,
+                currentPoint: CGPoint(x: 102, y: 101),
+                button: .left
+            ),
+            1
+        )
+        XCTAssertEqual(
+            InputAndAXEngine.computeNextClickState(
+                previousUptime: 10.4,
+                previousPoint: CGPoint(x: 102, y: 101),
+                previousButton: .left,
+                previousCount: 1,
+                currentUptime: 10.5,
+                currentPoint: CGPoint(x: 130, y: 101),
+                button: .left
+            ),
+            1
+        )
+
         XCTAssertTrue(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true))
         XCTAssertTrue(engine.handlePointerButton(xNorm: 0.4, yNorm: 0.4, button: .right, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true))
         XCTAssertNil(engine.consumeFocusBorrowSnapshot())
