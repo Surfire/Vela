@@ -35,13 +35,13 @@ pub const fn vui_descriptor_for_profile(
         CaptureColorProfile::Sdr10Bit420Bt709 => MfVuiDescriptor {
             is_p010: true,
             bt2020_pq: false,
-            studio_range: false,
+            studio_range: true,
             hevc_main10_profile: matches!(codec, VideoCodec::Hevc),
         },
         CaptureColorProfile::Sdr8Bit420Bt709 => MfVuiDescriptor {
             is_p010: false,
             bt2020_pq: false,
-            studio_range: false,
+            studio_range: true,
             hevc_main10_profile: false,
         },
     }
@@ -473,11 +473,16 @@ pub(crate) mod win32 {
                 MFNominalRange_16_235.0 as u32,
             )
         } else {
+            let range = if vui.studio_range {
+                MFNominalRange_16_235.0 as u32
+            } else {
+                MFNominalRange_0_255.0 as u32
+            };
             (
                 MFVideoTransferMatrix_BT709.0 as u32,
                 MFVideoPrimaries_BT709.0 as u32,
                 MFVideoTransFunc_709.0 as u32,
-                MFNominalRange_0_255.0 as u32,
+                range,
             )
         };
 
@@ -1189,7 +1194,7 @@ mod tests {
             vui_descriptor_for_profile(VideoCodec::Hevc, CaptureColorProfile::Sdr8Bit420Bt709);
         assert!(!sdr.is_p010);
         assert!(!sdr.bt2020_pq);
-        assert!(!sdr.studio_range);
+        assert!(sdr.studio_range);
         assert!(!sdr.hevc_main10_profile);
     }
 

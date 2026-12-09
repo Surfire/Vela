@@ -202,4 +202,15 @@ class StillFrameGuardTest {
         val hdrKey = VideoCodecConfigKey.fromFrame(1920, 1080, 2, VideoCodecConfigKey.VIDEO_FLAG_TEN_BIT, hdrPq)
         org.junit.Assert.assertNotEquals("SDR -> HDR10 transition must trigger codec reconfiguration", sdrKey, hdrKey)
     }
+
+    @Test
+    fun shouldAcceptStillOverlaySuppressesDesktopStillOverlayInNdkModeExceptWhenRemoteLocked() {
+        // Unlocked NDK zero-GC stream MUST NOT overlay 250ms-polled PNG over live HWC SurfaceView
+        org.junit.Assert.assertFalse(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = false))
+        // Locked remote host (Windows Winlogon GDI fallback) MUST still render StillFrame in NDK mode
+        org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = true, isRemoteLocked = true))
+        // Kotlin MediaCodec fallback updates StillFrameGuard synchronously per frame, so both are allowed
+        org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = false, isRemoteLocked = false))
+        org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = false, isRemoteLocked = true))
+    }
 }

@@ -142,6 +142,7 @@ import app.vela.android.video.VideoColorSpaceSpec
 import app.vela.android.video.VideoDecodeRouteState
 import app.vela.android.video.VideoViewportRect
 import app.vela.android.video.applySurfaceFrameRate
+import app.vela.android.video.shouldAcceptStillOverlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -311,6 +312,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     // Cross-OS Lock-Screen remote unlock state (macOS Apple RFB + Windows live Winlogon SAS/Biometric)
     private var isMacLocked by mutableStateOf(false)
+    private val remoteLockedFlag = AtomicBoolean(false)
     private var macScreenSharingAvailable by mutableStateOf(true)
     private var rfbSuggestedUsername by mutableStateOf("")
     private var showRfbUnlockUi by mutableStateOf(false)
@@ -3127,6 +3129,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         )
                         if (locked) {
                             isMacLocked = true
+                            remoteLockedFlag.set(true)
                             windowsUnlockError = ""
                             refreshBiometricVaultState()
                             if (decision.useMacRfb) {
@@ -3180,6 +3183,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         } else {
                             val wasLocked = isMacLocked || showRfbUnlockUi
                             isMacLocked = false
+                            remoteLockedFlag.set(false)
                             showWindowsPasswordDialog = false
                             windowsUnlockError = ""
                             biometricAttemptedThisLock = false
@@ -3188,6 +3192,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             pendingAutoBiometricUnlock = false
                             clearPendingUnlockRetry()
                             if (wasLocked) {
+                                // Clear any Winlogon GDI StillFrame PNG immediately on unlock.
+                                presenter?.clearStillOverlay()
                                 // CRITICAL: Keep the RFB TCP :5900 session silently alive in 0-CPU paused hold!
                                 // Closing screensharingd immediately after unlocking a locked Mac causes macOS
                                 // screensharingd to auto-relock the screen on disconnect. Closing happens cleanly
@@ -4006,9 +4012,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         if (!sessionStore.current.hasFirstFrame) {
             mainHandler.post { sessionStore.onFirstFrameRendered() }
         }
-        // Display 250ms 4:4:4 BitmapOverlay in Kotlin mode AND seamlessly in NDK mode once NDK
-        // telemetry is active so StillFrameGuard clears the overlay immediately on motion resume.
-        if (!videoDecodeRoute.ndkActive || ndkTelemetryActive.get()) {
+        // In NDK zero-GC mode, never cover the live HWC SurfaceView with 250ms-polled desktop
+        // StillFrame PNGs (which caused stale-frame-over-motion and layer-composition flicker);
+        // only render StillFrame in NDK mode while the remote host is locked (Winlogon GDI preview).
+        if (shouldAcceptStillOverlay(videoDecodeRoute.ndkActive, remoteLockedFlag.get())) {
             presenter?.submitStillFrame(gopId, frameId, width, height, payload)
         }
     }

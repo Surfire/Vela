@@ -62,7 +62,7 @@ impl Default for NdkVideoConfig {
     fn default() -> Self {
         Self {
             target_fps: 60,
-            color_range: COLOR_RANGE_FULL,
+            color_range: COLOR_RANGE_AUTO,
             color_standard: COLOR_STANDARD_BT709,
             color_transfer: COLOR_TRANSFER_SDR_VIDEO,
         }
@@ -79,7 +79,7 @@ impl NdkVideoConfig {
         let fps = target_fps.clamp(30, 120);
         let range = match color_range {
             COLOR_RANGE_AUTO | COLOR_RANGE_FULL | COLOR_RANGE_LIMITED => color_range,
-            _ => COLOR_RANGE_FULL,
+            _ => COLOR_RANGE_AUTO,
         };
         let standard = match color_standard {
             COLOR_STANDARD_BT709
@@ -1272,6 +1272,13 @@ mod tests {
         assert_eq!(spec_10.color_range, Some(COLOR_RANGE_LIMITED));
         assert_eq!(spec_10.color_standard, COLOR_STANDARD_BT2020);
         assert_eq!(spec_10.color_transfer, COLOR_TRANSFER_ST2084);
+
+        let cfg_default = NdkVideoConfig::default();
+        assert_eq!(cfg_default.color_range, COLOR_RANGE_AUTO);
+        assert_eq!(
+            NdkFormatSpec::from_key(DecoderConfigKey::from_header(base)).color_range,
+            None
+        );
 
         let cfg_auto_120 = NdkVideoConfig::sanitized(
             120,

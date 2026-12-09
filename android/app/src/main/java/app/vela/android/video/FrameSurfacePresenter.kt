@@ -342,6 +342,17 @@ internal data class VideoFallbackAction<S>(
 )
 
 /**
+ * Pure JVM-testable gate deciding whether an incoming `StillFrame` PNG should cover `SurfaceView`:
+ * - Kotlin MediaCodec path (`!ndkActive`): allowed (`onVideoFrame` updates `StillFrameGuard`
+ *   synchronously per frame).
+ * - NDK Zero-GC path (`ndkActive`): ONLY allowed when the remote host is locked (Windows Winlogon
+ *   GDI lock-screen fallback). Normal unlocked desktop streaming renders directly on the HWC
+ *   `SurfaceView` without 250ms-polled `ImageView` overlays that cause stale-frame and layer flicker.
+ */
+internal fun shouldAcceptStillOverlay(ndkActive: Boolean, isRemoteLocked: Boolean): Boolean =
+    !ndkActive || isRemoteLocked
+
+/**
  * Pure JVM-testable, thread-safe state machine coordinating Surface ownership between
  * the NDK Zero-GC AMediaCodec path and the Kotlin [FrameSurfacePresenter] fallback path.
  */
@@ -733,6 +744,17 @@ class FrameSurfacePresenter(
         }
     }
 
+    fun clearStillOverlay() {
+        stillOverlayVisible.set(false)
+        stillBitmapPool.clearAll()
+        mainHandler.post {
+            if (stillOverlayView.visibility != View.GONE) {
+                stillOverlayView.visibility = View.GONE
+            }
+            stillOverlayView.setImageDrawable(null)
+        }
+    }
+
     fun submitStillFrame(
         gopId: Int,
         frameId: Int,
@@ -961,12 +983,14 @@ class FrameSurfacePresenter(
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         val colorSpec = negotiatedColorSpace
-                        val effectiveRange = when (colorSpec.colorRange) {
+                        val explicitRange = when (colorSpec.colorRange) {
                             VideoColorSpaceSpec.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
                             VideoColorSpaceSpec.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
-                            else -> if (colorSpec.isHdr) MediaFormat.COLOR_RANGE_LIMITED else MediaFormat.COLOR_RANGE_FULL
+                            else -> if (colorSpec.isHdr) MediaFormat.COLOR_RANGE_LIMITED else null
                         }
-                        setInteger(MediaFormat.KEY_COLOR_RANGE, effectiveRange)
+                        if (explicitRange != null) {
+                            setInteger(MediaFormat.KEY_COLOR_RANGE, explicitRange)
+                        }
                         setInteger(MediaFormat.KEY_COLOR_STANDARD, key.colorStandard)
                         setInteger(MediaFormat.KEY_COLOR_TRANSFER, key.colorTransfer)
                     }

@@ -15,9 +15,10 @@ pub const YUV_RING_SLOTS: usize = 3;
 /// `is_chroma_444()` honestly reports `false` (never claiming 4:4:4 when outputting NV12/P010).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureColorProfile {
-    /// 8-bit NV12 4:2:0 SDR BT.709 Full-Range (`DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709`).
+    /// 8-bit NV12 4:2:0 SDR BT.709 Studio-Range (`DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709`)
+    /// matching hardware NVENC/AMF/QSV Media Foundation VUI (`video_full_range_flag = 0`).
     Sdr8Bit420Bt709,
-    /// 10-bit P010 4:2:0 SDR BT.709 (`DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709`, HEVC Main10).
+    /// 10-bit P010 4:2:0 SDR BT.709 Studio-Range (`DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709`, HEVC Main10).
     Sdr10Bit420Bt709,
     /// 10-bit P010 4:2:0 HDR10 PQ BT.2020 (`DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020`, HEVC Main10).
     Hdr10Bit420PqBt2020,
@@ -188,6 +189,73 @@ pub fn bgra_to_nv12_bt709_full(
     }
 }
 
+/// Converts a top-down BGRA8 frame into NV12 using ITU-R BT.709 Studio-Range
+/// (`Y: [16, 235]`, `Cb/Cr: [16, 240]`) matching hardware Media Foundation MFT VUI (`color_range=tv`).
+pub fn bgra_to_nv12_bt709_studio(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    out: &mut Vec<u8>,
+) {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 || stride < w * 4 || bgra.len() < stride * h {
+        out.clear();
+        return;
+    }
+
+    let y_size = w * h;
+    let uv_size = w * (h / 2);
+    out.resize(y_size + uv_size, 0);
+    let (y_plane, uv_plane) = out.split_at_mut(y_size);
+
+    for row in 0..h {
+        let src_row = &bgra[row * stride..row * stride + w * 4];
+        let y_row = &mut y_plane[row * w..(row + 1) * w];
+        for (col, y_cell) in y_row.iter_mut().enumerate().take(w) {
+            let px = col * 4;
+            let b = i32::from(src_row[px]);
+            let g = i32::from(src_row[px + 1]);
+            let r = i32::from(src_row[px + 2]);
+            let y = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235);
+            *y_cell = y as u8;
+        }
+    }
+
+    for row in (0..h).step_by(2) {
+        let row0 = &bgra[row * stride..row * stride + w * 4];
+        let row1 = &bgra[(row + 1) * stride..(row + 1) * stride + w * 4];
+        let uv_row = &mut uv_plane[(row / 2) * w..(row / 2 + 1) * w];
+        for col in (0..w).step_by(2) {
+            let p0 = col * 4;
+            let p1 = (col + 1) * 4;
+            let b = (i32::from(row0[p0])
+                + i32::from(row0[p1])
+                + i32::from(row1[p0])
+                + i32::from(row1[p1])
+                + 2)
+                >> 2;
+            let g = (i32::from(row0[p0 + 1])
+                + i32::from(row0[p1 + 1])
+                + i32::from(row1[p0 + 1])
+                + i32::from(row1[p1 + 1])
+                + 2)
+                >> 2;
+            let r = (i32::from(row0[p0 + 2])
+                + i32::from(row0[p1 + 2])
+                + i32::from(row1[p0 + 2])
+                + i32::from(row1[p1 + 2])
+                + 2)
+                >> 2;
+            let cb = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240);
+            let cr = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240);
+            uv_row[col] = cb as u8;
+            uv_row[col + 1] = cr as u8;
+        }
+    }
+}
+
 /// Reference pure-Rust scRGB linear (`1.0 = 80 nits`, Rec.709 primaries) to ITU-R BT.2020 NCL
 /// studio-range 10-bit PQ (SMPTE ST.2084) P010 code values `(y16, cb16, cr16)` matching our D3D11
 /// HLSL shader (`HDR_SHADER_HLSL`) bit-for-bit.
@@ -271,7 +339,7 @@ pub(crate) mod win32 {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R8_UNORM,
         DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM,
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
@@ -347,15 +415,16 @@ float2 ps_p010_uv(VsOut i) : SV_Target {
 
 float ps_nv12_y(VsOut i) : SV_Target {
     float3 s = scrgb_tonemap_srgb(g_src.SampleLevel(g_sampler, i.uv, 0).rgb);
-    return saturate(0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b);
+    float y_full = saturate(0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b);
+    return (16.0 + y_full * 219.0) / 255.0;
 }
 
 float2 ps_nv12_uv(VsOut i) : SV_Target {
     float3 s = scrgb_tonemap_srgb(g_src.SampleLevel(g_sampler, i.uv, 0).rgb);
     float y = 0.2126 * s.r + 0.7152 * s.g + 0.0722 * s.b;
-    float cb = saturate(0.5 + (s.b - y) / 1.8556);
-    float cr = saturate(0.5 + (s.r - y) / 1.5748);
-    return float2(cb, cr);
+    float cb = (128.0 + ((s.b - y) / 1.8556) * 224.0) / 255.0;
+    float cr = (128.0 + ((s.r - y) / 1.5748) * 224.0) / 255.0;
+    return clamp(float2(cb, cr), 16.0 / 255.0, 240.0 / 255.0);
 }
 
 float4 ps_sdr_bgra(VsOut i) : SV_Target {
@@ -969,15 +1038,16 @@ float4 ps_sdr_bgra(VsOut i) : SV_Target {
                 let out_cs = if plan.output_is_pq_bt2020 {
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
                 } else {
-                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
                 };
                 unsafe {
                     vc1.VideoProcessorSetStreamColorSpace1(processor, 0, in_cs);
                     vc1.VideoProcessorSetOutputColorSpace1(processor, out_cs);
                 }
             } else {
+                // YCbCr_Matrix = 1 (BT.709), Nominal_Range = 1 (16..235 Studio Range)
                 let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: (1 << 2) | (2 << 4),
+                    _bitfield: (1 << 2) | (1 << 4),
                 };
                 unsafe {
                     video_context.VideoProcessorSetOutputColorSpace(processor, &out_cs);
@@ -1101,6 +1171,9 @@ float4 ps_sdr_bgra(VsOut i) : SV_Target {
                 shader.convert_to_yuv_planes(
                     &src_srv, y_rtv, uv_rtv, self.dst_w, self.dst_h, is_p010,
                 );
+                unsafe {
+                    self.context.Flush();
+                }
                 return Ok(&self.slots[slot_idx].0);
             }
 
@@ -1137,6 +1210,9 @@ float4 ps_sdr_bgra(VsOut i) : SV_Target {
                     self.color_profile.label()
                 )
             })?;
+            unsafe {
+                self.context.Flush();
+            }
             Ok(&self.slots[self.current_slot].0)
         }
 
@@ -1423,6 +1499,22 @@ mod tests {
         let black = [0u8; 2 * 2 * 4];
         bgra_to_nv12_bt709_full(&black, 2, 2, 8, &mut nv12);
         assert_eq!(&nv12[..4], &[0, 0, 0, 0]);
+        assert_eq!(&nv12[4..6], &[128, 128]);
+    }
+
+    #[test]
+    fn bgra_to_nv12_bt709_studio_maps_black_to_16_and_white_to_235() {
+        let white = [255u8; 2 * 2 * 4];
+        let mut nv12 = Vec::new();
+        bgra_to_nv12_bt709_studio(&white, 2, 2, 8, &mut nv12);
+        assert_eq!(nv12.len(), 6);
+        assert_eq!(&nv12[..4], &[235, 235, 235, 235]);
+        assert!((126..=130).contains(&nv12[4]));
+        assert!((126..=130).contains(&nv12[5]));
+
+        let black = [0u8; 2 * 2 * 4];
+        bgra_to_nv12_bt709_studio(&black, 2, 2, 8, &mut nv12);
+        assert_eq!(&nv12[..4], &[16, 16, 16, 16]);
         assert_eq!(&nv12[4..6], &[128, 128]);
     }
 

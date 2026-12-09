@@ -12,8 +12,8 @@ pub use still_worker as still_frame;
 
 pub use gpu_yuv::{
     CaptureColorProfile, VideoProcessorColorPlan, YUV_RING_SLOTS, bgra_to_nv12_bt709_full,
-    plan_video_processor_colors, resolve_capture_color_profile, wants_fp16_surface_capture,
-    wants_p010_hevc,
+    bgra_to_nv12_bt709_studio, plan_video_processor_colors, resolve_capture_color_profile,
+    wants_fp16_surface_capture, wants_p010_hevc,
 };
 pub use mf_encoder::{
     MfVuiDescriptor, apply_video_color_flags, is_annexb_keyframe, make_video_header,
@@ -849,7 +849,7 @@ pub fn spawn_capture_loop_with_still(
 mod windows_pipeline {
     use super::gpu_yuv::win32::{GpuBgraScaler, GpuYuvConverter};
     use super::gpu_yuv::{
-        CaptureColorProfile, bgra_to_nv12_bt709_full, wants_fp16_surface_capture,
+        CaptureColorProfile, bgra_to_nv12_bt709_studio, wants_fp16_surface_capture,
     };
     use super::mf_encoder::win32::MfEncoderSession;
     use super::mf_encoder::{apply_video_color_flags, make_video_header};
@@ -1364,7 +1364,7 @@ mod windows_pipeline {
             let total = row_pitch.saturating_mul(desc.Height as usize);
             let bgra_slice =
                 unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
-            bgra_to_nv12_bt709_full(
+            bgra_to_nv12_bt709_studio(
                 bgra_slice,
                 (desc.Width as usize).min(self.enc_width as usize),
                 (desc.Height as usize).min(self.enc_height as usize),
