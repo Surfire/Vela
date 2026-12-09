@@ -34,7 +34,7 @@
 
 | **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1120 B** · 双层 TUN 安全 MTU | **0 元 · MIT** · 开源零订阅 |
 | :---: | :---: | :---: | :---: |
-| Android NDK 零 GC 解码 + 原生 AAudio | Windows 10-bit HDR PQ + 250ms 4:4:4 锐化 | 穿透 5G IPv6 / Tailscale / FlClash | 双向 Ed25519 mTLS 1.3，零账号零遥测 |
+| Android NDK 零 GC 解码 + 原生 AAudio | Windows 10-bit HDR PQ + 高码率零闪烁 HEVC | 穿透 5G IPv6 / Tailscale / FlClash | 双向 Ed25519 mTLS 1.3 + 国内签名加速更新 |
 
 ---
 
@@ -58,9 +58,9 @@
 - **Windows 11 / 10（x64）**：纯 Rust Win32 原生宿主，支持 `WGC → 零拷贝 DXGI Duplication → GDI` 三级自适应采集；搭配开源虚拟显示器驱动（**MTT Virtual Display Driver** / **SudoVDA** / Parsec VDD）可获得与 Mac 一致的动态分辨率、120Hz、CCD DPI 缩放与横竖屏瞬时切换体验。
 - **跨平台窗口智能跟随**：远端刚操作过虚拟副屏时，主机新打开的应用窗口自动迁移到当前活跃副屏；内置多屏实时缩略图「窗口全览」，一键拉入或归还任意窗口。
 
-### 02 · 真 120Hz 零拷贝硬解 & 静止 4:4:4 锐度
+### 02 · 真 120Hz 零拷贝硬解 & 色彩精准零闪烁
 - **运动态极限丝滑**：macOS `ScreenCaptureKit + VideoToolbox`（`MaxFrameDelayCount=0`）、Windows `DXGI/WGC + NVENC / Media Foundation` 3 槽无锁 GPU 环与 HLSL `FP16 → 10-bit HDR PQ (BT.2020)`（RTX 4070 Ti SUPER 实测 230+ fps），Android 端基于 `dlopen` 零 GC NDK `AMediaCodec` 直出 `SurfaceView` 并搭配原生 `dlopen("libaaudio.so")` 低延迟音频与 `baseline.prof`，告别软件解码发烫。
-- **静止态视网膜文字锐度**：画面静止超过 `250ms` 自动进入 0fps 节能状态并补发 1 帧 **4:4:4 无损高清静止帧**（`BitmapOverlay`），彻底消除 4:2:0 视频压缩带来的代码和细小汉字彩边模糊。
+- **高码率零闪烁 + 锁屏/兼容静态帧**：桌面流统一采用高码率硬件 HEVC 直出并校准 Windows BT.709 Studio-Range 色彩矩阵，彻底消除静/动态切层闪烁；在 Windows 锁屏安全桌面与非 NDK 兼容解码路径自动提供高清 4:4:4 静态帧（`BitmapOverlay`）。
 
 ### 03 · 国产中文输入法零吞字 & 专业外设满血支持
 - **全输入法兼容**：Android 端采用带哨兵缓冲区的原生 `InputConnection` + 120Hz 本地拼音组字预览，彻底解决搜狗、微信输入法、vivo Jovi、Gboard 吞字与空缓冲退格失效问题。
@@ -78,7 +78,7 @@
 
 ### 06 · 多主机管理 & 完整生产力闭环
 - 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略），macOS 同步提供 **Desktop-to-Desktop Viewer** 与按设备记忆布局的 `WorkspaceProfileStore`。
-- 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI → Android 原生 AAudio）、按需双向虚拟麦克风（`0x08`）、防回环双向剪贴板同步、SHA-256 校验文件互传、Ed25519 验签自动更新（Stable / RC 双通道）与 Vela Design Language 2.0 四端 Abyssal Teal 统一视觉。
+- 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI → Android 原生 AAudio）、按需双向虚拟麦克风（`0x08`）、防回环双向剪贴板同步、SHA-256 校验文件互传、三端 Ed25519 验签国内加速更新（直连 GitHub → jsDelivr CDN → 镜像代理，Stable / RC 双通道）、macOS 本地持久签名（更新免重授 TCC 权限）与 Vela Design Language 2.0 四端 Abyssal Teal 统一视觉。
 
 ---
 

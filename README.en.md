@@ -34,7 +34,7 @@
 
 | **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1120 B** · Double-TUN safe MTU | **$0 · MIT** · 100% open source |
 | :---: | :---: | :---: | :---: |
-| Zero-GC NDK decode + native AAudio | Windows 10-bit HDR PQ + 250ms 4:4:4 | Clears 5G IPv6 / Tailscale / FlClash TUNs | Mutual Ed25519 mTLS 1.3, zero telemetry |
+| Zero-GC NDK decode + native AAudio | Windows 10-bit HDR PQ + flicker-free HEVC | Clears 5G IPv6 / Tailscale / FlClash TUNs | Mutual Ed25519 mTLS 1.3 + signed CDN updates |
 
 ---
 
@@ -58,9 +58,9 @@
 - **Windows 11 / 10 (x64)**: Pure-Rust Win32 host with 3-tier adaptive capture (`WGC → zero-copy DXGI Duplication → GDI`). When paired with an open-source Virtual Display Driver (**MTT VDD** / **SudoVDA** / Parsec VDD), Vela configures dynamic resolution, 120Hz refresh rate, CCD DPI scaling, and fast portrait↔landscape rotation matching macOS.
 - **Cross-OS Active-Screen Window Following**: Newly opened desktop windows automatically follow onto the active virtual display after recent remote input, paired with live multi-monitor Mission Control thumbnails for 1-tap pull/return.
 
-### 02 · True 120Hz Zero-Copy Decode & 250ms 4:4:4 Still Sharpness
+### 02 · True 120Hz Zero-Copy Decode & Flicker-Free Color Accuracy
 - **Fluid Motion**: Hardware HEVC (8/10-bit, 60/90/120Hz) via `VideoToolbox` (`MaxFrameDelayCount=0`) on macOS and 3-slot GPU ring `NVENC` / Media Foundation with HLSL `FP16 → 10-bit HDR PQ (BT.2020)` (230+ fps on RTX 4070 Ti SUPER) on Windows, decoded directly onto `SurfaceView` via `dlopen` zero-GC Android NDK `AMediaCodec` with native `dlopen("libaaudio.so")` audio and `baseline.prof`.
-- **Crisp Static Text**: After `250ms` idle, Vela drops to 0fps power saving and overlays a lossless **4:4:4 still frame** (`BitmapOverlay`), eliminating 4:2:0 chroma fringes on small code and typography.
+- **Flicker-Free Color Accuracy & Lock-Screen Still Frames**: Active desktop sessions stream continuously over high-bitrate hardware HEVC (with calibrated BT.709 Studio-Range on Windows) for zero layer-swap flicker, while Winlogon lock-screen previews and Java fallback decoding automatically present crisp lossless still overlays (`BitmapOverlay`).
 
 ### 03 · Zero-Garble CJK IME & Pro Peripherals
 - **Universal Android IME Compatibility**: Sentinel-buffered native `InputConnection` with 120Hz local composition preview works reliably across Gboard, Sogou, WeChat, and Jovi IMEs without dropped characters or broken empty-buffer backspaces.
@@ -78,7 +78,7 @@
 
 ### 06 · Multi-Host Management & Complete Productivity Loop
 - Manage and switch between multiple paired Macs and Windows PCs (`VelaHostStore`), with macOS **Desktop-to-Desktop Viewer** and per-device `WorkspaceProfileStore`.
-- Includes low-latency system audio (macOS SCK / Windows WASAPI → native Android AAudio), opt-in bidirectional Virtual Mic (`0x08`), anti-loop clipboard sync, SHA-256-verified file transfer, Ed25519-signed Stable/RC updates, and unified Vela Design Language 2.0 (Abyssal Teal).
+- Includes low-latency system audio (macOS SCK / Windows WASAPI → native Android AAudio), opt-in bidirectional Virtual Mic (`0x08`), anti-loop clipboard sync, SHA-256-verified file transfer, Ed25519-signed Stable/RC updates with 3-tier CDN/mirror fallback, macOS persistent local signing (`setup-local-signing.sh` to preserve TCC permissions across updates), and unified Vela Design Language 2.0 (Abyssal Teal).
 
 ---
 

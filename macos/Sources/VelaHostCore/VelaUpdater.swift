@@ -222,8 +222,10 @@ public struct VelaUpdateCheckResult: Equatable, Sendable {
 
 public struct VelaUpdateError: LocalizedError, Sendable {
     public let errorDescription: String?
-    public init(_ message: String) {
+    public let isSecurityFailure: Bool
+    public init(_ message: String, isSecurityFailure: Bool = false) {
         self.errorDescription = message
+        self.isSecurityFailure = isSecurityFailure
     }
 }
 
@@ -234,6 +236,24 @@ public enum VelaSigningModeSummary: Equatable, Sendable {
 }
 
 // MARK: - Transport Guard
+
+private final class VelaPinnedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let validator: @Sendable (URL) -> Bool
+
+    init(validator: @escaping @Sendable (URL) -> Bool) {
+        self.validator = validator
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(request.url.map(validator) == true ? request : nil)
+    }
+}
 
 private final class VelaUpdateTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func allows(_ url: URL) -> Bool {
@@ -273,10 +293,27 @@ public final class VelaUpdater: Sendable {
         "release-assets.githubusercontent.com",
         "api.github.com",
     ]
-    /// Optional pinned Ed25519 release signing public key (hex or base64, 32 bytes decoded).
-    /// When configured (or passed to `parseAndCompareManifest`), manifests MUST carry a valid
-    /// Ed25519 signature verified by `core/vela-domain`'s `vela_domain_verify_manifest_ed25519`.
-    public static let pinnedManifestPublicKeyHex: String? = nil
+    public static let allowedCDNHosts: Set<String> = [
+        "fastly.jsdelivr.net",
+        "gcore.jsdelivr.net",
+        "cdn.jsdelivr.net",
+    ]
+    public static let updateFeedCDNBases: [String] = [
+        "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+        "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+        "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+    ]
+    public static let defaultGitHubMirrorPrefixes: [String] = [
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://hk.gh-proxy.com/",
+    ]
+    /// Embedded 32-byte Ed25519 release signing public key (lowercase hex).
+    /// All CDN/mirror manifests and `mirrors.json` MUST verify against this key (fail-closed)
+    /// via `core/vela-domain`'s `vela_domain_verify_manifest_ed25519`.
+    public static let pinnedManifestPublicKeyHex: String =
+        "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002"
     public static let stableFeedURL = URL(string: "https://github.com/Surfire/Vela/releases/latest/download/vela-update-macos.json")!
     public static let releasesAPIURL = URL(string: "https://api.github.com/repos/Surfire/Vela/releases?per_page=10")!
     public static let repositoryURL = URL(string: "https://github.com/Surfire/Vela")!
@@ -288,6 +325,7 @@ public final class VelaUpdater: Sendable {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
               url.password == nil,
+              url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
               !host.isEmpty else {
             return false
@@ -301,11 +339,108 @@ public final class VelaUpdater: Sendable {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
               url.password == nil,
+              url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
               !host.isEmpty else {
             return false
         }
         return allowedMetadataHosts.contains(host)
+    }
+
+    /// Validates that `url` points strictly to Vela's signed `update-feed` branch on an allowlisted jsDelivr CDN.
+    public static func isAllowedCDNFeedURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(),
+              allowedCDNHosts.contains(host) else {
+            return false
+        }
+        let segments = url.path.split(separator: "/")
+        if segments.contains("..") { return false }
+        return url.path.lowercased().hasPrefix("/gh/surfire/vela@update-feed/")
+    }
+
+    /// Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`).
+    /// Rejects HTTP, credentials, custom ports, raw IPs, localhost, query/fragment, and `..`.
+    public static func validateMirrorPrefix(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\\"),
+              !trimmed.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }),
+              let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "https",
+              comps.user == nil,
+              comps.password == nil,
+              comps.port == nil || comps.port == 443,
+              comps.query == nil,
+              comps.fragment == nil,
+              let host = comps.host?.lowercased(),
+              !host.isEmpty,
+              host != "localhost",
+              host.contains("."),
+              !isIPAddressLiteral(host) else {
+            return nil
+        }
+        let path = comps.path.isEmpty ? "/" : comps.path
+        if path.split(separator: "/").contains("..") { return nil }
+        var normalized = "https://\(host)\(path)"
+        if !normalized.hasSuffix("/") {
+            normalized.append("/")
+        }
+        return normalized
+    }
+
+    /// Parses and validates a signed `mirrors.json` document into normalized HTTPS mirror prefixes.
+    public static func parseMirrorsManifest(_ data: Data) -> [String]? {
+        struct MirrorsDoc: Decodable {
+            let version: Int
+            let github_mirrors: [String]
+        }
+        guard let doc = try? JSONDecoder().decode(MirrorsDoc.self, from: data),
+              doc.version >= 1 else {
+            return nil
+        }
+        var out: [String] = []
+        for raw in doc.github_mirrors.prefix(16) {
+            if let valid = validateMirrorPrefix(raw), !out.contains(valid) {
+                out.append(valid)
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// Builds a mirrored URL for an official `https://github.com/Surfire/Vela/releases/...` URL.
+    public static func applyGitHubMirrorPrefix(_ mirrorPrefix: String, to releaseURL: URL) -> URL? {
+        guard let normalized = validateMirrorPrefix(mirrorPrefix),
+              isPinnedOfficialReleaseURL(releaseURL) else {
+            return nil
+        }
+        return URL(string: "\(normalized)\(releaseURL.absoluteString)")
+    }
+
+    /// Validates a mirror request or redirect hop: allows ONLY the chosen mirror host or pinned GitHub release hosts.
+    public static func isAllowedMirrorURL(_ url: URL, mirrorHost: String) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        let expected = mirrorHost.lowercased()
+        return host == expected || allowedDownloadHosts.contains(host)
+    }
+
+    private static func isIPAddressLiteral(_ host: String) -> Bool {
+        let stripped = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, stripped, &ipv4) == 1 { return true }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, stripped, &ipv6) == 1 { return true }
+        return false
     }
 
     /// Strict pinned check for community / local-signer in-place updates so they only
@@ -335,6 +470,8 @@ public final class VelaUpdater: Sendable {
     }
 
     private static let manifestByteLimit = 256 * 1024
+    private static let mirrorsByteLimit = 64 * 1024
+    private static let signatureByteLimit = 1024
     private static let releasesByteLimit = 1024 * 1024
     private static let validationFlags = SecCSFlags(
         rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
@@ -532,8 +669,9 @@ public final class VelaUpdater: Sendable {
         channel: VelaUpdateChannel,
         currentVersion: String = currentAppVersion(),
         currentBuild: String? = currentAppBuild(),
-        pinnedPublicKey: String? = VelaUpdater.pinnedManifestPublicKeyHex,
-        detachedSignature: String? = nil
+        pinnedPublicKey: String? = nil,
+        detachedSignature: String? = nil,
+        requireSignature: Bool? = nil
     ) throws -> VelaReleaseManifest? {
         let manifest = try JSONDecoder().decode(VelaReleaseManifest.self, from: data)
         guard let candidateSemVer = VelaSemVer.parse(manifest.version),
@@ -548,20 +686,26 @@ public final class VelaUpdater: Sendable {
             throw VelaUpdateError("更新清单格式无效、下载地址不受信任或缺少有效 SHA-256 校验。")
         }
 
-        // Verify Ed25519 signature via `vela_domain_verify_manifest_ed25519` whenever a pinned key is present.
-        if let key = pinnedPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+        // Verify Ed25519 signature via `vela_domain_verify_manifest_ed25519`.
+        // Defaults to fail-closed whenever a `pinnedPublicKey` is provided; callers may pass
+        // `requireSignature: true` (mandatory for all CDN/mirror paths) or `false` (direct HTTPS fallback).
+        let trimmedKey = pinnedPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mustRequireSig = requireSignature ?? !trimmedKey.isEmpty
+        if !trimmedKey.isEmpty {
             if let detached = detachedSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !detached.isEmpty {
-                guard verifyManifestEd25519(publicKey: key, message: data, signature: detached) else {
-                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。")
+                guard verifyManifestEd25519(publicKey: trimmedKey, message: data, signature: detached) else {
+                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。", isSecurityFailure: true)
                 }
             } else if let embedded = manifest.signature?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty {
                 let canonical = canonicalManifestSigningPayload(for: manifest)
-                guard verifyManifestEd25519(publicKey: key, message: canonical, signature: embedded) else {
-                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。")
+                guard verifyManifestEd25519(publicKey: trimmedKey, message: canonical, signature: embedded) else {
+                    throw VelaUpdateError("更新清单 Ed25519 签名校验失败。", isSecurityFailure: true)
                 }
-            } else {
-                throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名。")
+            } else if mustRequireSig {
+                throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名。", isSecurityFailure: true)
             }
+        } else if mustRequireSig {
+            throw VelaUpdateError("更新清单缺少必需的 Ed25519 签名公钥。", isSecurityFailure: true)
         }
 
         if channel == .stable && candidateSemVer.isPrerelease {
@@ -585,7 +729,7 @@ public final class VelaUpdater: Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Network Check
+    // MARK: - Network Check (3-Tier: Direct GitHub -> Signed jsDelivr CDN -> Signed Mirrors)
 
     public func checkForUpdates(channel: VelaUpdateChannel) async throws -> VelaUpdateCheckResult {
         let mode = runningSigningMode()
@@ -597,43 +741,26 @@ public final class VelaUpdater: Sendable {
             isAdHoc = true
         }
 
-        let manifestURL: URL
-        switch channel {
-        case .stable:
-            manifestURL = Self.stableFeedURL
-        case .prerelease:
-            let releasesData = try await downloadBytes(
-                Self.releasesAPIURL,
-                limit: Self.releasesByteLimit,
-                headers: [
-                    "User-Agent": "VelaHost/\(Self.currentAppVersion())",
-                    "Accept": "application/vnd.github+json",
-                ]
-            )
-            guard let foundURL = Self.selectManifestAssetURL(
-                fromReleasesJSON: releasesData,
-                channel: .prerelease
-            ) else {
-                return VelaUpdateCheckResult(
-                    release: nil,
-                    installableInPlace: !isAdHoc,
-                    isAdHocBuild: isAdHoc
-                )
+        let candidate: VelaReleaseManifest?
+        do {
+            // Tier 1: Direct GitHub Releases (zero CDN/mirror traffic when healthy).
+            candidate = try await checkDirectGitHub(channel: channel)
+        } catch let directErr {
+            // Never silently bypass a cryptographic signature violation on direct GitHub.
+            if let updErr = directErr as? VelaUpdateError, updErr.isSecurityFailure {
+                throw updErr
             }
-            manifestURL = foundURL
+            // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
+            if let cdnResult = try? await checkSignedCDNFeed(channel: channel) {
+                candidate = cdnResult
+            } else if let mirrorResult = try? await checkSignedMirrors(channel: channel) {
+                // Tier 3: Signed `mirrors.json` + built-in HTTPS GitHub proxies (strictly fail-closed Ed25519).
+                candidate = mirrorResult
+            } else {
+                throw directErr
+            }
         }
 
-        let manifestData = try await downloadBytes(
-            manifestURL,
-            limit: Self.manifestByteLimit,
-            headers: ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
-        )
-        let candidate = try Self.parseAndCompareManifest(
-            manifestData,
-            channel: channel,
-            currentVersion: Self.currentAppVersion(),
-            currentBuild: Self.currentAppBuild()
-        )
         let canInstall: Bool
         switch mode {
         case .releaseSigned:
@@ -648,6 +775,181 @@ public final class VelaUpdater: Sendable {
             installableInPlace: canInstall,
             isAdHocBuild: isAdHoc
         )
+    }
+
+    private func checkDirectGitHub(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
+        let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
+        let manifestURL: URL
+        switch channel {
+        case .stable:
+            manifestURL = Self.stableFeedURL
+        case .prerelease:
+            let releasesData = try await downloadBytes(
+                Self.releasesAPIURL,
+                limit: Self.releasesByteLimit,
+                headers: [
+                    "User-Agent": "VelaHost/\(Self.currentAppVersion())",
+                    "Accept": "application/vnd.github+json",
+                ],
+                validator: Self.isAllowedMetadataURL
+            )
+            guard let foundURL = Self.selectManifestAssetURL(
+                fromReleasesJSON: releasesData,
+                channel: .prerelease
+            ) else {
+                return nil
+            }
+            manifestURL = foundURL
+        }
+
+        let manifestData = try await downloadBytes(
+            manifestURL,
+            limit: Self.manifestByteLimit,
+            headers: ua,
+            validator: Self.isAllowedMetadataURL
+        )
+        var detachedSig: String?
+        if let sigURL = URL(string: "\(manifestURL.absoluteString).sig"),
+           let sigData = try? await downloadBytes(
+               sigURL,
+               limit: Self.signatureByteLimit,
+               headers: ua,
+               validator: Self.isAllowedMetadataURL
+           ) {
+            detachedSig = String(data: sigData, encoding: .utf8)
+        }
+        return try Self.parseAndCompareManifest(
+            manifestData,
+            channel: channel,
+            currentVersion: Self.currentAppVersion(),
+            currentBuild: Self.currentAppBuild(),
+            pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+            detachedSignature: detachedSig,
+            requireSignature: detachedSig != nil
+        )
+    }
+
+    private func checkSignedCDNFeed(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
+        let fileName = "macos-\(channel.rawValue).json"
+        let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
+        var lastError: Error?
+        for base in Self.updateFeedCDNBases {
+            guard let manifestURL = URL(string: "\(base)\(fileName)"),
+                  let sigURL = URL(string: "\(base)\(fileName).sig") else {
+                continue
+            }
+            do {
+                let manifestData = try await downloadBytes(
+                    manifestURL,
+                    limit: Self.manifestByteLimit,
+                    headers: ua,
+                    validator: Self.isAllowedCDNFeedURL
+                )
+                let sigData = try await downloadBytes(
+                    sigURL,
+                    limit: Self.signatureByteLimit,
+                    headers: ua,
+                    validator: Self.isAllowedCDNFeedURL
+                )
+                guard let sigText = String(data: sigData, encoding: .utf8) else { continue }
+                let candidate = try Self.parseAndCompareManifest(
+                    manifestData,
+                    channel: channel,
+                    currentVersion: Self.currentAppVersion(),
+                    currentBuild: Self.currentAppBuild(),
+                    pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+                    detachedSignature: sigText,
+                    requireSignature: true
+                )
+                if let candidate, !Self.isPinnedOfficialReleaseURL(candidate.url) {
+                    continue
+                }
+                return candidate
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? VelaUpdateError("无法从 CDN 获取已签名的更新清单。")
+    }
+
+    private func resolveGitHubMirrors() async -> [String] {
+        let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
+        for base in Self.updateFeedCDNBases {
+            guard let mirrorsURL = URL(string: "\(base)mirrors.json"),
+                  let sigURL = URL(string: "\(base)mirrors.json.sig") else {
+                continue
+            }
+            if let data = try? await downloadBytes(
+                mirrorsURL,
+                limit: Self.mirrorsByteLimit,
+                headers: ua,
+                validator: Self.isAllowedCDNFeedURL
+            ),
+               let sigData = try? await downloadBytes(
+                   sigURL,
+                   limit: Self.signatureByteLimit,
+                   headers: ua,
+                   validator: Self.isAllowedCDNFeedURL
+               ),
+               let sigText = String(data: sigData, encoding: .utf8),
+               Self.verifyManifestEd25519(
+                   publicKey: Self.pinnedManifestPublicKeyHex,
+                   message: data,
+                   signature: sigText
+               ),
+               let parsed = Self.parseMirrorsManifest(data) {
+                return parsed
+            }
+        }
+        return Self.defaultGitHubMirrorPrefixes
+    }
+
+    private func checkSignedMirrors(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
+        let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
+        let mirrors = await resolveGitHubMirrors()
+        let directSigURL = URL(string: "\(Self.stableFeedURL.absoluteString).sig")!
+        var lastError: Error?
+        for prefix in mirrors {
+            guard let mirroredManifestURL = Self.applyGitHubMirrorPrefix(prefix, to: Self.stableFeedURL),
+                  let mirroredSigURL = Self.applyGitHubMirrorPrefix(prefix, to: directSigURL),
+                  let mirrorHost = URL(string: prefix)?.host?.lowercased() else {
+                continue
+            }
+            let validator: @Sendable (URL) -> Bool = { url in
+                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost)
+            }
+            do {
+                let manifestData = try await downloadBytes(
+                    mirroredManifestURL,
+                    limit: Self.manifestByteLimit,
+                    headers: ua,
+                    validator: validator
+                )
+                let sigData = try await downloadBytes(
+                    mirroredSigURL,
+                    limit: Self.signatureByteLimit,
+                    headers: ua,
+                    validator: validator
+                )
+                guard let sigText = String(data: sigData, encoding: .utf8) else { continue }
+                let candidate = try Self.parseAndCompareManifest(
+                    manifestData,
+                    channel: channel,
+                    currentVersion: Self.currentAppVersion(),
+                    currentBuild: Self.currentAppBuild(),
+                    pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+                    detachedSignature: sigText,
+                    requireSignature: true
+                )
+                if let candidate, !Self.isPinnedOfficialReleaseURL(candidate.url) {
+                    continue
+                }
+                return candidate
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? VelaUpdateError("所有镜像源均未能返回通过 Ed25519 验签的更新清单。")
     }
 
     // MARK: - Verified Atomic In-Place Install (Release-Signed or Local-Signer .app)
@@ -682,13 +984,8 @@ public final class VelaUpdater: Sendable {
         guard Self.isAllowedDownloadURL(release.url) else {
             throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
         }
-        let archiveURL = try await downloadToTemporaryFile(release.url)
+        let archiveURL = try await downloadVerifiedArchive(for: release)
         defer { try? FileManager.default.removeItem(at: archiveURL) }
-
-        let actualDigest = try Self.sha256Hex(of: archiveURL)
-        guard actualDigest == release.sha256.lowercased() else {
-            throw VelaUpdateError("安装包 SHA-256 校验失败，已中止更新。")
-        }
 
         guard let resolvedPath = realpath(bundleURL.path, nil) else {
             throw Self.posixError()
@@ -821,24 +1118,82 @@ public final class VelaUpdater: Sendable {
 
     // MARK: - Private Helpers
 
-    /// Streams metadata/API payloads incrementally via `URLSession.bytes(for:)` with a strict
-    /// byte ceiling so oversized responses abort immediately without writing unbounded temp files.
+    /// Downloads the release ZIP with Direct -> Signed Mirror fallback and strict SHA-256 verification.
+    /// Any tampered or truncated mirror payload is immediately deleted and fails over to the next mirror.
+    private func downloadVerifiedArchive(for release: VelaReleaseManifest) async throws -> URL {
+        let expectedSha = release.sha256.lowercased()
+        let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
+
+        do {
+            let directFile = try await downloadToTemporaryFile(
+                release.url,
+                headers: ua,
+                validator: Self.isAllowedDownloadURL
+            )
+            let actual = try Self.sha256Hex(of: directFile)
+            if actual == expectedSha {
+                return directFile
+            }
+            try? FileManager.default.removeItem(at: directFile)
+            throw VelaUpdateError("安装包 SHA-256 校验失败，已中止更新。", isSecurityFailure: true)
+        } catch let directErr {
+            if let updErr = directErr as? VelaUpdateError, updErr.isSecurityFailure {
+                throw updErr
+            }
+            guard Self.isPinnedOfficialReleaseURL(release.url) else {
+                throw directErr
+            }
+            let mirrors = await resolveGitHubMirrors()
+            var lastErr: Error = directErr
+            for prefix in mirrors {
+                guard let mirrorURL = Self.applyGitHubMirrorPrefix(prefix, to: release.url),
+                      let mirrorHost = URL(string: prefix)?.host?.lowercased() else {
+                    continue
+                }
+                let validator: @Sendable (URL) -> Bool = { url in
+                    Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost)
+                }
+                do {
+                    let mirrorFile = try await downloadToTemporaryFile(
+                        mirrorURL,
+                        headers: ua,
+                        validator: validator
+                    )
+                    let actual = try Self.sha256Hex(of: mirrorFile)
+                    if actual == expectedSha {
+                        return mirrorFile
+                    }
+                    // Tampered/truncated mirror: delete immediately and fail over cleanly.
+                    try? FileManager.default.removeItem(at: mirrorFile)
+                    lastErr = VelaUpdateError("镜像下载校验失败，已自动切换备用镜像。")
+                } catch {
+                    lastErr = error
+                }
+            }
+            throw lastErr
+        }
+    }
+
+    /// Streams metadata/API payloads incrementally via `URLSession.bytes(for:delegate:)` with a strict
+    /// byte ceiling and per-request redirect host pinning so oversized/untrusted responses abort immediately.
     private func downloadBytes(
         _ url: URL,
         limit: Int,
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedMetadataURL
     ) async throws -> Data {
-        guard Self.isAllowedMetadataURL(url) else {
-            throw VelaUpdateError("更新元数据地址不在允许的 GitHub 域名白名单内。")
+        guard validator(url) else {
+            throw VelaUpdateError("更新元数据地址不在允许的域名白名单内。")
         }
         var request = URLRequest(url: url)
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
-        let (asyncBytes, response) = try await session.bytes(for: request)
+        let delegate = VelaPinnedRedirectDelegate(validator: validator)
+        let (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
-              Self.isAllowedMetadataURL(finalURL) else {
+              validator(finalURL) else {
             throw VelaUpdateError("无法验证更新服务器响应。")
         }
         guard http.statusCode == 200 else {
@@ -865,19 +1220,21 @@ public final class VelaUpdater: Sendable {
 
     private func downloadToTemporaryFile(
         _ url: URL,
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedDownloadURL
     ) async throws -> URL {
-        guard Self.isAllowedDownloadURL(url) else {
-            throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
+        guard validator(url) else {
+            throw VelaUpdateError("更新下载地址不在允许的域名白名单内。")
         }
         var request = URLRequest(url: url)
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
-        let (fileURL, response) = try await session.download(for: request)
+        let delegate = VelaPinnedRedirectDelegate(validator: validator)
+        let (fileURL, response) = try await session.download(for: request, delegate: delegate)
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
-              Self.isAllowedDownloadURL(finalURL) else {
+              validator(finalURL) else {
             try? FileManager.default.removeItem(at: fileURL)
             throw VelaUpdateError("无法验证更新服务器响应。")
         }

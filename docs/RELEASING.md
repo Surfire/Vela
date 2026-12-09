@@ -1,6 +1,6 @@
 # 发布与分发指南（Releasing Vela）
 
-Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）与 GitHub Pages 工作流（[`.github/workflows/pages.yml`](../.github/workflows/pages.yml)）完成 **macOS 15+ Apple Silicon**、**Windows 11/10 x64**、**Android 11+ arm64** 三端构建、校验和合并、GitHub Release 发布与官网同步。
+Vela 通过统一的 GitHub Actions 流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）与 GitHub Pages 工作流（[`.github/workflows/pages.yml`](../.github/workflows/pages.yml)）完成 **macOS 15+ Apple Silicon**、**Windows 11/10 x64**、**Android 10+ (API 29+) arm64** 三端构建、Ed25519 更新清单签名、国内 `update-feed` 签名源发布、校验和合并、GitHub Release 发布与官网同步。
 
 ---
 
@@ -38,9 +38,9 @@ git push origin v0.3.0
 
 | 平台 | 发布产物 | 签名状态 |
 | :--- | :--- | :--- |
-| **macOS 15+ (`arm64`)** | `Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json`（Path A 含 `.cms`） | Path B 社区 Ad-hoc（默认）或 Path A Developer ID 公证 |
-| **Windows 11/10 (`x64`)** | `Vela-<version>-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json` | Inno Setup 6 安装版 + 零残留便携版 |
-| **Android 11+ (`arm64-v8a`)** | `Vela-android-arm64.apk`、`vela-update-android.json` | 已配置 Release Keystore 自动通过 `apksigner` 签名校验 |
+| **macOS 15+ (`arm64`)** | `Vela-macos-arm64.dmg`、`Vela-macos-arm64.zip`、`vela-update-macos.json(.sig)` | Path B 社区 Ad-hoc（可搭配 `setup-local-signing.sh` 保留 TCC 权限）或 Path A Developer ID 公证 |
+| **Windows 11/10 (`x64`)** | `Vela-<version>-win64-setup.exe`、`Vela-windows-x64-portable.zip`、`vela-update-windows.json(.sig)` | Inno Setup 6 安装版 + 零残留便携版 |
+| **Android 10+ (`arm64-v8a`)** | `Vela-android-arm64.apk`、`vela-update-android.json(.sig)` | 已配置 Release Keystore 自动通过 `apksigner` 签名校验 |
 
 ---
 
@@ -48,6 +48,7 @@ git push origin v0.3.0
 
 | 分组 | Secret 名称 | 说明 |
 | :--- | :--- | :--- |
+| **三端国内加速更新签名** | `VELA_UPDATE_SIGNING_KEY_PEM` | 脱机 Ed25519 私钥，自动签名三端更新清单 `.sig`、推送 `update-feed` 孤儿分支并刷新 jsDelivr CDN |
 | **Android Release 签名** | `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` | 自动签名 `Vela-android-arm64.apk` 并执行 `apksigner verify` |
 | **macOS Path A 公证（可选）** | `APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`、`VELA_SIGN_IDENTITY`、`VELA_MANIFEST_KEY_PEM`（及 `APPLE_NOTARY_*`） | 配置后自动切换为 Developer ID 签名、公证与 CMS 更新清单签名 |
 | **Homebrew Tap 自动同步（可选）** | `HOMEBREW_TAP_TOKEN` | 正式版（非 prerelease）发布后自动同步 `Surfire/homebrew-tap` `Casks/vela.rb`（未配置时安全跳过） |

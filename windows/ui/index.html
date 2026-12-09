@@ -247,11 +247,12 @@
                 <option value="prerelease">抢先测试版 RC</option>
               </select>
             </div>
-            <div class="align-end">
+            <div class="align-end" style="display:flex;gap:8px;">
+              <button id="btn-install-update" class="btn secondary" type="button" hidden data-zh="下载并安装" data-en="Download &amp; Install">下载并安装</button>
               <button id="btn-check-updates" class="btn primary" type="button" data-zh="立即检查更新" data-en="Check for Updates">立即检查更新</button>
             </div>
           </div>
-          <div id="update-status" class="update-status" data-zh="点击检查 GitHub Releases 最新版本（含 SHA-256 校验）。" data-en="Checks GitHub Releases with SHA-256 verification.">点击检查 GitHub Releases 最新版本（含 SHA-256 校验）。</div>
+          <div id="update-status" class="update-status" data-zh="支持直连 GitHub 与国内签名加速源（Ed25519 + SHA-256 双校验）。" data-en="Checks GitHub Releases with signed CDN/mirror fallback (Ed25519 + SHA-256).">支持直连 GitHub 与国内签名加速源（Ed25519 + SHA-256 双校验）。</div>
         </article>
 
         <!-- Lumen-faithful heart + sparkles colophon -->

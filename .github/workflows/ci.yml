@@ -41,8 +41,9 @@ jobs:
       - name: Verify scripts, version sync, and privacy scan
         run: |
           sh -n scripts/package-macos-release.sh
-          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh
+          bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh
           python3 -B -m py_compile scripts/*.py
+          python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/check-version-sync.py
           scripts/privacy-scan.sh
 

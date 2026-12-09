@@ -3542,4 +3542,109 @@ final class VelaHostCoreTests: XCTestCase {
         // Reset client identity dir back to ephemeral so subsequent tests stay isolated
         _ = VelaClientBridge.setIdentityDirectory(nil)
     }
+
+    func testVelaUpdaterDomesticCDNMirrorValidationAndFailClosedEd25519() throws {
+        // Embedded Ed25519 pubkey must be valid 64-char hex (32 bytes)
+        XCTAssertEqual(VelaUpdater.pinnedManifestPublicKeyHex.count, 64)
+
+        // CDN allowlist strictly pins Surfire/Vela@update-feed on jsDelivr hosts
+        for base in VelaUpdater.updateFeedCDNBases {
+            XCTAssertTrue(VelaUpdater.isAllowedCDNFeedURL(URL(string: "\(base)macos-stable.json")!))
+            XCTAssertTrue(VelaUpdater.isAllowedCDNFeedURL(URL(string: "\(base)mirrors.json.sig")!))
+        }
+        XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(URL(string: "https://fastly.jsdelivr.net/gh/Evil/Vela@update-feed/macos-stable.json")!))
+        XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(URL(string: "https://evil.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json")!))
+        XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(URL(string: "http://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json")!))
+
+        // Mirror prefix validation rejects HTTP, userinfo, IPs, localhost, custom ports
+        XCTAssertEqual(VelaUpdater.validateMirrorPrefix("https://gh-proxy.org"), "https://gh-proxy.org/")
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("http://gh-proxy.org/"))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://user:pass@gh-proxy.org/"))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://127.0.0.1/"))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://localhost/"))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://gh-proxy.org:8443/"))
+
+        let officialZip = URL(string: "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-macos-arm64.zip")!
+        let mirrored = VelaUpdater.applyGitHubMirrorPrefix("https://ghfast.top/", to: officialZip)
+        XCTAssertEqual(
+            mirrored?.absoluteString,
+            "https://ghfast.top/https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-macos-arm64.zip"
+        )
+        XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(mirrored!, mirrorHost: "ghfast.top"))
+        XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(URL(string: "https://objects.githubusercontent.com/asset/1")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://evil.example.com/asset.zip")!, mirrorHost: "ghfast.top"))
+
+        // Parse signed mirrors.json (filtering unsafe entries and deduplicating)
+        let mirrorsJSON = """
+        {
+          "version": 1,
+          "github_mirrors": [
+            "https://gh-proxy.org",
+            "http://insecure.invalid/",
+            "https://ghfast.top/",
+            "https://gh-proxy.org/"
+          ]
+        }
+        """
+        XCTAssertEqual(
+            VelaUpdater.parseMirrorsManifest(Data(mirrorsJSON.utf8)),
+            ["https://gh-proxy.org/", "https://ghfast.top/"]
+        )
+
+        // End-to-end Ed25519 detached signature check (CryptoKit sign -> Rust vela-domain verify)
+        let key = Curve25519.Signing.PrivateKey()
+        let pubHex = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let validSha = String(repeating: "cd", count: 32)
+        let manifestData = Data("""
+        {
+          "version": "0.6.0",
+          "build": "6",
+          "url": "https://github.com/Surfire/Vela/releases/download/v0.6.0/Vela-macos-arm64.zip",
+          "sha256": "\(validSha)",
+          "notes": "Signed update",
+          "min_macos": "15.0"
+        }
+        """.utf8)
+        let sigB64 = try key.signature(for: manifestData).base64EncodedString() + "\n"
+
+        // Valid signature passes fail-closed check
+        let verified = try VelaUpdater.parseAndCompareManifest(
+            manifestData,
+            channel: .stable,
+            currentVersion: "0.5.0",
+            currentBuild: "5",
+            pinnedPublicKey: pubHex,
+            detachedSignature: sigB64,
+            requireSignature: true
+        )
+        XCTAssertEqual(verified?.version, "0.6.0")
+
+        // Missing signature fails closed when requireSignature == true
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                manifestData,
+                channel: .stable,
+                currentVersion: "0.5.0",
+                currentBuild: "5",
+                pinnedPublicKey: pubHex,
+                detachedSignature: nil,
+                requireSignature: true
+            )
+        )
+
+        // 1-bit tampered manifest MUST fail closed
+        var tampered = manifestData
+        tampered[0] ^= 0x01
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                tampered,
+                channel: .stable,
+                currentVersion: "0.5.0",
+                currentBuild: "5",
+                pinnedPublicKey: pubHex,
+                detachedSignature: sigB64,
+                requireSignature: true
+            )
+        )
+    }
 }

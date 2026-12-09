@@ -91,7 +91,7 @@ jobs:
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
-            printf 'Vela %s (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 11+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
+            printf 'Vela %s (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 10+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
           fi
           if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -236,7 +236,7 @@ jobs:
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
-            printf 'Vela %s (Android 11+ arm64-v8a)\n' "$TAG" > /tmp/vela-notes.txt
+            printf 'Vela %s (Android 10+ arm64-v8a)\n' "$TAG" > /tmp/vela-notes.txt
           fi
           if [ "$HAS_KS" = "true" ] && [ "$HAS_KS_PASS" = "true" ] && [ "$HAS_KEY_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -407,6 +407,12 @@ jobs:
     needs: [build-macos, build-android, build-windows]
     if: ${{ always() && !cancelled() && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
     steps:
+      - name: Checkout repository for update-feed publisher
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          fetch-depth: 1
+
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
         with:
@@ -426,7 +432,9 @@ jobs:
           name: windows-dist
           path: stage/windows
 
-      - name: Assemble and verify combined release assets
+      - name: Assemble, sign manifests (Ed25519), and verify combined release assets
+        env:
+          VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
         run: |
           rm -rf release-assets
           mkdir -p release-assets
@@ -443,6 +451,23 @@ jobs:
               cp "$f" "release-assets/$base"
             done
           done
+
+          if [ -n "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
+            SIGN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
+            trap 'rm -rf "$SIGN_DIR"' EXIT
+            KEY_FILE="$SIGN_DIR/update-signing-key.pem"
+            install -m 600 /dev/null "$KEY_FILE"
+            printf '%s\n' "$VELA_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
+            python3 -B repo/scripts/publish-update-feed.py sign-assets \
+              --assets-dir release-assets \
+              --key-file "$KEY_FILE" \
+              --expected-pubkey-hex "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002"
+            rm -rf "$SIGN_DIR"
+            trap - EXIT
+          else
+            echo "::notice::VELA_UPDATE_SIGNING_KEY_PEM is not set; skipping detached .sig manifest signing."
+          fi
+
           (
             cd release-assets
             python3 -c '
@@ -487,9 +512,10 @@ jobs:
           > ```sh
           > xattr -dr com.apple.quarantine /Applications/VelaHost.app
           > ```
+          > 若希望后续更新自动保留辅助功能与录屏权限并启用应用内一键更新，可运行仓库内 `./scripts/setup-local-signing.sh` 为本机创建持久本地签名证书。
           BODY
             fi
-            printf '\n#### Android Client\n- **系统要求 / Requirements**：Android 11+ (API 30+), `arm64-v8a`\n- **安装包 / Artifacts**：`Vela-android-arm64.apk`、`vela-update-android.json`\n'
+            printf '\n#### Android Client\n- **系统要求 / Requirements**：Android 10+ (API 29+), `arm64-v8a`\n- **安装包 / Artifacts**：`Vela-android-arm64.apk`、`vela-update-android.json`\n'
             if [ "$ANDROID_SIGNED" != "true" ]; then
               printf '\n> **说明 / Note**：此预发布 APK 为未签名构建，如需直接安装请使用本地签名或等待配置正式签名密钥。\n'
             fi
@@ -515,6 +541,67 @@ jobs:
               gh release create "$TAG" release-assets/* --title "Vela $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
             fi
           fi
+
+      - name: Publish signed update-feed branch and purge jsDelivr CDN
+        if: ${{ needs.build-windows.result == 'success' }}
+        env:
+          VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version }}
+        run: |
+          if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
+            echo "::notice::VELA_UPDATE_SIGNING_KEY_PEM is not set; skipping update-feed branch publish."
+            exit 0
+          fi
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          KEY_FILE="$WORK_DIR/update-signing-key.pem"
+          install -m 600 /dev/null "$KEY_FILE"
+          printf '%s\n' "$VELA_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
+
+          EXISTING_ARGS=()
+          if git -C repo ls-remote --exit-code --heads origin update-feed >/dev/null 2>&1; then
+            git -C repo fetch --depth=1 origin +refs/heads/update-feed:refs/remotes/origin/update-feed
+            mkdir -p "$WORK_DIR/existing-feed"
+            git -C repo archive origin/update-feed | tar -x -C "$WORK_DIR/existing-feed"
+            EXISTING_ARGS=(--existing-feed-dir "$WORK_DIR/existing-feed")
+          fi
+
+          mkdir -p "$WORK_DIR/new-feed"
+          python3 -B repo/scripts/publish-update-feed.py build-feed \
+            --assets-dir release-assets \
+            --output-dir "$WORK_DIR/new-feed" \
+            --key-file "$KEY_FILE" \
+            --version "$VERSION" \
+            --expected-pubkey-hex "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002" \
+            "${EXISTING_ARGS[@]}"
+
+          COMMIT_SHA="$(
+            export GIT_DIR="$(pwd)/repo/.git"
+            export GIT_WORK_TREE="$WORK_DIR/new-feed"
+            export GIT_INDEX_FILE="$WORK_DIR/feed.index"
+            export GIT_AUTHOR_NAME="github-actions[bot]"
+            export GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            export GIT_COMMITTER_NAME="github-actions[bot]"
+            export GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            TREE_SHA="$(git write-tree)"
+            printf 'chore(update-feed): publish %s signed manifests\n' "$TAG" | git commit-tree "$TREE_SHA"
+          )"
+          git -C repo push --force origin "${COMMIT_SHA}:refs/heads/update-feed"
+
+          mapfile -t FEED_FILES < <(cd "$WORK_DIR/new-feed" && ls -1)
+          if [ "${#FEED_FILES[@]}" -gt 0 ]; then
+            python3 -B repo/scripts/publish-update-feed.py purge-cdn \
+              --repo "$GITHUB_REPOSITORY" \
+              --branch update-feed \
+              --files "${FEED_FILES[@]}"
+          fi
+
+      - name: Cleanup temporary update signing material
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP:-/tmp}"/vela-update-sign.*
 
       - name: Skip Homebrew tap sync on prerelease or unset token
         if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'

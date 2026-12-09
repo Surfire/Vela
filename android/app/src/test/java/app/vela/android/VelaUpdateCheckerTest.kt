@@ -298,4 +298,66 @@ class VelaUpdateCheckerTest {
         assertEquals(ManifestSignatureResult.SKIPPED_NATIVE_UNAVAILABLE, unavailRes)
         assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(unavailRes, publicKeyUtf8 = "pk-hex"))
     }
+
+    @Test
+    fun validatesDomesticCdnFeedUrlsMirrorsAndIncomingFileSha256() {
+        assertEquals(64, VelaUpdateChecker.EMBEDDED_MANIFEST_PUBLIC_KEY_HEX.length)
+        assertEquals(
+            VelaUpdateChecker.EMBEDDED_MANIFEST_PUBLIC_KEY_HEX,
+            VelaUpdateChecker.pinnedManifestPublicKey
+        )
+
+        for (base in VelaUpdateChecker.UPDATE_FEED_CDN_BASES) {
+            assertTrue(VelaUpdateChecker.isAllowedCdnFeedUrl("${base}android-stable.json"))
+            assertTrue(VelaUpdateChecker.isAllowedCdnFeedUrl("${base}mirrors.json.sig"))
+        }
+        assertFalse(VelaUpdateChecker.isAllowedCdnFeedUrl("https://fastly.jsdelivr.net/gh/Other/Vela@update-feed/android-stable.json"))
+        assertFalse(VelaUpdateChecker.isAllowedCdnFeedUrl("https://evil.jsdelivr.net/gh/Surfire/Vela@update-feed/android-stable.json"))
+        assertFalse(VelaUpdateChecker.isAllowedCdnFeedUrl("https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/../secret"))
+
+        assertEquals("https://gh-proxy.org/", VelaUpdateChecker.validateMirrorPrefix("https://gh-proxy.org"))
+        assertNull(VelaUpdateChecker.validateMirrorPrefix("http://gh-proxy.org/"))
+        assertNull(VelaUpdateChecker.validateMirrorPrefix("https://user:pass@gh-proxy.org/"))
+        assertNull(VelaUpdateChecker.validateMirrorPrefix("https://127.0.0.1/"))
+        assertNull(VelaUpdateChecker.validateMirrorPrefix("https://localhost/"))
+        assertNull(VelaUpdateChecker.validateMirrorPrefix("https://gh-proxy.org:8443/"))
+
+        val officialApk = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-android-arm64.apk"
+        assertEquals(
+            "https://ghfast.top/$officialApk",
+            VelaUpdateChecker.applyGitHubMirrorPrefix("https://ghfast.top/", officialApk)
+        )
+        assertNull(
+            VelaUpdateChecker.applyGitHubMirrorPrefix(
+                "https://ghfast.top/",
+                "https://github.com/Evil/Repo/releases/download/v1.0.0/bad.apk"
+            )
+        )
+        assertTrue(VelaUpdateChecker.isAllowedMirrorUrl("https://ghfast.top/$officialApk", "ghfast.top"))
+        assertTrue(VelaUpdateChecker.isAllowedMirrorUrl("https://objects.githubusercontent.com/asset/1", "ghfast.top"))
+        assertFalse(VelaUpdateChecker.isAllowedMirrorUrl("https://evil.example.com/a.apk", "ghfast.top"))
+
+        val mirrorsJson = """
+            {
+              "version": 1,
+              "github_mirrors": [
+                "https://gh-proxy.org",
+                "http://insecure.invalid/",
+                "https://ghfast.top/",
+                "https://gh-proxy.org/"
+              ]
+            }
+        """.trimIndent()
+        assertEquals(
+            listOf("https://gh-proxy.org/", "https://ghfast.top/"),
+            VelaUpdateChecker.parseMirrorsManifest(mirrorsJson)
+        )
+
+        // Incoming file SHA-256 verification fails closed when offer carries expected digest
+        val goodSha = "a".repeat(64)
+        assertTrue(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256("", ""))
+        assertTrue(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, goodSha.uppercase()))
+        assertFalse(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, ""))
+        assertFalse(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, "b".repeat(64)))
+    }
 }

@@ -5,25 +5,25 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-12-09
+## [0.5.0] - 2026-12-10
 
-> **全栈安全、性能与体验大跃升（macOS 15+ Apple Silicon · Windows 11/10 x64 · Android 10+ arm64）**——落地真正双向 Ed25519 mTLS 1.3 认证、QUIC 数据报 + ABR 2.0 + BBR3、Windows 10-bit HDR PQ 230+ fps 零拷贝编码、Android 原生 AAudio + `baseline.prof`、macOS 桌面互控 Viewer、双向虚拟麦克风与 Vela Design Language 2.0 四端视觉统一。
+> **全栈安全、性能与体验大跃升（macOS 15+ Apple Silicon · Windows 11/10 x64 · Android 10+ arm64）**——落地真正双向 Ed25519 mTLS 1.3 认证、三端 Ed25519 签名国内加速更新源（直连 GitHub → jsDelivr CDN → 镜像代理三层回退）、macOS 本地持久签名与免重授 TCC 权限、QUIC 数据报 + ABR 2.0 + BBR3、Windows NVENC Studio-Range 零闪烁与 10-bit HDR PQ 230+ fps 零拷贝编码、Android 原生 AAudio + `baseline.prof` + 丝滑双指滚屏/键盘智能上推、macOS 桌面互控 Viewer、双向虚拟麦克风与 Vela Design Language 2.0 四端视觉统一。
 
 ### Added & Changed
 
 #### Security & Trust / 安全与零信任边界
-- **双向 Ed25519 mTLS 1.3 与配对码轮换**：TLS 1.3 握手校验客户端 Ed25519 证书，Stream 0 通过 `AuthorizedClientsStore` 白名单与 CSPRNG 一次性 `Hello.pairing_token` 执行准入控制（未授权连接以 QUIC `401` 拒绝），支持一键轮换配对令牌。
-- **加固远程解锁与系统服务隔离**：`core/vela-rfb` 约束 Apple DH 模数上界（`128–4096-bit`）并加固握手边界；Windows `VelaHostService` 落地 `%ProgramFiles%\Vela` `LocalSystem` 隔离与受保护 DACL 权限、`LoadLibraryExW` 安全加载与 `WTSQueryUserToken`/`CreateEnvironmentBlock` 会话派生。
-- **端到端更新校验与 R8 保护**：新增脱机 Ed25519 更新清单签名校验（fail-closed）并保留 Windows `WinVerifyTrust` 与 macOS 代码签名原子替换；Android ProGuard/R8 严格保留 `VelaRfbCallback` 与原生 `VelaNativeAudio` 回调符号。
+- **双向 Ed25519 mTLS 1.3 与配对码轮换**：TLS 1.3 握手校验客户端 Ed25519 证书，Stream 0 通过 `AuthorizedClientsStore` 白名单与 CSPRNG 一次性 `Hello.pairing_token` 执行准入控制（未授权连接以 QUIC `401` 拒绝），支持一键轮换配对令牌；文件传输授权默认 fail-closed，全端强制核验 `FileOffer` 与 SHA-256。
+- **加固远程解锁与系统服务隔离**：`core/vela-rfb` 约束 Apple DH 模数上界（`128–4096-bit`）并加固握手边界；Windows `VelaHostService` 落地 `%ProgramFiles%\Vela` `LocalSystem` 隔离、`service-state.json` 按当前交互用户 SID 精确受保护 DACL（禁止其他本地用户读取）、`LoadLibraryExW` 安全加载与 `v0.3 -> v0.5` 服务平滑停机升级。
+- **三端 Ed25519 签名国内加速更新 & macOS 本地持久签名**：新增离线 Ed25519 签名的 `update-feed` 源与三层回退（直连 GitHub → jsDelivr CDN → 签名 `mirrors.json` 代理），CDN/镜像强制 fail-closed Ed25519 + SHA-256 校验与逐跳重定向域名锁定；macOS 新增 `scripts/setup-local-signing.sh` 本地持久证书签名并在原位更新后自动重签以保留辅助功能/录屏 TCC 权限；Android ProGuard/R8 严格保留 `VelaRfbCallback` 与原生 `VelaNativeAudio` 回调符号。
 
 #### Performance / 极致低延迟与高帧率管线
 - **QUIC Datagrams + ABR 2.0 + BBR3**：高频指针/滚轮/手写笔（`0x05 FastInputDatagram`）与 120Hz 光标（`0x06 CursorPositionDatagram`）走 QUIC 不可靠数据报零队头阻塞直达；ABR 2.0 融合滑动窗口 `min-RTT` 与直连/`iroh` P2P BBR3，配合 `12ms` 可抛弃帧跳过重排与 macOS `MaxFrameDelayCount=0` + `DataRateLimits`。
-- **Windows 3 槽 GPU 环与真 10-bit HDR PQ**：DXGI/WGC + NVENC/MF 升级 3 槽无锁 GPU 环形缓冲，新增 HLSL `FP16 scRGB → 10-bit HDR PQ (BT.2020)` 硬件转换（RTX 4070 Ti SUPER 实测 **230+ fps**）、高精度 120Hz `HighResPacer` 与独立线程 GPU 缩放 `StillFrameWorker`。
-- **Android 原生 AAudio、Baseline Profile 与体积瘦身**：新增 `dlopen("libaaudio.so")` 原生低延迟音频输出、CURATED `baseline.prof` 启动/解码预编译、`VelaVideoSurfaceSlot` 零重组隔离，以及 Rust `thin-LTO` + `opt-level = "s"` FFI 动态库瘦身。
+- **Windows 3 槽 GPU 环、零闪烁色彩校准与真 10-bit HDR PQ**：DXGI/WGC + NVENC/MF 升级 3 槽无锁 GPU 环形缓冲，统一 BT.709 Studio-Range (`16-235`) 色彩矩阵彻底消除静/动态亮暗闪烁，新增 HLSL `FP16 scRGB → 10-bit HDR PQ (BT.2020)` 硬件转换（RTX 4070 Ti SUPER 实测 **230+ fps**）与高精度 120Hz `HighResPacer`。
+- **Android 原生 AAudio、NDK 零闪烁解渲染与体积瘦身**：新增 `dlopen("libaaudio.so")` 原生低延迟音频输出、CURATED `baseline.prof` 启动/解码预编译、`VelaVideoSurfaceSlot` 零重组隔离、首帧前预挂载 NDK `SurfaceView` 与 `thin-LTO` + `opt-level = "s"` FFI 动态库瘦身。
 
 #### Experience & Aesthetics / 视觉与交互质感
-- **Vela Design Language 2.0 四端视觉统一**：确立唯一规范 [docs/brand/design-tokens.json](docs/brand/design-tokens.json)（Abyssal Teal 深海青、Light Warm-Paper / Dark Editorial `#1C1C1F` / Session OLED `#000000`），所有文字/表面对比度满足 WCAG AA ≥ 4.6:1（自动脚本校验），Windows 新增原生深色标题栏。
-- **Android 10 (API 29) 支持与 MacBook 级触控**：`minSdk` 下探至 API 29（Android 10+）并同步 NDK `android29-clang`；新增首次 30 秒引导、MacBook 级 120Hz 触控板惯性、`requestPointerCapture()` 硬件鼠标与防误触掌托抑制。
+- **Vela Design Language 2.0 四端视觉统一**：确立唯一规范 [docs/brand/design-tokens.json](docs/brand/design-tokens.json)（Abyssal Teal 深海青、Light Warm-Paper / Dark Editorial `#1C1C1F` / Session OLED `#000000`），所有文字/表面对比度满足 WCAG AA ≥ 4.6:1（自动脚本校验），Windows 新增原生深色标题栏与高 DPI/小屏自适应窗口尺寸。
+- **Android 10 (API 29) 支持与旗舰触控/输入体验**：`minSdk` 下探至 API 29（Android 10+）并同步 NDK `android29-clang`；重构双指滚屏分类器消除手势死区、补齐 `Began`/`Ended` 惯性阶段并避免触控板模式下滚屏瞬移光标；重构顶层窗口 IME Inset 监听与触控板焦点追踪，实现键盘弹出时平滑智能上推画面；支持 `requestPointerCapture()` 硬件鼠标与 150ms 防误触掌托抑制。
 - **按设备工作区档案与端到端遥测 HUD**：新增 `WorkspaceProfileStore` 记住每台设备的分辨率/缩放/拼屏偏好，以及默认零开销、按需开启的 Glass-to-Glass `SessionTelemetry` 遥测浮窗；官网新增浅/深色实机界面展厅与 `<canvas>` 4:2:0 vs 250ms 4:4:4 交互式锐度对比。
 
 #### Architecture & Ecosystem / 架构与跨端生态

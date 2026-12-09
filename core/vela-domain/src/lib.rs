@@ -15,7 +15,10 @@ pub use pairing::PairingPayload;
 pub use sanitize::{ClipboardDedupRing, sanitize_filename, sha256_bytes, sha256_hex};
 pub use semver::{PreReleaseId, SemVer, is_newer_release};
 pub use updater::{
-    Ed25519SigningKey, ReleaseUrlKind, validate_redirect_url, validate_release_url,
+    DEFAULT_GITHUB_MIRROR_PREFIXES, Ed25519SigningKey, GITHUB_RELEASES_URL_PREFIX,
+    MAX_MIRROR_COUNT, ReleaseUrlKind, UPDATE_FEED_CDN_BASES, UPDATE_FEED_CDN_HOSTS,
+    VELA_UPDATE_SIGNING_PUBKEY_HEX, apply_github_mirror_prefix, parse_mirrors_manifest,
+    validate_cdn_feed_url, validate_mirror_prefix, validate_redirect_url, validate_release_url,
     verify_manifest_ed25519, verify_manifest_ed25519_encoded,
 };
 

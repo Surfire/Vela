@@ -1324,10 +1324,10 @@ mod windows_shell {
         TrayController, TrayMenuState,
     };
     use vela_win::ui_window::{
-        HostToUi, UiToHost, VelaUiWindow, format_vdd_driver_label, open_external_url,
-        system_prefers_dark_mode,
+        HostToUi, UiToHost, VelaUiWindow, format_vdd_driver_label, launch_local_installer,
+        open_external_url, system_prefers_dark_mode,
     };
-    use vela_win::updater::{self, UpdateCheckOutcome};
+    use vela_win::updater::{self, UpdateCheckOutcome, WindowsReleaseManifest};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1343,6 +1343,7 @@ mod windows_shell {
     const WM_VELA_UI_MSG: u32 = WM_APP + 2;
     const WM_VELA_STATUS_CHANGED: u32 = WM_APP + 3;
     const WM_VELA_UPDATE_RESULT: u32 = WM_APP + 4;
+    const WM_VELA_UPDATE_INSTALL_RESULT: u32 = WM_APP + 5;
 
     struct EffectiveHostIdentity {
         host_name: String,
@@ -1374,8 +1375,11 @@ mod windows_shell {
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         update_check_in_flight: Arc<AtomicBool>,
+        update_install_in_flight: Arc<AtomicBool>,
         pending_update_result: Arc<Mutex<Option<(UpdateCheckOutcome, bool)>>>,
+        pending_install_result: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
         update_available_version: RefCell<Option<String>>,
+        available_update_manifest: RefCell<Option<WindowsReleaseManifest>>,
         tray: RefCell<TrayController>,
         ui_window: VelaUiWindow,
         ui_rx: mpsc::Receiver<UiToHost>,
@@ -1567,9 +1571,11 @@ mod windows_shell {
             match &outcome {
                 UpdateCheckOutcome::Available { manifest } => {
                     *self.update_available_version.borrow_mut() = Some(manifest.version.clone());
+                    *self.available_update_manifest.borrow_mut() = Some(manifest.clone());
                 }
                 UpdateCheckOutcome::UpToDate { .. } => {
                     *self.update_available_version.borrow_mut() = None;
+                    *self.available_update_manifest.borrow_mut() = None;
                 }
                 UpdateCheckOutcome::Error { .. } => {}
             }
@@ -1582,6 +1588,85 @@ mod windows_shell {
             self.tray
                 .borrow()
                 .update_tooltip(&format!("Vela Host · {}", menu_state.status_line));
+        }
+
+        fn trigger_async_update_install(&self) {
+            let Some(manifest) = self.available_update_manifest.borrow().clone() else {
+                self.ui_window.send_to_ui(&HostToUi::Toast {
+                    message: "请先检查更新 / Please check for updates first".to_string(),
+                    is_error: true,
+                });
+                return;
+            };
+            if self.update_install_in_flight.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.ui_window.send_to_ui(&HostToUi::Toast {
+                message: format!(
+                    "正在下载并校验 Vela v{}（支持国内镜像加速）…",
+                    manifest.version
+                ),
+                is_error: false,
+            });
+            let in_flight = Arc::clone(&self.update_install_in_flight);
+            let pending = Arc::clone(&self.pending_install_result);
+            let hwnd_raw = self.host_hwnd.get();
+            let updates_dir = config::app_data_dir().join("updates");
+            let spawn_res = std::thread::Builder::new()
+                .name("vela-win-update-dl".to_string())
+                .spawn(move || {
+                    let res = updater::download_and_verify_installer(&manifest, &updates_dir)
+                        .map(|(path, _)| path)
+                        .map_err(|e| e.to_string());
+                    if let Ok(mut guard) = pending.lock() {
+                        *guard = Some(res);
+                    }
+                    in_flight.store(false, Ordering::SeqCst);
+                    if hwnd_raw != 0 {
+                        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VELA_UPDATE_INSTALL_RESULT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+            if spawn_res.is_err() {
+                self.update_install_in_flight.store(false, Ordering::SeqCst);
+            }
+        }
+
+        fn handle_update_install_result(&self) {
+            let res = self
+                .pending_install_result
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            let Some(outcome) = res else { return };
+            match outcome {
+                Ok(installer_path) => {
+                    if let Err(err) = launch_local_installer(&installer_path) {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: format!("启动安装程序失败: {err}"),
+                            is_error: true,
+                        });
+                    } else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "SHA-256 校验通过，已启动安装程序".to_string(),
+                            is_error: false,
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.ui_window.send_to_ui(&HostToUi::Toast {
+                        message: format!("下载更新失败: {err}"),
+                        is_error: true,
+                    });
+                }
+            }
         }
 
         fn handle_ui_command(&self, cmd: UiToHost) {
@@ -1666,6 +1751,9 @@ mod windows_shell {
                 }
                 UiToHost::CheckUpdates => {
                     self.trigger_async_update_check(true);
+                }
+                UiToHost::InstallUpdate => {
+                    self.trigger_async_update_install();
                 }
                 UiToHost::ReturnAllWindows => {
                     if let Some(ref plat) = self.platform {
@@ -1843,8 +1931,11 @@ mod windows_shell {
             host_clip_tx,
             status_rx,
             update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            update_install_in_flight: Arc::new(AtomicBool::new(false)),
             pending_update_result: Arc::new(Mutex::new(None)),
+            pending_install_result: Arc::new(Mutex::new(None)),
             update_available_version: RefCell::new(None),
+            available_update_manifest: RefCell::new(None),
             tray: RefCell::new(TrayController::new()),
             ui_window: VelaUiWindow::new(),
             ui_rx,
@@ -2003,6 +2094,10 @@ mod windows_shell {
             }
             WM_VELA_UPDATE_RESULT => {
                 state.handle_update_result();
+                LRESULT(0)
+            }
+            WM_VELA_UPDATE_INSTALL_RESULT => {
+                state.handle_update_install_result();
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {

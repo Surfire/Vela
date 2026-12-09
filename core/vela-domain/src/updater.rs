@@ -3,8 +3,44 @@
 use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::Deserialize;
+use std::net::IpAddr;
 
 use crate::DomainError;
+
+/// Embedded Vela Ed25519 release-manifest signing public key (32 bytes, lowercase hex).
+/// Matches the offline private key configured as `VELA_UPDATE_SIGNING_KEY_PEM` in CI.
+pub const VELA_UPDATE_SIGNING_PUBKEY_HEX: &str =
+    "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002";
+
+/// Required official GitHub Releases URL prefix for downloadable release binaries.
+pub const GITHUB_RELEASES_URL_PREFIX: &str = "https://github.com/Surfire/Vela/releases/";
+
+/// jsDelivr CDN base URLs mirroring the Ed25519-signed `update-feed` branch.
+pub const UPDATE_FEED_CDN_BASES: &[&str] = &[
+    "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+    "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+    "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+];
+
+/// Strict allowlist of jsDelivr CDN hosts for signed `update-feed` manifest/mirror fetches.
+pub const UPDATE_FEED_CDN_HOSTS: &[&str] = &[
+    "fastly.jsdelivr.net",
+    "gcore.jsdelivr.net",
+    "cdn.jsdelivr.net",
+];
+
+/// Built-in HTTPS GitHub Releases mirror prefixes (trailing `/`) used as Tier 3 fallback
+/// when direct GitHub is unreachable (strictly paired with Ed25519 + SHA-256 verification).
+pub const DEFAULT_GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.org/",
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+];
+
+/// Maximum number of mirror prefixes accepted from a signed `mirrors.json`.
+pub const MAX_MIRROR_COUNT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseUrlKind {
@@ -100,6 +136,187 @@ pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), Domai
 /// Validates an HTTP redirect hop against the exact same pinned origin rules as `validate_release_url`.
 pub fn validate_redirect_url(next_url: &str, kind: ReleaseUrlKind) -> Result<(), DomainError> {
     validate_release_url(next_url, kind)
+}
+
+/// Validates that `url` is strictly HTTPS on an allowlisted jsDelivr CDN host serving Vela's
+/// signed `update-feed` branch (`/gh/Surfire/Vela@update-feed/...`).
+pub fn validate_cdn_feed_url(url: &str) -> Result<(), DomainError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
+        return Err(DomainError::InvalidReleaseUrl(
+            "CDN feed URL contains empty, whitespace, control, or backslash characters".into(),
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(DomainError::InvalidReleaseUrl(
+            "CDN feed URL must use https:// scheme".into(),
+        ));
+    };
+    let Some((authority, path_and_query)) = rest.split_once('/') else {
+        return Err(DomainError::InvalidReleaseUrl(
+            "CDN feed URL must include a path".into(),
+        ));
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DomainError::InvalidReleaseUrl(
+            "CDN feed authority must not contain userinfo".into(),
+        ));
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => {
+            return Err(DomainError::InvalidReleaseUrl(
+                "custom ports are not permitted on CDN feed URLs".into(),
+            ));
+        }
+        None => authority,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if !UPDATE_FEED_CDN_HOSTS.contains(&host_lower.as_str()) {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "CDN feed host not allowlisted: {host_lower}"
+        )));
+    }
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_query);
+    if path_only.split('/').any(|seg| seg == "..") {
+        return Err(DomainError::InvalidReleaseUrl(
+            "path traversal segment '..' is not permitted in CDN feed URL".into(),
+        ));
+    }
+    let full_path = format!("/{path_only}");
+    if !full_path
+        .to_ascii_lowercase()
+        .starts_with("/gh/surfire/vela@update-feed/")
+    {
+        return Err(DomainError::InvalidReleaseUrl(
+            "CDN feed path must stay under /gh/Surfire/Vela@update-feed/".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`).
+/// Rejects plain HTTP, embedded credentials, custom ports, raw IP literals, localhost,
+/// query/fragment strings, and `..` traversal segments.
+pub fn validate_mirror_prefix(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirror prefix contains empty, whitespace, control, or backslash characters".into(),
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirror prefix must use https:// scheme".into(),
+        ));
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirror prefix must not contain query or fragment".into(),
+        ));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirror authority must not contain userinfo".into(),
+        ));
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => {
+            return Err(DomainError::InvalidReleaseUrl(
+                "mirror prefix must not specify a custom port".into(),
+            ));
+        }
+        None => authority,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || !host_lower.contains('.')
+        || unbracketed.parse::<IpAddr>().is_ok()
+    {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "mirror host must be a public domain name: {host_lower}"
+        )));
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirror prefix must not contain '..' traversal segments".into(),
+        ));
+    }
+    let mut normalized = format!("https://{host_lower}{path}");
+    if !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    Ok(normalized)
+}
+
+#[derive(Deserialize)]
+struct MirrorsDocument {
+    version: u32,
+    github_mirrors: Vec<String>,
+}
+
+/// Parses and validates a signed `mirrors.json` document into a deduplicated list of
+/// normalized HTTPS mirror prefixes (capped at [`MAX_MIRROR_COUNT`]).
+pub fn parse_mirrors_manifest(bytes: &[u8]) -> Result<Vec<String>, DomainError> {
+    let doc: MirrorsDocument = serde_json::from_slice(bytes)
+        .map_err(|e| DomainError::InvalidReleaseUrl(format!("invalid mirrors.json: {e}")))?;
+    if doc.version == 0 {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirrors.json version must be >= 1".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    for raw in doc.github_mirrors.into_iter().take(MAX_MIRROR_COUNT) {
+        if let Ok(valid) = validate_mirror_prefix(&raw)
+            && !out.contains(&valid)
+        {
+            out.push(valid);
+        }
+    }
+    if out.is_empty() {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirrors.json contains no valid HTTPS mirror prefixes".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Rewrites an official `https://github.com/Surfire/Vela/releases/...` URL through a validated
+/// HTTPS mirror prefix (`<mirror_prefix>https://github.com/Surfire/Vela/releases/...`).
+pub fn apply_github_mirror_prefix(
+    mirror_prefix: &str,
+    github_url: &str,
+) -> Result<String, DomainError> {
+    let prefix = validate_mirror_prefix(mirror_prefix)?;
+    validate_release_url(github_url, ReleaseUrlKind::Download)?;
+    let trimmed = github_url.trim();
+    if !trimmed
+        .to_ascii_lowercase()
+        .starts_with(&GITHUB_RELEASES_URL_PREFIX.to_ascii_lowercase())
+    {
+        return Err(DomainError::InvalidReleaseUrl(
+            "only official https://github.com/Surfire/Vela/releases/ URLs may be mirrored".into(),
+        ));
+    }
+    Ok(format!("{prefix}{trimmed}"))
 }
 
 /// Ed25519 keypair for generating detached update manifest signatures (`ring::signature::Ed25519KeyPair`).
@@ -320,5 +537,73 @@ mod tests {
         let mut bad_sig = sig;
         bad_sig[0] ^= 0x01;
         assert!(verify_manifest_ed25519(&signer.public_key_bytes(), manifest, &bad_sig).is_err());
+    }
+
+    #[test]
+    fn cdn_feed_and_mirror_prefix_validation_blocks_unsafe_origins() {
+        assert_eq!(VELA_UPDATE_SIGNING_PUBKEY_HEX.len(), 64);
+        assert!(
+            decode_hex_or_b64(VELA_UPDATE_SIGNING_PUBKEY_HEX, 32).is_ok(),
+            "embedded Ed25519 pubkey must decode to 32 bytes"
+        );
+
+        for base in UPDATE_FEED_CDN_BASES {
+            assert!(validate_cdn_feed_url(&format!("{base}macos-stable.json")).is_ok());
+            assert!(validate_cdn_feed_url(&format!("{base}mirrors.json.sig")).is_ok());
+        }
+        assert!(
+            validate_cdn_feed_url("https://fastly.jsdelivr.net/gh/Other/Repo@update-feed/a.json")
+                .is_err()
+        );
+        assert!(
+            validate_cdn_feed_url(
+                "https://evil.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cdn_feed_url(
+                "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/../secret"
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            validate_mirror_prefix("https://gh-proxy.org").unwrap(),
+            "https://gh-proxy.org/"
+        );
+        assert_eq!(
+            apply_github_mirror_prefix(
+                "https://ghfast.top/",
+                "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0-win64-setup.exe"
+            )
+            .unwrap(),
+            "https://ghfast.top/https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0-win64-setup.exe"
+        );
+        assert!(validate_mirror_prefix("http://gh-proxy.org/").is_err());
+        assert!(validate_mirror_prefix("https://user:pass@gh-proxy.org/").is_err());
+        assert!(validate_mirror_prefix("https://127.0.0.1/").is_err());
+        assert!(validate_mirror_prefix("https://localhost/").is_err());
+        assert!(validate_mirror_prefix("https://gh-proxy.org:8443/").is_err());
+        assert!(
+            apply_github_mirror_prefix(
+                "https://gh-proxy.org/",
+                "https://github.com/Evil/Repo/releases/download/v1.0.0/x.exe"
+            )
+            .is_err()
+        );
+
+        let mirrors_json = br#"{
+            "version": 1,
+            "updated_at": "2026-12-10T00:00:00Z",
+            "github_mirrors": [
+                "https://gh-proxy.org/",
+                "http://insecure.invalid/",
+                "https://ghfast.top",
+                "https://gh-proxy.org/"
+            ]
+        }"#;
+        let parsed = parse_mirrors_manifest(mirrors_json).unwrap();
+        assert_eq!(parsed, vec!["https://gh-proxy.org/", "https://ghfast.top/"]);
     }
 }

@@ -231,20 +231,24 @@
 
   function renderUpdateOutcome(outcome) {
     const el = document.getElementById("update-status");
+    const btnInstall = document.getElementById("btn-install-update");
     if (!el || !outcome) return;
     const zh = isZh();
     if (outcome.kind === "available" && outcome.manifest) {
       el.textContent = zh
-        ? `发现新版本 Vela v${outcome.manifest.version}（SHA-256 已校验）`
-        : `Vela v${outcome.manifest.version} is available (SHA-256 verified)`;
+        ? `发现新版本 Vela v${outcome.manifest.version}（Ed25519 + SHA-256 校验就绪）`
+        : `Vela v${outcome.manifest.version} is available (Ed25519 + SHA-256 ready)`;
+      if (btnInstall) btnInstall.hidden = false;
     } else if (outcome.kind === "up_to_date") {
       el.textContent = zh
         ? `当前已是最新版本 (v${outcome.current})`
         : `Vela is up to date (v${outcome.current})`;
+      if (btnInstall) btnInstall.hidden = true;
     } else {
       el.textContent = zh
         ? `检查更新失败：${outcome.message || "网络错误"}`
         : `Update check failed: ${outcome.message || "Network error"}`;
+      if (btnInstall) btnInstall.hidden = true;
     }
   }
 
@@ -314,6 +318,12 @@
     postToHost({ type: "save_config", config: collectConfig() });
     postToHost({ type: "check_updates" });
   });
+  const btnInstallUpdate = document.getElementById("btn-install-update");
+  if (btnInstallUpdate) {
+    btnInstallUpdate.addEventListener("click", () => {
+      postToHost({ type: "install_update" });
+    });
+  }
 
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (ev) => {

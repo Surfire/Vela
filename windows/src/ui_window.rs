@@ -75,6 +75,7 @@ pub enum UiToHost {
     RotatePairingToken,
     RefreshDisplays,
     CheckUpdates,
+    InstallUpdate,
     ReturnAllWindows,
     DisconnectSession,
     OpenExternalUrl { url: String },
@@ -173,6 +174,34 @@ pub fn decode_ui_message(raw_json: &str) -> anyhow::Result<UiToHost> {
             Err(first_err.into())
         }
     }
+}
+
+/// Launches a verified local installer executable via Win32 `ShellExecuteW`.
+pub fn launch_local_installer(path: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.is_file(),
+        "verified installer not found: {}",
+        path.display()
+    );
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, PCWSTR, w};
+
+        let target = HSTRING::from(path.as_os_str());
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                &target,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Opens an allow-listed external HTTPS URL in the user's default Windows browser.
