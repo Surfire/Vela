@@ -68,6 +68,25 @@ class TouchpadGestureClassifierTest {
     }
 
     @Test
+    fun twoFingerUnevenSpeedSameDirectionMoveClassifiesAsScrollWithZeroDeadZone() {
+        val density = 3f // phone 3x density: scroll trigger = 18px, pinch trigger = 72px
+        val classifier = TwoFingerPinchOrScrollClassifier(density)
+        // Two fingers 90px apart vertically scrolling downward at uneven speeds:
+        // finger 0 moves +100px, finger 1 moves +220px -> centroid = +160px, spanDelta = +120px
+        // Previously trapped forever in UNDECIDED because 160 < 1.35 * 120 (162) AND 120 < 1.35 * 160!
+        classifier.start(x0 = 300f, y0 = 600f, x1 = 300f, y1 = 690f)
+        val res = classifier.onMove(x0 = 300f, y0 = 700f, x1 = 300f, y1 = 910f)
+        assertEquals(TwoFingerGestureMode.SCROLL, res.mode)
+        assertEquals(0f, res.pinchDelta, 0.0001f)
+
+        // Two fingers scrolling horizontally while slightly relaxing apart (same X direction, dot > 0)
+        val horiz = TwoFingerPinchOrScrollClassifier(density)
+        horiz.start(x0 = 400f, y0 = 500f, x1 = 400f, y1 = 580f)
+        val hRes = horiz.onMove(x0 = 435f, y0 = 490f, x1 = 445f, y1 = 615f)
+        assertEquals(TwoFingerGestureMode.SCROLL, hRes.mode)
+    }
+
+    @Test
     fun twoFingerDivergentAndConvergentSpreadEmitsContinuousPinchDeltas() {
         val density = 2f // trigger = 48px
         val zoomIn = TwoFingerPinchOrScrollClassifier(density)

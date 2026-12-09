@@ -509,7 +509,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
             isScrollInMomentum = spec.nowMomentum
             return spec
         }
-        if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        let currentPos = CGEvent(source: nil)?.location
+        let shouldMoveCursor = currentPos.map { hypot($0.x - pt.x, $0.y - pt.y) > 2.0 } ?? true
+        if shouldMoveCursor,
+           let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.post(tap: .cgSessionEventTap)
         }
         if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {

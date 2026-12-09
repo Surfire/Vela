@@ -86,6 +86,8 @@ data class VideoViewportRect(
          * Computes the upward pixel translation (`>= 0f`) needed so a text input located at
          * normalized vertical position `focusYNorm` inside `viewport` remains clearly visible
          * above the soft keyboard (`imeBottomInsetPx`) with `clearancePx` breathing room.
+         * Allows letterboxed viewports (`viewport.top > 0`) to glide upward into top letterbox
+         * space so bottom inputs remain unobstructed.
          * Returns `0f` when the keyboard is closed or the input is already above the keyboard.
          */
         fun computeImeShiftYPx(
@@ -100,10 +102,42 @@ data class VideoViewportRect(
             val focusYPx = viewport.top.toFloat() + clampedY * viewport.height.toFloat()
             val safeClearance = clearancePx.coerceAtLeast(0)
             val visibleBottom = (containerHeight - imeBottomInsetPx - safeClearance)
-                .coerceAtLeast(viewport.top)
+                .coerceAtLeast(0)
                 .toFloat()
             if (focusYPx <= visibleBottom) return 0f
             return (focusYPx - visibleBottom).coerceIn(0f, imeBottomInsetPx.toFloat())
+        }
+
+        /**
+         * Computes the effective soft-keyboard overlap in pixels on the video root container,
+         * unifying Android 11+ `WindowInsets.Type.ime()`, OEM ROM / API 29 visible-frame fallback,
+         * display-cutout top offsets, and `adjustResize` (preventing double-shifting when the OS
+         * already shrank the container above the keyboard).
+         */
+        fun computeEffectiveImeOverlapPx(
+            decorHeight: Int,
+            rootTopInWindow: Int,
+            rootHeight: Int,
+            rawImeBottomPx: Int,
+            visibleFrameBottomPx: Int,
+            navBarBottomPx: Int
+        ): Int {
+            if (decorHeight <= 0 || rootHeight <= 0) return 0
+            val frameHeightDiff = (decorHeight - visibleFrameBottomPx - navBarBottomPx.coerceAtLeast(0))
+                .coerceAtLeast(0)
+            val fallbackImeBottom = if (visibleFrameBottomPx in 1 until decorHeight &&
+                frameHeightDiff > (decorHeight * 0.15f).toInt()
+            ) {
+                frameHeightDiff
+            } else {
+                0
+            }
+            val effectiveWindowImeBottom = if (rawImeBottomPx > 0) rawImeBottomPx else fallbackImeBottom
+            if (effectiveWindowImeBottom <= 0) return 0
+
+            val keyboardTopInWindow = (decorHeight - effectiveWindowImeBottom).coerceAtLeast(0)
+            val rootBottomInWindow = rootTopInWindow + rootHeight
+            return (rootBottomInWindow - keyboardTopInWindow).coerceIn(0, effectiveWindowImeBottom)
         }
     }
 }

@@ -146,4 +146,52 @@ class VideoViewportRectTest {
         val clamped = VideoViewportRect.computeImeShiftYPx(viewport, 2666, 920, 1.0f, 200)
         assertEquals(920f, clamped, 1e-3f)
     }
+
+    @Test
+    fun imeShiftPushesLetterboxedViewportIntoTopBlackSpaceAndComputesWindowOverlap() {
+        // 16:9 landscape remote desktop letterboxed inside a 1080x2400 portrait phone
+        val letterboxed = VideoViewportRect.computeFitRect(1080, 2400, 1920, 1080)
+        assertTrue(letterboxed.top > 800)
+        // With a tall 1350px IME + 216px clearance, visibleBottom = 834 (< letterboxed.top=896).
+        // Viewport must glide UP into the empty top black space instead of stalling at viewport.top!
+        val shift = VideoViewportRect.computeImeShiftYPx(letterboxed, 2400, 1350, 0.50f, 216)
+        assertTrue("Expected positive shift into top letterbox area, got $shift", shift > 300f)
+
+        // Edge-to-edge Android 11+: rawImeBottom=900, root spans [100..2400] (cutout top=100, rootH=2300)
+        assertEquals(
+            900,
+            VideoViewportRect.computeEffectiveImeOverlapPx(
+                decorHeight = 2400,
+                rootTopInWindow = 100,
+                rootHeight = 2300,
+                rawImeBottomPx = 900,
+                visibleFrameBottomPx = 2400,
+                navBarBottomPx = 0
+            )
+        )
+        // OEM ROM / Android 10 fallback: rawImeBottom=0, visible frame shrank to 1500
+        assertEquals(
+            900,
+            VideoViewportRect.computeEffectiveImeOverlapPx(
+                decorHeight = 2400,
+                rootTopInWindow = 0,
+                rootHeight = 2400,
+                rawImeBottomPx = 0,
+                visibleFrameBottomPx = 1500,
+                navBarBottomPx = 0
+            )
+        )
+        // adjustResize already shrank root to 0..1500 above keyboard -> overlap is 0 (zero double-shift!)
+        assertEquals(
+            0,
+            VideoViewportRect.computeEffectiveImeOverlapPx(
+                decorHeight = 2400,
+                rootTopInWindow = 0,
+                rootHeight = 1500,
+                rawImeBottomPx = 900,
+                visibleFrameBottomPx = 1500,
+                navBarBottomPx = 0
+            )
+        )
+    }
 }

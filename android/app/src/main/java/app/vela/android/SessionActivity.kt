@@ -215,11 +215,21 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     @Volatile
     private var currentViewportRect: VideoViewportRect = VideoViewportRect(0, 0, 0, 0)
     @Volatile
+    private var trackedCursorXNorm: Float = 0.5f
+    @Volatile
+    private var trackedCursorYNorm: Float = 0.5f
+    @Volatile
     private var lastFocusYNorm: Float = 0.5f
+    @Volatile
+    private var lastHostTextFocusMs: Long = 0L
     @Volatile
     private var currentImeBottomPx: Int = 0
     @Volatile
     private var currentViewportShiftY: Float = 0f
+    private var imeGlobalLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var imeShiftAnimator: android.animation.ValueAnimator? = null
+    private val imeVisibleFrameRect = android.graphics.Rect()
+    private val imeRootLoc = IntArray(2)
 
     // Single source of truth for session UDF UI state (JVM-testable, strictly isolated from VelaVideoSurfaceSlot)
     private val sessionStore = SessionStateStore()
@@ -308,6 +318,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val sizeBytes: Long
     )
     private val pendingOutgoingFiles = ConcurrentHashMap<Long, PendingOutgoingFile>()
+    private val acceptedIncomingFiles = ConcurrentHashMap<Long, PendingIncomingFileOffer>()
     private val nextTransferId = AtomicLong((System.currentTimeMillis() and 0x7FFF_FFFFL).coerceAtLeast(1L))
 
     // Cross-OS Lock-Screen remote unlock state (macOS Apple RFB + Windows live Winlogon SAS/Biometric)
@@ -480,6 +491,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 SessionRootUi()
             }
         }
+        installWindowImeObserver()
     }
 
     override fun onStart() {
@@ -1286,6 +1298,85 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
+    private fun installWindowImeObserver() {
+        val contentView = findViewById<View>(android.R.id.content) ?: return
+        val decorView = window.decorView
+
+        // Attach to `android.R.id.content` (ABOVE ComposeView) and `decorView` so Jetpack Compose's
+        // `displayCutoutPadding()` / `AndroidComposeView` can NEVER swallow `WindowInsets.Type.ime()`
+        // or drop 120Hz `WindowInsetsAnimationCompat` progress callbacks before reaching the video view!
+        ViewCompat.setOnApplyWindowInsetsListener(contentView) { v, insets ->
+            applyWindowImeInsets(insets, animate = true)
+            ViewCompat.onApplyWindowInsets(v, insets)
+        }
+        ViewCompat.setWindowInsetsAnimationCallback(
+            decorView,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>
+                ): WindowInsetsCompat {
+                    applyWindowImeInsets(insets, animate = false)
+                    return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = false)
+                }
+            }
+        )
+        // OEM ROM & Android 10 fallback: also inspect visible display frame on global layout changes
+        // for IMEs that resize or overlay without dispatching `WindowInsetsAnimationCompat`.
+        val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = true)
+        }
+        imeGlobalLayoutListener = layoutListener
+        contentView.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+    }
+
+    private fun applyWindowImeInsets(insets: WindowInsetsCompat?, animate: Boolean) {
+        val decorView = window.decorView
+        val decorH = decorView.height
+        val rawImeBottom = insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+        val navBottom = insets?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+        decorView.getWindowVisibleDisplayFrame(imeVisibleFrameRect)
+
+        val root = videoRootContainer
+        val rootTop: Int
+        val rootH: Int
+        if (root != null && root.height > 0) {
+            root.getLocationInWindow(imeRootLoc)
+            rootTop = imeRootLoc[1]
+            rootH = root.height
+        } else {
+            rootTop = 0
+            rootH = decorH
+        }
+
+        val overlapPx = VideoViewportRect.computeEffectiveImeOverlapPx(
+            decorHeight = decorH,
+            rootTopInWindow = rootTop,
+            rootHeight = rootH,
+            rawImeBottomPx = rawImeBottom,
+            visibleFrameBottomPx = imeVisibleFrameRect.bottom,
+            navBarBottomPx = navBottom
+        )
+        val rawVisible = rawImeBottom > 0 || overlapPx > 0
+        if (sessionStore.current.imeVisible != rawVisible) {
+            sessionStore.setImeVisible(rawVisible)
+            if (rawVisible) {
+                releaseMousePointerCapture()
+                if (SystemClock.uptimeMillis() - lastHostTextFocusMs > 2500L) {
+                    lastFocusYNorm = trackedCursorYNorm
+                }
+            }
+        }
+        if (overlapPx != currentImeBottomPx) {
+            currentImeBottomPx = overlapPx
+            updateImeViewportShift(animate = animate)
+        }
+    }
+
     private fun updateImeViewportShift(animate: Boolean) {
         val root = videoRootContainer ?: return
         val clearancePx = (72f * resources.displayMetrics.density).toInt()
@@ -1304,13 +1395,31 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
         currentViewportShiftY = targetShift
         val targetTy = -targetShift
-        listOfNotNull(videoSurfaceView, videoStillOverlay, videoCursorOverlay).forEach { v ->
-            v.animate().cancel()
-            if (animate) {
-                v.animate().translationY(targetTy).setDuration(180L).start()
-            } else {
+        val targets = listOfNotNull(videoSurfaceView, videoStillOverlay, videoCursorOverlay)
+        imeShiftAnimator?.cancel()
+        imeShiftAnimator = null
+        if (!animate || targets.isEmpty()) {
+            targets.forEach { v ->
+                v.animate().cancel()
                 v.translationY = targetTy
             }
+            return
+        }
+        val startTy = targets.first().translationY
+        if (kotlin.math.abs(startTy - targetTy) < 0.5f) {
+            targets.forEach { it.translationY = targetTy }
+            return
+        }
+        // Drive translationY on the UI thread via ValueAnimator (not RenderThread ViewPropertyAnimator)
+        // so SurfaceView's HWC SurfaceControl and hole-punch stay 100% synchronized across OEM ROMs.
+        imeShiftAnimator = android.animation.ValueAnimator.ofFloat(startTy, targetTy).apply {
+            duration = 180L
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val y = anim.animatedValue as Float
+                targets.forEach { it.translationY = y }
+            }
+            start()
         }
     }
 
@@ -1459,7 +1568,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             },
             onShowKeyboard = {
                 releaseMousePointerCapture()
+                // Anchor smart IME pan to the live tracked cursor when the user manually opens
+                // the keyboard (unless the host just reported an explicit AX TextInputFocus).
+                if (SystemClock.uptimeMillis() - lastHostTextFocusMs > 2500L) {
+                    lastFocusYNorm = trackedCursorYNorm
+                }
                 imeProxyView?.showKeyboard()
+                if (currentImeBottomPx > 0) {
+                    updateImeViewportShift(animate = true)
+                }
             },
             onToggleVoice = {
                 releaseMousePointerCapture()
@@ -2126,47 +2243,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val root = FrameLayout(ctx).apply {
             isFocusable = true
             isFocusableInTouchMode = true
+            clipChildren = false
+            clipToPadding = false
         }
         this.videoRootContainer = root
         val cornerPx = 14f * ctx.resources.displayMetrics.density
 
-        // Drive IME viewport shift natively on the FrameLayout at 120Hz via WindowInsetsAnimationCompat
-        // so keyboard animations NEVER trigger Compose recomposition of VelaVideoSurfaceSlot!
+        // Fallback listener on root in addition to the top-level window/decor IME observer.
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            val nowVisible = imeBottom > 0
-            if (sessionStore.current.imeVisible != nowVisible) {
-                sessionStore.setImeVisible(nowVisible)
-                if (nowVisible) {
-                    releaseMousePointerCapture()
-                }
-            }
-            if (imeBottom != currentImeBottomPx) {
-                currentImeBottomPx = imeBottom
-                updateImeViewportShift(animate = false)
-            }
+            applyWindowImeInsets(insets, animate = false)
             insets
         }
-        ViewCompat.setWindowInsetsAnimationCallback(
-            root,
-            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                override fun onProgress(
-                    insets: WindowInsetsCompat,
-                    runningAnimations: MutableList<WindowInsetsAnimationCompat>
-                ): WindowInsetsCompat {
-                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-                    val nowVisible = imeBottom > 0
-                    if (sessionStore.current.imeVisible != nowVisible) {
-                        sessionStore.setImeVisible(nowVisible)
-                    }
-                    if (imeBottom != currentImeBottomPx) {
-                        currentImeBottomPx = imeBottom
-                        updateImeViewportShift(animate = false)
-                    }
-                    return insets
-                }
-            }
-        )
 
         val surfaceView = SurfaceView(ctx).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -2271,25 +2358,46 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             onMoveDelta = { dx, dy ->
                 val vp = activeVideoViewport(root)
                 if (vp.isValid) {
-                    videoCursorOverlay?.applyLocalDelta(dx / vp.width.toFloat(), dy / vp.height.toFloat())
+                    val dnx = dx / vp.width.toFloat()
+                    val dny = dy / vp.height.toFloat()
+                    trackedCursorXNorm = (trackedCursorXNorm + dnx).coerceIn(0f, 1f)
+                    trackedCursorYNorm = (trackedCursorYNorm + dny).coerceIn(0f, 1f)
+                    videoCursorOverlay?.applyLocalDelta(dnx, dny)
                 }
                 inputDispatcher?.enqueuePointerDelta(dx, dy) ?: client.sendFastPointerDelta(dx, dy)
             },
             onMoveAbsolute = { x, y ->
-                lastFocusYNorm = y
+                trackedCursorXNorm = x.coerceIn(0f, 1f)
+                trackedCursorYNorm = y.coerceIn(0f, 1f)
+                lastFocusYNorm = trackedCursorYNorm
                 videoCursorOverlay?.applyLocalPosition(x, y)
                 inputDispatcher?.enqueuePointerMove(x, y) ?: client.sendFastPointerMove(x, y)
             },
             onButton = { x, y, btn, down, cur ->
                 inputDispatcher?.flushNow()
-                if (!cur && down) {
-                    lastFocusYNorm = y
-                    videoCursorOverlay?.applyLocalPosition(x, y)
+                if (down) {
+                    if (!cur) {
+                        trackedCursorXNorm = x.coerceIn(0f, 1f)
+                        trackedCursorYNorm = y.coerceIn(0f, 1f)
+                        lastFocusYNorm = trackedCursorYNorm
+                        videoCursorOverlay?.applyLocalPosition(x, y)
+                    } else {
+                        // Touchpad Mode click: anchor smart IME pan to the live cursor Y!
+                        lastFocusYNorm = trackedCursorYNorm
+                    }
+                    if (currentImeBottomPx > 0) {
+                        updateImeViewportShift(animate = true)
+                    }
                 }
                 client.sendPointerButton(x, y, btn, down, cur)
             },
             onScroll = { x, y, dx, dy, ph ->
-                inputDispatcher?.enqueueScroll(x, y, dx, dy, ph) ?: client.sendFastScroll(x, y, dx, dy, ph)
+                // In Touchpad Mode, scroll at the current tracked cursor position instead of
+                // teleporting macOS's cursor away from the scrollable pane to the finger centroid.
+                val scrollX = if (sessionStore.current.directTouchMode) x else trackedCursorXNorm
+                val scrollY = if (sessionStore.current.directTouchMode) y else trackedCursorYNorm
+                inputDispatcher?.enqueueScroll(scrollX, scrollY, dx, dy, ph)
+                    ?: client.sendFastScroll(scrollX, scrollY, dx, dy, ph)
             },
             onHapticFeedback = { VelaHaptics.longPress(root) },
             density = ctx.resources.displayMetrics.density,
@@ -2383,7 +2491,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     root.requestFocus()
                     root.requestPointerCapture()
                 }
-                lastFocusYNorm = ny
+                trackedCursorXNorm = nx.coerceIn(0f, 1f)
+                trackedCursorYNorm = ny.coerceIn(0f, 1f)
+                lastFocusYNorm = trackedCursorYNorm
                 videoCursorOverlay?.applyLocalPosition(nx, ny)
                 inputDispatcher?.flushNow()
                 val btnState = ev.buttonState
@@ -2396,7 +2506,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 client.sendPointerButton(nx, ny, btn, true, false)
             }
             MotionEvent.ACTION_MOVE -> {
-                lastFocusYNorm = ny
+                trackedCursorXNorm = nx.coerceIn(0f, 1f)
+                trackedCursorYNorm = ny.coerceIn(0f, 1f)
+                lastFocusYNorm = trackedCursorYNorm
                 videoCursorOverlay?.applyLocalPosition(nx, ny)
                 inputDispatcher?.enqueuePointerMove(nx, ny) ?: client.sendFastPointerMove(nx, ny)
             }
@@ -2562,7 +2674,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 isEraser = isEraser
                             )
                             val immediate = event.actionMasked != MotionEvent.ACTION_HOVER_MOVE
-                            lastFocusYNorm = ny
+                            trackedCursorXNorm = nx.coerceIn(0f, 1f)
+                            trackedCursorYNorm = ny.coerceIn(0f, 1f)
+                            lastFocusYNorm = trackedCursorYNorm
                             videoCursorOverlay?.applyLocalPosition(nx, ny)
                             inputDispatcher?.enqueueStylus(nx, ny, 0f, tiltX, tiltY, flags, immediate)
                                 ?: client.sendFastStylus(nx, ny, 0f, tiltX, tiltY, flags)
@@ -2576,7 +2690,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 if (isPointer) {
                     when (event.actionMasked) {
                         MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                            lastFocusYNorm = ny
+                            trackedCursorXNorm = nx.coerceIn(0f, 1f)
+                            trackedCursorYNorm = ny.coerceIn(0f, 1f)
+                            lastFocusYNorm = trackedCursorYNorm
                             videoCursorOverlay?.applyLocalPosition(nx, ny)
                             inputDispatcher?.enqueuePointerMove(nx, ny) ?: client.sendFastPointerMove(nx, ny)
                             return true
@@ -2596,8 +2712,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 inputDispatcher?.flushNow()
                                 val down = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
                                 if (down) {
-                                    lastFocusYNorm = ny
+                                    trackedCursorXNorm = nx.coerceIn(0f, 1f)
+                                    trackedCursorYNorm = ny.coerceIn(0f, 1f)
+                                    lastFocusYNorm = trackedCursorYNorm
                                     videoCursorOverlay?.applyLocalPosition(nx, ny)
+                                    if (currentImeBottomPx > 0) {
+                                        updateImeViewportShift(animate = true)
+                                    }
                                 }
                                 client.sendPointerButton(nx, ny, button, down, false)
                                 return true
@@ -2683,9 +2804,23 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             lastSentDisplayH = spec.pixelHeight
             lastSentPortrait = spec.isPortrait
 
-            // Protocol invariant: `ControlMessage::Hello` (carrying optional `pairing_token`)
-            // MUST be the very first control frame on Stream 0 so host mTLS enrollment accepts it
-            // before any surface-attach `RequestKeyframe` or telemetry messages can be queued.
+            // Mark connected and arm the native `NdkVideoDecoder` BEFORE sending `Hello` so Frame #0
+            // IDR cannot race ahead of surface attach on fast LAN/USB links. Passing
+            // `allowKeyframeRequest = false` sends zero QUIC control frames, preserving the protocol
+            // invariant that `ControlMessage::Hello` is strictly Stream 0 message #1.
+            val wasReconnect = hasConnectedOnce || sessionStore.current.isReconnecting
+            val pathKind = ConnectionPathClassifier.classify(remoteAddr)
+            val connectedLabel = if (wasReconnect) {
+                "已自动重连 · ${pathKind.label}"
+            } else {
+                "已连接 · ${pathKind.label}"
+            }
+            sessionStore.onConnected(remoteAddr = remoteAddr, connectedLabel = connectedLabel)
+            sessionStore.setPortrait(spec.isPortrait)
+            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
+                attachActiveVideoSurface(surface, allowKeyframeRequest = false)
+            }
+
             val clientId = VelaNativeClient.getClientFingerprint()
             val sent = client.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
@@ -2702,15 +2837,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${connectPairingToken.isNotBlank()} ok=$sent"
             )
 
-            val wasReconnect = hasConnectedOnce || sessionStore.current.isReconnecting
-            val pathKind = ConnectionPathClassifier.classify(remoteAddr)
-            val connectedLabel = if (wasReconnect) {
-                "已自动重连 · ${pathKind.label}"
-            } else {
-                "已连接 · ${pathKind.label}"
-            }
-            sessionStore.onConnected(remoteAddr = remoteAddr, connectedLabel = connectedLabel)
-            sessionStore.setPortrait(spec.isPortrait)
             showToast(connectedLabel, 1800L)
             mainHandler.postDelayed({
                 if (sessionStore.current.isConnected && !intentionalDisconnect && !isDestroyed && !isFinishing) {
@@ -2747,10 +2873,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             }
 
             startSessionForegroundService(remoteAddr)
-
-            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                attachActiveVideoSurface(surface, allowKeyframeRequest = false)
-            }
         }
     }
 
@@ -2759,6 +2881,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
             helloAckedForCurrentConn = false
+            acceptedIncomingFiles.clear()
             stopClientMicCapture(notifyHost = false)
             stopTelemetryPingLoop()
             if (videoDecodeRoute.onDisconnected()) {
@@ -2896,6 +3019,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val transferId = o.optLong("transfer_id", 0L)
                         val safeName = VelaFileTransferUtils.sanitizeFilename(o.optString("filename"))
                         val sizeBytes = o.optLong("size_bytes", 0L)
+                        val sha256Hex = o.optString("sha256_hex", "").trim().lowercase()
                         if (transferId > 0L) {
                             if (sizeBytes < 0L || sizeBytes > MAX_INCOMING_FILE_BYTES) {
                                 lifecycleScope.launch(Dispatchers.IO) {
@@ -2907,12 +3031,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 }
                                 showToast("已拒绝超大文件：$safeName（上限 512 MB）", 2600L)
                             } else if (sessionStore.current.sessionAutoAcceptFiles || VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)) {
-                                acceptIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes))
+                                acceptIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes, sha256Hex))
                             } else {
                                 sessionStore.current.pendingIncomingFileOffer?.let { previous ->
                                     rejectIncomingFileOffer(previous, "被新文件请求替代", silent = true)
                                 }
-                                sessionStore.onIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes))
+                                sessionStore.onIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes, sha256Hex))
                             }
                         }
                     }
@@ -2957,6 +3081,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val pending = pendingOutgoingFiles[transferId]
                         if (error.isNotBlank()) {
                             pendingOutgoingFiles.remove(transferId)?.tempFile?.delete()
+                            acceptedIncomingFiles.remove(transferId)
                             sessionStore.setFileTransferBanner(null)
                             showToast("文件传输失败：$error", 2800L)
                         } else if (done) {
@@ -3100,7 +3225,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     root.has("TextInputFocus") -> {
                         val o = root.getJSONObject("TextInputFocus")
                         val active = o.optBoolean("active", false)
-                        lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat()
+                        lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat().coerceIn(0f, 1f)
+                        lastHostTextFocusMs = SystemClock.uptimeMillis()
                         if (active) {
                             if (VelaAppPrefs.loadAutoShowKeyboard(this@SessionActivity)) {
                                 updateImeViewportShift(animate = true)
@@ -4041,6 +4167,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             null
         }
         mainHandler.post {
+            if (visible && xNorm.isFinite() && yNorm.isFinite()) {
+                trackedCursorXNorm = xNorm.coerceIn(0f, 1f)
+                trackedCursorYNorm = yNorm.coerceIn(0f, 1f)
+            }
             videoCursorOverlay?.updateFromHost(
                 visible = visible,
                 hotX = hotX,
@@ -4144,6 +4274,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun acceptIncomingFileOffer(offer: PendingIncomingFileOffer) {
         sessionStore.clearIncomingFileOffer(offer.transferId)
+        acceptedIncomingFiles[offer.transferId] = offer
         lifecycleScope.launch(Dispatchers.IO) {
             client.setDownloadDir(resolveDownloadDir().absolutePath)
             client.authorizeFileTransfer(
@@ -4167,6 +4298,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         silent: Boolean = false
     ) {
         sessionStore.clearIncomingFileOffer(offer.transferId)
+        acceptedIncomingFiles.remove(offer.transferId)
         lifecycleScope.launch(Dispatchers.IO) {
             client.sendFileResponse(offer.transferId, accepted = false, reason = reason)
         }
@@ -4175,11 +4307,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
-    private fun exportToPublicDownloads(sourceFile: File): Boolean {
+    private fun exportToPublicDownloads(sourceFile: File, displayName: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !sourceFile.isFile) return false
         return try {
+            val safeName = VelaFileTransferUtils.sanitizeFilename(displayName)
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, VelaFileTransferUtils.sanitizeFilename(sourceFile.name))
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Vela")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -4223,9 +4356,25 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         sha256Hex: String
     ) {
         val file = File(path)
-        val displayName = VelaFileTransferUtils.sanitizeFilename(file.name)
+        val offer = acceptedIncomingFiles.remove(transferId)
+        if (offer == null) {
+            runCatching { file.delete() }
+            mainHandler.post { sessionStore.setFileTransferBanner(null) }
+            android.util.Log.w("Vela", "Discarded unexpected incoming file #$transferId without accepted FileOffer")
+            return
+        }
+        if (!VelaFileTransferUtils.verifyIncomingFileSha256(offer.sha256Hex, sha256Hex)) {
+            runCatching { file.delete() }
+            mainHandler.post {
+                sessionStore.setFileTransferBanner(null)
+                showToast("接收文件校验失败，已自动丢弃", 3000L)
+            }
+            android.util.Log.w("Vela", "SHA-256 mismatch on incoming file #$transferId; discarded")
+            return
+        }
+        val displayName = VelaFileTransferUtils.sanitizeFilename(offer.filename)
         lifecycleScope.launch(Dispatchers.IO) {
-            exportToPublicDownloads(file)
+            exportToPublicDownloads(file, displayName)
             withContext(Dispatchers.Main) {
                 sessionStore.setFileTransferBanner(null)
                 val sizeLabel = if (sizeBytes > 0L) {
@@ -4240,6 +4389,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     override fun onDestroy() {
         markIntentionalDisconnect()
+        imeShiftAnimator?.cancel()
+        imeShiftAnimator = null
+        imeGlobalLayoutListener?.let { listener ->
+            findViewById<View>(android.R.id.content)?.viewTreeObserver?.let { vto ->
+                if (vto.isAlive) vto.removeOnGlobalLayoutListener(listener)
+            }
+        }
+        imeGlobalLayoutListener = null
         stopClientMicCapture(notifyHost = false)
         stopTelemetryPingLoop()
         stopNdkTelemetryPolling()
@@ -4261,6 +4418,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             pending.tempFile.delete()
         }
         pendingOutgoingFiles.clear()
+        acceptedIncomingFiles.clear()
         if (disconnectReceiverRegistered) {
             disconnectReceiverRegistered = false
             try {

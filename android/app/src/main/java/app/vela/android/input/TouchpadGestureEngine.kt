@@ -208,6 +208,10 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
         private set
 
     private var active = false
+    private var anchorX0 = 0f
+    private var anchorY0 = 0f
+    private var anchorX1 = 0f
+    private var anchorY1 = 0f
     private var anchorCx = 0f
     private var anchorCy = 0f
     private var anchorSpan = 0f
@@ -218,6 +222,10 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
     fun reset() {
         active = false
         mode = TwoFingerGestureMode.UNDECIDED
+        anchorX0 = 0f
+        anchorY0 = 0f
+        anchorX1 = 0f
+        anchorY1 = 0f
         anchorCx = 0f
         anchorCy = 0f
         anchorSpan = 0f
@@ -227,6 +235,10 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
     fun start(x0: Float, y0: Float, x1: Float, y1: Float) {
         active = true
         mode = TwoFingerGestureMode.UNDECIDED
+        anchorX0 = x0
+        anchorY0 = y0
+        anchorX1 = x1
+        anchorY1 = y1
         anchorCx = (x0 + x1) * 0.5f
         anchorCy = (y0 + y1) * 0.5f
         anchorSpan = hypot((x1 - x0).toDouble(), (y1 - y0).toDouble()).toFloat()
@@ -247,9 +259,26 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
         val scrollTriggerPx = dpToPx(SCROLL_TRIGGER_DP)
 
         if (mode == TwoFingerGestureMode.UNDECIDED) {
-            if (absSpanDelta > pinchTriggerPx && absSpanDelta > PINCH_SPAN_TO_CENTROID_RATIO * centroidDist) {
+            val dx0 = x0 - anchorX0
+            val dy0 = y0 - anchorY0
+            val dx1 = x1 - anchorX1
+            val dy1 = y1 - anchorY1
+            // Positive dot product means both fingers are moving in the same general direction
+            // (unmistakably a 2-finger scroll even if one finger moves faster than the other).
+            // Divergent/convergent pinch or 1-finger-anchored spread has dot <= 0.
+            val fingerDot = dx0 * dx1 + dy0 * dy1
+
+            if (absSpanDelta > pinchTriggerPx &&
+                absSpanDelta > PINCH_SPAN_TO_CENTROID_RATIO * centroidDist &&
+                fingerDot <= 0f
+            ) {
                 mode = TwoFingerGestureMode.PINCH
-            } else if (centroidDist >= scrollTriggerPx && centroidDist > PINCH_SPAN_TO_CENTROID_RATIO * absSpanDelta) {
+            } else if (
+                (centroidDist >= scrollTriggerPx && (fingerDot > 0f || centroidDist >= absSpanDelta)) ||
+                centroidDist >= pinchTriggerPx
+            ) {
+                // Zero dead-zone: same-direction motion, centroid-dominant motion, or >=24dp
+                // centroid travel without pinching always latches SCROLL instead of stalling.
                 mode = TwoFingerGestureMode.SCROLL
             }
         }
@@ -272,7 +301,7 @@ internal class TwoFingerPinchOrScrollClassifier(private val density: Float = 1f)
     companion object {
         const val PINCH_TRIGGER_DP = 24f
         const val PINCH_NORM_SPAN_DP = 180f
-        const val SCROLL_TRIGGER_DP = 10f
+        const val SCROLL_TRIGGER_DP = 6f
         const val PINCH_SPAN_TO_CENTROID_RATIO = 1.35f
         const val PINCH_MIN_DELTA = 0.004f
         const val MAX_PINCH_DELTA_PER_EVENT = 0.5f
@@ -328,6 +357,8 @@ class TouchpadGestureEngine(
     private var dragUseCurrentPos = true
     private var longPressConsumed = false
     private var palmSuppressedGesture = false
+    private var scrollGestureBegun = false
+    private var threeFingerTriggeredInGesture = false
 
     // Trackpad double-tap-and-hold drag ergonomics (MacBook tap-to-drag)
     private var lastTapUpTimeMs = 0L
@@ -434,6 +465,8 @@ class TouchpadGestureEngine(
                 movedBeyondSlop = false
                 isDragging = false
                 longPressConsumed = false
+                scrollGestureBegun = false
+                threeFingerTriggeredInGesture = false
                 threeFingerSwipe.reset()
                 twoFingerClassifier.reset()
 
@@ -475,7 +508,7 @@ class TouchpadGestureEngine(
                     onButton(nx, ny, "Left", false, dragUseCurrentPos)
                 }
                 maxPointerCount = maxOf(maxPointerCount, event.pointerCount)
-                if (event.pointerCount == 2 && maxPointerCount == 2) {
+                if (event.pointerCount == 2 && !threeFingerTriggeredInGesture) {
                     val x0 = event.getX(0)
                     val y0 = event.getY(0)
                     val x1 = event.getX(1)
@@ -483,8 +516,16 @@ class TouchpadGestureEngine(
                     lastX = (x0 + x1) * 0.5f
                     lastY = (y0 + y1) * 0.5f
                     lastScrollTimeMs = event.eventTime
+                    scrollVelX = 0f
+                    scrollVelY = 0f
+                    scrollGestureBegun = false
                     twoFingerClassifier.start(x0, y0, x1, y1)
                 } else if (event.pointerCount == 3) {
+                    if (scrollGestureBegun) {
+                        val (nx, ny) = viewport.mapTouchToNormalized(lastX, lastY)
+                        onScroll(nx, ny, 0f, 0f, "Ended")
+                        scrollGestureBegun = false
+                    }
                     twoFingerClassifier.reset()
                     val cx = (event.getX(0) + event.getX(1) + event.getX(2)) / 3f
                     val cy = (event.getY(0) + event.getY(1) + event.getY(2)) / 3f
@@ -502,7 +543,44 @@ class TouchpadGestureEngine(
                         val (nx, ny) = viewport.mapTouchToNormalized(lastX, lastY)
                         onButton(nx, ny, "Left", false, dragUseCurrentPos)
                     }
+                    if (scrollGestureBegun) {
+                        val (nx, ny) = viewport.mapTouchToNormalized(lastX, lastY)
+                        onScroll(nx, ny, 0f, 0f, "Ended")
+                        scrollGestureBegun = false
+                    }
+                    twoFingerClassifier.reset()
                     movedBeyondSlop = true
+                    return true
+                }
+                val remaining = event.pointerCount - 1
+                if (remaining == 1 && twoFingerClassifier.mode == TwoFingerGestureMode.SCROLL && scrollGestureBegun) {
+                    val (nx, ny) = viewport.mapTouchToNormalized(lastX, lastY)
+                    scrollGestureBegun = false
+                    twoFingerClassifier.reset()
+                    startScrollMomentum(nx, ny)
+                } else if (remaining == 2 && !threeFingerTriggeredInGesture) {
+                    // Brief accidental 3rd palm/edge touch lifted without triggering Space swipe:
+                    // seamlessly re-anchor 2-finger scroll on the two remaining fingers.
+                    val upIdx = event.actionIndex
+                    var idxA = -1
+                    var idxB = -1
+                    for (i in 0 until event.pointerCount) {
+                        if (i == upIdx) continue
+                        if (idxA < 0) idxA = i else { idxB = i; break }
+                    }
+                    if (idxA >= 0 && idxB >= 0) {
+                        val x0 = event.getX(idxA)
+                        val y0 = event.getY(idxA)
+                        val x1 = event.getX(idxB)
+                        val y1 = event.getY(idxB)
+                        lastX = (x0 + x1) * 0.5f
+                        lastY = (y0 + y1) * 0.5f
+                        lastScrollTimeMs = event.eventTime
+                        scrollVelX = 0f
+                        scrollVelY = 0f
+                        scrollGestureBegun = false
+                        twoFingerClassifier.start(x0, y0, x1, y1)
+                    }
                 }
                 return true
             }
@@ -516,13 +594,14 @@ class TouchpadGestureEngine(
                     val dir = threeFingerSwipe.onMove(cx, cy)
                     if (dir != null) {
                         movedBeyondSlop = true
+                        threeFingerTriggeredInGesture = true
                         onSwitchSpace(dir)
                         return true
                     }
                     return !threeFingerSwipe.isRejected
                 }
 
-                if (event.pointerCount == 2 && maxPointerCount == 2) {
+                if (event.pointerCount == 2 && !threeFingerTriggeredInGesture) {
                     val x0 = event.getX(0)
                     val y0 = event.getY(0)
                     val x1 = event.getX(1)
@@ -546,11 +625,18 @@ class TouchpadGestureEngine(
                             val dx = cx - lastX
                             val dy = cy - lastY
                             val dt = (event.eventTime - lastScrollTimeMs).coerceIn(2L, 50L)
-                            if (hypot(dx.toDouble(), dy.toDouble()) > scrollDeadzonePx) {
+                            val dist = hypot(dx.toDouble(), dy.toDouble())
+                            if (!scrollGestureBegun || dist > scrollDeadzonePx) {
                                 movedBeyondSlop = true
                                 val (nx, ny) = viewport.mapTouchToNormalized(cx, cy)
                                 val scrollScale = 1.4f * (TouchpadPhysics.REFERENCE_DENSITY / safeDensity)
-                                onScroll(nx, ny, dx * scrollScale, dy * scrollScale, "Changed")
+                                val phase = if (!scrollGestureBegun) {
+                                    scrollGestureBegun = true
+                                    "Began"
+                                } else {
+                                    "Changed"
+                                }
+                                onScroll(nx, ny, dx * scrollScale, dy * scrollScale, phase)
                                 // Exponential velocity smoothing for silky Choreographer release
                                 val instVx = (dx * scrollScale * 16.667f) / dt
                                 val instVy = (dy * scrollScale * 16.667f) / dt
@@ -629,10 +715,23 @@ class TouchpadGestureEngine(
                 }
 
                 val twoFingerModeAtUp = twoFingerClassifier.mode
+                val wasScrolling = scrollGestureBegun
+                scrollGestureBegun = false
+                threeFingerTriggeredInGesture = false
                 threeFingerSwipe.reset()
                 twoFingerClassifier.reset()
 
-                if (canceled || maxPointerCount >= 3) {
+                if (canceled) {
+                    if (wasScrolling) {
+                        onScroll(nx, ny, 0f, 0f, "Ended")
+                    }
+                    return true
+                }
+                if (wasScrolling) {
+                    startScrollMomentum(nx, ny)
+                    return true
+                }
+                if (maxPointerCount >= 3) {
                     return true
                 }
 
@@ -748,7 +847,11 @@ class TouchpadGestureEngine(
     }
 
     private fun startScrollMomentum(nx: Float, ny: Float) {
-        if (abs(scrollVelX) < 1.5f && abs(scrollVelY) < 1.5f) return
+        if (abs(scrollVelX) < 1.5f && abs(scrollVelY) < 1.5f) {
+            // Always terminate a begun macOS/Windows scroll phase cleanly even on slow lift.
+            onScroll(nx, ny, 0f, 0f, "Ended")
+            return
+        }
         momentumNx = nx
         momentumNy = ny
         momentumActive = true
@@ -758,6 +861,7 @@ class TouchpadGestureEngine(
             Choreographer.getInstance().postFrameCallback(momentumFrameCallback)
         } catch (_: Throwable) {
             momentumActive = false
+            onScroll(nx, ny, 0f, 0f, "Ended")
         }
     }
 
