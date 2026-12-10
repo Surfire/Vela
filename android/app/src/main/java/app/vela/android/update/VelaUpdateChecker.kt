@@ -161,6 +161,8 @@ enum class ManifestSignatureResult {
 object VelaUpdateChecker {
     const val STABLE_MANIFEST_URL =
         "https://github.com/Surfire/Vela/releases/latest/download/vela-update-android.json"
+    const val PRERELEASE_FEED_RAW_URL =
+        "https://raw.githubusercontent.com/Surfire/Vela/update-feed/android-prerelease.json"
     const val RELEASES_API_URL =
         "https://api.github.com/repos/Surfire/Vela/releases?per_page=10"
     const val ANDROID_MANIFEST_ASSET_NAME = "vela-update-android.json"
@@ -256,6 +258,27 @@ object VelaUpdateChecker {
     }
 
     /**
+     * Returns `true` when `rawUrl` points strictly to Vela's official `Surfire/Vela/update-feed/`
+     * branch on `raw.githubusercontent.com` (used for Tier-3 mirror fallback on prerelease channel).
+     */
+    fun isOfficialGitHubRawFeedUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!isAllowedHostUrl(trimmed, setOf("raw.githubusercontent.com"))) return false
+        return try {
+            val path = URI(trimmed).rawPath ?: return false
+            !path.split('/').any { it == ".." } &&
+                path.lowercase().startsWith("/surfire/vela/update-feed/")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal fun mirrorManifestUrlForChannel(channel: VelaUpdateChannel): String = when (channel) {
+        VelaUpdateChannel.STABLE -> STABLE_MANIFEST_URL
+        VelaUpdateChannel.PRERELEASE -> PRERELEASE_FEED_RAW_URL
+    }
+
+    /**
      * Validates that `rawUrl` points strictly to Vela's Ed25519-signed `update-feed` branch
      * on an allowlisted jsDelivr CDN host.
      */
@@ -322,12 +345,12 @@ object VelaUpdateChecker {
     }
 
     /**
-     * Rewrites an official `https://github.com/Surfire/Vela/releases/...` URL through a validated
-     * HTTPS mirror prefix.
+     * Rewrites an official `https://github.com/Surfire/Vela/releases/...` (or signed `update-feed`
+     * raw feed) URL through a validated HTTPS mirror prefix.
      */
     fun applyGitHubMirrorPrefix(mirrorPrefix: String, githubUrl: String): String? {
         val prefix = validateMirrorPrefix(mirrorPrefix) ?: return null
-        if (!isOfficialGitHubReleaseUrl(githubUrl)) return null
+        if (!isOfficialGitHubReleaseUrl(githubUrl) && !isOfficialGitHubRawFeedUrl(githubUrl)) return null
         return "$prefix${githubUrl.trim()}"
     }
 
@@ -339,6 +362,12 @@ object VelaUpdateChecker {
         val cleanMirror = mirrorHost.trim().lowercase()
         if (cleanMirror.isEmpty()) return false
         return isAllowedHostUrl(rawUrl, ALLOWED_DOWNLOAD_HOSTS + cleanMirror)
+    }
+
+    private fun isAllowedMirrorFeedUrl(rawUrl: String, mirrorHost: String): Boolean {
+        val cleanMirror = mirrorHost.trim().lowercase()
+        if (cleanMirror.isEmpty()) return false
+        return isAllowedHostUrl(rawUrl, ALLOWED_DOWNLOAD_HOSTS + "raw.githubusercontent.com" + cleanMirror)
     }
 
     private fun isIpAddressLiteral(host: String): Boolean {
@@ -575,7 +604,7 @@ object VelaUpdateChecker {
                 // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
                 fetchSignedCdnRelease(channel, ua)
                     // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
-                    ?: fetchSignedMirrorRelease(ua)
+                    ?: fetchSignedMirrorRelease(channel, ua)
                     ?: throw directErr
             }
             val update = if (release != null &&
@@ -738,15 +767,19 @@ object VelaUpdateChecker {
         return DEFAULT_GITHUB_MIRROR_PREFIXES
     }
 
-    private fun fetchSignedMirrorRelease(userAgent: String): VelaAndroidRelease? {
+    private fun fetchSignedMirrorRelease(
+        channel: VelaUpdateChannel,
+        userAgent: String
+    ): VelaAndroidRelease? {
         val pinnedKey = pinnedManifestPublicKey.trim()
         if (pinnedKey.isEmpty()) return null
+        val targetManifestUrl = mirrorManifestUrlForChannel(channel)
         val mirrors = resolveGitHubMirrors(userAgent)
         for (prefix in mirrors) {
-            val mirroredManifest = applyGitHubMirrorPrefix(prefix, STABLE_MANIFEST_URL) ?: continue
-            val mirroredSig = applyGitHubMirrorPrefix(prefix, "$STABLE_MANIFEST_URL.sig") ?: continue
+            val mirroredManifest = applyGitHubMirrorPrefix(prefix, targetManifestUrl) ?: continue
+            val mirroredSig = applyGitHubMirrorPrefix(prefix, "$targetManifestUrl.sig") ?: continue
             val mirrorHost = runCatching { URI(prefix).host?.lowercase() }.getOrNull() ?: continue
-            val validator: (String) -> Boolean = { isAllowedMirrorUrl(it, mirrorHost) }
+            val validator: (String) -> Boolean = { isAllowedMirrorFeedUrl(it, mirrorHost) }
 
             val manifestBytes = runCatching {
                 httpGetBytes(

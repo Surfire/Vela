@@ -137,12 +137,12 @@ internal object QrPreviewTransformCalculator {
         val scaledW = effectiveW * fillScale
         val scaledH = effectiveH * fillScale
 
-        // TextureView's default mapping stretches buffer onto (viewW, viewH); post-scaling by
-        // (scaledW / viewW, scaledH / viewH) restores exact center-crop aspect ratio.
+        // Camera2 SurfaceTexture always orients buffers for Display.ROTATION_0 regardless of
+        // SENSOR_ORIENTATION, so display rotation maps directly to TextureView post-rotation.
         val textureRotate = when (normDisplay) {
-            90 -> if (normSensor == 0 || normSensor == 180) 0f else -90f
+            90 -> -90f
             180 -> 180f
-            270 -> if (normSensor == 0 || normSensor == 180) 0f else 90f
+            270 -> 90f
             else -> 0f
         }
         return QrPreviewTransformParams(
@@ -848,12 +848,14 @@ private class Camera2QrController(
         val centerY = viewRect.centerY()
 
         if (params.rotationDegrees == 90f || params.rotationDegrees == -90f) {
-            val bufferRect = RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
+            val effectiveW = if (params.swapBufferDimensions) previewSize.height.toFloat() else previewSize.width.toFloat()
+            val effectiveH = if (params.swapBufferDimensions) previewSize.width.toFloat() else previewSize.height.toFloat()
+            val bufferRect = RectF(0f, 0f, effectiveH, effectiveW)
             bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
             matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
             val fillScale = maxOf(
-                viewHeight.toFloat() / previewSize.height.toFloat(),
-                viewWidth.toFloat() / previewSize.width.toFloat()
+                viewWidth.toFloat() / effectiveW,
+                viewHeight.toFloat() / effectiveH
             )
             matrix.postScale(fillScale, fillScale, centerX, centerY)
             matrix.postRotate(params.rotationDegrees, centerX, centerY)

@@ -367,6 +367,9 @@ internal class VideoDecodeRouteState<S : Any> {
 
     @Synchronized
     fun onSurfaceAvailable(surface: S, tryAttachNdk: Boolean, attachNdk: (S) -> Boolean): Boolean {
+        if (tryAttachNdk && ndkActive && activeSurface === surface) {
+            return true
+        }
         activeSurface = surface
         if (tryAttachNdk && attachNdk(surface)) {
             ndkActive = true
@@ -685,11 +688,12 @@ class FrameSurfacePresenter(
 
             if (waitingForKeyframe && !isKeyframe) return@post
 
-            // Strict IPPP continuity guard: never feed a delta frame across an unhealed gap or
-            // mismatched GOP into the hardware decoder — request a clean IDR instead.
+            // IPPP continuity guard: tolerate small forward gaps (1..4) caused by skipped
+            // disposable non-reference frames, while requesting a clean IDR on GOP changes,
+            // out-of-order frames, or larger unhealed gaps.
             if (!isKeyframe && hasAcceptedFrame) {
-                val expectedFrameId = lastAcceptedFrameId + 1
-                if (gopId != lastAcceptedGopId || frameId != expectedFrameId) {
+                val frameGap = frameId.toUInt() - lastAcceptedFrameId.toUInt()
+                if (gopId != lastAcceptedGopId || frameGap == 0u || frameGap > 4u) {
                     pendingFrames.clear()
                     waitingForKeyframe = true
                     hasAcceptedFrame = false

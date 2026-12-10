@@ -76,4 +76,26 @@ class VideoDecodeFallbackTest {
         assertTrue(route.ndkActive)
         assertEquals(4, route.activeSurface?.id)
     }
+
+    @Test
+    fun surfaceChangedOnSameSurfaceShortCircuitsWithoutReattachingActiveNdk() {
+        val route = VideoDecodeRouteState<FakeSurface>()
+        val surface = FakeSurface(id = 5)
+        var attachCalls = 0
+
+        assertTrue(route.onSurfaceAvailable(surface, tryAttachNdk = true) { attachCalls++; true })
+        assertEquals(1, attachCalls)
+        assertTrue(route.ndkActive)
+
+        // Repeated surfaceChanged on the exact same Surface must NOT detach/re-attach NDK (-EBUSY race)
+        assertTrue(route.onSurfaceAvailable(surface, tryAttachNdk = true) { attachCalls++; true })
+        assertEquals(1, attachCalls)
+        assertTrue(route.ndkActive)
+
+        // A genuinely new Surface instance MUST trigger a fresh attach
+        val surface2 = FakeSurface(id = 6)
+        assertTrue(route.onSurfaceAvailable(surface2, tryAttachNdk = true) { attachCalls++; true })
+        assertEquals(2, attachCalls)
+        assertSame(surface2, route.activeSurface)
+    }
 }

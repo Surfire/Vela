@@ -1074,8 +1074,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         surface: Surface,
         allowKeyframeRequest: Boolean = helloAckedForCurrentConn
     ) {
+        if (!surface.isValid) return
         val targetHz = effectiveTargetRefreshHz().toFloat()
         applySurfaceFrameRate(surface, targetHz)
+        val alreadyAttachedNdk = videoDecodeRoute.ndkActive && videoDecodeRoute.activeSurface === surface
         val attachedNdk = videoDecodeRoute.onSurfaceAvailable(
             surface = surface,
             tryAttachNdk = sessionStore.current.isConnected,
@@ -1083,16 +1085,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         )
         if (attachedNdk) {
             syncNdkVideoConfig()
-            presenter?.bindExternalSurfaceForTelemetry(surface)
-            startNdkTelemetryPolling()
-            mainHandler.post {
-                videoStillOverlay?.visibility = View.GONE
-                if (remoteVideoWidth > 0 && remoteVideoHeight > 0 && currentLockDecision().keepLiveStream) {
-                    sessionStore.onFirstFrameRendered()
+            if (!alreadyAttachedNdk) {
+                presenter?.bindExternalSurfaceForTelemetry(surface)
+                startNdkTelemetryPolling()
+                mainHandler.post {
+                    videoStillOverlay?.visibility = View.GONE
                 }
-            }
-            if (allowKeyframeRequest) {
-                client.requestKeyframe()
+                if (allowKeyframeRequest) {
+                    client.requestKeyframe()
+                }
+            } else if (ndkTelemetryPollJob == null) {
+                startNdkTelemetryPolling()
             }
             return
         }
@@ -1125,7 +1128,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     val firstRendered = stats[3] != 0L
                     val w = if (stats.size >= 5) stats[4].toInt() else remoteVideoWidth
                     val h = if (stats.size >= 6) stats[5].toInt() else remoteVideoHeight
-                    if (firstRendered && !sessionStore.current.hasFirstFrame) {
+                    if ((firstRendered || totalDecoded > 0L) && !sessionStore.current.hasFirstFrame) {
                         withContext(Dispatchers.Main) { sessionStore.onFirstFrameRendered() }
                     }
                     val deltaFrames = (totalDecoded - lastNdkDecodedFrames).coerceAtLeast(0L).toInt()
@@ -1580,6 +1583,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             onRetryManualReconnect = { retryManualReconnect() },
             onReturnToHome = {
                 markIntentionalDisconnect()
+                val homeIntent = Intent(this@SessionActivity, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(MainActivity.EXTRA_OPEN_QR_SCANNER, true)
+                }
+                startActivity(homeIntent)
                 finish()
             },
             onOpenManualRfbUnlock = {
@@ -2594,7 +2602,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 val dy = ev.y
                 if (dx != 0f || dy != 0f) {
                     if (viewport.isValid) {
-                        videoCursorOverlay?.applyLocalDelta(dx / viewport.width.toFloat(), dy / viewport.height.toFloat())
+                        val dnx = dx / viewport.width.toFloat()
+                        val dny = dy / viewport.height.toFloat()
+                        trackedCursorXNorm = (trackedCursorXNorm + dnx).coerceIn(0f, 1f)
+                        trackedCursorYNorm = (trackedCursorYNorm + dny).coerceIn(0f, 1f)
+                        lastFocusYNorm = trackedCursorYNorm
+                        videoCursorOverlay?.applyLocalDelta(dnx, dny)
                     }
                     inputDispatcher?.enqueuePointerDelta(dx, dy) ?: client.sendFastPointerDelta(dx, dy)
                 }
@@ -2618,8 +2631,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                 val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
                 if (vScroll != 0f || hScroll != 0f) {
-                    inputDispatcher?.enqueueScroll(0.5f, 0.5f, -hScroll * 48f, vScroll * 48f, "Changed")
-                        ?: client.sendFastScroll(0.5f, 0.5f, -hScroll * 48f, vScroll * 48f, "Changed")
+                    val sx = trackedCursorXNorm
+                    val sy = trackedCursorYNorm
+                    inputDispatcher?.enqueueScroll(sx, sy, -hScroll * 48f, vScroll * 48f, "Changed")
+                        ?: client.sendFastScroll(sx, sy, -hScroll * 48f, vScroll * 48f, "Changed")
                 }
                 return true
             }
@@ -3005,11 +3020,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         syncNdkVideoConfig(colorMode = colorMode)
                         startTelemetryPingLoopIfNeeded()
                         if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !sessionStore.current.hasFirstFrame) {
+                            // Only fall back to clearing the launch continuity overlay if running against
+                            // a legacy libvela_ffi without NDK telemetry; modern builds report real decode
+                            // via `onNdkFirstFrame` or `startNdkTelemetryPolling`.
                             mainHandler.postDelayed({
-                                if (videoDecodeRoute.ndkActive && sessionStore.current.isConnected && currentLockDecision().keepLiveStream) {
+                                if (!ndkTelemetryActive.get() &&
+                                    videoDecodeRoute.ndkActive &&
+                                    sessionStore.current.isConnected &&
+                                    !sessionStore.current.hasFirstFrame &&
+                                    currentLockDecision().keepLiveStream
+                                ) {
                                     sessionStore.onFirstFrameRendered()
                                 }
-                            }, 120L)
+                            }, 2500L)
                         }
                     }
                     root.has("HostCapabilities") -> {

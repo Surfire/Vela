@@ -339,6 +339,47 @@ class VelaAudioPlayerTest {
     }
 
     @Test
+    fun aaudioPcmSinkReopensOnceOnTransientDisconnectBeforeFallback() {
+        var openCount = 0
+        val closedHandles = mutableListOf<Long>()
+        var writeCount = 0
+        val fakeNative = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long {
+                openCount += 1
+                return if (openCount == 1) 101L else 202L
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
+                writeCount += 1
+                // Simulate Bluetooth route disconnect on old handle 101L, succeeding on reopened 202L
+                return if (handle == 101L) -1 else count
+            }
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun close(handle: Long) { closedHandles += handle }
+        }
+
+        var fallbackWrites = 0
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean { fallbackWrites++; return true }
+            override fun pauseAndFlush() {}
+            override fun release() {}
+        }
+
+        val sink = AaudioPcmSink(bridge = fakeNative, fallbackSink = fakeFallback)
+        assertTrue(sink.configure(48_000, 2))
+        assertTrue(sink.isUsingNativeAaudio)
+
+        val pcm = ByteArray(8)
+        assertTrue(sink.writePcm(pcm, pcm.size))
+        assertEquals("Old dead handle must be closed once", listOf(101L), closedHandles)
+        assertEquals("Must reopen native AAudio once after disconnect", 2, openCount)
+        assertEquals("Must retry write on reopened native handle", 2, writeCount)
+        assertTrue("Reopened AAudio handle should remain active without AudioTrack fallback", sink.isUsingNativeAaudio)
+        assertEquals(0, fallbackWrites)
+    }
+
+    @Test
     fun micFrameFramerEmitsExact20msChunksWithMonotonicPtsAndSeq() {
         val framer = VelaMicFrameFramer(sampleRate = 48_000, channels = 1, frameDurationMs = 20)
         assertEquals(960, framer.samplesPerFrame)

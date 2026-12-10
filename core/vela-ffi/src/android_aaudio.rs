@@ -143,6 +143,7 @@ pub(crate) struct AaudioSharedState {
 }
 
 impl AaudioSharedState {
+    #[cfg(test)]
     pub(crate) fn new(channels: usize) -> Self {
         Self::with_watermarks(channels, 0, 0, 0)
     }

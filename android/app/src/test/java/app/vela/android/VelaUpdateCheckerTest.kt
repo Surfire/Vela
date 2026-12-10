@@ -327,6 +327,24 @@ class VelaUpdateCheckerTest {
             "https://ghfast.top/$officialApk",
             VelaUpdateChecker.applyGitHubMirrorPrefix("https://ghfast.top/", officialApk)
         )
+        assertEquals(
+            VelaUpdateChecker.STABLE_MANIFEST_URL,
+            VelaUpdateChecker.mirrorManifestUrlForChannel(VelaUpdateChannel.STABLE)
+        )
+        assertEquals(
+            VelaUpdateChecker.PRERELEASE_FEED_RAW_URL,
+            VelaUpdateChecker.mirrorManifestUrlForChannel(VelaUpdateChannel.PRERELEASE)
+        )
+        assertEquals(
+            "https://ghfast.top/${VelaUpdateChecker.PRERELEASE_FEED_RAW_URL}",
+            VelaUpdateChecker.applyGitHubMirrorPrefix("https://ghfast.top/", VelaUpdateChecker.PRERELEASE_FEED_RAW_URL)
+        )
+        assertNull(
+            VelaUpdateChecker.applyGitHubMirrorPrefix(
+                "https://ghfast.top/",
+                "https://raw.githubusercontent.com/Evil/Repo/update-feed/android-prerelease.json"
+            )
+        )
         assertNull(
             VelaUpdateChecker.applyGitHubMirrorPrefix(
                 "https://ghfast.top/",

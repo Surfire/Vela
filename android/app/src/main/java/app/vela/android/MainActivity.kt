@@ -66,15 +66,18 @@ import java.io.File
 
 class MainActivity : FragmentActivity() {
     private var previewRefreshNonce by mutableIntStateOf(0)
+    private var openQrRequestNonce by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyVelaEdgeToEdge()
+        consumeOpenQrExtra(intent)
 
         setContent {
             VelaTheme {
                 VelaHomeScreen(
                     refreshNonce = previewRefreshNonce,
+                    openQrRequestNonce = openQrRequestNonce,
                     loadPreviewForHost = { hostId -> loadPreviewSnapshot(hostId) },
                     onConnectHost = { host ->
                         VelaHostStore.selectHost(this, host.id)
@@ -95,6 +98,19 @@ class MainActivity : FragmentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeOpenQrExtra(intent)
+    }
+
+    private fun consumeOpenQrExtra(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_QR_SCANNER, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_QR_SCANNER)
+            openQrRequestNonce++
         }
     }
 
@@ -121,6 +137,7 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val PREVIEW_SNAPSHOT_FILENAME = "last_preview.jpg"
+        const val EXTRA_OPEN_QR_SCANNER = "open_qr_scanner"
     }
 }
 
@@ -128,6 +145,7 @@ class MainActivity : FragmentActivity() {
 @Composable
 private fun VelaHomeScreen(
     refreshNonce: Int,
+    openQrRequestNonce: Int,
     loadPreviewForHost: (String?) -> ImageBitmap?,
     onConnectHost: (SavedVelaHost) -> Unit
 ) {
@@ -344,6 +362,11 @@ private fun VelaHomeScreen(
     var showConfigSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
+    LaunchedEffect(openQrRequestNonce) {
+        if (openQrRequestNonce > 0) {
+            showQrScanner = true
+        }
+    }
     var sheetFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     fun openAddHostSheet(expandManualForm: Boolean = false) {
@@ -383,32 +406,6 @@ private fun VelaHomeScreen(
             hasSavedBiometric = withContext(Dispatchers.IO) {
                 VelaCredentialVault.hasSavedCredential(context, vaultHostKey)
             }
-        }
-    }
-
-    fun upsertDiscoveredHost(host: DiscoveredVelaHost, connectNow: Boolean) {
-        val existing = savedHosts.firstOrNull { host.matchesSavedFingerprint(it.fingerprint) }
-        val resolvedName = host.hostName.ifBlank { existing?.name ?: "My Computer" }
-        val resolvedFp = when {
-            host.fullFingerprint.isNotBlank() -> host.fullFingerprint
-            existing != null -> existing.fingerprint
-            else -> ""
-        }
-        val (updated, saved) = VelaHostStore.upsertHost(
-            context = context,
-            explicitHostId = existing?.id,
-            name = resolvedName,
-            lanIp = host.lanIp,
-            remoteIp = host.tailscaleIp.ifBlank { existing?.remoteIp.orEmpty() },
-            port = host.port,
-            fingerprint = resolvedFp,
-            p2pEndpointId = existing?.p2pEndpointId.orEmpty(),
-            hostOs = host.hostOs,
-            markConnectedNow = connectNow
-        )
-        hostSnapshot = updated
-        if (connectNow) {
-            onConnectHost(saved)
         }
     }
 
@@ -591,9 +588,9 @@ private fun VelaHomeScreen(
                         VelaHaptics.tick(hostView)
                         openAddHostSheet(expandManualForm = true)
                     },
-                    onDirectConnectDiscovered = { host ->
+                    onDirectConnectDiscovered = { _ ->
                         VelaHaptics.confirm(hostView)
-                        upsertDiscoveredHost(host, connectNow = true)
+                        showQrScanner = true
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -638,11 +635,11 @@ private fun VelaHomeScreen(
                         if (unpairedDiscoveredHosts.isNotEmpty()) {
                             DiscoveredHostsSection(
                                 hosts = unpairedDiscoveredHosts,
-                                title = "局域网发现的新电脑（一键直连）",
+                                title = "局域网发现的新电脑 · 扫码配对",
                                 showDirectConnectBadge = true,
-                                onSelectHost = { host ->
+                                onSelectHost = { _ ->
                                     VelaHaptics.confirm(hostView)
-                                    upsertDiscoveredHost(host, connectNow = true)
+                                    showQrScanner = true
                                 }
                             )
                         }
@@ -684,11 +681,11 @@ private fun VelaHomeScreen(
                     Spacer(Modifier.height(14.dp))
                     DiscoveredHostsSection(
                         hosts = unpairedDiscoveredHosts,
-                        title = "局域网发现的新电脑（一键直连）",
+                        title = "局域网发现的新电脑 · 扫码配对",
                         showDirectConnectBadge = true,
-                        onSelectHost = { host ->
+                        onSelectHost = { _ ->
                             VelaHaptics.confirm(hostView)
-                            upsertDiscoveredHost(host, connectNow = true)
+                            showQrScanner = true
                         }
                     )
                 }
@@ -1950,7 +1947,7 @@ private fun FirstRunOnboardingHero(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "打开电脑端 Vela，扫码 3 秒完成配对；同局域网设备下方可直接一键连接。",
+                    text = "打开电脑端 Vela，扫码 3 秒完成配对；下方列出同局域网设备，点击立即扫码配对。",
                     fontSize = 13.5.sp,
                     lineHeight = 20.sp,
                     color = VelaColors.TextSecondary,
@@ -2058,7 +2055,7 @@ private fun FirstRunOnboardingHero(
         if (discoveredHosts.isNotEmpty()) {
             DiscoveredHostsSection(
                 hosts = discoveredHosts,
-                title = "局域网发现的电脑 · 点击一键直连",
+                title = "局域网发现的新电脑 · 扫码配对",
                 showDirectConnectBadge = true,
                 onSelectHost = onDirectConnectDiscovered
             )
@@ -2202,7 +2199,7 @@ private fun DiscoveredHostsSection(
                                     shape = CircleShape
                                 ) {
                                     Text(
-                                        text = "直连",
+                                        text = "扫码配对",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = VelaColors.OnAccent,

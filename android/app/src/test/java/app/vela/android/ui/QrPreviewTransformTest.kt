@@ -40,16 +40,28 @@ class QrPreviewTransformTest {
     }
 
     @Test
-    fun landscapeTabletWith0DegreeSensorRequiresZeroRotation() {
-        val params = QrPreviewTransformCalculator.compute(
+    fun landscapeTabletWith0DegreeSensorRotatesInPortraitAndIsUprightInNaturalLandscape() {
+        val naturalLandscape = QrPreviewTransformCalculator.compute(
             viewWidth = 2560,
             viewHeight = 1600,
+            bufferWidth = 1920,
+            bufferHeight = 1080,
+            displayRotationDegrees = 0,
+            sensorOrientationDegrees = 0
+        )
+        assertFalse(naturalLandscape.swapBufferDimensions)
+        assertEquals(0f, naturalLandscape.rotationDegrees, 0.01f)
+
+        val heldInPortrait = QrPreviewTransformCalculator.compute(
+            viewWidth = 1600,
+            viewHeight = 2560,
             bufferWidth = 1920,
             bufferHeight = 1080,
             displayRotationDegrees = 90,
             sensorOrientationDegrees = 0
         )
-        assertEquals(0f, params.rotationDegrees, 0.01f)
+        assertTrue(heldInPortrait.swapBufferDimensions)
+        assertEquals(-90f, heldInPortrait.rotationDegrees, 0.01f)
     }
 
     @Test

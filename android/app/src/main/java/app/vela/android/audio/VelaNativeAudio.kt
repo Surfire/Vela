@@ -153,9 +153,25 @@ internal class AaudioPcmSink(
                 return true
             }
             // AAudio stream disconnected (e.g. Bluetooth / USB headset route change):
-            // close dead native handle and fall back immediately to AudioTrack.
-            logSinkState("native AAudio write returned $written; falling back to AudioTrack")
+            // close dead native handle and attempt one reopen on the new audio route before
+            // falling back to AudioTrack so low-latency native output survives route switches.
+            logSinkState("native AAudio write returned $written; attempting route reopen")
             closeNativeOnly()
+            if (configuredRate > 0 && configuredChannels > 0) {
+                val reopened = bridge.open(configuredRate, configuredChannels)
+                if (reopened != 0L) {
+                    nativeHandle = reopened
+                    nativeMuted = false
+                    val retryWritten = bridge.writePcm16(reopened, shortScratch, sampleCount)
+                    if (retryWritten >= 0) {
+                        logSinkState("reopened native AAudio after disconnect rate=$configuredRate ch=$configuredChannels handle=$reopened")
+                        return true
+                    }
+                    logSinkState("reopened native AAudio write returned $retryWritten; falling back to AudioTrack")
+                    closeNativeOnly()
+                }
+            }
+            logSinkState("falling back to AudioTrack after AAudio disconnect")
             if (configuredRate > 0 && configuredChannels > 0 &&
                 fallbackSink.configure(configuredRate, configuredChannels) &&
                 fallbackSink.ensurePlaying()

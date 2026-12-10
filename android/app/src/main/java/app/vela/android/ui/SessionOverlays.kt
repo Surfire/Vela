@@ -940,12 +940,7 @@ fun SessionMoreSheetContent(
                     )
                 }
 
-                SessionSwitchRow(
-                    label = "传输手机麦克风",
-                    checked = uiState.micStreamingEnabled,
-                    onCheckedChange = onToggleClientMic
-                )
-
+                // Client virtual microphone uplink stays hidden until host virtual-mic drivers are available.
                 SessionSwitchRow(
                     label = "性能遥测浮层 (RTT / FPS)",
                     checked = uiState.telemetryHudEnabled,
