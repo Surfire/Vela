@@ -152,6 +152,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var forceNextKeyframe = true
     private var loggedFirstKeyframe = false
     private var motionGeneration: UInt64 = 0
+    private var lastEncodedFrameNs: UInt64 = 0
 
     // Accessed exclusively on `captureQueue` to schedule a non-blocking 250ms lossless still overlay
     // via SCScreenshotManager off SCStream's buffer pool (zero CVPixelBuffer retention!).
@@ -340,9 +341,24 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return enqueueSerializedLifecycleStart(
             prepare: { [weak self] isCurrent -> PreparedCapture? in
                 guard let self, isCurrent() else { return nil }
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                guard isCurrent() else { return nil }
-                guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+                // Retry briefly so newly created CGVirtualDisplay has time to register in replayd
+                // instead of silently falling back to the physical primary monitor on first race.
+                var matchedDisplay: SCDisplay?
+                var fallbackDisplay: SCDisplay?
+                for attempt in 0..<4 {
+                    guard isCurrent() else { return nil }
+                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                    guard isCurrent() else { return nil }
+                    fallbackDisplay = content.displays.first
+                    if let exact = content.displays.first(where: { $0.displayID == displayID }) {
+                        matchedDisplay = exact
+                        break
+                    }
+                    if attempt < 3 {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+                guard let scDisplay = matchedDisplay ?? fallbackDisplay else {
                     throw NSError(domain: "VelaCapture", code: -1, userInfo: [NSLocalizedDescriptionKey: "Display \(displayID) not found in SCShareableContent"])
                 }
 
@@ -350,12 +366,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     self.codec = codec
                     self.width = width
                     self.height = height
+                    self.bitrateKbps = Self.initialBitrateKbps
                     self.targetFps = clampedFps
                     self.hideCursorStorage = hideCursor
                     self.gopId &+= 1
                     self.frameId = 0
                     self.forceNextKeyframe = true
                     self.loggedFirstKeyframe = false
+                    self.lastEncodedFrameNs = 0
                 }
 
                 let resolvedMode = try self.configureEncoder(
@@ -728,12 +746,24 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             return
         }
 
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         stateLock.lock()
         guard self.stream === stream, let session = compressionSession else {
             stateLock.unlock()
             return
         }
         let forceKey = forceNextKeyframe
+        let activeFps = max(15, min(120, targetFps))
+        if !forceKey && lastEncodedFrameNs > 0 && activeFps < 120 {
+            // Honor ABR targetFps drops directly at capture ingress (with 15% VSync jitter headroom)
+            // so congested links genuinely reduce frame rate instead of feeding 60/120fps into VideoToolbox.
+            let minIntervalNs = UInt64((850_000_000.0 / Double(activeFps)).rounded())
+            if nowNs >= lastEncodedFrameNs && (nowNs - lastEncodedFrameNs) < minIntervalNs {
+                stateLock.unlock()
+                return
+            }
+        }
+        lastEncodedFrameNs = nowNs
         forceNextKeyframe = false
         motionGeneration &+= 1
         let myMotionGen = motionGeneration

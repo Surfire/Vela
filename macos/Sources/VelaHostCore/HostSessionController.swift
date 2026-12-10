@@ -452,8 +452,17 @@ public final class HostSessionController: @unchecked Sendable {
                 }
                 return
             }
-            workQueue.async { [weak self] in
-                self?.handleControl(msg)
+            switch msg {
+            case .pointerMove, .pointerDelta, .pointerButton, .confirmFocusBorrow, .scroll, .pinchZoom, .switchSpace:
+                // Keep ALL pointer/gesture mutations strictly FIFO with binary `FastInput` on `inputFastQueue`
+                // so clicks/drags are never overtaken by subsequent pointer deltas while `workQueue` runs AX/window IPC.
+                inputFastQueue.async { [weak self] in
+                    self?.handleFastPointerControl(msg)
+                }
+            default:
+                workQueue.async { [weak self] in
+                    self?.handleControl(msg)
+                }
             }
             return
 
@@ -587,6 +596,119 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Handles pointer/gesture `ControlMessage` events serially on `inputFastQueue` in strict FIFO
+    /// order with binary `FastInputPacket` moves/deltas/scrolls, hopping asynchronously to `workQueue`
+    /// only for heavy window-baseline / AX editable-focus probes.
+    private func handleFastPointerControl(_ msg: IncomingControl) {
+        let bounds = snapshotDisplayBounds()
+        switch msg {
+        case let .pointerMove(x, y):
+            inputEngine.movePointerAbsolute(xNorm: x, yNorm: y, displayBounds: bounds)
+            cursorTracker.notifyPointerMoved()
+
+        case let .pointerDelta(dx, dy):
+            inputEngine.movePointerDelta(dx: dx, dy: dy, displayBounds: bounds)
+            cursorTracker.notifyPointerMoved()
+
+        case let .pointerButton(x, y, btn, down, useCur):
+            if down && !inputEngine.isAccessibilityTrusted() {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastAccessibilityWarnUptime >= 3.0 {
+                    lastAccessibilityWarnUptime = now
+                    print("[vela-host] Warning: Accessibility permission not granted; CGEvent clicks will be dropped by macOS")
+                    if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 缺少辅助功能权限：请在系统设置 → 隐私与安全性 → 辅助功能 中重新勾选 Vela Host",
+                        xNorm: -1.0,
+                        yNorm: -1.0
+                    ) {
+                        sendControl(notice)
+                    }
+                }
+                return
+            }
+            if down {
+                workQueue.async { [weak self] in
+                    self?.baselineKnownWindowsIfRemoteWasIdle()
+                }
+            }
+            let ok = inputEngine.handlePointerButton(
+                xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
+                displayBounds: bounds, forceBorrow: false
+            )
+            if !ok {
+                if down {
+                    let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+                    if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                        xNorm: targetNorm.xNorm,
+                        yNorm: targetNorm.yNorm
+                    ) {
+                        sendControl(notice)
+                    }
+                } else if !down && btn == .left {
+                    lastLeftDownPoint = nil
+                }
+            } else {
+                let pt = useCur
+                    ? inputEngine.currentVirtualCursorPoint(in: bounds)
+                    : inputEngine.mapNormalized(x, y, in: bounds)
+                var probeAfterRelease: (pt: CGPoint, fallbackY: Double)? = nil
+                if btn == .left {
+                    if down {
+                        lastLeftDownPoint = pt
+                    } else {
+                        let draggedDistance: CGFloat
+                        if let downPt = lastLeftDownPoint {
+                            draggedDistance = hypot(pt.x - downPt.x, pt.y - downPt.y)
+                        } else {
+                            draggedDistance = 0
+                        }
+                        lastLeftDownPoint = nil
+                        if draggedDistance <= 8.0 {
+                            let fallbackY = useCur ? inputEngine.currentCursorYNorm(in: bounds) : y
+                            probeAfterRelease = (pt, fallbackY)
+                        }
+                    }
+                }
+                let probeSnapshot = probeAfterRelease
+                workQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.recordRemoteInput(scheduleAutoFollow: !down)
+                    if let probe = probeSnapshot {
+                        self.scheduleEditableFocusProbe(clickPoint: probe.pt, fallbackYNorm: probe.fallbackY, displayBounds: bounds)
+                    }
+                }
+            }
+
+        case let .confirmFocusBorrow(x, y, btn):
+            workQueue.async { [weak self] in
+                self?.baselineKnownWindowsIfRemoteWasIdle()
+            }
+            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: true, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
+            _ = inputEngine.handlePointerButton(xNorm: x, yNorm: y, button: btn, down: false, useCurrentPos: false, displayBounds: bounds, forceBorrow: true)
+            let clickPt = (btn == .left) ? inputEngine.mapNormalized(x, y, in: bounds) : nil
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                self.recordRemoteInput(scheduleAutoFollow: true)
+                if let clickPt {
+                    self.scheduleEditableFocusProbe(clickPoint: clickPt, fallbackYNorm: y, displayBounds: bounds)
+                }
+            }
+
+        case let .scroll(x, y, dx, dy, phase):
+            inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, phase: phase, displayBounds: bounds)
+
+        case let .switchSpace(dir):
+            inputEngine.switchSpace(direction: dir, displayBounds: bounds)
+
+        case let .pinchZoom(delta, x, y):
+            inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: bounds)
+
+        default:
+            break
+        }
+    }
+
     private func resolvedVideoColorMode() -> VelaVideoColorMode {
         guard currentCodec == .hevc else { return .sdr8Bit420 }
         switch requestedColorMode {
@@ -649,6 +771,17 @@ public final class HostSessionController: @unchecked Sendable {
                 }
             } catch {
                 print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
+                let nsErr = error as NSError
+                let desc = nsErr.localizedDescription.lowercased()
+                if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
+                    if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 缺少录屏权限：请在系统设置 → 隐私与安全性 → 录屏与系统录音 中重新勾选 Vela Host",
+                        xNorm: -1.0,
+                        yNorm: -1.0
+                    ) {
+                        self.sendControl(notice)
+                    }
+                }
             }
         }
     }

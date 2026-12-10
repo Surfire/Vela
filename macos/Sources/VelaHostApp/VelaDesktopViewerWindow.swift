@@ -16,6 +16,7 @@ final class VelaAnnexBSampleBufferDecoder {
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+    private var awaitingKeyframeAfterError: Bool = false
 
     func reset() {
         formatDescription = nil
@@ -23,6 +24,7 @@ final class VelaAnnexBSampleBufferDecoder {
         vps = nil
         sps = nil
         pps = nil
+        awaitingKeyframeAfterError = false
     }
 
     func enqueue(_ frame: VelaDecodedVideoFrame, into displayLayer: AVSampleBufferDisplayLayer) -> Bool {
@@ -134,8 +136,15 @@ final class VelaAnnexBSampleBufferDecoder {
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed {
             renderer.flush()
+            awaitingKeyframeAfterError = true
+        }
+        if awaitingKeyframeAfterError && !frame.isKeyframe {
+            return false
         }
         renderer.enqueue(sampleBuffer)
+        if frame.isKeyframe {
+            awaitingKeyframeAfterError = false
+        }
         return true
     }
 
@@ -371,7 +380,8 @@ final class VelaViewerCanvasNSView: NSView {
         } else {
             phaseFlag = 0
         }
-        onScroll?(Float(x), Float(y), Float(event.scrollingDeltaX), Float(event.scrollingDeltaY), phaseFlag)
+        let wheelScale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
+        onScroll?(Float(x), Float(y), Float(event.scrollingDeltaX * wheelScale), Float(event.scrollingDeltaY * wheelScale), phaseFlag)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -380,6 +390,19 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func keyUp(with event: NSEvent) {
         onKeyEvent?(event.keyCode, Self.modifierMask(for: event.modifierFlags), false)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let mask = Self.modifierMask(for: event.modifierFlags)
+        let isDown: Bool
+        switch event.keyCode {
+        case 56, 60: isDown = event.modifierFlags.contains(.shift)
+        case 59, 62: isDown = event.modifierFlags.contains(.control)
+        case 58, 61: isDown = event.modifierFlags.contains(.option)
+        case 55, 54: isDown = event.modifierFlags.contains(.command)
+        default: return
+        }
+        onKeyEvent?(event.keyCode, mask, isDown)
     }
 }
 

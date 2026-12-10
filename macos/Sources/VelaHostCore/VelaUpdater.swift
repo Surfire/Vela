@@ -751,13 +751,17 @@ public final class VelaUpdater: Sendable {
                 throw updErr
             }
             // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
-            if let cdnResult = try? await checkSignedCDNFeed(channel: channel) {
-                candidate = cdnResult
-            } else if let mirrorResult = try? await checkSignedMirrors(channel: channel) {
-                // Tier 3: Signed `mirrors.json` + built-in HTTPS GitHub proxies (strictly fail-closed Ed25519).
-                candidate = mirrorResult
-            } else {
-                throw directErr
+            // Never use `try?` optional flattening here: `nil` means Ed25519 verification succeeded
+            // and the app is already up to date, NOT a network failure!
+            do {
+                candidate = try await checkSignedCDNFeed(channel: channel)
+            } catch {
+                do {
+                    // Tier 3: Signed `mirrors.json` + built-in HTTPS GitHub proxies (strictly fail-closed Ed25519).
+                    candidate = try await checkSignedMirrors(channel: channel)
+                } catch {
+                    throw directErr
+                }
             }
         }
 
@@ -907,12 +911,19 @@ public final class VelaUpdater: Sendable {
     private func checkSignedMirrors(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
         let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
         let mirrors = await resolveGitHubMirrors()
-        let directSigURL = URL(string: "\(Self.stableFeedURL.absoluteString).sig")!
+        let directManifestURL: URL = switch channel {
+        case .stable:
+            Self.stableFeedURL
+        case .prerelease:
+            URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!
+        }
+        let directSigURL = URL(string: "\(directManifestURL.absoluteString).sig")!
         var lastError: Error?
         for prefix in mirrors {
-            guard let mirroredManifestURL = Self.applyGitHubMirrorPrefix(prefix, to: Self.stableFeedURL),
-                  let mirroredSigURL = Self.applyGitHubMirrorPrefix(prefix, to: directSigURL),
-                  let mirrorHost = URL(string: prefix)?.host?.lowercased() else {
+            guard let normalized = Self.validateMirrorPrefix(prefix),
+                  let mirroredManifestURL = URL(string: "\(normalized)\(directManifestURL.absoluteString)"),
+                  let mirroredSigURL = URL(string: "\(normalized)\(directSigURL.absoluteString)"),
+                  let mirrorHost = URL(string: normalized)?.host?.lowercased() else {
                 continue
             }
             let validator: @Sendable (URL) -> Bool = { url in

@@ -109,8 +109,15 @@ public enum VelaClientEvent: Sendable {
 /// Client Mode C-ABI (`vela_client_connect` / `vela_client_disconnect` / `vela_client_send_*`).
 /// Safe across concurrent calls and `deinit`, and directly reusable on macOS, iPadOS, and iOS.
 public final class VelaClientBridge: @unchecked Sendable {
+    fileprivate final class CallbackBox: @unchecked Sendable {
+        weak var owner: VelaClientBridge?
+        init(_ owner: VelaClientBridge) { self.owner = owner }
+    }
+
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
+    private var callbackBoxPtr: UnsafeMutableRawPointer?
+    private var closed: Bool = false
     private let onEvent: @Sendable (VelaClientEvent) -> Void
 
     public init(onEvent: @escaping @Sendable (VelaClientEvent) -> Void) {
@@ -152,31 +159,54 @@ public final class VelaClientBridge: @unchecked Sendable {
         p2pEndpointId: String? = nil
     ) -> Bool {
         disconnect()
+        handleLock.withLock {
+            closed = false
+        }
 
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let box = CallbackBox(self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
         let rawHandle: OpaquePointer? = withOptionalCString(candidatesCSV) { candPtr in
             withOptionalCString(pinnedFingerprintHex) { fpPtr in
                 withOptionalCString(p2pEndpointId) { p2pPtr in
-                    vela_client_connect(candPtr, fpPtr, p2pPtr, velaClientEventTrampoline, selfPtr)
+                    vela_client_connect(candPtr, fpPtr, p2pPtr, velaClientEventTrampoline, boxPtr)
                 }
             }
         }
-        guard let rawHandle else { return false }
-        handleLock.withLock {
+        guard let rawHandle else {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            return false
+        }
+        let cancelledDuringDial: Bool = handleLock.withLock {
+            if closed {
+                return true
+            }
             handle = rawHandle
+            callbackBoxPtr = boxPtr
+            return false
+        }
+        if cancelledDuringDial {
+            vela_client_disconnect(rawHandle)
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+            return false
         }
         return true
     }
 
     /// Disconnects and drains all in-flight C callbacks cleanly; safe to call multiple times.
     public func disconnect() {
-        let toClose: OpaquePointer? = handleLock.withLock {
+        let (toClose, toRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = handleLock.withLock {
+            closed = true
             let h = handle
+            let p = callbackBoxPtr
             handle = nil
-            return h
+            callbackBoxPtr = nil
+            return (h, p)
         }
         if let toClose {
             vela_client_disconnect(toClose)
+        }
+        if let toRelease {
+            Unmanaged<CallbackBox>.fromOpaque(toRelease).release()
         }
     }
 
@@ -301,7 +331,8 @@ private func velaClientEventTrampoline(
     len: Int
 ) {
     guard let userdata else { return }
-    let client = Unmanaged<VelaClientBridge>.fromOpaque(userdata).takeUnretainedValue()
+    let box = Unmanaged<VelaClientBridge.CallbackBox>.fromOpaque(userdata).takeUnretainedValue()
+    guard let client = box.owner else { return }
     let payload = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
     client.dispatchEvent(kind: eventKind, data: payload)
 }
