@@ -49,8 +49,18 @@ pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
 /// Max out-of-order video frames buffered within a GOP to heal minor Wi-Fi/120fps stream
 /// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
 pub const MAX_VIDEO_REORDER_FRAMES: usize = 16;
-/// Max time `VideoReorderBuffer` waits on a missing frame before skipping the gap (prevents 16-frame stalls).
-pub const VIDEO_REORDER_TIMEOUT: Duration = Duration::from_millis(12);
+/// Minimum & maximum reorder gap timeout for unconfirmed/reference video frames.
+/// Confirmed disposable drops skip in 0ms via `disposable_skip_rx`; reference frames are
+/// allowed `3 * RTT` clamped to `[80ms, 200ms]` so normal 1-RTT QUIC retransmissions on
+/// Wi-Fi/5G/Tailscale heal cleanly without triggering false IDR freeze spirals.
+pub const VIDEO_REORDER_TIMEOUT_MIN: Duration = Duration::from_millis(80);
+pub const VIDEO_REORDER_TIMEOUT_MAX: Duration = Duration::from_millis(200);
+pub const VIDEO_REORDER_TIMEOUT: Duration = VIDEO_REORDER_TIMEOUT_MIN;
+
+pub fn compute_video_reorder_timeout(rtt: Duration) -> Duration {
+    rtt.saturating_mul(3)
+        .clamp(VIDEO_REORDER_TIMEOUT_MIN, VIDEO_REORDER_TIMEOUT_MAX)
+}
 /// Max bytes accepted for a single video/still stream payload (16 MiB safety bound).
 pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Max bytes accepted for a single audio packet payload (64 KiB safety bound).
@@ -1332,19 +1342,33 @@ impl VideoReorderBuffer {
         Some(ready)
     }
 
+    #[cfg(test)]
     fn next_gap_deadline(&self) -> Option<Instant> {
+        self.next_gap_deadline_with(VIDEO_REORDER_TIMEOUT)
+    }
+
+    fn next_gap_deadline_with(&self, timeout: Duration) -> Option<Instant> {
         if self.buffered.is_empty() {
             return None;
         }
-        self.gap_started_at.map(|t| t + VIDEO_REORDER_TIMEOUT)
+        self.gap_started_at.map(|t| t + timeout)
     }
 
+    #[cfg(test)]
     fn pop_timed_out(&mut self, now: Instant) -> Option<(VideoFrameHeader, Bytes)> {
+        self.pop_timed_out_with(now, VIDEO_REORDER_TIMEOUT)
+    }
+
+    fn pop_timed_out_with(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<(VideoFrameHeader, Bytes)> {
         if let Some(ready) = self.pop_ready() {
             return Some(ready);
         }
         let started = self.gap_started_at?;
-        if now.saturating_duration_since(started) < VIDEO_REORDER_TIMEOUT {
+        if now.saturating_duration_since(started) < timeout {
             return None;
         }
         let ((gop, fid), item) = self.buffered.pop_first()?;
@@ -1530,6 +1554,9 @@ impl VelaSession {
         prefetched_control: Option<ControlMessage>,
         peer_auth_id: Option<String>,
     ) -> Self {
+        // Keep Stream 0 control (clicks, key events, Ping/Pong) strictly above video & file transfer
+        // and just below real-time audio (`i32::MAX`).
+        ctrl_send.set_priority(i32::MAX - 1);
         let (audio_tx, audio_rx) = mpsc::channel(64);
         let (video_tx, video_rx) = mpsc::channel(32);
         let (still_tx, still_rx) = mpsc::channel(8);
@@ -2098,6 +2125,9 @@ impl VelaSession {
         header.encode(&mut head);
 
         let (mut send, mut recv) = self.conn.open_bi().await?;
+        // Strict background bulk priority: below Audio (`i32::MAX`), Control (`i32::MAX - 1`),
+        // Video (`<= -1`), and Still/BinaryAsset (`-(i32::MAX / 2)`) so file transfers never starve FPS.
+        send.set_priority(i32::MIN + 1);
         send.write_all(&head).await?;
 
         let mut hasher = Sha256::new();
@@ -2468,16 +2498,29 @@ impl VelaSession {
             .ok_or(TransportError::Closed)
     }
 
-    /// Receives the next valid media frame (AudioFrame with strict priority, VideoFrame through
-    /// `VideoReorderBuffer` with 0ms disposable-drop skip + 12ms gap timeout, or StillFrame) from
-    /// the concurrent uni-stream demuxer.
+    /// Receives the next valid media frame (AudioFrame with strict priority even ahead of buffered
+    /// video bursts, VideoFrame through `VideoReorderBuffer` with 0ms disposable-drop skip + dynamic
+    /// RTT-scaled gap timeout `[80ms, 200ms]`, or StillFrame) from the concurrent uni-stream demuxer.
     pub async fn recv_media(&self) -> Result<ReceivedMedia, TransportError> {
+        let mut rx_guard = self.media_rx.lock().await;
+        let rx = &mut *rx_guard;
+
+        // Strict audio priority fast-path: never let a buffered video burst starve queued 20ms audio.
+        if rx.audio_open {
+            match rx.audio_rx.try_recv() {
+                Ok((header, payload)) => return Ok(ReceivedMedia::Audio { header, payload }),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => rx.audio_open = false,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        let reorder_timeout = compute_video_reorder_timeout(self.conn.rtt());
         // Fast path: drain any already-buffered consecutive or timed-out video frame immediately.
         {
             let mut order = self.recv_video_order.lock().await;
             if let Some((header, payload)) = order
                 .pop_ready()
-                .or_else(|| order.pop_timed_out(Instant::now()))
+                .or_else(|| order.pop_timed_out_with(Instant::now(), reorder_timeout))
             {
                 self.latest_video_gop
                     .store(order.latest_gop, Ordering::Release);
@@ -2485,17 +2528,20 @@ impl VelaSession {
             }
         }
 
-        let mut rx_guard = self.media_rx.lock().await;
-        let rx = &mut *rx_guard;
         loop {
-            let gap_deadline = self.recv_video_order.lock().await.next_gap_deadline();
+            let reorder_timeout = compute_video_reorder_timeout(self.conn.rtt());
+            let gap_deadline = self
+                .recv_video_order
+                .lock()
+                .await
+                .next_gap_deadline_with(reorder_timeout);
             if !rx.audio_open && !rx.video_open && !rx.still_open {
                 // Flush any remaining buffered video frame before reporting Closed.
-                if let Some((header, payload)) = self
-                    .recv_video_order
-                    .lock()
-                    .await
-                    .pop_timed_out(Instant::now() + VIDEO_REORDER_TIMEOUT)
+                if let Some((header, payload)) =
+                    self.recv_video_order.lock().await.pop_timed_out_with(
+                        Instant::now() + VIDEO_REORDER_TIMEOUT_MAX,
+                        VIDEO_REORDER_TIMEOUT_MAX,
+                    )
                 {
                     return Ok(ReceivedMedia::Video { header, payload });
                 }
@@ -2560,7 +2606,9 @@ impl VelaSession {
                     }
                 }, if gap_deadline.is_some() => {
                     let mut order = self.recv_video_order.lock().await;
-                    if let Some((ready_hdr, ready_payload)) = order.pop_timed_out(Instant::now()) {
+                    if let Some((ready_hdr, ready_payload)) =
+                        order.pop_timed_out_with(Instant::now(), reorder_timeout)
+                    {
                         self.latest_video_gop
                             .store(order.latest_gop, Ordering::Release);
                         return Ok(ReceivedMedia::Video {
@@ -4303,8 +4351,8 @@ mod tests {
                 }
             }
 
-            // Advance 15ms to flush any trailing buffered gap before next GOP IDR
-            sim_t += Duration::from_millis(15);
+            // Advance past VIDEO_REORDER_TIMEOUT to flush any trailing buffered gap before next GOP IDR
+            sim_t += VIDEO_REORDER_TIMEOUT;
             while let Some((h, _)) = reorder.pop_ready().or_else(|| reorder.pop_timed_out(sim_t)) {
                 delivered.push((h.gop_id, h.frame_id, h.is_keyframe()));
             }

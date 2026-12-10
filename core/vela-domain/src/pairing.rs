@@ -50,34 +50,67 @@ impl PairingPayload {
     }
 
     pub fn from_json(raw: &str) -> Result<Self, DomainError> {
+        #[derive(Deserialize)]
+        struct RawPairingPayload {
+            #[serde(alias = "name")]
+            host: String,
+            port: u16,
+            #[serde(default)]
+            fp: String,
+            #[serde(default)]
+            os: Option<String>,
+            #[serde(default)]
+            ips: Vec<String>,
+            #[serde(default)]
+            lan: Option<String>,
+            #[serde(default)]
+            ts: Option<String>,
+            #[serde(default)]
+            p2p: Option<String>,
+            #[serde(default)]
+            pairing_token: Option<String>,
+        }
+
         let trimmed = raw.trim();
-        let mut parsed: Self = serde_json::from_str(trimmed)
+        let raw_parsed: RawPairingPayload = serde_json::from_str(trimmed)
             .map_err(|e| DomainError::InvalidPairingPayload(e.to_string()))?;
-        parsed.host = parsed.host.trim().to_string();
-        parsed.fp = parsed
-            .fp
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != ':')
-            .collect::<String>()
-            .to_ascii_lowercase();
-        parsed.os = parsed.os.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        });
-        parsed.p2p = parsed.p2p.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        });
-        parsed.pairing_token = parsed.pairing_token.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        });
-        parsed.ips = parsed
+        let mut ips: Vec<String> = raw_parsed
             .ips
             .into_iter()
             .map(|ip| ip.trim().to_string())
             .filter(|ip| !ip.is_empty())
             .collect();
+        if ips.is_empty() {
+            for candidate in [raw_parsed.lan, raw_parsed.ts].into_iter().flatten() {
+                let ip = candidate.trim();
+                if !ip.is_empty() && !ips.iter().any(|existing| existing == ip) {
+                    ips.push(ip.to_string());
+                }
+            }
+        }
+        let parsed = Self {
+            host: raw_parsed.host.trim().to_string(),
+            port: raw_parsed.port,
+            fp: raw_parsed
+                .fp
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != ':')
+                .collect::<String>()
+                .to_ascii_lowercase(),
+            os: raw_parsed.os.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }),
+            ips,
+            p2p: raw_parsed.p2p.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }),
+            pairing_token: raw_parsed.pairing_token.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }),
+        };
         parsed.validate()?;
         Ok(parsed)
     }
@@ -110,6 +143,15 @@ mod tests {
         let parsed_legacy = PairingPayload::from_json(&legacy).unwrap();
         assert_eq!(parsed_legacy.fp, "ab".repeat(32));
         assert!(parsed_legacy.pairing_token.is_none());
+
+        // Live macOS/Windows QR JSON uses `name`, `lan`, `ts` instead of `host`/`ips`
+        let live_qr = format!(
+            r#"{{"name":"MacBook Pro","lan":"192.168.1.86","ts":"100.97.36.39","port":47890,"fp":"{}","os":"macos"}}"#,
+            "CD".repeat(32)
+        );
+        let parsed_live = PairingPayload::from_json(&live_qr).unwrap();
+        assert_eq!(parsed_live.host, "MacBook Pro");
+        assert_eq!(parsed_live.ips, vec!["192.168.1.86", "100.97.36.39"]);
 
         // Reject invalid port / bad fp
         assert!(PairingPayload::from_json(r#"{"host":"mac","port":0,"fp":""}"#).is_err());

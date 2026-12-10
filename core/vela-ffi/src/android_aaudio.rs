@@ -22,6 +22,10 @@ const MAX_CHANNELS: usize = 2;
 const UNDERRUN_FADE_FRAMES: usize = 32;
 /// Target AAudio pre-roll watermark (40ms) so hardware callbacks never chatter on normal Wi-Fi jitter.
 const AAUDIO_PREROLL_MS: usize = 40;
+/// Consumer-side latency ceiling (120ms): if a Wi-Fi stall dumps a burst of reliable QUIC packets
+/// into the ring, trim excess oldest frames smoothly back to 60ms so A/V lip-sync never stays lagged.
+const AAUDIO_MAX_LATENCY_MS: usize = 120;
+const AAUDIO_TRIM_TARGET_MS: usize = 60;
 
 /// Lock-free single-producer / single-consumer PCM16 ring buffer built purely on atomics
 /// (zero `unsafe` code; compiles to plain `ldrh`/`strh` on ARM64 with batch `Acquire`/`Release`).
@@ -126,6 +130,9 @@ pub(crate) struct AaudioSharedState {
     pub(crate) channels: usize,
     /// Pre-roll threshold in samples (`0` disables pre-roll for deterministic unit tests).
     pub(crate) preroll_samples: usize,
+    /// Consumer-side latency ceiling in samples (`0` disables burst trimming for deterministic unit tests).
+    pub(crate) max_latency_samples: usize,
+    pub(crate) trim_target_samples: usize,
     /// True once the ring has accumulated `preroll_samples`; resets on mute or sustained underrun.
     pub(crate) primed: AtomicBool,
     pub(crate) muted: AtomicBool,
@@ -137,24 +144,37 @@ pub(crate) struct AaudioSharedState {
 
 impl AaudioSharedState {
     pub(crate) fn new(channels: usize) -> Self {
-        Self::with_preroll_samples(channels, 0)
+        Self::with_watermarks(channels, 0, 0, 0)
     }
 
     pub(crate) fn with_preroll(channels: usize, sample_rate: usize) -> Self {
         let ch = channels.clamp(1, MAX_CHANNELS);
-        let target_frames = (sample_rate.clamp(8_000, 192_000) * AAUDIO_PREROLL_MS) / 1000;
-        let target_samples = (target_frames * ch).min(PCM16_RING_CAPACITY / 4);
-        Self::with_preroll_samples(ch, target_samples)
+        let sr = sample_rate.clamp(8_000, 192_000);
+        let preroll = ((sr * AAUDIO_PREROLL_MS) / 1000 * ch).min(PCM16_RING_CAPACITY / 4);
+        let max_lat = ((sr * AAUDIO_MAX_LATENCY_MS) / 1000 * ch).min(PCM16_RING_CAPACITY * 3 / 4);
+        let trim_target = ((sr * AAUDIO_TRIM_TARGET_MS) / 1000 * ch)
+            .max(preroll)
+            .min(max_lat);
+        Self::with_watermarks(ch, preroll, max_lat, trim_target)
     }
 
-    fn with_preroll_samples(channels: usize, preroll_samples: usize) -> Self {
+    fn with_watermarks(
+        channels: usize,
+        preroll_samples: usize,
+        max_latency_samples: usize,
+        trim_target_samples: usize,
+    ) -> Self {
         let ch = channels.clamp(1, MAX_CHANNELS);
         let aligned_preroll = (preroll_samples / ch) * ch;
+        let aligned_max = (max_latency_samples / ch) * ch;
+        let aligned_trim = (trim_target_samples / ch) * ch;
         Self {
             ring: Pcm16SpscRing::new(),
             producer_lock: Mutex::new(()),
             channels: ch,
             preroll_samples: aligned_preroll,
+            max_latency_samples: aligned_max,
+            trim_target_samples: aligned_trim,
             primed: AtomicBool::new(aligned_preroll == 0),
             muted: AtomicBool::new(false),
             disconnected: AtomicBool::new(false),
@@ -220,6 +240,20 @@ impl AaudioSharedState {
                 return true;
             }
             self.primed.store(true, Ordering::Relaxed);
+        }
+
+        // Lock-free consumer-side latency ceiling: if a Wi-Fi stall flushed a large burst into
+        // the ring (>120ms), drop oldest whole stereo frames down to ~60ms on the consumer thread
+        // (preserving strict SPSC single-writer ownership of `read_pos`).
+        if self.max_latency_samples > 0 {
+            let avail = self.ring.available_read();
+            if avail > self.max_latency_samples {
+                let excess = avail.saturating_sub(self.trim_target_samples);
+                let aligned_excess = (excess / ch) * ch;
+                if aligned_excess > 0 {
+                    let _ = self.ring.skip(aligned_excess);
+                }
+            }
         }
 
         let got = self.ring.pop_slice(&mut dst[..usable_samples]);
@@ -872,5 +906,17 @@ mod tests {
         assert!(state.render_callback_buffer(&mut out));
         assert!(out.iter().all(|&s| s == 4_000));
         assert_eq!(state.underrun_callbacks.load(Ordering::Relaxed), 0);
+
+        // Push a 240ms burst (12 x 20ms packets) -> consumer trims excess >120ms back to ~60ms
+        // while keeping exact stereo L/R phase alignment!
+        for _ in 0..12 {
+            let burst: Vec<i16> = (0..960).flat_map(|_| [1234i16, -5678i16]).collect();
+            let _ = state.write_pcm16(&burst);
+        }
+        assert!(state.ring.available_read() > state.max_latency_samples);
+        assert!(state.render_callback_buffer(&mut out));
+        assert!(state.ring.available_read() <= state.trim_target_samples);
+        assert_eq!(out[0], 1234);
+        assert_eq!(out[1], -5678);
     }
 }

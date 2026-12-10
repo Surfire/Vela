@@ -1013,6 +1013,17 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAt
             }),
         };
 
+        // Detach and synchronously join any previous NdkVideoDecoder BEFORE attaching the new one
+        // so `AMediaCodec` disconnects cleanly from `ANativeWindow` (prevents `-EBUSY` HAL failure).
+        let prev = h
+            .ndk_decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old) = prev {
+            old.shutdown_and_join();
+        }
+
         let decoder = unsafe {
             NdkVideoDecoder::attach(
                 env.get_raw().cast(),
@@ -1025,13 +1036,13 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAt
         let Some(dec) = decoder else {
             return JNI_FALSE;
         };
-        let prev = h
+        let replaced = h
             .ndk_decoder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replace(dec);
-        if let Some(old) = prev {
-            old.request_shutdown();
+        if let Some(old) = replaced {
+            old.shutdown_and_join();
         }
         JNI_TRUE
     })
@@ -1053,7 +1064,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDe
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(old) = prev {
-            old.request_shutdown();
+            old.shutdown_and_join();
         }
     });
 }

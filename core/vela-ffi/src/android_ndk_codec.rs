@@ -138,6 +138,20 @@ impl DecoderConfigKey {
             color_transfer: cfg.color_transfer,
         }
     }
+
+    /// True when the active `AMediaCodec` can keep decoding without teardown/reconfigure.
+    /// Deliberately excludes `target_fps` so dynamic refresh/thermal hint updates (`60 <-> 120`)
+    /// never cause a 100-300ms hardware codec rebuild freeze when bitstream geometry is unchanged.
+    pub(crate) fn matches_active_codec(&self, other: &Self) -> bool {
+        self.codec == other.codec
+            && self.width == other.width
+            && self.height == other.height
+            && self.is_ten_bit == other.is_ten_bit
+            && self.is_chroma_444 == other.is_chroma_444
+            && self.color_range == other.color_range
+            && self.color_standard == other.color_standard
+            && self.color_transfer == other.color_transfer
+    }
 }
 
 /// Pure resolved `AMediaFormat` parameters derived from `DecoderConfigKey` (cross-platform testable).
@@ -926,7 +940,7 @@ mod imp {
             let needs_reconfig = self
                 .active
                 .as_ref()
-                .is_none_or(|act| act.config != target_cfg);
+                .is_none_or(|act| !act.config.matches_active_codec(&target_cfg));
 
             if needs_reconfig {
                 if !header.is_keyframe() {
@@ -940,11 +954,7 @@ mod imp {
                         .store(true, Ordering::Release);
                     return false;
                 }
-                self.awaiting_keyframe = false;
-            } else if header.is_keyframe() {
-                self.awaiting_keyframe = false;
-                self.skipped_disposable.clear();
-            } else {
+            } else if !header.is_keyframe() {
                 if self.awaiting_keyframe {
                     self.request_keyframe_throttled();
                     return true;
@@ -976,10 +986,9 @@ mod imp {
                         .insert((header.gop_id, header.frame_id));
                     return true;
                 }
-                if !header.is_keyframe() {
-                    self.awaiting_keyframe = true;
-                    self.request_keyframe_throttled();
-                }
+                // Re-arm keyframe recovery on ANY dropped reference frame OR dropped IDR keyframe!
+                self.awaiting_keyframe = true;
+                self.request_keyframe_throttled();
                 return true;
             }
 
@@ -1032,6 +1041,10 @@ mod imp {
                 return true;
             }
 
+            if header.is_keyframe() {
+                self.awaiting_keyframe = false;
+                self.skipped_disposable.clear();
+            }
             self.last_submitted = Some((header.gop_id, header.frame_id));
             self.telemetry.record_submitted(header);
             true
@@ -1054,6 +1067,7 @@ mod imp {
     pub struct NdkVideoDecoder {
         queue: Arc<(Mutex<FeederQueue>, Condvar)>,
         telemetry: Arc<NdkTelemetry>,
+        feeder_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
     impl NdkVideoDecoder {
@@ -1133,14 +1147,18 @@ mod imp {
                     worker.shutdown();
                 });
 
-            if spawned.is_err() {
+            let Ok(join_handle) = spawned else {
                 unsafe {
                     (syms.window_release)(window);
                 }
                 return None;
-            }
+            };
 
-            Some(Self { queue, telemetry })
+            Some(Self {
+                queue,
+                telemetry,
+                feeder_join: Mutex::new(Some(join_handle)),
+            })
         }
 
         pub fn set_config(&self, cfg: NdkVideoConfig) {
@@ -1196,6 +1214,20 @@ mod imp {
             let (lock, cvar) = &*self.queue;
             lock.lock().unwrap_or_else(|e| e.into_inner()).close();
             cvar.notify_all();
+        }
+
+        /// Signals shutdown and synchronously joins the feeder thread so `AMediaCodec_stop`/`delete`
+        /// and `ANativeWindow_release` complete before another decoder attaches to the same `Surface`.
+        pub fn shutdown_and_join(&self) {
+            self.request_shutdown();
+            let handle = self
+                .feeder_join
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(jh) = handle {
+                let _ = jh.join();
+            }
         }
     }
 
