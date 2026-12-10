@@ -169,7 +169,22 @@ class VideoViewportRectTest {
                 navBarBottomPx = 0
             )
         )
-        // OEM ROM / Android 10 fallback: rawImeBottom=0, visible frame shrank to 1500
+        // Android 11+ (API 30+, allowVisibleFrameFallback=false): when rawImeBottomPx == 0,
+        // stale OEM visibleFrame (e.g. vivo API 37 visibleFrameBottom=1746 after IME close)
+        // MUST NEVER re-lock overlap non-zero!
+        assertEquals(
+            0,
+            VideoViewportRect.computeEffectiveImeOverlapPx(
+                decorHeight = 2772,
+                rootTopInWindow = 106,
+                rootHeight = 2666,
+                rawImeBottomPx = 0,
+                visibleFrameBottomPx = 1746,
+                navBarBottomPx = 63,
+                allowVisibleFrameFallback = false
+            )
+        )
+        // Android 10 (API 29, allowVisibleFrameFallback=true): visible frame fallback still works
         assertEquals(
             900,
             VideoViewportRect.computeEffectiveImeOverlapPx(
@@ -178,7 +193,8 @@ class VideoViewportRectTest {
                 rootHeight = 2400,
                 rawImeBottomPx = 0,
                 visibleFrameBottomPx = 1500,
-                navBarBottomPx = 0
+                navBarBottomPx = 0,
+                allowVisibleFrameFallback = true
             )
         )
         // adjustResize already shrank root to 0..1500 above keyboard -> overlap is 0 (zero double-shift!)

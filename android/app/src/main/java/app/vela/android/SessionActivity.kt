@@ -228,6 +228,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private var currentViewportShiftY: Float = 0f
     private var imeGlobalLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
     private var imeShiftAnimator: android.animation.ValueAnimator? = null
+    private var imeAnimationActive: Boolean = false
     private val imeVisibleFrameRect = android.graphics.Rect()
     private val imeRootLoc = IntArray(2)
 
@@ -1302,44 +1303,73 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val contentView = findViewById<View>(android.R.id.content) ?: return
         val decorView = window.decorView
 
-        // Attach to `android.R.id.content` (ABOVE ComposeView) and `decorView` so Jetpack Compose's
-        // `displayCutoutPadding()` / `AndroidComposeView` can NEVER swallow `WindowInsets.Type.ime()`
-        // or drop 120Hz `WindowInsetsAnimationCompat` progress callbacks before reaching the video view!
+        // Attach strictly at `android.R.id.content` (ABOVE ComposeView) and `decorView` so
+        // `displayCutoutPadding()` never swallows `WindowInsets.Type.ime()` and we never have
+        // duplicate competing listeners fighting over `translationY`.
         ViewCompat.setOnApplyWindowInsetsListener(contentView) { v, insets ->
-            applyWindowImeInsets(insets, animate = true)
+            if (!imeAnimationActive) {
+                applyWindowImeInsets(insets, animate = true)
+            }
             ViewCompat.onApplyWindowInsets(v, insets)
         }
         ViewCompat.setWindowInsetsAnimationCallback(
             decorView,
             object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        imeAnimationActive = true
+                    }
+                }
+
                 override fun onProgress(
                     insets: WindowInsetsCompat,
                     runningAnimations: MutableList<WindowInsetsAnimationCompat>
                 ): WindowInsetsCompat {
-                    applyWindowImeInsets(insets, animate = false)
+                    if (runningAnimations.any { (it.typeMask and WindowInsetsCompat.Type.ime()) != 0 }) {
+                        applyWindowImeInsets(insets, animate = false)
+                    }
                     return insets
                 }
 
                 override fun onEnd(animation: WindowInsetsAnimationCompat) {
-                    applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = false)
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        imeAnimationActive = false
+                        applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = false)
+                    }
                 }
             }
         )
-        // OEM ROM & Android 10 fallback: also inspect visible display frame on global layout changes
-        // for IMEs that resize or overlay without dispatching `WindowInsetsAnimationCompat`.
-        val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
-            applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = true)
+        // Visible-frame GlobalLayout fallback is ONLY needed on Android 10 (API 29) where native
+        // `WindowInsets.Type.ime()` did not exist. On API 30+, `WindowInsetsCompat.Type.ime()` is
+        // authoritative and stale `visibleFrame` must never override a closed IME!
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = true)
+            }
+            imeGlobalLayoutListener = layoutListener
+            contentView.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
         }
-        imeGlobalLayoutListener = layoutListener
-        contentView.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
     }
 
     private fun applyWindowImeInsets(insets: WindowInsetsCompat?, animate: Boolean) {
         val decorView = window.decorView
         val decorH = decorView.height
-        val rawImeBottom = insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+        val imeReportedVisible = insets?.isVisible(WindowInsetsCompat.Type.ime()) ?: false
+        val rawImeBottom = if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !imeAnimationActive &&
+            insets != null &&
+            !imeReportedVisible
+        ) {
+            0
+        } else {
+            insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+        }
         val navBottom = insets?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
-        decorView.getWindowVisibleDisplayFrame(imeVisibleFrameRect)
+        val allowVisibleFrameFallback = Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+        if (allowVisibleFrameFallback) {
+            decorView.getWindowVisibleDisplayFrame(imeVisibleFrameRect)
+        }
 
         val root = videoRootContainer
         val rootTop: Int
@@ -1358,22 +1388,39 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             rootTopInWindow = rootTop,
             rootHeight = rootH,
             rawImeBottomPx = rawImeBottom,
-            visibleFrameBottomPx = imeVisibleFrameRect.bottom,
-            navBarBottomPx = navBottom
+            visibleFrameBottomPx = if (allowVisibleFrameFallback) imeVisibleFrameRect.bottom else decorH,
+            navBarBottomPx = navBottom,
+            allowVisibleFrameFallback = allowVisibleFrameFallback
         )
         val rawVisible = rawImeBottom > 0 || overlapPx > 0
-        if (sessionStore.current.imeVisible != rawVisible) {
+        val wasVisible = sessionStore.current.imeVisible
+        if (wasVisible != rawVisible) {
             sessionStore.setImeVisible(rawVisible)
+            android.util.Log.w(
+                "VelaIme",
+                "imeVisible=$rawVisible rawIme=$rawImeBottom overlap=$overlapPx focusY=${"%.3f".format(lastFocusYNorm)} cursorY=${"%.3f".format(trackedCursorYNorm)}"
+            )
             if (rawVisible) {
                 releaseMousePointerCapture()
                 if (SystemClock.uptimeMillis() - lastHostTextFocusMs > 2500L) {
                     lastFocusYNorm = trackedCursorYNorm
                 }
+            } else {
+                // Release hidden text-editor focus immediately when keyboard dismisses so
+                // system IME state never lingers and touch coordinates reset cleanly.
+                imeProxyView?.discardUncommittedComposing()
+                imeProxyView?.clearFocus()
+                videoRootContainer?.requestFocus()
             }
         }
-        if (overlapPx != currentImeBottomPx) {
+        val needsResetToZero = overlapPx == 0 && (
+            currentViewportShiftY != 0f ||
+                (videoSurfaceView?.translationY ?: 0f) != 0f ||
+                (videoCursorOverlay?.translationY ?: 0f) != 0f
+            )
+        if (overlapPx != currentImeBottomPx || needsResetToZero) {
             currentImeBottomPx = overlapPx
-            updateImeViewportShift(animate = animate)
+            updateImeViewportShift(animate = animate && !needsResetToZero)
         }
     }
 
@@ -1388,9 +1435,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             clearancePx = clearancePx
         )
         if (targetShift != currentViewportShiftY) {
-            android.util.Log.i(
-                "Vela",
-                "imeShift imeBottom=$currentImeBottomPx focusY=${"%.3f".format(lastFocusYNorm)} shiftY=${targetShift.toInt()} containerH=${root.height}"
+            android.util.Log.w(
+                "VelaIme",
+                "imeShift imeBottom=$currentImeBottomPx focusY=${"%.3f".format(lastFocusYNorm)} shiftY=${targetShift.toInt()} containerH=${root.height} animate=$animate"
             )
         }
         currentViewportShiftY = targetShift
@@ -1402,12 +1449,18 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             targets.forEach { v ->
                 v.animate().cancel()
                 v.translationY = targetTy
+                v.invalidate()
             }
+            root.invalidate()
             return
         }
         val startTy = targets.first().translationY
         if (kotlin.math.abs(startTy - targetTy) < 0.5f) {
-            targets.forEach { it.translationY = targetTy }
+            targets.forEach { v ->
+                v.translationY = targetTy
+                v.invalidate()
+            }
+            root.invalidate()
             return
         }
         // Drive translationY on the UI thread via ValueAnimator (not RenderThread ViewPropertyAnimator)
@@ -1417,7 +1470,11 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             interpolator = android.view.animation.DecelerateInterpolator()
             addUpdateListener { anim ->
                 val y = anim.animatedValue as Float
-                targets.forEach { it.translationY = y }
+                targets.forEach { v ->
+                    v.translationY = y
+                    v.invalidate()
+                }
+                root.invalidate()
             }
             start()
         }
@@ -2249,12 +2306,6 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         this.videoRootContainer = root
         val cornerPx = 14f * ctx.resources.displayMetrics.density
 
-        // Fallback listener on root in addition to the top-level window/decor IME observer.
-        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            applyWindowImeInsets(insets, animate = false)
-            insets
-        }
-
         val surfaceView = SurfaceView(ctx).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2385,9 +2436,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         // Touchpad Mode click: anchor smart IME pan to the live cursor Y!
                         lastFocusYNorm = trackedCursorYNorm
                     }
-                    if (currentImeBottomPx > 0) {
-                        updateImeViewportShift(animate = true)
-                    }
+                } else if (currentImeBottomPx > 0) {
+                    // Re-evaluate smart IME pan after button release so we never shift the
+                    // viewport out from under an active press or drag gesture.
+                    updateImeViewportShift(animate = true)
                 }
                 client.sendPointerButton(x, y, btn, down, cur)
             },
@@ -2452,8 +2504,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val base = currentViewportRect.let {
             if (it.width > 0 && it.height > 0) it else VideoViewportRect(0, 0, root.width, root.height)
         }
-        val shift = currentViewportShiftY.toInt()
-        return if (shift > 0) base.copy(top = base.top - shift) else base
+        // Always anchor touch mapping to the actual rendered `videoSurfaceView.translationY`
+        // so click coordinates and visual video pixels can never diverge by even 1px.
+        val actualShift = (-(videoSurfaceView?.translationY ?: -currentViewportShiftY))
+            .let { if (it.isFinite()) kotlin.math.round(it).toInt() else 0 }
+            .coerceAtLeast(0)
+        return if (actualShift > 0) base.copy(top = base.top - actualShift) else base
     }
 
     private fun isRemoteHardwareInputActive(): Boolean {
