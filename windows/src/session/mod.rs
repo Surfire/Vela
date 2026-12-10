@@ -3308,7 +3308,14 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        let deadline_unlock1 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline_unlock1 {
+            if !platform.unlock_texts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
         {
             let unlocks = platform.unlock_texts.lock().unwrap();
             assert_eq!(unlocks.len(), 1);
@@ -3332,7 +3339,13 @@ mod tests {
             }))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let deadline_unlock2 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline_unlock2 {
+            if platform.unlock_texts.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         {
             let unlocks = platform.unlock_texts.lock().unwrap();
             assert_eq!(unlocks.len(), 2);
@@ -3347,7 +3360,18 @@ mod tests {
             client.recv_control().await.unwrap(),
             ControlMessage::ScreenLockState { locked: false, .. }
         ));
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let deadline_warp = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline_warp {
+            let warped = matches!(
+                platform.inputs.lock().unwrap().last(),
+                Some(InputEvent::PointerMove { x_norm, y_norm })
+                    if (*x_norm - 0.5).abs() < 1e-4 && (*y_norm - 0.5).abs() < 1e-4
+            );
+            if warped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(matches!(
             platform.inputs.lock().unwrap().last(),
             Some(InputEvent::PointerMove { x_norm, y_norm })

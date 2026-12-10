@@ -315,8 +315,8 @@ impl AaudioSharedState {
         for slot in &mut tail[fade_frames * ch..] {
             *slot = 0;
         }
-        for c in 0..ch {
-            self.last_samples[c].store(0, Ordering::Relaxed);
+        for slot in self.last_samples.iter().take(ch) {
+            slot.store(0, Ordering::Relaxed);
         }
     }
 }
