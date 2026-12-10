@@ -51,7 +51,7 @@ git push origin v0.3.0
 | **三端国内加速更新签名** | `VELA_UPDATE_SIGNING_KEY_PEM` | 脱机 Ed25519 私钥，自动签名三端更新清单 `.sig`、推送 `update-feed` 孤儿分支并刷新 jsDelivr CDN |
 | **Android Release 签名** | `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` | 自动签名 `Vela-android-arm64.apk` 并执行 `apksigner verify` |
 | **macOS Path A 公证（可选）** | `APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`、`VELA_SIGN_IDENTITY`、`VELA_MANIFEST_KEY_PEM`（及 `APPLE_NOTARY_*`） | 配置后自动切换为 Developer ID 签名、公证与 CMS 更新清单签名 |
-| **Homebrew Tap 自动同步（可选）** | `HOMEBREW_TAP_TOKEN` | 仅授予 `Surfire/homebrew-tap` 仓库 `Contents: Read and write` 的 Fine-grained PAT；正式版（非 prerelease）发布后自动校验并更新 `Casks/vela.rb`（未配置时安全跳过）；发版时同步保持仓库内模板 [`packaging/homebrew/Casks/vela.rb`](../packaging/homebrew/Casks/vela.rb) 一致（可用 `ruby -c packaging/homebrew/Casks/vela.rb` 校验） |
+| **Homebrew Tap 自动同步（可选）** | `HOMEBREW_TAP_DEPLOY_KEY`（推荐，永不过期）或 `HOMEBREW_TAP_TOKEN` | 绑定到 `Surfire/homebrew-tap` 的只读/可写 SSH Deploy Key 私钥（或仅授 `Contents: Read and write` 的 Fine-grained PAT）；正式版（非 prerelease）发布后自动校验并更新 `Casks/vela.rb`（未配置时安全跳过）；发版时同步保持仓库内模板 [`packaging/homebrew/Casks/vela.rb`](../packaging/homebrew/Casks/vela.rb) 一致（可用 `ruby -c packaging/homebrew/Casks/vela.rb` 校验） |
 
 ---
 
