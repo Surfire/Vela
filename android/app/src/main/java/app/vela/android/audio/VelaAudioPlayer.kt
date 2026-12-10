@@ -151,7 +151,7 @@ internal data class AudioPacket(
     val durationMs: Int = DEFAULT_FRAME_DURATION_MS
 ) {
     companion object {
-        const val DEFAULT_FRAME_DURATION_MS: Int = 10
+        const val DEFAULT_FRAME_DURATION_MS: Int = 20
     }
 }
 
@@ -168,11 +168,14 @@ internal sealed class AudioPlayoutStep {
 }
 
 /**
- * Pure JVM-testable adaptive jitter buffer (15-25ms playout target) supporting:
+ * Pure JVM-testable adaptive jitter buffer (40-80ms playout target) engineered for 20ms audio
+ * frames over reliable QUIC uni-streams:
  * - Wrap-safe 32-bit sequence reordering
- * - RFC 3550 EWMA inter-arrival jitter tracking clamped tightly to [minTargetDelayMs, maxTargetDelayMs]
- * - Bounded sequence-gap concealment triggers (`AudioPlayoutStep.Conceal`) so dropped packets
- *   smooth cleanly instead of stalling or clicking
+ * - RFC 3550 EWMA inter-arrival jitter tracking clamped cleanly to [minTargetDelayMs, maxTargetDelayMs]
+ * - NEVER falsely advances `nextExpectedSeq` or conceals when the queue is simply empty awaiting
+ *   the next scheduled 20ms packet (the hardware AAudio/AudioTrack ring absorbs normal Wi-Fi jitter!)
+ * - Only invokes bounded PLC (`AudioPlayoutStep.Conceal`) when a true sequence gap is proven by
+ *   newer packets arriving ahead of a missing sequence past `gapAllowMs`
  * - Overflow head-trimming so latency never drifts unboundedly on bursts
  */
 internal class AudioJitterBuffer(
@@ -181,11 +184,12 @@ internal class AudioJitterBuffer(
     private val maxPackets: Int = MAX_BUFFERED_PACKETS
 ) {
     companion object {
-        const val MIN_TARGET_DELAY_MS: Int = 15
-        const val MAX_TARGET_DELAY_MS: Int = 25
-        const val DEFAULT_TARGET_DELAY_MS: Int = 20
-        const val MAX_BUFFERED_PACKETS: Int = 16
+        const val MIN_TARGET_DELAY_MS: Int = 40
+        const val MAX_TARGET_DELAY_MS: Int = 80
+        const val DEFAULT_TARGET_DELAY_MS: Int = 40
+        const val MAX_BUFFERED_PACKETS: Int = 24
         const val MAX_CONSECUTIVE_CONCEALS: Int = 4
+        const val IDLE_REPRIME_TIMEOUT_MS: Long = 300L
 
         /** Wrap-safe signed 32-bit sequence comparator: negative if `a` precedes `b`. */
         fun seqDiff(a: Int, b: Int): Int = a - b
@@ -199,6 +203,7 @@ internal class AudioJitterBuffer(
     private var lastChannels: Int = VelaAudioPlayer.DEFAULT_CHANNELS
     private var lastDurationMs: Int = AudioPacket.DEFAULT_FRAME_DURATION_MS
     private var firstBufferedAtMs: Long = 0L
+    private var emptySinceMs: Long = 0L
     private var gapStartedAtMs: Long = 0L
     private var consecutiveConceals: Int = 0
 
@@ -220,6 +225,7 @@ internal class AudioJitterBuffer(
         primed = false
         nextExpectedSeq = 0
         firstBufferedAtMs = 0L
+        emptySinceMs = 0L
         gapStartedAtMs = 0L
         consecutiveConceals = 0
         hasLastTiming = false
@@ -286,32 +292,25 @@ internal class AudioJitterBuffer(
             if (!primed) {
                 return AudioPlayoutStep.Wait(100L)
             }
-            if (gapStartedAtMs == 0L) {
-                gapStartedAtMs = nowMs
-                return AudioPlayoutStep.Wait(lastDurationMs.toLong().coerceIn(5L, 20L))
+            // Do NOT advance `nextExpectedSeq` or emit synthetic PLC merely because the queue
+            // emptied between 20ms QUIC packets — the hardware sink (AAudio ring / AudioTrack)
+            // already holds our 40-80ms cushion! Wait patiently for the next packet, and only
+            // re-prime after a genuine >300ms silence/stall pause.
+            if (emptySinceMs == 0L) {
+                emptySinceMs = nowMs
+                return AudioPlayoutStep.Wait(40L)
             }
-            val waitedMs = (nowMs - gapStartedAtMs).coerceAtLeast(0L)
-            if (waitedMs < lastDurationMs) {
-                return AudioPlayoutStep.Wait((lastDurationMs - waitedMs).coerceAtLeast(1L))
+            val idleMs = (nowMs - emptySinceMs).coerceAtLeast(0L)
+            if (idleMs < IDLE_REPRIME_TIMEOUT_MS) {
+                return AudioPlayoutStep.Wait((IDLE_REPRIME_TIMEOUT_MS - idleMs).coerceIn(10L, 40L))
             }
-            if (consecutiveConceals < MAX_CONSECUTIVE_CONCEALS) {
-                val missing = nextExpectedSeq
-                nextExpectedSeq += 1
-                consecutiveConceals += 1
-                gapStartedAtMs = nowMs
-                return AudioPlayoutStep.Conceal(
-                    missingSeq = missing,
-                    sampleRate = lastSampleRate,
-                    channels = lastChannels,
-                    durationMs = lastDurationMs
-                )
-            }
-            // Stream went silent/stalled: re-prime cleanly on next arriving packet.
             primed = false
+            emptySinceMs = 0L
             gapStartedAtMs = 0L
             consecutiveConceals = 0
             return AudioPlayoutStep.Wait(100L)
         }
+        emptySinceMs = 0L
 
         val bufferedMs = bufferedDurationMs()
         if (!primed) {
@@ -329,7 +328,7 @@ internal class AudioJitterBuffer(
             packets.pollFirstEntry()
         }
         if (packets.isEmpty()) {
-            return AudioPlayoutStep.Wait(lastDurationMs.toLong().coerceIn(5L, 20L))
+            return AudioPlayoutStep.Wait(20L)
         }
         val firstKey = packets.firstKey()
         if (firstKey == nextExpectedSeq) {
@@ -340,7 +339,7 @@ internal class AudioJitterBuffer(
             return AudioPlayoutStep.Play(pkt)
         }
 
-        // Sequence gap: nextExpectedSeq is missing while newer packets are already buffered.
+        // Proven sequence gap: newer packet(s) are already buffered ahead of `nextExpectedSeq`.
         val missingCount = seqDiff(firstKey, nextExpectedSeq).coerceAtLeast(1)
         if (missingCount > MAX_CONSECUTIVE_CONCEALS) {
             // Large discontinuity: resync immediately to head without long synthetic concealment.
@@ -355,12 +354,12 @@ internal class AudioJitterBuffer(
             gapStartedAtMs = nowMs
         }
         val gapWaitMs = (nowMs - gapStartedAtMs).coerceAtLeast(0L)
-        val allowWaitMs = (targetDelayMs / 2).coerceIn(6, 12).toLong()
-        if (bufferedMs < targetDelayMs && gapWaitMs < allowWaitMs) {
-            return AudioPlayoutStep.Wait((allowWaitMs - gapWaitMs).coerceAtLeast(1L))
+        val allowWaitMs = targetDelayMs.coerceIn(minTargetDelayMs, maxTargetDelayMs).toLong()
+        if (bufferedMs < targetDelayMs * 2 && gapWaitMs < allowWaitMs) {
+            return AudioPlayoutStep.Wait((allowWaitMs - gapWaitMs).coerceIn(1L, allowWaitMs))
         }
 
-        // Missing packet is overdue (or buffer already holds >= targetDelayMs): conceal this slot!
+        // Missing packet is truly overdue (or 2x targetDelay is already buffered ahead): conceal!
         val missingSeq = nextExpectedSeq
         nextExpectedSeq += 1
         consecutiveConceals += 1
@@ -922,9 +921,9 @@ class VelaAudioPlayer internal constructor(
 
         fun computeLowLatencyBufferSize(minBufferBytes: Int, sampleRate: Int, channels: Int): Int {
             val frameBytes = channels.coerceIn(1, 2) * 2
-            val fortyMsBytes = ((sampleRate.coerceAtLeast(8_000) * 40) / 1000) * frameBytes
+            val eightyMsBytes = ((sampleRate.coerceAtLeast(8_000) * 80) / 1000) * frameBytes
             val doubledMin = (minBufferBytes.coerceAtLeast(frameBytes)) * 2
-            val raw = maxOf(doubledMin, fortyMsBytes)
+            val raw = maxOf(doubledMin, eightyMsBytes)
             val rem = raw % frameBytes
             return if (rem == 0) raw else raw + (frameBytes - rem)
         }

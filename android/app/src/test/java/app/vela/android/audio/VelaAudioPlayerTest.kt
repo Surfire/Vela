@@ -80,9 +80,9 @@ class VelaAudioPlayerTest {
     }
 
     @Test
-    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo15To25Ms() {
+    fun jitterBufferReordersOutOfOrderPacketsDropsDuplicatesAndClampsDelayTo40To80Ms() {
         val jb = AudioJitterBuffer()
-        assertTrue(jb.targetDelayMs in 15..25)
+        assertTrue(jb.targetDelayMs in 40..80)
 
         fun pkt(seq: Int, ptsMs: Long): AudioPacket = AudioPacket(
             seq = seq,
@@ -91,39 +91,90 @@ class VelaAudioPlayerTest {
             channels = 2,
             codec = VelaAudioPlayer.CODEC_OPUS,
             payload = byteArrayOf(seq.toByte()),
-            durationMs = 10
+            durationMs = 20
         )
 
-        // Arrival order: 2, 1, 3 (each 10ms) -> should prime after 20ms buffered and emit 1, 2, 3!
-        jb.offer(pkt(2, 20L), nowMs = 100L)
+        // Arrival order: 2, 1, 3 (each 20ms) -> should prime once 40ms buffered and emit 1, 2, 3!
+        jb.offer(pkt(2, 40L), nowMs = 100L)
         assertTrue(jb.pollNext(nowMs = 105L) is AudioPlayoutStep.Wait)
 
-        jb.offer(pkt(1, 10L), nowMs = 108L)
-        jb.offer(pkt(3, 30L), nowMs = 115L)
+        jb.offer(pkt(1, 20L), nowMs = 110L)
+        jb.offer(pkt(3, 60L), nowMs = 120L)
 
-        val step1 = jb.pollNext(nowMs = 120L)
+        val step1 = jb.pollNext(nowMs = 140L)
         assertTrue(step1 is AudioPlayoutStep.Play)
         assertEquals(1, (step1 as AudioPlayoutStep.Play).packet.seq)
 
         // Late duplicate of seq=1 must be dropped silently
-        jb.offer(pkt(1, 10L), nowMs = 122L)
+        jb.offer(pkt(1, 20L), nowMs = 142L)
 
-        val step2 = jb.pollNext(nowMs = 130L)
+        val step2 = jb.pollNext(nowMs = 141L)
         assertTrue(step2 is AudioPlayoutStep.Play)
         assertEquals(2, (step2 as AudioPlayoutStep.Play).packet.seq)
 
-        val step3 = jb.pollNext(nowMs = 140L)
+        val step3 = jb.pollNext(nowMs = 142L)
         assertTrue(step3 is AudioPlayoutStep.Play)
         assertEquals(3, (step3 as AudioPlayoutStep.Play).packet.seq)
 
-        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [15, 25]ms
+        // Heavy network jitter must adapt targetDelayMs upward but stay strictly clamped to [40, 80]ms
         var t = 200L
-        for (s in 4..30) {
-            t += if (s % 2 == 0) 2L else 35L
-            jb.offer(pkt(s, s * 10L), nowMs = t)
-            assertTrue("Target delay must remain within 15..25ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 15..25)
+        for (s in 4..40) {
+            t += if (s % 2 == 0) 2L else 55L
+            jb.offer(pkt(s, s * 20L), nowMs = t)
+            assertTrue("Target delay must remain within 40..80ms, got ${jb.targetDelayMs}", jb.targetDelayMs in 40..80)
         }
-        assertEquals(25, jb.targetDelayMs)
+        assertEquals(80, jb.targetDelayMs)
+    }
+
+    @Test
+    fun jitterBufferNeverDropsOrFalselyConceals20MsStreamUnderNonBlockingPollingAndWifiJitter() {
+        // Regression test for real non-blocking AAudio playout:
+        // 20ms packets arrive with realistic Wi-Fi jitter (+/- 15ms) while the audio worker loop
+        // polls every 1ms (emptying the queue immediately into the hardware ring).
+        // Zero packets may be dropped and zero fake PLC frames may be synthesized!
+        val jb = AudioJitterBuffer()
+        val jitterDeltas = longArrayOf(20, 24, 16, 29, 11, 22, 18, 33, 7, 21, 25, 15, 20, 27, 13)
+        val played = mutableListOf<Int>()
+        var conceals = 0
+
+        var nextArrivalMs = 0L
+        var nextSeq = 1
+        val totalPackets = 120
+
+        var nowMs = 0L
+        while (played.size < totalPackets && nowMs < 5_000L) {
+            while (nextSeq <= totalPackets && nowMs >= nextArrivalMs) {
+                jb.offer(
+                    AudioPacket(
+                        seq = nextSeq,
+                        ptsUs = nextSeq * 20_000L,
+                        sampleRate = 48_000,
+                        channels = 2,
+                        codec = VelaAudioPlayer.CODEC_OPUS,
+                        payload = byteArrayOf((nextSeq and 0xFF).toByte())
+                    ),
+                    nowMs = nowMs
+                )
+                nextArrivalMs += jitterDeltas[(nextSeq - 1) % jitterDeltas.size]
+                nextSeq += 1
+            }
+
+            // Drain immediately (simulating non-blocking AAudio ring write)
+            loop@ while (true) {
+                when (val step = jb.pollNext(nowMs)) {
+                    is AudioPlayoutStep.Play -> played.add(step.packet.seq)
+                    is AudioPlayoutStep.Conceal -> {
+                        conceals += 1
+                        break@loop
+                    }
+                    is AudioPlayoutStep.Wait -> break@loop
+                }
+            }
+            nowMs += 1L
+        }
+
+        assertEquals("Zero fake PLC frames allowed on continuous jittery stream", 0, conceals)
+        assertEquals("Every single 20ms packet must play in exact order without drops", (1..totalPackets).toList(), played)
     }
 
     @Test
@@ -131,33 +182,35 @@ class VelaAudioPlayerTest {
         val jb = AudioJitterBuffer()
         fun pkt(seq: Int): AudioPacket = AudioPacket(
             seq = seq,
-            ptsUs = seq * 10_000L,
+            ptsUs = seq * 20_000L,
             sampleRate = 48_000,
             channels = 2,
             codec = VelaAudioPlayer.CODEC_OPUS,
             payload = byteArrayOf(1, 2),
-            durationMs = 10
+            durationMs = 20
         )
 
         // Prime with seq 10, 11, then skip 12 and deliver 13, 14
         jb.offer(pkt(10), nowMs = 0L)
-        jb.offer(pkt(11), nowMs = 10L)
-        jb.offer(pkt(13), nowMs = 30L)
-        jb.offer(pkt(14), nowMs = 40L)
+        jb.offer(pkt(11), nowMs = 20L)
+        jb.offer(pkt(13), nowMs = 60L)
+        jb.offer(pkt(14), nowMs = 80L)
 
-        assertEquals(10, (jb.pollNext(40L) as AudioPlayoutStep.Play).packet.seq)
-        assertEquals(11, (jb.pollNext(50L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(10, (jb.pollNext(80L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(11, (jb.pollNext(80L) as AudioPlayoutStep.Play).packet.seq)
 
-        // seq 12 is missing while >=20ms (13, 14) is buffered -> must emit Conceal(12), then Play(13)
-        val conceal = jb.pollNext(60L)
-        assertTrue("Missing packet should trigger PLC concealment, got $conceal", conceal is AudioPlayoutStep.Conceal)
+        // seq 12 is missing while 13, 14 are buffered -> wait briefly for out-of-order arrival,
+        // then conceal seq 12 once gapAllowMs elapses and continue with 13, 14!
+        assertTrue(jb.pollNext(80L) is AudioPlayoutStep.Wait)
+        val conceal = jb.pollNext(160L)
+        assertTrue("Missing packet should trigger PLC concealment after wait, got $conceal", conceal is AudioPlayoutStep.Conceal)
         assertEquals(12, (conceal as AudioPlayoutStep.Conceal).missingSeq)
-        assertEquals(13, (jb.pollNext(70L) as AudioPlayoutStep.Play).packet.seq)
-        assertEquals(14, (jb.pollNext(80L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(13, (jb.pollNext(161L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(14, (jb.pollNext(162L) as AudioPlayoutStep.Play).packet.seq)
 
         // Large jump (seq 15..24 lost -> seq 25 arrives) must resync directly without infinite PLC
-        jb.offer(pkt(25), nowMs = 180L)
-        val resync = jb.pollNext(180L)
+        jb.offer(pkt(25), nowMs = 260L)
+        val resync = jb.pollNext(260L)
         assertTrue(resync is AudioPlayoutStep.Play)
         assertEquals(25, (resync as AudioPlayoutStep.Play).packet.seq)
     }
@@ -172,18 +225,18 @@ class VelaAudioPlayerTest {
             channels = 2,
             codec = VelaAudioPlayer.CODEC_OPUS,
             payload = byteArrayOf(7),
-            durationMs = 10
+            durationMs = 20
         )
         val s0 = Int.MAX_VALUE - 1
         val s1 = Int.MAX_VALUE
         val s2 = Int.MIN_VALUE // Int.MAX_VALUE + 1 wraps to Int.MIN_VALUE
-        jb.offer(pkt(s1, 20L), nowMs = 10L)
-        jb.offer(pkt(s0, 10L), nowMs = 12L)
-        jb.offer(pkt(s2, 30L), nowMs = 20L)
+        jb.offer(pkt(s1, 40L), nowMs = 20L)
+        jb.offer(pkt(s0, 20L), nowMs = 22L)
+        jb.offer(pkt(s2, 60L), nowMs = 40L)
 
-        assertEquals(s0, (jb.pollNext(30L) as AudioPlayoutStep.Play).packet.seq)
-        assertEquals(s1, (jb.pollNext(40L) as AudioPlayoutStep.Play).packet.seq)
-        assertEquals(s2, (jb.pollNext(50L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(s0, (jb.pollNext(60L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(s1, (jb.pollNext(61L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(s2, (jb.pollNext(62L) as AudioPlayoutStep.Play).packet.seq)
     }
 
     @Test
@@ -251,7 +304,7 @@ class VelaAudioPlayerTest {
         assertTrue(sink.configure(48_000, 2))
         assertTrue(sink.isUsingNativeAaudio)
         assertTrue(sink.ensurePlaying())
-        assertEquals(false, lastMuted)
+        assertEquals(null, lastMuted)
 
         // Two stereo frames (4 samples = 8 LE bytes): [1000, -1000, 2000, -2000]
         val pcm = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
@@ -262,6 +315,8 @@ class VelaAudioPlayerTest {
 
         sink.pauseAndFlush()
         assertEquals(true, lastMuted)
+        assertTrue(sink.ensurePlaying())
+        assertEquals(false, lastMuted)
 
         // Simulate AAudio mid-stream disconnect (nativeWritePcm16 returns -1) -> must close native & fallback!
         writeReturn = -1

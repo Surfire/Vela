@@ -56,12 +56,15 @@ pub fn i16_to_stereo_pcm16_le(samples: &[i16], src_channels: usize, out: &mut Ve
     }
 }
 
-/// Accumulates PCM16 bytes and slices exact 20ms `AudioFrameHeader` + `Bytes` packets.
+/// Accumulates PCM16 bytes and slices exact 20ms `AudioFrameHeader` + `Bytes` packets
+/// with monotonic sample-clock PTS so bursts never emit duplicate timestamps.
 pub struct AudioPacketizer {
     buf: Vec<u8>,
     seq: u32,
     sample_rate: u32,
     packet_bytes: usize,
+    packet_duration_us: u64,
+    next_pts_us: Option<u64>,
 }
 
 impl Default for AudioPacketizer {
@@ -75,11 +78,14 @@ impl AudioPacketizer {
         let sr = sample_rate.clamp(8_000, 192_000);
         // 20ms stereo 16-bit PCM frame = (sr / 50) frames * 2 channels * 2 bytes.
         let frames_20ms = (sr as usize / 50).max(160);
+        let packet_duration_us = ((frames_20ms as u64) * 1_000_000) / (sr as u64);
         Self {
             buf: Vec::new(),
             seq: 0,
             sample_rate: sr,
             packet_bytes: frames_20ms * (TARGET_CHANNELS as usize) * 2,
+            packet_duration_us: packet_duration_us.max(1_000),
+            next_pts_us: None,
         }
     }
 
@@ -89,9 +95,14 @@ impl AudioPacketizer {
         while self.buf.len() >= self.packet_bytes {
             let chunk: Vec<u8> = self.buf.drain(..self.packet_bytes).collect();
             self.seq = self.seq.wrapping_add(1);
+            let pkt_pts = match self.next_pts_us {
+                Some(expected) if pts_us.abs_diff(expected) <= 250_000 => expected,
+                _ => pts_us,
+            };
+            self.next_pts_us = Some(pkt_pts.saturating_add(self.packet_duration_us));
             let header = AudioFrameHeader {
                 seq: self.seq,
-                pts_us,
+                pts_us: pkt_pts,
                 sample_rate: self.sample_rate,
                 channels: TARGET_CHANNELS,
                 codec: AudioCodec::Pcm16,
@@ -240,7 +251,9 @@ mod windows_impl {
         let bits_per_sample = mix.wBitsPerSample;
         let is_float = mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG
             || (mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && bits_per_sample == 32);
-        let is_pcm16 = mix.wFormatTag == WAVE_FORMAT_PCM as u16 && bits_per_sample == 16;
+        let is_pcm16 = (mix.wFormatTag == WAVE_FORMAT_PCM as u16
+            || mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG)
+            && bits_per_sample == 16;
 
         // 100ms ring buffer in 100ns REFTIME units.
         let init_res = unsafe {

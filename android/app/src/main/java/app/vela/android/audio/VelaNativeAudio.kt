@@ -85,6 +85,7 @@ internal class AaudioPcmSink(
 ) : AudioPcmSink {
 
     private var nativeHandle: Long = 0L
+    private var nativeMuted: Boolean = false
     private var usingFallback: Boolean = false
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
@@ -103,9 +104,11 @@ internal class AaudioPcmSink(
         val handle = bridge.open(sampleRate, channels)
         if (handle != 0L) {
             nativeHandle = handle
+            nativeMuted = false
             usingFallback = false
             configuredRate = sampleRate
             configuredChannels = channels
+            logSinkState("configured native AAudio rate=$sampleRate ch=$channels handle=$handle")
             return true
         }
 
@@ -113,6 +116,7 @@ internal class AaudioPcmSink(
             usingFallback = true
             configuredRate = sampleRate
             configuredChannels = channels
+            logSinkState("native AAudio unavailable; using AudioTrack fallback rate=$sampleRate ch=$channels")
             return true
         }
         return false
@@ -120,7 +124,10 @@ internal class AaudioPcmSink(
 
     override fun ensurePlaying(): Boolean {
         if (nativeHandle != 0L && !usingFallback) {
-            bridge.setMuted(nativeHandle, false)
+            if (nativeMuted) {
+                bridge.setMuted(nativeHandle, false)
+                nativeMuted = false
+            }
             return true
         }
         return if (usingFallback) fallbackSink.ensurePlaying() else false
@@ -147,6 +154,7 @@ internal class AaudioPcmSink(
             }
             // AAudio stream disconnected (e.g. Bluetooth / USB headset route change):
             // close dead native handle and fall back immediately to AudioTrack.
+            logSinkState("native AAudio write returned $written; falling back to AudioTrack")
             closeNativeOnly()
             if (configuredRate > 0 && configuredChannels > 0 &&
                 fallbackSink.configure(configuredRate, configuredChannels) &&
@@ -165,6 +173,7 @@ internal class AaudioPcmSink(
         val handle = nativeHandle
         if (handle != 0L && !usingFallback) {
             bridge.setMuted(handle, true)
+            nativeMuted = true
         }
         if (usingFallback) {
             fallbackSink.pauseAndFlush()
@@ -174,6 +183,7 @@ internal class AaudioPcmSink(
     override fun release() {
         closeNativeOnly()
         fallbackSink.release()
+        nativeMuted = false
         usingFallback = false
         configuredRate = 0
         configuredChannels = 0
@@ -182,8 +192,17 @@ internal class AaudioPcmSink(
     private fun closeNativeOnly() {
         val h = nativeHandle
         nativeHandle = 0L
+        nativeMuted = false
         if (h != 0L) {
             bridge.close(h)
+        }
+    }
+
+    private fun logSinkState(msg: String) {
+        try {
+            android.util.Log.w("VelaAudio", msg)
+        } catch (_: Throwable) {
+            // Pure JVM unit test environment has no Android Log runtime.
         }
     }
 

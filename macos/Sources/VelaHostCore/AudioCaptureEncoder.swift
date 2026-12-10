@@ -27,8 +27,9 @@ public final class AudioCaptureEncoder: @unchecked Sendable {
     public static let targetChannels: UInt8 = 2
     public static let framesPerPacket: Int = 960 // 20 ms at 48 kHz
     public static let targetBitrateBps: UInt32 = 96_000
-    /// Silence gap / clock discontinuity threshold (40ms) triggering PTS re-anchor & ring reset.
-    public static let silenceGapResetThresholdUs: UInt64 = 40_000
+    /// Silence gap / clock discontinuity threshold (250ms) triggering PTS re-anchor & ring reset.
+    /// Avoids false AudioConverter resets on normal 40-100ms ScreenCaptureKit delivery jitter.
+    public static let silenceGapResetThresholdUs: UInt64 = 250_000
 
     /// Sentinel OSStatus returned from the AudioConverter input callback when the current
     /// 960-frame chunk has already been handed off and no more samples are queued yet
