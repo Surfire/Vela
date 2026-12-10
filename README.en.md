@@ -96,12 +96,17 @@
 Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) or the [Vela Website](https://surfire.github.io/Vela/?lang=en):
 
 ### 1. macOS Host (Apple Silicon · macOS 15.0+)
-1. Download **`Vela-macos-arm64.dmg`** (or `.zip`) and drag `VelaHost.app` into `/Applications`.
-2. For community ad-hoc builds, clear quarantine once:
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/VelaHost.app
-   ```
-3. Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
+- **Homebrew (Recommended)**:
+  ```sh
+  brew install --cask --no-quarantine surfire/tap/vela
+  ```
+  Upgrade with `brew upgrade --cask --no-quarantine surfire/tap/vela` (pass `--zap` on uninstall to clean local preferences). The in-repo template at [`packaging/homebrew/Casks/vela.rb`](packaging/homebrew/Casks/vela.rb) stays synced with [`Surfire/homebrew-tap`](https://github.com/Surfire/homebrew-tap) on release.
+- **Manual DMG Install**: Download **`Vela-macos-arm64.dmg`** (or `.zip`), drag `VelaHost.app` into `/Applications`, and clear quarantine once for community ad-hoc builds:
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/VelaHost.app
+  ```
+- **Keep macOS Permissions Across Updates (Optional)**: Run `./scripts/setup-local-signing.sh` once to create a persistent local signing certificate so in-app updates automatically re-sign and preserve **Screen Recording** and **Accessibility** grants.
+- Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
 
 ### 2. Windows Host (Windows 11 / 10 2004+ · x64)
 - **Installer (Recommended)**: **`Vela-0.5.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.

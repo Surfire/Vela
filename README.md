@@ -96,12 +96,17 @@
 前往 [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) 或 [Vela 官网](https://surfire.github.io/Vela/) 下载对应平台产物（均提供 `SHA256SUMS.txt` 完整性校验）：
 
 ### 1. macOS 宿主（Apple Silicon · macOS 15.0+）
-1. 下载 **`Vela-macos-arm64.dmg`**（或 `Vela-macos-arm64.zip`），将 `VelaHost.app` 拖入 `/Applications`。
-2. 社区 Ad-hoc 构建首次运行在终端执行一次放行：
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/VelaHost.app
-   ```
-3. 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
+- **Homebrew 安装（推荐）**：
+  ```sh
+  brew install --cask --no-quarantine surfire/tap/vela
+  ```
+  升级可执行 `brew upgrade --cask --no-quarantine surfire/tap/vela`（完全卸载可加 `--zap` 清理本地配置）；仓库内模板 [`packaging/homebrew/Casks/vela.rb`](packaging/homebrew/Casks/vela.rb) 随发版与 [`Surfire/homebrew-tap`](https://github.com/Surfire/homebrew-tap) 自动同步。
+- **手动 DMG 安装**：下载 **`Vela-macos-arm64.dmg`**（或 `Vela-macos-arm64.zip`），将 `VelaHost.app` 拖入 `/Applications`，社区 Ad-hoc 构建首次运行在终端执行一次放行：
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/VelaHost.app
+  ```
+- **持久保留系统权限（可选）**：运行一次 `./scripts/setup-local-signing.sh` 创建本机持久代码签名证书，后续应用内一键更新将自动重签并保留「屏幕录制」与「辅助功能」授权。
+- 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
 
 ### 2. Windows 宿主（Windows 11 / 10 2004+ · x64）
 - **安装版（推荐）**：下载 **`Vela-0.5.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
