@@ -24,9 +24,29 @@ use zeroize::Zeroizing;
 
 pub const DEFAULT_RFB_PORT: u16 = 5900;
 const MAX_OUTPUT_DIMENSION: usize = 1280;
-const MAX_FB_DIMENSION: usize = 8192;
-const MAX_RECT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FB_DIMENSION: usize = 16384;
+const MAX_FB_PIXELS: usize = 128_000_000;
+const MAX_COMPRESSED_RECT_BYTES: usize = 64 * 1024 * 1024;
 const DRAIN_CHUNK_BYTES: usize = 4096;
+
+fn valid_fb_dimensions(w: usize, h: usize) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_FB_DIMENSION
+        && h <= MAX_FB_DIMENSION
+        && w.checked_mul(h).is_some_and(|px| px <= MAX_FB_PIXELS)
+}
+
+fn scaled_output_dims(fb_w: usize, fb_h: usize, max_side: usize) -> (usize, usize) {
+    let max_dim = fb_w.max(fb_h);
+    if max_dim <= max_side {
+        return (fb_w, fb_h);
+    }
+    let scale = max_side as f64 / max_dim as f64;
+    let out_w = ((fb_w as f64 * scale).round() as usize).max(1);
+    let out_h = ((fb_h as f64 * scale).round() as usize).max(1);
+    (out_w, out_h)
+}
 
 /// Connection policy options for `connect_and_run_with_options`.
 /// Security Type 1 (unauthenticated RFB None) is rejected by default.
@@ -388,11 +408,7 @@ where
     stream.write_all(&[1u8]).await?;
     let init_w = stream.read_u16().await?;
     let init_h = stream.read_u16().await?;
-    if init_w == 0
-        || init_h == 0
-        || (init_w as usize) > MAX_FB_DIMENSION
-        || (init_h as usize) > MAX_FB_DIMENSION
-    {
+    if !valid_fb_dimensions(init_w as usize, init_h as usize) {
         return Err(RfbError::Decode(format!(
             "invalid ServerInit framebuffer dimensions: {init_w}x{init_h}"
         )));
@@ -672,7 +688,12 @@ where
     tokio::spawn(async move {
         let mut fb_w = init_w as usize;
         let mut fb_h = init_h as usize;
-        let mut fb = vec![0u8; fb_w.saturating_mul(fb_h).saturating_mul(4)];
+        let (mut out_w, mut out_h) = scaled_output_dims(fb_w, fb_h, MAX_OUTPUT_DIMENSION);
+        // Keep the framebuffer strictly at bounded preview dimensions (<= 1280px max side, <= 6.5 MiB)
+        // and stream-decode multi-monitor 4K/5K/6K Raw/Zlib rects row-by-row (~24 KiB scratch buffer)
+        // instead of allocating 80-240 MiB full-resolution buffers on Android.
+        let mut fb = vec![0u8; out_w.saturating_mul(out_h).saturating_mul(4)];
+        let mut row_buf: Vec<u8> = Vec::new();
         let mut zlib = Decompress::new(true);
 
         loop {
@@ -750,18 +771,17 @@ where
                         match enc {
                             -223 => {
                                 // DesktopSize pseudo-encoding
-                                if rw == 0
-                                    || rh == 0
-                                    || rw > MAX_FB_DIMENSION
-                                    || rh > MAX_FB_DIMENSION
-                                {
+                                if !valid_fb_dimensions(rw, rh) {
                                     fatal =
                                         Some(format!("invalid DesktopSize dimensions: {rw}x{rh}"));
                                     break;
                                 }
                                 fb_w = rw;
                                 fb_h = rh;
-                                fb.resize(fb_w * fb_h * 4, 0);
+                                (out_w, out_h) =
+                                    scaled_output_dims(fb_w, fb_h, MAX_OUTPUT_DIMENSION);
+                                fb.clear();
+                                fb.resize(out_w * out_h * 4, 0);
                                 fb_dims.store(
                                     ((fb_w as u32) << 16) | (fb_h as u32),
                                     Ordering::Relaxed,
@@ -770,27 +790,39 @@ where
                                     .send(RfbCommand::RequestUpdate { incremental: false });
                             }
                             0 => {
-                                // Raw 32bpp RGBA
+                                // Raw 32bpp RGBA — stream row-by-row into bounded preview buffer
                                 if !rect_in_bounds(rx, ry, rw, rh, fb_w, fb_h) {
                                     fatal = Some("Raw rect out of framebuffer bounds".into());
                                     break;
                                 }
-                                let Some(need) = rw.checked_mul(rh).and_then(|p| p.checked_mul(4))
-                                else {
-                                    fatal = Some("Raw rect size overflow".into());
-                                    break;
-                                };
-                                if need > MAX_RECT_BYTES {
-                                    fatal = Some("Raw rect exceeds cap".into());
-                                    break;
+                                if rw > 0 && rh > 0 {
+                                    let Some(row_bytes) = rw.checked_mul(4) else {
+                                        fatal = Some("Raw rect size overflow".into());
+                                        break;
+                                    };
+                                    row_buf.resize(row_bytes, 0);
+                                    let ox_start = (rx * out_w).div_ceil(fb_w).min(out_w);
+                                    let ox_end = ((rx + rw) * out_w).div_ceil(fb_w).min(out_w);
+                                    let mut oy = (ry * out_h).div_ceil(fb_h).min(out_h);
+                                    for row in 0..rh {
+                                        if let Err(e) = reader.read_exact(&mut row_buf).await {
+                                            fatal = Some(e.to_string());
+                                            break;
+                                        }
+                                        let src_y = ry + row;
+                                        while oy < out_h && (oy * fb_h) / out_h == src_y {
+                                            blit_scaled_row(
+                                                &mut fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end,
+                                                &row_buf,
+                                            );
+                                            oy += 1;
+                                        }
+                                    }
+                                    if fatal.is_some() {
+                                        break;
+                                    }
+                                    had_pixels = true;
                                 }
-                                let mut raw = vec![0u8; need];
-                                if let Err(e) = reader.read_exact(&mut raw).await {
-                                    fatal = Some(e.to_string());
-                                    break;
-                                }
-                                blit_rgba(&mut fb, fb_w, fb_h, rx, ry, rw, rh, &raw);
-                                had_pixels = true;
                             }
                             1 => {
                                 // CopyRect
@@ -814,11 +846,36 @@ where
                                     fatal = Some("CopyRect out of framebuffer bounds".into());
                                     break;
                                 }
-                                copy_rect(&mut fb, fb_w, fb_h, src_x, src_y, rx, ry, rw, rh);
-                                had_pixels = true;
+                                if rw > 0 && rh > 0 {
+                                    if fb_w == out_w && fb_h == out_h {
+                                        copy_rect(
+                                            &mut fb, out_w, out_h, src_x, src_y, rx, ry, rw, rh,
+                                        );
+                                    } else {
+                                        let ox_src = (src_x * out_w) / fb_w;
+                                        let oy_src = (src_y * out_h) / fb_h;
+                                        let ox_dst = (rx * out_w) / fb_w;
+                                        let oy_dst = (ry * out_h) / fb_h;
+                                        let ow = (rw * out_w)
+                                            .div_ceil(fb_w)
+                                            .max(1)
+                                            .min(out_w.saturating_sub(ox_src.max(ox_dst)));
+                                        let oh = (rh * out_h)
+                                            .div_ceil(fb_h)
+                                            .max(1)
+                                            .min(out_h.saturating_sub(oy_src.max(oy_dst)));
+                                        copy_rect(
+                                            &mut fb, out_w, out_h, ox_src, oy_src, ox_dst, oy_dst,
+                                            ow, oh,
+                                        );
+                                    }
+                                    had_pixels = true;
+                                }
                             }
                             6 => {
-                                // Zlib compressed Raw 32bpp RGBA
+                                // Zlib compressed Raw 32bpp RGBA — stream-inflate row-by-row directly
+                                // into bounded preview buffer (supports 4K/5K/6K multi-monitor macOS
+                                // screensharingd rects > 64 MiB uncompressed with ~24 KiB scratch RAM).
                                 let zlen = match reader.read_u32().await {
                                     Ok(v) => v as usize,
                                     Err(e) => {
@@ -830,17 +887,7 @@ where
                                     fatal = Some("Zlib rect out of framebuffer bounds".into());
                                     break;
                                 }
-                                let Some(expected) =
-                                    rw.checked_mul(rh).and_then(|p| p.checked_mul(4))
-                                else {
-                                    fatal = Some("Zlib rect size overflow".into());
-                                    break;
-                                };
-                                if expected > MAX_RECT_BYTES {
-                                    fatal = Some("Zlib decoded rect exceeds cap".into());
-                                    break;
-                                }
-                                if zlen > MAX_RECT_BYTES {
+                                if zlen > MAX_COMPRESSED_RECT_BYTES {
                                     fatal = Some("Zlib rect exceeds cap".into());
                                     break;
                                 }
@@ -849,10 +896,24 @@ where
                                     fatal = Some(e.to_string());
                                     break;
                                 }
-                                match inflate_rect(&mut zlib, &zbuf, expected) {
-                                    Ok(raw) => {
-                                        blit_rgba(&mut fb, fb_w, fb_h, rx, ry, rw, rh, &raw);
-                                        had_pixels = true;
+                                match inflate_rect_into_scaled_fb(
+                                    &mut zlib,
+                                    &zbuf,
+                                    &mut fb,
+                                    fb_w,
+                                    fb_h,
+                                    out_w,
+                                    out_h,
+                                    rx,
+                                    ry,
+                                    rw,
+                                    rh,
+                                    &mut row_buf,
+                                ) {
+                                    Ok(()) => {
+                                        if rw > 0 && rh > 0 {
+                                            had_pixels = true;
+                                        }
                                     }
                                     Err(e) => {
                                         fatal = Some(e.to_string());
@@ -874,7 +935,10 @@ where
                         break;
                     }
 
-                    if had_pixels && fb_w > 0 && fb_h > 0 && !reader_paused.load(Ordering::Relaxed)
+                    if had_pixels
+                        && out_w > 0
+                        && out_h > 0
+                        && !reader_paused.load(Ordering::Relaxed)
                     {
                         if !reader_first_frame_seen.load(Ordering::Acquire)
                             && is_meaningful_non_black_frame(&fb)
@@ -882,11 +946,10 @@ where
                         {
                             reader_first_frame_notify.notify_waiters();
                         }
-                        let (ow, oh, rgba) = downscale_rgba(&fb, fb_w, fb_h, MAX_OUTPUT_DIMENSION);
                         cb(RfbEvent::Frame {
-                            width: ow as u16,
-                            height: oh as u16,
-                            rgba,
+                            width: out_w as u16,
+                            height: out_h as u16,
+                            rgba: fb.clone(),
                         });
                     }
 
@@ -983,6 +1046,7 @@ async fn write_key_event<W: AsyncWriteExt + Unpin>(
     w.write_all(&ev).await
 }
 
+#[cfg(test)]
 fn inflate_rect(
     zlib: &mut Decompress,
     compressed: &[u8],
@@ -1017,6 +1081,127 @@ fn inflate_rect(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn blit_scaled_row(
+    fb: &mut [u8],
+    out_w: usize,
+    fb_w: usize,
+    oy: usize,
+    rx: usize,
+    rw: usize,
+    ox_start: usize,
+    ox_end: usize,
+    row_rgba: &[u8],
+) {
+    if ox_start >= ox_end || rw == 0 || row_rgba.len() < rw * 4 {
+        return;
+    }
+    let dst_row_off = oy * out_w * 4;
+    if dst_row_off + ox_end * 4 > fb.len() {
+        return;
+    }
+    if out_w == fb_w {
+        let count = (ox_end - ox_start).min(rw);
+        for i in 0..count {
+            let s = i * 4;
+            let d = dst_row_off + (ox_start + i) * 4;
+            fb[d] = row_rgba[s];
+            fb[d + 1] = row_rgba[s + 1];
+            fb[d + 2] = row_rgba[s + 2];
+            fb[d + 3] = 0xFF;
+        }
+        return;
+    }
+    for ox in ox_start..ox_end {
+        let sx = (ox * fb_w) / out_w;
+        if sx < rx || sx - rx >= rw {
+            continue;
+        }
+        let s = (sx - rx) * 4;
+        let d = dst_row_off + ox * 4;
+        fb[d] = row_rgba[s];
+        fb[d + 1] = row_rgba[s + 1];
+        fb[d + 2] = row_rgba[s + 2];
+        fb[d + 3] = 0xFF;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inflate_rect_into_scaled_fb(
+    zlib: &mut Decompress,
+    compressed: &[u8],
+    fb: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    out_w: usize,
+    out_h: usize,
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+    row_buf: &mut Vec<u8>,
+) -> Result<(), RfbError> {
+    if rw == 0 || rh == 0 {
+        return Ok(());
+    }
+    let row_bytes = rw
+        .checked_mul(4)
+        .ok_or_else(|| RfbError::Decode("Zlib row size overflow".into()))?;
+    row_buf.resize(row_bytes, 0);
+    let ox_start = (rx * out_w).div_ceil(fb_w).min(out_w);
+    let ox_end = ((rx + rw) * out_w).div_ceil(fb_w).min(out_w);
+    let mut oy = (ry * out_h).div_ceil(fb_h).min(out_h);
+    let mut in_pos = 0usize;
+
+    for row in 0..rh {
+        let mut out_pos = 0usize;
+        while out_pos < row_bytes {
+            let before_in = zlib.total_in();
+            let before_out = zlib.total_out();
+            let status = zlib
+                .decompress(
+                    &compressed[in_pos..],
+                    &mut row_buf[out_pos..],
+                    FlushDecompress::Sync,
+                )
+                .map_err(|e| RfbError::Decode(e.to_string()))?;
+            let consumed = (zlib.total_in() - before_in) as usize;
+            let produced = (zlib.total_out() - before_out) as usize;
+            in_pos += consumed;
+            out_pos += produced;
+            if status == Status::StreamEnd || (consumed == 0 && produced == 0) {
+                break;
+            }
+        }
+        if out_pos != row_bytes {
+            return Err(RfbError::Decode(format!(
+                "zlib short inflate on row {row}/{rh}: got {out_pos}, expected {row_bytes}"
+            )));
+        }
+        let src_y = ry + row;
+        while oy < out_h && (oy * fb_h) / out_h == src_y {
+            blit_scaled_row(fb, out_w, fb_w, oy, rx, rw, ox_start, ox_end, row_buf);
+            oy += 1;
+        }
+    }
+
+    // Consume any trailing Z_SYNC_FLUSH marker bytes (e.g. `00 00 ff ff`) so the persistent
+    // RFC 6143 Zlib stream remains aligned for subsequent rectangles.
+    while in_pos < compressed.len() {
+        let before_in = zlib.total_in();
+        let status = zlib
+            .decompress(&compressed[in_pos..], &mut [], FlushDecompress::Sync)
+            .map_err(|e| RfbError::Decode(e.to_string()))?;
+        let consumed = (zlib.total_in() - before_in) as usize;
+        in_pos += consumed;
+        if status == Status::StreamEnd || consumed == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn blit_rgba(
     fb: &mut [u8],
@@ -1153,13 +1338,10 @@ pub fn downscale_rgba(
     fb_h: usize,
     max_side: usize,
 ) -> (usize, usize, Vec<u8>) {
-    let max_dim = fb_w.max(fb_h);
-    if max_dim <= max_side {
+    let (out_w, out_h) = scaled_output_dims(fb_w, fb_h, max_side);
+    if out_w == fb_w && out_h == fb_h {
         return (fb_w, fb_h, fb.to_vec());
     }
-    let scale = max_side as f64 / max_dim as f64;
-    let out_w = ((fb_w as f64 * scale).round() as usize).max(1);
-    let out_h = ((fb_h as f64 * scale).round() as usize).max(1);
     let mut out = vec![0u8; out_w * out_h * 4];
     for y in 0..out_h {
         let sy = (y * fb_h) / out_h;
@@ -1956,6 +2138,154 @@ mod tests {
         handle.close();
     }
 
+    #[tokio::test]
+    async fn multimonitor_hidpi_zlib_rect_over_64mib_decodes_cleanly_with_streaming_downscale() {
+        // Reproduces macOS multi-monitor screensharingd (e.g. Built-in Retina + LG 4K HiDPI 6016x3384
+        // + vertical 1080x1920 -> 7096x5722 desktop) where Display 4's Zlib rect is 6016x3384x4 =
+        // 81.4 MiB (> old 64 MiB MAX_RECT_BYTES cap) followed by a second rect on the same Zlib stream.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut cver = [0u8; 12];
+            s.read_exact(&mut cver).await.unwrap();
+            s.write_all(&[1, 1]).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+            s.write_all(&0u32.to_be_bytes()).await.unwrap();
+            let _ = s.read_u8().await.unwrap();
+
+            // ServerInit: 7096 x 5722 multi-monitor desktop
+            s.write_all(&7096u16.to_be_bytes()).await.unwrap();
+            s.write_all(&5722u16.to_be_bytes()).await.unwrap();
+            s.write_all(&[0u8; 16]).await.unwrap();
+            s.write_all(&8u32.to_be_bytes()).await.unwrap();
+            s.write_all(b"MacMulti").await.unwrap();
+
+            let mut pf = [0u8; 20];
+            s.read_exact(&mut pf).await.unwrap();
+            let mut enc_hdr = [0u8; 4];
+            s.read_exact(&mut enc_hdr).await.unwrap();
+            let n_enc = u16::from_be_bytes([enc_hdr[2], enc_hdr[3]]) as usize;
+            let mut encs = vec![0u8; n_enc * 4];
+            s.read_exact(&mut encs).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+
+            let mut comp = Compress::new(Compression::fast(), true);
+            let compress_solid_rect =
+                |comp: &mut Compress, rw: usize, rh: usize, pixel: [u8; 4]| -> Vec<u8> {
+                    let row: Vec<u8> = pixel.repeat(rw);
+                    let mut out = Vec::new();
+                    let mut scratch = vec![0u8; 64 * 1024];
+                    for r in 0..rh {
+                        let flush = if r + 1 == rh {
+                            FlushCompress::Sync
+                        } else {
+                            FlushCompress::None
+                        };
+                        let mut in_off = 0usize;
+                        loop {
+                            let before_in = comp.total_in();
+                            let before_out = comp.total_out();
+                            comp.compress(&row[in_off..], &mut scratch, flush).unwrap();
+                            let consumed = (comp.total_in() - before_in) as usize;
+                            let produced = (comp.total_out() - before_out) as usize;
+                            in_off += consumed;
+                            out.extend_from_slice(&scratch[..produced]);
+                            if in_off == row.len()
+                                && (flush == FlushCompress::None || produced < scratch.len())
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    out
+                };
+
+            // Rect 1: 6016 x 3384 = 81,432,576 bytes uncompressed (> 64 MiB!) at (1080, 0)
+            let z1 = compress_solid_rect(&mut comp, 6016, 3384, [0x22, 0x99, 0xCC, 0x00]);
+            // Rect 2: 1080 x 1920 at (0, 1004) on the SAME persistent Zlib stream
+            let z2 = compress_solid_rect(&mut comp, 1080, 1920, [0xEE, 0x44, 0x11, 0x00]);
+
+            let mut fbu = Vec::new();
+            fbu.extend_from_slice(&[0, 0, 0, 2]); // FramebufferUpdate, 2 rects
+            // Rect 1 header + payload
+            fbu.extend_from_slice(&1080u16.to_be_bytes());
+            fbu.extend_from_slice(&0u16.to_be_bytes());
+            fbu.extend_from_slice(&6016u16.to_be_bytes());
+            fbu.extend_from_slice(&3384u16.to_be_bytes());
+            fbu.extend_from_slice(&6i32.to_be_bytes());
+            fbu.extend_from_slice(&(z1.len() as u32).to_be_bytes());
+            fbu.extend_from_slice(&z1);
+            // Rect 2 header + payload
+            fbu.extend_from_slice(&0u16.to_be_bytes());
+            fbu.extend_from_slice(&1004u16.to_be_bytes());
+            fbu.extend_from_slice(&1080u16.to_be_bytes());
+            fbu.extend_from_slice(&1920u16.to_be_bytes());
+            fbu.extend_from_slice(&6i32.to_be_bytes());
+            fbu.extend_from_slice(&(z2.len() as u32).to_be_bytes());
+            fbu.extend_from_slice(&z2);
+            s.write_all(&fbu).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RfbEvent>();
+        let handle = connect_and_run_with_options(
+            vec![addr],
+            "chenmin".into(),
+            "pw".into(),
+            false,
+            Duration::from_secs(5),
+            RfbConnectOptions {
+                allow_insecure_none_auth: true,
+            },
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .await
+        .unwrap();
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev1,
+            RfbEvent::Connected {
+                width: 7096,
+                height: 5722,
+                ..
+            }
+        ));
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev2 {
+            RfbEvent::Frame {
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!(width, 1280);
+                assert!(height > 1000 && height <= 1280);
+                assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+                // Pixel inside Rect 1 (top-right monitor: ox=800, oy=200) -> [0x22, 0x99, 0xCC, 0xFF]
+                let off1 = (200 * (width as usize) + 800) * 4;
+                assert_eq!(&rgba[off1..off1 + 4], &[0x22, 0x99, 0xCC, 0xFF]);
+                // Pixel inside Rect 2 (left vertical monitor: ox=50, oy=300) -> [0xEE, 0x44, 0x11, 0xFF]
+                let off2 = (300 * (width as usize) + 50) * 4;
+                assert_eq!(&rgba[off2..off2 + 4], &[0xEE, 0x44, 0x11, 0xFF]);
+            }
+            other => panic!("expected Frame for 81.4 MiB multi-monitor Zlib rect, got {other:?}"),
+        }
+        handle.close();
+    }
+
     #[test]
     fn zeroize_scrubs_sensitive_buffer_on_drop() {
         use zeroize::Zeroize;
@@ -2013,6 +2343,23 @@ mod tests {
             let mut decomp = Decompress::new(true);
             let expected = (next_u64() as usize) % 1024;
             let _ = inflate_rect(&mut decomp, &raw_buf, expected);
+
+            let mut decomp_stream = Decompress::new(true);
+            let mut stream_row_buf = Vec::new();
+            let _ = inflate_rect_into_scaled_fb(
+                &mut decomp_stream,
+                &raw_buf,
+                &mut fb,
+                64,
+                64,
+                32,
+                32,
+                rx % 64,
+                ry % 64,
+                (rw % 64).min(64 - (rx % 64)),
+                (rh % 64).min(64 - (ry % 64)),
+                &mut stream_row_buf,
+            );
 
             // Bounded random blit/copy into 32x32 framebuffer
             let bw = (next_u64() % 40) as usize;

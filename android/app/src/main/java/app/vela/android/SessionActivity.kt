@@ -3716,6 +3716,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         lifecycleScope.launch(Dispatchers.IO) {
             val cb = object : VelaRfbCallback {
                 override fun onRfbConnected(width: Int, height: Int, serverName: String) {
+                    android.util.Log.w("VelaRfb", "connected ${width}x${height} autoType=$autoType")
                     mainHandler.post {
                         if (gen != rfbSessionGeneration) return@post
                         rfbConnecting = false
@@ -3760,6 +3761,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 }
 
                 override fun onRfbError(message: String) {
+                    android.util.Log.w("VelaRfb", "error: $message")
                     mainHandler.post {
                         if (gen != rfbSessionGeneration) return@post
                         clearPendingUnlockRetry()
@@ -3772,6 +3774,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 }
 
                 override fun onRfbDisconnected(reason: String) {
+                    android.util.Log.w("VelaRfb", "disconnected: $reason")
                     mainHandler.post {
                         if (gen != rfbSessionGeneration) return@post
                         clearPendingUnlockRetry()
