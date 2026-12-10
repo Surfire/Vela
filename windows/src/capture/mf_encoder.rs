@@ -149,28 +149,30 @@ pub(crate) mod win32 {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
     };
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate,
-        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager,
-        IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-        METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+        IMFDXGIDeviceManager, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+        IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
         MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
         MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
         MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-        MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
-        MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020, MFVideoTransFunc_709,
-        MFVideoTransFunc_2084, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
+        MFASYNC_CALLBACK_QUEUE_STANDARD, MFCreateAttributes, MFCreateDXGIDeviceManager,
+        MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+        MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
+        MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+        MFVideoPrimaries_BT2020, MFVideoTransFunc_709, MFVideoTransFunc_2084,
+        MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
         eAVEncCommonRateControlMode_CBR, eAVEncH265VProfile_Main_420_10,
     };
     use windows::Win32::System::Com::{
@@ -336,7 +338,68 @@ pub(crate) mod win32 {
         }
     }
 
-    pub(crate) fn find_video_encoder_mft(codec: VideoCodec) -> Result<(IMFTransform, bool)> {
+    fn query_device_adapter_luid(device: &ID3D11Device) -> Option<u64> {
+        let dxgi_dev: IDXGIDevice = device.cast().ok()?;
+        let adapter = unsafe { dxgi_dev.GetAdapter() }.ok()?;
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        Some(pack_u32_pair(
+            desc.AdapterLuid.HighPart as u32,
+            desc.AdapterLuid.LowPart,
+        ))
+    }
+
+    fn collect_mft_activates(
+        out_info: &MFT_REGISTER_TYPE_INFO,
+        flags: MFT_ENUM_FLAG,
+        attrs: Option<&IMFAttributes>,
+    ) -> Vec<IMFActivate> {
+        let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let enum_res = unsafe {
+            if let Some(a) = attrs {
+                MFTEnum2(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(out_info),
+                    Some(a),
+                    &mut activates_ptr,
+                    &mut count,
+                )
+            } else {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(out_info),
+                    &mut activates_ptr,
+                    &mut count,
+                )
+            }
+        };
+        let mut out = Vec::new();
+        if enum_res.is_ok() && count > 0 && !activates_ptr.is_null() {
+            let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
+            for slot in slice.iter_mut() {
+                if let Some(act) = slot.take() {
+                    out.push(act);
+                }
+            }
+        }
+        if !activates_ptr.is_null() {
+            unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
+        }
+        out
+    }
+
+    /// Enumerates all Media Foundation encoder MFT candidates ordered strictly as:
+    /// `[SameAdapterLUID_HW, AnyAdapter_HW, Software_Sync/Async]` so hybrid Optimus/iGPU+dGPU
+    /// laptops prefer zero-copy same-GPU encoding and NVENC session-limit failures fall through
+    /// cleanly to remaining hardware or software encoders.
+    pub(crate) fn enumerate_video_encoder_candidates(
+        codec: VideoCodec,
+        preferred_adapter_luid: Option<u64>,
+    ) -> Vec<(IMFActivate, bool)> {
         let subtype: GUID = match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
@@ -345,59 +408,62 @@ pub(crate) mod win32 {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
+        let hw_async = MFT_ENUM_FLAG(
+            MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+        );
+        let hw_sync = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+        let sw_all = MFT_ENUM_FLAG(
+            MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+        );
 
-        for (flags, is_hw) in [
-            (
-                MFT_ENUM_FLAG(
-                    MFT_ENUM_FLAG_HARDWARE.0
-                        | MFT_ENUM_FLAG_ASYNCMFT.0
-                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
-                ),
-                true,
-            ),
-            (
-                MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
-                true,
-            ),
-            (
-                MFT_ENUM_FLAG(
-                    MFT_ENUM_FLAG_SYNCMFT.0
-                        | MFT_ENUM_FLAG_ASYNCMFT.0
-                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
-                ),
-                false,
-            ),
-        ] {
-            let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count: u32 = 0;
-            let enum_res = unsafe {
-                MFTEnumEx(
-                    MFT_CATEGORY_VIDEO_ENCODER,
-                    flags,
-                    None,
-                    Some(&out_info),
-                    &mut activates_ptr,
-                    &mut count,
-                )
-            };
-            if enum_res.is_ok() && count > 0 && !activates_ptr.is_null() {
-                let slice =
-                    unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
-                let mut activated: Option<IMFTransform> = None;
-                for slot in slice.iter_mut() {
-                    if let Some(act) = slot.take()
-                        && activated.is_none()
-                        && let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() }
-                    {
-                        activated = Some(mft);
+        let mut candidates: Vec<(IMFActivate, bool)> = Vec::new();
+        let mut seen_clsids: Vec<(GUID, bool)> = Vec::new();
+
+        let mut push_dedup = |activates: Vec<IMFActivate>, is_hw: bool| {
+            for act in activates {
+                let clsid = unsafe { act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok();
+                if let Some(id) = clsid {
+                    if seen_clsids.iter().any(|&(g, hw)| g == id && hw == is_hw) {
+                        continue;
                     }
+                    seen_clsids.push((id, is_hw));
                 }
-                unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
-                if let Some(mft) = activated {
-                    return Ok((mft, is_hw));
-                }
-            } else if !activates_ptr.is_null() {
-                unsafe { CoTaskMemFree(Some(activates_ptr.cast())) };
+                candidates.push((act, is_hw));
+            }
+        };
+
+        // Pass 1: Hardware MFTs matching the exact capture D3D11 adapter LUID (zero-copy optimal).
+        if let Some(luid) = preferred_adapter_luid {
+            let mut attrs_opt: Option<IMFAttributes> = None;
+            if unsafe { MFCreateAttributes(&mut attrs_opt, 1) }.is_ok()
+                && let Some(attrs) = attrs_opt
+                && unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, luid) }.is_ok()
+            {
+                push_dedup(
+                    collect_mft_activates(&out_info, hw_async, Some(&attrs)),
+                    true,
+                );
+                push_dedup(
+                    collect_mft_activates(&out_info, hw_sync, Some(&attrs)),
+                    true,
+                );
+            }
+        }
+
+        // Pass 2: Any remaining hardware MFTs (secondary GPU fallback).
+        push_dedup(collect_mft_activates(&out_info, hw_async, None), true);
+        push_dedup(collect_mft_activates(&out_info, hw_sync, None), true);
+
+        // Pass 3: Software fallback (when HW sessions are exhausted or driver refuses D3D11).
+        push_dedup(collect_mft_activates(&out_info, sw_all, None), false);
+
+        candidates
+    }
+
+    pub(crate) fn find_video_encoder_mft(codec: VideoCodec) -> Result<(IMFTransform, bool)> {
+        for (act, is_hw) in enumerate_video_encoder_candidates(codec, None) {
+            if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                return Ok((mft, is_hw));
             }
         }
         anyhow::bail!("no Media Foundation encoder MFT found for {codec:?}")
@@ -627,6 +693,7 @@ pub(crate) mod win32 {
             src_is_fp16: bool,
         ) -> Result<Self> {
             let dxgi_manager = create_dxgi_device_manager(device);
+            let adapter_luid = query_device_adapter_luid(device);
             let desired_profile =
                 resolve_capture_color_profile(prefer_codec, requested_color_mode, desktop_is_hdr);
 
@@ -642,41 +709,55 @@ pub(crate) mod win32 {
                     desired_profile,
                     src_is_fp16,
                 ) {
-                    Ok(p010_conv) => match find_video_encoder_mft(VideoCodec::Hevc) {
-                        Ok((mft_try, hw_try)) => match configure_mft(
-                            &mft_try,
-                            dxgi_manager.as_ref(),
-                            u32::from(enc_width),
-                            u32::from(enc_height),
-                            fps,
-                            bitrate_bps,
-                            VideoCodec::Hevc,
-                            desired_profile,
-                        ) {
-                            Ok((is_async, zc)) => {
-                                ten_bit_setup = Some((
-                                    Some(p010_conv),
-                                    mft_try,
-                                    VideoCodec::Hevc,
-                                    desired_profile,
-                                    hw_try,
-                                    is_async,
-                                    zc,
-                                ));
+                    Ok(p010_conv) => {
+                        let candidates =
+                            enumerate_video_encoder_candidates(VideoCodec::Hevc, adapter_luid);
+                        let mut last_10bit_err = None;
+                        for (act, hw_try) in candidates {
+                            let Ok(mft_try) = (unsafe { act.ActivateObject::<IMFTransform>() })
+                            else {
+                                continue;
+                            };
+                            match configure_mft(
+                                &mft_try,
+                                dxgi_manager.as_ref(),
+                                u32::from(enc_width),
+                                u32::from(enc_height),
+                                fps,
+                                bitrate_bps,
+                                VideoCodec::Hevc,
+                                desired_profile,
+                            ) {
+                                Ok((is_async, zc)) => {
+                                    ten_bit_setup = Some((
+                                        Some(p010_conv),
+                                        mft_try,
+                                        VideoCodec::Hevc,
+                                        desired_profile,
+                                        hw_try,
+                                        is_async,
+                                        zc,
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    last_10bit_err = Some(err);
+                                }
                             }
-                            Err(err) => {
+                        }
+                        if ten_bit_setup.is_none() {
+                            if let Some(err) = last_10bit_err {
                                 tracing::warn!(
-                                    "[vela-win-capture] 10-bit P010 HEVC ({}) MFT rejected ({err:#}); falling back to 8-bit BT.709 NV12",
+                                    "[vela-win-capture] 10-bit P010 HEVC ({}) MFT candidates rejected ({err:#}); falling back to 8-bit BT.709 NV12",
                                     desired_profile.label()
                                 );
+                            } else {
+                                tracing::warn!(
+                                    "[vela-win-capture] HEVC MFT unavailable for 10-bit P010; falling back to 8-bit BT.709 NV12"
+                                );
                             }
-                        },
-                        Err(err) => {
-                            tracing::warn!(
-                                "[vela-win-capture] HEVC MFT unavailable for 10-bit P010 ({err:#}); falling back to 8-bit BT.709 NV12"
-                            );
                         }
-                    },
+                    }
                     Err(err) => {
                         tracing::warn!(
                             "[vela-win-capture] D3D11 VideoProcessor P010 unavailable ({err:#}); falling back to 8-bit BT.709 NV12"
@@ -708,35 +789,48 @@ pub(crate) mod win32 {
                     }
                     let mut selected = None;
                     let mut last_err = None;
-                    for codec_try in attempt_codecs {
-                        match find_video_encoder_mft(codec_try) {
-                            Ok((mft_try, hw_try)) => {
-                                let mgr_arg = if gpu_conv.is_some() {
-                                    dxgi_manager.as_ref()
-                                } else {
-                                    None
-                                };
-                                match configure_mft(
-                                    &mft_try,
-                                    mgr_arg,
-                                    u32::from(enc_width),
-                                    u32::from(enc_height),
-                                    fps,
-                                    bitrate_bps,
-                                    codec_try,
-                                    sdr_profile,
-                                ) {
-                                    Ok((is_async, zc)) => {
-                                        selected = Some((mft_try, codec_try, hw_try, is_async, zc));
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        last_err = Some(e);
-                                    }
+                    'codec_loop: for codec_try in attempt_codecs {
+                        let candidates =
+                            enumerate_video_encoder_candidates(codec_try, adapter_luid);
+                        if candidates.is_empty() {
+                            last_err = Some(anyhow!(
+                                "no Media Foundation encoder MFT found for {codec_try:?}"
+                            ));
+                            continue;
+                        }
+                        let mgr_arg = if gpu_conv.is_some() {
+                            dxgi_manager.as_ref()
+                        } else {
+                            None
+                        };
+                        for (act, hw_try) in candidates {
+                            let mft_try = match unsafe { act.ActivateObject::<IMFTransform>() } {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    last_err = Some(e.into());
+                                    continue;
                                 }
-                            }
-                            Err(e) => {
-                                last_err = Some(e);
+                            };
+                            match configure_mft(
+                                &mft_try,
+                                mgr_arg,
+                                u32::from(enc_width),
+                                u32::from(enc_height),
+                                fps,
+                                bitrate_bps,
+                                codec_try,
+                                sdr_profile,
+                            ) {
+                                Ok((is_async, zc)) => {
+                                    selected = Some((mft_try, codec_try, hw_try, is_async, zc));
+                                    break 'codec_loop;
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "[vela-win-capture] candidate {codec_try:?} (hw={hw_try}) configure_mft failed ({e:#}); trying next candidate"
+                                    );
+                                    last_err = Some(e);
+                                }
                             }
                         }
                     }

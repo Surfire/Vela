@@ -56,6 +56,62 @@ pub fn i16_to_stereo_pcm16_le(samples: &[i16], src_channels: usize, out: &mut Ve
     }
 }
 
+/// Converts interleaved 32-bit signed integer PCM (including 24-in-32 left-justified DAC streams)
+/// stereo/mono frames into little-endian stereo PCM16 bytes (`sample >> 16`).
+pub fn i32_to_stereo_pcm16_le(samples: &[i32], src_channels: usize, out: &mut Vec<u8>) {
+    if src_channels == 0 || samples.is_empty() {
+        return;
+    }
+    let frames = samples.len() / src_channels;
+    out.reserve(frames * 4);
+    for frame in 0..frames {
+        let base = frame * src_channels;
+        let left = (samples[base] >> 16) as i16;
+        let right = if src_channels >= 2 {
+            (samples[base + 1] >> 16) as i16
+        } else {
+            left
+        };
+        out.extend_from_slice(&left.to_le_bytes());
+        out.extend_from_slice(&right.to_le_bytes());
+    }
+}
+
+/// Resolved WASAPI mix-format sample layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasapiSampleFormat {
+    Float32,
+    Pcm16,
+    Pcm32,
+    Unsupported,
+}
+
+/// Classifies a WASAPI mix format using `wFormatTag`, `wBitsPerSample`, and (for
+/// `WAVE_FORMAT_EXTENSIBLE = 0xFFFE`) the first 4 bytes (`Data1`) of `SubFormat` GUID
+/// (`1 = KSDATAFORMAT_SUBTYPE_PCM`, `3 = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`).
+pub fn classify_wasapi_sample_format(
+    format_tag: u16,
+    bits_per_sample: u16,
+    extensible_subformat_tag: Option<u32>,
+) -> WasapiSampleFormat {
+    const WAVE_FORMAT_PCM_TAG: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+
+    match format_tag {
+        WAVE_FORMAT_IEEE_FLOAT_TAG if bits_per_sample == 32 => WasapiSampleFormat::Float32,
+        WAVE_FORMAT_PCM_TAG if bits_per_sample == 16 => WasapiSampleFormat::Pcm16,
+        WAVE_FORMAT_PCM_TAG if bits_per_sample == 32 => WasapiSampleFormat::Pcm32,
+        WAVE_FORMAT_EXTENSIBLE_TAG => match (extensible_subformat_tag, bits_per_sample) {
+            (Some(3), 32) => WasapiSampleFormat::Float32,
+            (Some(1), 16) => WasapiSampleFormat::Pcm16,
+            (Some(1), 32) => WasapiSampleFormat::Pcm32,
+            _ => WasapiSampleFormat::Unsupported,
+        },
+        _ => WasapiSampleFormat::Unsupported,
+    }
+}
+
 /// Accumulates PCM16 bytes and slices exact 20ms `AudioFrameHeader` + `Bytes` packets
 /// with monotonic sample-clock PTS so bursts never emit duplicate timestamps.
 pub struct AudioPacketizer {
@@ -96,7 +152,7 @@ impl AudioPacketizer {
             let chunk: Vec<u8> = self.buf.drain(..self.packet_bytes).collect();
             self.seq = self.seq.wrapping_add(1);
             let pkt_pts = match self.next_pts_us {
-                Some(expected) if pts_us.abs_diff(expected) <= 250_000 => expected,
+                Some(expected) if pts_us.abs_diff(expected) <= 40_000 => expected,
                 _ => pts_us,
             };
             self.next_pts_us = Some(pkt_pts.saturating_add(self.packet_duration_us));
@@ -193,7 +249,10 @@ impl Drop for WasapiLoopbackController {
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{AudioPacketizer, f32_to_stereo_pcm16_le, i16_to_stereo_pcm16_le};
+    use super::{
+        AudioPacketizer, WasapiSampleFormat, classify_wasapi_sample_format, f32_to_stereo_pcm16_le,
+        i16_to_stereo_pcm16_le, i32_to_stereo_pcm16_le,
+    };
     use anyhow::{Context, Result};
     use bytes::Bytes;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -202,16 +261,19 @@ mod windows_impl {
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+        IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     };
+    use windows::core::GUID;
 
-    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
     struct CoGuard(bool);
     impl Drop for CoGuard {
@@ -219,6 +281,42 @@ mod windows_impl {
             if self.0 {
                 unsafe { CoUninitialize() };
             }
+        }
+    }
+
+    fn read_device_id(device: &IMMDevice) -> Option<String> {
+        let pwstr = unsafe { device.GetId() }.ok()?;
+        let id = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+        id
+    }
+
+    fn detect_mix_sample_format(mix_ptr: *const WAVEFORMATEX) -> WasapiSampleFormat {
+        let mix = unsafe { *mix_ptr };
+        let subformat_tag = if mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && mix.cbSize >= 22 {
+            let ext = unsafe { &*(mix_ptr.cast::<WAVEFORMATEXTENSIBLE>()) };
+            let sub = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                Some(3u32)
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                Some(1u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        classify_wasapi_sample_format(mix.wFormatTag, mix.wBitsPerSample, subformat_tag)
+    }
+
+    fn sleep_interruptible(running: &AtomicBool, total: Duration) {
+        let deadline = Instant::now() + total;
+        while running.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(25)));
         }
     }
 
@@ -238,96 +336,171 @@ mod windows_impl {
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .context("CoCreateInstance(MMDeviceEnumerator)")?;
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .context("GetDefaultAudioEndpoint(eRender)")?;
-        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-            .context("IMMDevice::Activate(IAudioClient)")?;
-
-        let mix_ptr: *mut WAVEFORMATEX =
-            unsafe { client.GetMixFormat() }.context("IAudioClient::GetMixFormat")?;
-        let mix = unsafe { *mix_ptr };
-        let sample_rate = mix.nSamplesPerSec;
-        let channels = (mix.nChannels as usize).max(1);
-        let bits_per_sample = mix.wBitsPerSample;
-        let is_float = mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG
-            || (mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && bits_per_sample == 32);
-        let is_pcm16 = (mix.wFormatTag == WAVE_FORMAT_PCM as u16
-            || mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG)
-            && bits_per_sample == 16;
-
-        // 100ms ring buffer in 100ns REFTIME units.
-        let init_res = unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                1_000_000,
-                0,
-                mix_ptr,
-                None,
-            )
-        };
-        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-        init_res.context("IAudioClient::Initialize(LOOPBACK)")?;
-
-        let capture: IAudioCaptureClient = unsafe { client.GetService() }
-            .context("IAudioClient::GetService(IAudioCaptureClient)")?;
-        unsafe { client.Start() }.context("IAudioClient::Start")?;
 
         let started = Instant::now();
-        let mut packetizer = AudioPacketizer::with_sample_rate(sample_rate);
         let mut scratch = Vec::with_capacity(8192);
 
         while running.load(Ordering::SeqCst) {
-            let mut next_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
-            if next_frames == 0 {
-                std::thread::sleep(Duration::from_millis(5));
+            let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+                Ok(dev) => dev,
+                Err(_) => {
+                    sleep_interruptible(running, Duration::from_millis(250));
+                    continue;
+                }
+            };
+            let active_device_id = read_device_id(&device);
+            let client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+                Ok(c) => c,
+                Err(_) => {
+                    sleep_interruptible(running, Duration::from_millis(250));
+                    continue;
+                }
+            };
+
+            let mix_ptr: *mut WAVEFORMATEX = match unsafe { client.GetMixFormat() } {
+                Ok(p) => p,
+                Err(_) => {
+                    sleep_interruptible(running, Duration::from_millis(250));
+                    continue;
+                }
+            };
+            let mix = unsafe { *mix_ptr };
+            let sample_rate = mix.nSamplesPerSec;
+            let channels = (mix.nChannels as usize).max(1);
+            let sample_format = detect_mix_sample_format(mix_ptr);
+
+            // 100ms ring buffer in 100ns REFTIME units.
+            let init_res = unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    1_000_000,
+                    0,
+                    mix_ptr,
+                    None,
+                )
+            };
+            unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+            if init_res.is_err() {
+                sleep_interruptible(running, Duration::from_millis(250));
                 continue;
             }
-            while next_frames > 0 && running.load(Ordering::SeqCst) {
-                let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                let mut frames_avail: u32 = 0;
-                let mut flags: u32 = 0;
-                if unsafe {
-                    capture.GetBuffer(&mut data_ptr, &mut frames_avail, &mut flags, None, None)
-                }
-                .is_err()
-                {
-                    break;
-                }
 
-                scratch.clear();
-                let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
-                if silent || data_ptr.is_null() {
-                    scratch.resize((frames_avail as usize) * 4, 0);
-                } else if is_float {
-                    let count = (frames_avail as usize) * channels;
-                    let slice =
-                        unsafe { std::slice::from_raw_parts(data_ptr.cast::<f32>(), count) };
-                    f32_to_stereo_pcm16_le(slice, channels, &mut scratch);
-                } else if is_pcm16 {
-                    let count = (frames_avail as usize) * channels;
-                    let slice =
-                        unsafe { std::slice::from_raw_parts(data_ptr.cast::<i16>(), count) };
-                    i16_to_stereo_pcm16_le(slice, channels, &mut scratch);
-                } else {
-                    scratch.resize((frames_avail as usize) * 4, 0);
+            let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
+                Ok(cap) => cap,
+                Err(_) => {
+                    sleep_interruptible(running, Duration::from_millis(250));
+                    continue;
                 }
+            };
+            if unsafe { client.Start() }.is_err() {
+                sleep_interruptible(running, Duration::from_millis(250));
+                continue;
+            }
 
-                unsafe {
-                    let _ = capture.ReleaseBuffer(frames_avail);
-                }
+            let mut packetizer = AudioPacketizer::with_sample_rate(sample_rate);
+            let mut last_endpoint_check = Instant::now();
+            let mut needs_reopen = false;
 
-                let pts_us = started.elapsed().as_micros() as u64;
-                for (hdr, payload) in packetizer.push_and_drain(&scratch, pts_us) {
-                    on_packet(hdr, payload);
+            while running.load(Ordering::SeqCst) && !needs_reopen {
+                let mut next_frames = match unsafe { capture.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(err) => {
+                        tracing::info!(
+                            "WASAPI endpoint invalidated on GetNextPacketSize ({err}); reopening default output"
+                        );
+                        needs_reopen = true;
+                        break;
+                    }
+                };
+                if next_frames == 0 {
+                    if last_endpoint_check.elapsed() >= Duration::from_millis(500) {
+                        last_endpoint_check = Instant::now();
+                        if let Ok(cur_dev) =
+                            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                        {
+                            let cur_id = read_device_id(&cur_dev);
+                            if cur_id != active_device_id {
+                                tracing::info!(
+                                    "WASAPI default output endpoint changed; switching loopback capture seamlessly"
+                                );
+                                needs_reopen = true;
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                next_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+                while next_frames > 0 && running.load(Ordering::SeqCst) {
+                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                    let mut frames_avail: u32 = 0;
+                    let mut flags: u32 = 0;
+                    if let Err(err) = unsafe {
+                        capture.GetBuffer(&mut data_ptr, &mut frames_avail, &mut flags, None, None)
+                    } {
+                        tracing::info!("WASAPI GetBuffer failed ({err}); reopening default output");
+                        needs_reopen = true;
+                        break;
+                    }
+
+                    scratch.clear();
+                    let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+                    if silent || data_ptr.is_null() {
+                        scratch.resize((frames_avail as usize) * 4, 0);
+                    } else {
+                        let count = (frames_avail as usize) * channels;
+                        match sample_format {
+                            WasapiSampleFormat::Float32 => {
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(data_ptr.cast::<f32>(), count)
+                                };
+                                f32_to_stereo_pcm16_le(slice, channels, &mut scratch);
+                            }
+                            WasapiSampleFormat::Pcm16 => {
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(data_ptr.cast::<i16>(), count)
+                                };
+                                i16_to_stereo_pcm16_le(slice, channels, &mut scratch);
+                            }
+                            WasapiSampleFormat::Pcm32 => {
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(data_ptr.cast::<i32>(), count)
+                                };
+                                i32_to_stereo_pcm16_le(slice, channels, &mut scratch);
+                            }
+                            WasapiSampleFormat::Unsupported => {
+                                scratch.resize((frames_avail as usize) * 4, 0);
+                            }
+                        }
+                    }
+
+                    unsafe {
+                        let _ = capture.ReleaseBuffer(frames_avail);
+                    }
+
+                    let pts_us = started.elapsed().as_micros() as u64;
+                    for (hdr, payload) in packetizer.push_and_drain(&scratch, pts_us) {
+                        on_packet(hdr, payload);
+                    }
+                    next_frames = match unsafe { capture.GetNextPacketSize() } {
+                        Ok(n) => n,
+                        Err(_) => {
+                            needs_reopen = true;
+                            break;
+                        }
+                    };
+                }
+            }
+
+            unsafe {
+                let _ = client.Stop();
+            }
+            if needs_reopen && running.load(Ordering::SeqCst) {
+                sleep_interruptible(running, Duration::from_millis(120));
             }
         }
 
-        unsafe {
-            let _ = client.Stop();
-        }
         Ok(())
     }
 }
@@ -361,5 +534,40 @@ mod tests {
         ctrl.stop();
         assert!(!ctrl.is_running());
         drop(ctrl);
+    }
+
+    #[test]
+    fn classifies_extensible_pcm32_vs_float32_and_resyncs_pts_past_40ms() {
+        assert_eq!(
+            classify_wasapi_sample_format(0xFFFE, 32, Some(3)),
+            WasapiSampleFormat::Float32
+        );
+        assert_eq!(
+            classify_wasapi_sample_format(0xFFFE, 32, Some(1)),
+            WasapiSampleFormat::Pcm32
+        );
+        assert_eq!(
+            classify_wasapi_sample_format(0xFFFE, 16, Some(1)),
+            WasapiSampleFormat::Pcm16
+        );
+        assert_eq!(
+            classify_wasapi_sample_format(0xFFFE, 32, None),
+            WasapiSampleFormat::Unsupported
+        );
+
+        let mut out = Vec::new();
+        i32_to_stereo_pcm16_le(&[16_384 << 16, -16_384 << 16], 2, &mut out);
+        assert_eq!(
+            out,
+            [16_384i16.to_le_bytes(), (-16_384i16).to_le_bytes()].concat()
+        );
+
+        let mut pkt = AudioPacketizer::default();
+        let pcm = vec![0u8; PACKET_BYTES];
+        let p1 = pkt.push_and_drain(&pcm, 20_000);
+        assert_eq!(p1[0].0.pts_us, 20_000);
+        // After a 120ms silent pause (> 40ms), PTS must resync to wall-clock instead of lagging behind
+        let p2 = pkt.push_and_drain(&pcm, 160_000);
+        assert_eq!(p2[0].0.pts_us, 160_000);
     }
 }

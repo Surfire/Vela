@@ -49,6 +49,7 @@ use vela_win::windows_mgr::interaction::{
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SESSION_AGENT_MUTEX_NAME: &str = r"Global\VelaWinSessionAgent";
+const DESKTOP_HOST_MUTEX_NAME: &str = r"Local\VelaWinHost";
 const SERVICE_STATE_MAX_AGE_MS: u64 = 15_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -386,6 +387,10 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn active_display_device_name(&self) -> Option<String> {
         self.vdd.active_device_name()
+    }
+
+    fn is_active_display_hdr(&self, target_device_name: Option<&str>) -> bool {
+        vela_win::capture::is_display_hdr(self.prefer_virtual(), target_device_name)
     }
 
     fn restore_virtual_display(&self) {
@@ -987,13 +992,23 @@ fn main() -> Result<()> {
     let is_service_agent = opts.session_agent || service::is_running_as_system();
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
 
-    // Single-instance coordination for `--session-agent` (prevents duplicate SYSTEM agents during
-    // rapid console/RDP session transitions).
+    // Single-instance coordination:
+    // - `--session-agent` holds `Global\VelaWinSessionAgent` across console/RDP transitions.
+    // - Normal GUI / Service Companion holds `Local\VelaWinHost` (matching Inno Setup `AppMutex`)
+    //   so upgrades detect running GUI instances and users never spawn duplicate tray icons.
     let _instance_guard = if opts.session_agent {
         match acquire_single_instance_guard(SESSION_AGENT_MUTEX_NAME)? {
             Some(guard) => Some(guard),
             None => {
                 info!("Another Vela --session-agent instance is already active; exiting cleanly.");
+                return Ok(());
+            }
+        }
+    } else if is_normal_gui {
+        match acquire_single_instance_guard(DESKTOP_HOST_MUTEX_NAME)? {
+            Some(guard) => Some(guard),
+            None => {
+                info!("Another Vela desktop host instance is already running; exiting cleanly.");
                 return Ok(());
             }
         }
@@ -1095,13 +1110,15 @@ fn main() -> Result<()> {
 
     let _usb_watcher = UsbAdbBridgeWatcher::start(DEFAULT_USB_BRIDGE_PORT);
 
-    let _mdns = match MdnsAdvertiser::start(&host_name, actual_port, &fp, &lan_ip, &ts_ip) {
-        Ok(adv) => Some(adv),
-        Err(err) => {
-            warn!("mDNS advertiser unavailable: {err}");
-            None
-        }
-    };
+    let mdns_holder: Arc<Mutex<Option<MdnsAdvertiser>>> = Arc::new(Mutex::new(
+        match MdnsAdvertiser::start(&host_name, actual_port, &fp, &lan_ip, &ts_ip) {
+            Ok(adv) => Some(adv),
+            Err(err) => {
+                warn!("mDNS advertiser unavailable: {err}");
+                None
+            }
+        },
+    ));
 
     let (status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
     let (host_clip_tx, _) = broadcast::channel::<String>(16);
@@ -1116,38 +1133,46 @@ fn main() -> Result<()> {
 
     let _service_state_cleanup = ServiceStateCleanupGuard(is_service_agent);
     let service_state_task = if is_service_agent {
-        let vdd_driver = vela_win::ui_window::format_vdd_driver_label(
+        let initial_vdd_driver = vela_win::ui_window::format_vdd_driver_label(
             vela_win::display::vdd::detect_installed_vdd_driver(),
         )
         .to_string();
-        let build_state = {
+        let make_state = {
             let host_name = host_name.clone();
-            let lan_ip = lan_ip.clone();
-            let ts_ip = ts_ip.clone();
             let fp = fp.clone();
             let p2p_endpoint_id = p2p_endpoint_id.clone();
             let server_for_state = Arc::clone(&server);
-            move |snap: &SessionStatusSnapshot| config::ServiceRuntimeState {
-                host_name: host_name.clone(),
-                lan_ip: lan_ip.clone(),
-                tailscale_ip: ts_ip.clone(),
-                port: actual_port,
-                fingerprint: fp.clone(),
-                p2p_endpoint_id: p2p_endpoint_id.clone(),
-                pairing_token: Some(server_for_state.pairing_token()),
-                vdd_driver: vdd_driver.clone(),
-                connected: snap.connected,
-                client_name: snap.client_name.clone(),
-                rtt_ms: snap.rtt_ms,
-                bitrate_kbps: snap.bitrate_kbps,
-                updated_unix_ms: config::current_unix_ms(),
+            move |snap: &SessionStatusSnapshot, cur_lan: &str, cur_ts: &str, cur_vdd: &str| {
+                config::ServiceRuntimeState {
+                    host_name: host_name.clone(),
+                    lan_ip: cur_lan.to_string(),
+                    tailscale_ip: cur_ts.to_string(),
+                    port: actual_port,
+                    fingerprint: fp.clone(),
+                    p2p_endpoint_id: p2p_endpoint_id.clone(),
+                    pairing_token: Some(server_for_state.pairing_token()),
+                    vdd_driver: cur_vdd.to_string(),
+                    connected: snap.connected,
+                    client_name: snap.client_name.clone(),
+                    rtt_ms: snap.rtt_ms,
+                    bitrate_kbps: snap.bitrate_kbps,
+                    updated_unix_ms: config::current_unix_ms(),
+                }
             }
         };
-        let initial = build_state(&status_rx.borrow());
+        let initial = make_state(&status_rx.borrow(), &lan_ip, &ts_ip, &initial_vdd_driver);
         if let Err(err) = config::write_service_state(&initial) {
             warn!("failed to write initial service-state.json: {err:#}");
         }
         let mut state_rx = status_rx.clone();
+        let mut cur_lan = lan_ip.clone();
+        let mut cur_ts = ts_ip.clone();
+        let mut cur_vdd = initial_vdd_driver;
+        let mdns_ref = Arc::clone(&mdns_holder);
+        let cfg_ref = Arc::clone(&config_arc);
+        let prefer_vdd_ref = Arc::clone(&prefer_virtual_flag);
+        let mdns_host = host_name.clone();
+        let mdns_fp = fp.clone();
         Some(rt.spawn(async move {
             let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1159,14 +1184,50 @@ fn main() -> Result<()> {
                             break;
                         }
                         let snap = state_rx.borrow().clone();
-                        let state = build_state(&snap);
+                        let state = make_state(&snap, &cur_lan, &cur_ts, &cur_vdd);
                         if let Err(err) = config::write_service_state(&state) {
                             warn!("failed to update service-state.json: {err:#}");
                         }
                     }
                     _ = heartbeat.tick() => {
+                        // Re-probe live LAN/Tailscale IPs, VDD driver status, and interactive user
+                        // HostConfig every 5s so boot-time races (DHCP/Tailscale/login after
+                        // service startup) and Companion GUI config saves converge automatically.
+                        let (fresh_lan, fresh_ts) = pairing::detect_local_ipv4s();
+                        if fresh_lan != cur_lan || fresh_ts != cur_ts {
+                            info!(
+                                "VelaHostService network interfaces updated: lan='{}' -> '{}', ts='{}' -> '{}'",
+                                cur_lan, fresh_lan, cur_ts, fresh_ts
+                            );
+                            cur_lan = fresh_lan;
+                            cur_ts = fresh_ts;
+                            if let Ok(mut guard) = mdns_ref.lock() {
+                                *guard = None;
+                                match MdnsAdvertiser::start(
+                                    &mdns_host,
+                                    actual_port,
+                                    &mdns_fp,
+                                    &cur_lan,
+                                    &cur_ts,
+                                ) {
+                                    Ok(adv) => *guard = Some(adv),
+                                    Err(err) => warn!("mDNS advertiser rebind failed: {err}"),
+                                }
+                            }
+                        }
+                        cur_vdd = vela_win::ui_window::format_vdd_driver_label(
+                            vela_win::display::vdd::detect_installed_vdd_driver(),
+                        )
+                        .to_string();
+                        if let Ok(reloaded) = HostConfig::load_default() {
+                            prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
+                            if let Ok(mut guard) = cfg_ref.write() {
+                                *guard = reloaded;
+                            }
+                        }
+
                         let snap = state_rx.borrow().clone();
-                        let state = build_state(&snap);
+                        let state = make_state(&snap, &cur_lan, &cur_ts, &cur_vdd);
                         if let Err(err) = config::write_service_state(&state) {
                             warn!("failed to refresh service-state.json heartbeat: {err:#}");
                         }

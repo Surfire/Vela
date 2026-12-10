@@ -117,6 +117,7 @@ pub(crate) mod win32 {
             frame_pool: Direct3D11CaptureFramePool,
             session: GraphicsCaptureSession,
             last_capture_frame: Option<Direct3D11CaptureFrame>,
+            expected_size: SizeInt32,
         },
         DxgiDupl {
             duplication: IDXGIOutputDuplication,
@@ -153,6 +154,7 @@ pub(crate) mod win32 {
                 frame_pool,
                 session,
                 last_capture_frame,
+                ..
             } = self
             {
                 *last_capture_frame = None;
@@ -170,6 +172,7 @@ pub(crate) mod win32 {
                 Self::Wgc {
                     frame_pool,
                     last_capture_frame,
+                    expected_size,
                     ..
                 } => {
                     let mut latest_frame = None;
@@ -177,6 +180,18 @@ pub(crate) mod win32 {
                         latest_frame = Some(frame);
                     }
                     if let Some(frame) = latest_frame {
+                        let content_size = frame.ContentSize()?;
+                        if content_size.Width != expected_size.Width
+                            || content_size.Height != expected_size.Height
+                        {
+                            anyhow::bail!(
+                                "WGC capture ContentSize changed from {}x{} to {}x{}; reopening capture pipeline",
+                                expected_size.Width,
+                                expected_size.Height,
+                                content_size.Width,
+                                content_size.Height
+                            );
+                        }
                         let surface = frame.Surface()?;
                         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
                         let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }?;
@@ -368,6 +383,7 @@ pub(crate) mod win32 {
                 frame_pool,
                 session,
                 last_capture_frame: None,
+                expected_size: item_size,
             },
             mon_w,
             mon_h,

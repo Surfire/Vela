@@ -671,7 +671,7 @@ fn check_for_updates_inner(
 ) -> Result<UpdateCheckOutcome> {
     // Tier 1: Direct GitHub Releases (zero CDN/mirror traffic when healthy).
     match check_direct_github(current_version, channel) {
-        Ok(outcome) => return Ok(outcome),
+        Ok(outcome) => Ok(outcome),
         Err(direct_err) => {
             // Never silently bypass a cryptographic signature verification failure.
             let msg = direct_err.to_string().to_ascii_lowercase();
@@ -897,7 +897,7 @@ pub fn download_and_verify_installer(
             };
             let _ = fs::remove_file(&final_path);
             fs::rename(&part_path, &final_path).context("failed to finalize verified installer")?;
-            return Ok((final_path, status));
+            Ok((final_path, status))
         }
         Err(direct_err) => {
             let _ = fs::remove_file(&part_path);

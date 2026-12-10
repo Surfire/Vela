@@ -466,11 +466,11 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE,
         GetAncestor, GetClassLongPtrW, GetClassNameW, GetIconInfo, GetShellWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
-        ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-        PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_GETICON, WS_CHILD,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
+        IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_RESTORE,
+        SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+        ShowWindow, WINDOWPLACEMENT, WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -715,15 +715,31 @@ mod windows_impl {
         if hwnd.0.is_null() {
             return None;
         }
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        let is_iconic_or_zoomed = unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() };
+        let rect = if is_iconic_or_zoomed {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+                wp.rcNormalPosition
+            } else {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+                r
+            }
+        } else {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+            r
+        };
         let orig = SavedWindowRect {
             left: rect.left,
             top: rect.top,
             width: (rect.right - rect.left).max(320),
             height: (rect.bottom - rect.top).max(240),
         };
-        if unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
+        if is_iconic_or_zoomed {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }

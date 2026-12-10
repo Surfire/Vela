@@ -34,7 +34,8 @@ pub use workspace_profile::{
 };
 
 use crate::capture::{
-    CaptureControl, EncodedStillFrame, EncodedVideoFrame, VideoColorMode, compute_encode_dimensions,
+    CaptureColorProfile, CaptureControl, EncodedStillFrame, EncodedVideoFrame, VideoColorMode,
+    compute_encode_dimensions, resolve_capture_color_profile,
 };
 use crate::clipboard::ClipboardDedupRing;
 use crate::display::DisplayModeStatus;
@@ -57,7 +58,7 @@ use vela_protocol::{
     AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket,
     InputEvent, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo, WindowThumbnailEntry,
 };
-use vela_transport::abr::ABR_HARD_MAX_KBPS;
+use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::{AbrController, VelaServer, VelaSession};
 
 /// Maximum decoded clipboard image size (16 MiB).
@@ -209,6 +210,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     }
     fn active_display_device_name(&self) -> Option<String> {
         None
+    }
+    fn is_active_display_hdr(&self, _target_device_name: Option<&str>) -> bool {
+        false
     }
     fn restore_virtual_display(&self) {}
 
@@ -424,12 +428,31 @@ impl Drop for LockGdiPump {
     }
 }
 
-/// Maps active `VideoColorMode` to honest `DisplayChanged` color space metadata.
-fn display_color_metadata_for_mode(mode: VideoColorMode) -> (Option<String>, Option<String>) {
-    match mode {
-        VideoColorMode::Hdr10Bit420 => (Some("bt2020".to_string()), Some("pq".to_string())),
-        VideoColorMode::Sdr8Bit420 => (Some("bt709".to_string()), Some("srgb".to_string())),
-        VideoColorMode::Auto | VideoColorMode::Chroma444 => (None, None),
+/// Gates requested [`VideoColorMode`] against client 10-bit HEVC capability so non-10-bit clients
+/// never receive Main10 P010 streams (including under `Auto` on Windows 11 HDR desktops).
+fn effective_video_color_mode(
+    requested: VideoColorMode,
+    client_supports_hevc_10bit: Option<bool>,
+) -> VideoColorMode {
+    if client_supports_hevc_10bit == Some(false) {
+        match requested {
+            VideoColorMode::Auto | VideoColorMode::Hdr10Bit420 => VideoColorMode::Sdr8Bit420,
+            VideoColorMode::Sdr8Bit420 | VideoColorMode::Chroma444 => requested,
+        }
+    } else {
+        requested
+    }
+}
+
+/// Maps a resolved [`CaptureColorProfile`] to honest `DisplayChanged` color space metadata so
+/// Android SurfaceFlinger / MediaCodec switches between BT.2020 PQ HDR10 and BT.709 SDR accurately.
+fn display_color_metadata_for_profile(
+    profile: CaptureColorProfile,
+) -> (Option<String>, Option<String>) {
+    if profile.is_hdr_pq() {
+        (Some("bt2020".to_string()), Some("pq".to_string()))
+    } else {
+        (Some("bt709".to_string()), Some("sdr".to_string()))
     }
 }
 
@@ -575,6 +598,8 @@ impl ActiveVideoHandles {
         platform: &Arc<dyn HostPlatform>,
         req: VideoSessionRequest,
         telemetry: Option<Arc<SessionTelemetry>>,
+        abr: Arc<Mutex<AbrController>>,
+        latest_abr: Arc<Mutex<AbrAction>>,
     ) {
         self.stop().await;
 
@@ -597,7 +622,22 @@ impl ActiveVideoHandles {
                         Ordering::Relaxed,
                     );
                     match sess_v.send_video_frame(frame.header, frame.payload).await {
-                        Ok(true) => ctrl_v.request_keyframe(),
+                        Ok(true) => {
+                            let sample = TransportStatsSample {
+                                rtt: sess_v.rtt(),
+                                ..TransportStatsSample::default()
+                            };
+                            let action = abr
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .on_network_sample(sample, true);
+                            if let Ok(mut slot) = latest_abr.lock() {
+                                *slot = action;
+                            }
+                            ctrl_v.set_target_bitrate_kbps(action.target_bitrate_kbps);
+                            ctrl_v.set_target_fps(action.target_fps);
+                            ctrl_v.request_keyframe();
+                        }
                         Ok(false) => {}
                         Err(_) => break,
                     }
@@ -671,7 +711,15 @@ pub async fn handle_session(
     } else {
         20_000u32
     };
-    let mut abr = AbrController::with_caps(initial_bitrate_kbps, ABR_HARD_MAX_KBPS, 60);
+    let abr = Arc::new(Mutex::new(AbrController::with_caps(
+        initial_bitrate_kbps,
+        ABR_HARD_MAX_KBPS,
+        60,
+    )));
+    let latest_abr = Arc::new(Mutex::new(AbrAction {
+        target_bitrate_kbps: initial_bitrate_kbps,
+        target_fps: 60,
+    }));
     let pending_offers = PendingFileOfferRegistry::new();
     let sent_icon_bundles = Arc::new(Mutex::new(HashSet::<String>::new()));
     let session_start = Instant::now();
@@ -708,6 +756,7 @@ pub async fn handle_session(
         Arc::clone(&session),
         Arc::clone(&platform),
         session_start,
+        Arc::clone(&is_locked_flag),
         Arc::clone(&last_remote_input_ms),
     );
     let file_accept_task = file_transfer::spawn_file_accept_task(
@@ -849,6 +898,57 @@ pub async fn handle_session(
     };
 
     let mut video_handles = ActiveVideoHandles::new();
+    let abr_task = {
+        let sess_abr = Arc::clone(&session);
+        let abr_ref = Arc::clone(&abr);
+        let latest_ref = Arc::clone(&latest_abr);
+        let ctrl_ref = Arc::clone(&video_handles.shared_ctrl);
+        let status_tx_abr = status_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut prev_stats = sess_abr.connection_stats_snapshot();
+            let mut last_applied: Option<AbrAction> = None;
+            loop {
+                tick.tick().await;
+                if sess_abr.is_closed() {
+                    break;
+                }
+                let rtt = sess_abr.rtt();
+                let cur_stats = sess_abr.connection_stats_snapshot();
+                let sample = TransportStatsSample {
+                    rtt,
+                    lost_packets_delta: cur_stats.0.saturating_sub(prev_stats.0),
+                    sent_packets_delta: cur_stats.1.saturating_sub(prev_stats.1),
+                    congestion_events_delta: cur_stats.2.saturating_sub(prev_stats.2),
+                };
+                prev_stats = cur_stats;
+
+                let action = abr_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_network_sample(sample, false);
+                if let Ok(mut slot) = latest_ref.lock() {
+                    *slot = action;
+                }
+                if last_applied != Some(action) {
+                    last_applied = Some(action);
+                    if let Ok(guard) = ctrl_ref.lock()
+                        && let Some(ctrl) = guard.as_ref()
+                    {
+                        ctrl.set_target_bitrate_kbps(action.target_bitrate_kbps);
+                        ctrl.set_target_fps(action.target_fps);
+                    }
+                    let rtt_ms = (rtt.as_micros().min(u32::MAX as u128) as u32 / 1000).max(1);
+                    status_tx_abr.send_modify(|s| {
+                        s.rtt_ms = rtt_ms;
+                        s.bitrate_kbps = action.target_bitrate_kbps;
+                    });
+                }
+            }
+        })
+    };
     let mut audio_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut cursor_pump_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_app_pump_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -856,6 +956,7 @@ pub async fn handle_session(
     let mut input_state = SessionInputState::new(session_start);
 
     let mut client_cursor_enabled = false;
+    let mut client_supports_hevc_10bit: Option<bool> = None;
     let mut has_completed_hello = false;
     let mut active_profile_key = String::new();
     let mut restored_profile = false;
@@ -868,6 +969,8 @@ pub async fn handle_session(
     let mut current_req_orientation = Orientation::Landscape;
     let mut current_enc_width: u16 = 1920;
     let mut current_enc_height: u16 = 1080;
+    let mut current_enc_scale: u8 = 1;
+    let mut current_enc_orientation = Orientation::Landscape;
     let mut current_target_hz: u16 = 60;
     let mut active_device_name: Option<String> = None;
 
@@ -934,7 +1037,9 @@ pub async fn handle_session(
                         current_target_hz = saved.target_refresh_hz.clamp(30, 120);
                         current_color_mode = saved.color_mode_enum();
                         current_req_scale = saved.preferred_scale.clamp(1, 3);
-                        abr.set_caps(ABR_HARD_MAX_KBPS, current_target_hz as u8);
+                        abr.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_caps(ABR_HARD_MAX_KBPS, current_target_hz as u8);
                         restored_profile = true;
                         info!(
                             "Restored workspace profile for '{}': placement={}, hz={}, color={}, scale={}",
@@ -974,6 +1079,8 @@ pub async fn handle_session(
                         );
                     current_enc_width = enc_w;
                     current_enc_height = enc_h;
+                    current_enc_scale = resolved_scale;
+                    current_enc_orientation = resolved_orientation;
                     active_device_name = resolved_dev;
                     has_vdd_flag.store(
                         active_device_name.is_some()
@@ -1129,28 +1236,61 @@ pub async fn handle_session(
                         }));
                     }
 
+                    let effective_color =
+                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    let desktop_is_hdr =
+                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let resolved_profile = resolve_capture_color_profile(
+                        prefer_codec,
+                        effective_color,
+                        desktop_is_hdr,
+                    );
+                    if resolved_profile.is_hdr_pq() {
+                        let (color_primaries, color_transfer) =
+                            display_color_metadata_for_profile(resolved_profile);
+                        session
+                            .send_control(&ControlMessage::DisplayChanged {
+                                width: enc_w,
+                                height: enc_h,
+                                scale: resolved_scale,
+                                orientation: resolved_orientation,
+                                color_primaries,
+                                color_transfer,
+                            })
+                            .await?;
+                    }
+
+                    let abr_max_fps = abr.lock().unwrap_or_else(|e| e.into_inner()).max_fps();
                     let req = VideoSessionRequest {
                         width: enc_w,
                         height: enc_h,
-                        fps: abr.max_fps(),
+                        fps: abr_max_fps,
                         bitrate_kbps: initial_bitrate_kbps,
                         codec: prefer_codec,
                         hide_cursor: client_cursor_enabled,
-                        color_mode: current_color_mode,
+                        color_mode: effective_color,
                         target_device_name: active_device_name.clone(),
                     };
                     video_handles
-                        .restart(&session, &platform, req, telemetry.clone())
+                        .restart(
+                            &session,
+                            &platform,
+                            req,
+                            telemetry.clone(),
+                            Arc::clone(&abr),
+                            Arc::clone(&latest_abr),
+                        )
                         .await;
                     has_completed_hello = true;
 
                     info!(
-                        "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, color={}, device={:?}, usb={})",
+                        "Vela Windows session handshake complete with '{}' ({}x{}, codec={:?}, color={}, profile={}, device={:?}, usb={})",
                         client_name,
                         enc_w,
                         enc_h,
                         prefer_codec,
-                        current_color_mode.as_wire(),
+                        effective_color.as_wire(),
+                        resolved_profile.label(),
                         active_device_name,
                         is_usb_loopback
                     );
@@ -1158,9 +1298,15 @@ pub async fn handle_session(
                 ControlMessage::ClientCapabilities {
                     max_refresh_hz,
                     display_placement,
+                    supports_hevc_10bit,
                     supports_client_cursor,
                     ..
                 } => {
+                    let prev_effective_color =
+                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    client_supports_hevc_10bit = Some(supports_hevc_10bit);
+                    let new_effective_color =
+                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     let cap_fps = max_refresh_hz.clamp(30, 120) as u8;
                     if restored_profile {
                         // Preserve saved per-device refresh preference while honoring device ceiling.
@@ -1169,11 +1315,54 @@ pub async fn handle_session(
                         current_target_hz = u16::from(cap_fps);
                     }
                     let effective_fps = current_target_hz.clamp(30, 120) as u8;
-                    abr.set_caps(ABR_HARD_MAX_KBPS, effective_fps);
+                    abr.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_caps(ABR_HARD_MAX_KBPS, effective_fps);
                     client_cursor_enabled = supports_client_cursor;
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.set_target_fps(effective_fps);
                         ctrl.set_hide_cursor(supports_client_cursor);
+                    }
+                    if has_completed_hello && new_effective_color != prev_effective_color {
+                        let desktop_is_hdr =
+                            platform.is_active_display_hdr(active_device_name.as_deref());
+                        let new_profile = resolve_capture_color_profile(
+                            current_codec,
+                            new_effective_color,
+                            desktop_is_hdr,
+                        );
+                        let (color_primaries, color_transfer) =
+                            display_color_metadata_for_profile(new_profile);
+                        session
+                            .send_control(&ControlMessage::DisplayChanged {
+                                width: current_enc_width,
+                                height: current_enc_height,
+                                scale: current_enc_scale,
+                                orientation: current_enc_orientation,
+                                color_primaries,
+                                color_transfer,
+                            })
+                            .await?;
+                        let req = VideoSessionRequest {
+                            width: current_enc_width,
+                            height: current_enc_height,
+                            fps: effective_fps,
+                            bitrate_kbps: status.bitrate_kbps,
+                            codec: current_codec,
+                            hide_cursor: client_cursor_enabled,
+                            color_mode: new_effective_color,
+                            target_device_name: active_device_name.clone(),
+                        };
+                        video_handles
+                            .restart(
+                                &session,
+                                &platform,
+                                req,
+                                telemetry.clone(),
+                                Arc::clone(&abr),
+                                Arc::clone(&latest_abr),
+                            )
+                            .await;
                     }
 
                     if !restored_profile && !display_placement.trim().is_empty() {
@@ -1239,7 +1428,9 @@ pub async fn handle_session(
                 ControlMessage::RefreshRateControl { target_hz } => {
                     let cap_fps = target_hz.clamp(30, 120) as u8;
                     current_target_hz = u16::from(cap_fps);
-                    abr.set_caps(ABR_HARD_MAX_KBPS, cap_fps);
+                    abr.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_caps(ABR_HARD_MAX_KBPS, cap_fps);
                     persist_profile(
                         &profile_store,
                         &active_profile_key,
@@ -1291,8 +1482,21 @@ pub async fn handle_session(
                             if enc_w != current_enc_width || enc_h != current_enc_height {
                                 current_enc_width = enc_w;
                                 current_enc_height = enc_h;
+                                current_enc_scale = resolved_scale;
+                                current_enc_orientation = resolved_orientation;
+                                let eff_color = effective_video_color_mode(
+                                    current_color_mode,
+                                    client_supports_hevc_10bit,
+                                );
+                                let desktop_is_hdr =
+                                    platform.is_active_display_hdr(active_device_name.as_deref());
+                                let profile = resolve_capture_color_profile(
+                                    current_codec,
+                                    eff_color,
+                                    desktop_is_hdr,
+                                );
                                 let (color_primaries, color_transfer) =
-                                    display_color_metadata_for_mode(current_color_mode);
+                                    display_color_metadata_for_profile(profile);
                                 session
                                     .send_control(&ControlMessage::DisplayChanged {
                                         width: enc_w,
@@ -1313,11 +1517,21 @@ pub async fn handle_session(
                             bitrate_kbps: status.bitrate_kbps,
                             codec: current_codec,
                             hide_cursor: client_cursor_enabled,
-                            color_mode: current_color_mode,
+                            color_mode: effective_video_color_mode(
+                                current_color_mode,
+                                client_supports_hevc_10bit,
+                            ),
                             target_device_name: active_device_name.clone(),
                         };
                         video_handles
-                            .restart(&session, &platform, req, telemetry.clone())
+                            .restart(
+                                &session,
+                                &platform,
+                                req,
+                                telemetry.clone(),
+                                Arc::clone(&abr),
+                                Arc::clone(&latest_abr),
+                            )
                             .await;
                     }
 
@@ -1327,7 +1541,12 @@ pub async fn handle_session(
                 }
                 ControlMessage::VideoQualityControl { color_mode } => {
                     let parsed = VideoColorMode::from_wire(&color_mode);
-                    abr.set_caps(ABR_HARD_MAX_KBPS, abr.max_fps());
+                    let abr_max_fps = {
+                        let mut guard = abr.lock().unwrap_or_else(|e| e.into_inner());
+                        let fps = guard.max_fps();
+                        guard.set_caps(ABR_HARD_MAX_KBPS, fps);
+                        fps
+                    };
                     let changed = parsed != current_color_mode;
                     current_color_mode = parsed;
                     persist_profile(
@@ -1340,18 +1559,48 @@ pub async fn handle_session(
                     );
                     if changed {
                         if has_completed_hello {
+                            let effective_color = effective_video_color_mode(
+                                current_color_mode,
+                                client_supports_hevc_10bit,
+                            );
+                            let desktop_is_hdr =
+                                platform.is_active_display_hdr(active_device_name.as_deref());
+                            let profile = resolve_capture_color_profile(
+                                current_codec,
+                                effective_color,
+                                desktop_is_hdr,
+                            );
+                            let (color_primaries, color_transfer) =
+                                display_color_metadata_for_profile(profile);
+                            session
+                                .send_control(&ControlMessage::DisplayChanged {
+                                    width: current_enc_width,
+                                    height: current_enc_height,
+                                    scale: current_enc_scale,
+                                    orientation: current_enc_orientation,
+                                    color_primaries,
+                                    color_transfer,
+                                })
+                                .await?;
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
-                                fps: abr.max_fps(),
+                                fps: abr_max_fps,
                                 bitrate_kbps: status.bitrate_kbps,
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
-                                color_mode: current_color_mode,
+                                color_mode: effective_color,
                                 target_device_name: active_device_name.clone(),
                             };
                             video_handles
-                                .restart(&session, &platform, req, telemetry.clone())
+                                .restart(
+                                    &session,
+                                    &platform,
+                                    req,
+                                    telemetry.clone(),
+                                    Arc::clone(&abr),
+                                    Arc::clone(&latest_abr),
+                                )
                                 .await;
                         }
                     } else if let Some(ctrl) = video_handles.control() {
@@ -1581,6 +1830,8 @@ pub async fn handle_session(
                         );
                     current_enc_width = enc_w;
                     current_enc_height = enc_h;
+                    current_enc_scale = resolved_scale;
+                    current_enc_orientation = resolved_orientation;
                     active_device_name = resolved_dev;
                     has_vdd_flag.store(
                         active_device_name.is_some()
@@ -1589,8 +1840,17 @@ pub async fn handle_session(
                         Ordering::Relaxed,
                     );
 
+                    let effective_color =
+                        effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
+                    let desktop_is_hdr =
+                        platform.is_active_display_hdr(active_device_name.as_deref());
+                    let profile = resolve_capture_color_profile(
+                        current_codec,
+                        effective_color,
+                        desktop_is_hdr,
+                    );
                     let (color_primaries, color_transfer) =
-                        display_color_metadata_for_mode(current_color_mode);
+                        display_color_metadata_for_profile(profile);
                     session
                         .send_control(&ControlMessage::DisplayChanged {
                             width: enc_w,
@@ -1610,18 +1870,26 @@ pub async fn handle_session(
                     }
 
                     if has_completed_hello {
+                        let abr_max_fps = abr.lock().unwrap_or_else(|e| e.into_inner()).max_fps();
                         let req = VideoSessionRequest {
                             width: enc_w,
                             height: enc_h,
-                            fps: abr.max_fps(),
+                            fps: abr_max_fps,
                             bitrate_kbps: status.bitrate_kbps,
                             codec: current_codec,
                             hide_cursor: client_cursor_enabled,
-                            color_mode: current_color_mode,
+                            color_mode: effective_color,
                             target_device_name: active_device_name.clone(),
                         };
                         video_handles
-                            .restart(&session, &platform, req, telemetry.clone())
+                            .restart(
+                                &session,
+                                &platform,
+                                req,
+                                telemetry.clone(),
+                                Arc::clone(&abr),
+                                Arc::clone(&latest_abr),
+                            )
                             .await;
                     }
                 }
@@ -1684,7 +1952,7 @@ pub async fn handle_session(
                     let ping_start = Instant::now();
                     let rtt = session.rtt();
                     let rtt_us = rtt.as_micros().min(u32::MAX as u128) as u32;
-                    let action = abr.on_sample(rtt, false);
+                    let action = *latest_abr.lock().unwrap_or_else(|e| e.into_inner());
                     status.rtt_ms = (rtt_us / 1000).max(1);
                     status.bitrate_kbps = action.target_bitrate_kbps;
                     let _ = status_tx.send(status.clone());
@@ -1719,6 +1987,7 @@ pub async fn handle_session(
     .await;
 
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
+    abr_task.abort();
     fast_input_task.abort();
     file_accept_task.abort();
     client_mic_task.abort();
@@ -2771,6 +3040,14 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::DisplayChanged {
+                color_primaries: Some(ref p),
+                color_transfer: Some(ref t),
+                ..
+            } if p == "bt2020" && t == "pq"
+        ));
         let ten_bit_video = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
             .await
             .unwrap()

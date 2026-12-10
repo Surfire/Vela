@@ -346,14 +346,24 @@ impl SessionInputState {
 }
 
 /// Spawns the dedicated binary `FastInputPacket` (`0x05`) receiver task for one `VelaSession`.
+/// Suppresses cursor/pointer injection while Windows is locked (`WinSta0\Winlogon`) or while local
+/// physical HID is actively protected (`FocusDecision::RequireBorrow`) so remote touch/mouse moves
+/// never hijack the physical Windows user's cursor.
 pub(crate) fn spawn_fast_input_task(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
     session_start: Instant,
+    is_locked_flag: Arc<AtomicBool>,
     last_remote_input_ms: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok(pkt) = session.recv_fast_input().await {
+            if is_locked_flag.load(Ordering::Relaxed) {
+                continue;
+            }
+            if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                continue;
+            }
             last_remote_input_ms.store(elapsed_ms(session_start).max(1), Ordering::Relaxed);
             platform.record_remote_input();
             platform.inject_fast_input(&pkt);

@@ -625,6 +625,7 @@ pub fn evaluate_click(
 #[derive(Default, Debug)]
 struct FocusArbitratorState {
     last_remote_tick_ms: u64,
+    last_verified_local_hid_ms: u64,
     borrow_lease_until_ms: u64,
 }
 
@@ -651,9 +652,40 @@ impl FocusArbitrator {
         }
     }
 
-    /// Convenience wrapper using the current OS monotonic tick clock.
+    /// Samples `last_input_tick_ms` (from `GetLastInputInfo`) *before* stamping `now_tick_ms` as
+    /// synthetic remote input, latching `last_verified_local_hid_ms` whenever physical local HID
+    /// occurred beyond the previous remote grace window. Prevents rapid `FastInput` pointer moves
+    /// from self-poisoning `GetLastInputInfo` and defeating `FocusRequiredNotice`.
+    pub fn record_remote_input_with_lii(&self, last_input_tick_ms: u64, now_tick_ms: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            let is_local_human = if st.last_remote_tick_ms == 0 {
+                last_input_tick_ms > 0
+            } else {
+                last_input_tick_ms > st.last_remote_tick_ms.saturating_add(REMOTE_INPUT_GRACE_MS)
+            };
+            if is_local_human {
+                st.last_verified_local_hid_ms =
+                    st.last_verified_local_hid_ms.max(last_input_tick_ms);
+            }
+            st.last_remote_tick_ms = st.last_remote_tick_ms.max(now_tick_ms);
+            if st.borrow_lease_until_ms > 0 && now_tick_ms < st.borrow_lease_until_ms {
+                st.borrow_lease_until_ms = now_tick_ms.saturating_add(BORROW_LEASE_MS);
+            }
+        }
+    }
+
+    /// Convenience wrapper using the current OS monotonic tick clock (latching physical HID first on Windows).
     pub fn record_remote_input_now(&self) {
-        self.record_remote_input(current_tick_ms());
+        #[cfg(windows)]
+        {
+            let now_ms = current_tick_ms();
+            let last_input_ms = windows_impl::last_input_tick_ms(now_ms).unwrap_or(0);
+            self.record_remote_input_with_lii(last_input_ms, now_ms);
+        }
+        #[cfg(not(windows))]
+        {
+            self.record_remote_input(current_tick_ms());
+        }
     }
 
     /// Grants a 10-second active focus-borrow lease starting at `now_tick_ms`.
@@ -680,6 +712,17 @@ impl FocusArbitrator {
         let Ok(st) = self.state.lock() else {
             return FocusDecision::Allow;
         };
+        if force_borrow {
+            return FocusDecision::Allow;
+        }
+        if st.borrow_lease_until_ms > 0 && now_tick_ms < st.borrow_lease_until_ms {
+            return FocusDecision::Allow;
+        }
+        if st.last_verified_local_hid_ms > 0
+            && now_tick_ms.saturating_sub(st.last_verified_local_hid_ms) < LOCAL_HID_PROTECT_MS
+        {
+            return FocusDecision::RequireBorrow;
+        }
         evaluate_click(
             last_input_tick_ms,
             st.last_remote_tick_ms,
@@ -1267,5 +1310,27 @@ mod tests {
         let tick32_before_wrap = u32::MAX - 99; // 150ms earlier
         let lifted = lift_u32_tick_to_u64(tick32_before_wrap, now64);
         assert_eq!(now64 - lifted, 150);
+    }
+
+    #[test]
+    fn fast_remote_pointer_moves_do_not_self_poison_local_hid_protection() {
+        let arb = FocusArbitrator::new();
+        // Remote input at t=10_000
+        arb.record_remote_input_with_lii(0, 10_000);
+        // Physical human moves Windows mouse at t=10_500 (> 10_080).
+        // 5ms later a remote FastInput arrives at t=10_505 and calls record_remote_input_with_lii
+        // BEFORE stamping SendInput: it MUST latch local HID = 10_500!
+        arb.record_remote_input_with_lii(10_500, 10_505);
+        // Even though SendInput subsequently bumped GetLastInputInfo to t=10_506 (within 80ms of
+        // last_remote_tick_ms=10_505), check_click_at MUST still return RequireBorrow during 1500ms!
+        assert_eq!(
+            arb.check_click_at(10_506, 10_600, false),
+            FocusDecision::RequireBorrow
+        );
+        // Once 1500ms elapse after t=10_500 with no new physical HID -> Allow again.
+        assert_eq!(
+            arb.check_click_at(10_506, 12_050, false),
+            FocusDecision::Allow
+        );
     }
 }

@@ -102,9 +102,30 @@ pub fn find_adb_executable() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok();
     let profile = std::env::var("USERPROFILE").ok();
     let pf = std::env::var("ProgramFiles").ok();
-    standard_adb_candidates(local.as_deref(), profile.as_deref(), pf.as_deref())
+    if let Some(found) =
+        standard_adb_candidates(local.as_deref(), profile.as_deref(), pf.as_deref())
+            .into_iter()
+            .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+
+    // When running under LocalSystem (`VelaHostService`), LOCALAPPDATA / USERPROFILE point to
+    // `systemprofile`; also check the currently logged-in interactive user's folders dynamically.
+    let interactive_local = crate::config::resolve_interactive_local_appdata()
+        .map(|p| p.to_string_lossy().into_owned());
+    let interactive_profile =
+        crate::config::resolve_interactive_profile_dir().map(|p| p.to_string_lossy().into_owned());
+    if interactive_local.is_some() || interactive_profile.is_some() {
+        return standard_adb_candidates(
+            interactive_local.as_deref(),
+            interactive_profile.as_deref(),
+            pf.as_deref(),
+        )
         .into_iter()
-        .find(|p| p.is_file())
+        .find(|p| p.is_file());
+    }
+    None
 }
 
 /// Handle for the background USB-C ADB reverse watcher.
@@ -113,19 +134,22 @@ pub struct UsbAdbBridgeWatcher {
 }
 
 impl UsbAdbBridgeWatcher {
-    /// Starts the watcher if `adb` is installed; returns a quiet stopped handle otherwise.
+    /// Starts the watcher if `adb` is installed (or if running under `LocalSystem` service mode
+    /// where the interactive user's `%LOCALAPPDATA%` may not be mounted until after login).
     pub fn start(bridge_port: u16) -> Self {
         let running = Arc::new(AtomicBool::new(false));
-        let Some(adb_path) = find_adb_executable() else {
+        let initial_adb = find_adb_executable();
+        let defer_probe = initial_adb.is_none() && crate::service::is_running_as_system();
+        if initial_adb.is_none() && !defer_probe {
             return Self { running };
-        };
+        }
 
         running.store(true, Ordering::SeqCst);
         let flag = Arc::clone(&running);
         let _ = std::thread::Builder::new()
             .name("vela-win-usb-adb".to_string())
             .spawn(move || {
-                poll_loop(&flag, &adb_path, bridge_port);
+                poll_loop(&flag, initial_adb, bridge_port);
                 flag.store(false, Ordering::SeqCst);
             });
         Self { running }
@@ -158,12 +182,29 @@ fn run_adb_hidden(adb_path: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-fn poll_loop(running: &AtomicBool, adb_path: &Path, bridge_port: u16) {
+fn poll_loop(running: &AtomicBool, mut adb_path: Option<PathBuf>, bridge_port: u16) {
     let mut active_serials: HashSet<String> = HashSet::new();
     let port_spec = format!("tcp:{bridge_port}");
 
     while running.load(Ordering::Relaxed) {
-        if let Some(stdout) = run_adb_hidden(adb_path, &["devices"]) {
+        if adb_path.as_ref().is_none_or(|p| !p.is_file()) {
+            adb_path = find_adb_executable();
+            if adb_path.is_none() {
+                // Re-probe every 10s (in 100ms interruptible slices) until user logs in or adb is installed.
+                for _ in 0..100 {
+                    if !running.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
+        }
+        let Some(ref active_adb) = adb_path else {
+            continue;
+        };
+
+        if let Some(stdout) = run_adb_hidden(active_adb, &["devices"]) {
             let current: HashSet<String> = parse_usb_device_serials(&stdout).into_iter().collect();
             active_serials.retain(|s| current.contains(s));
             let mut newly_attached: Vec<String> =
@@ -174,7 +215,7 @@ fn poll_loop(running: &AtomicBool, adb_path: &Path, bridge_port: u16) {
                     return;
                 }
                 if run_adb_hidden(
-                    adb_path,
+                    active_adb,
                     &["-s", &serial, "reverse", &port_spec, &port_spec],
                 )
                 .is_some()

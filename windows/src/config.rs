@@ -638,7 +638,8 @@ mod windows_security {
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Shell::{
-        FOLDERID_Downloads, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
+        KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
     use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -773,6 +774,14 @@ mod windows_security {
         resolve_interactive_user_folder(&FOLDERID_RoamingAppData)
     }
 
+    pub fn resolve_interactive_local_appdata() -> Option<PathBuf> {
+        resolve_interactive_user_folder(&FOLDERID_LocalAppData)
+    }
+
+    pub fn resolve_interactive_profile_dir() -> Option<PathBuf> {
+        resolve_interactive_user_folder(&FOLDERID_Profile)
+    }
+
     pub fn resolve_interactive_downloads_dir() -> Option<PathBuf> {
         resolve_interactive_user_folder(&FOLDERID_Downloads)
     }
@@ -811,6 +820,32 @@ mod windows_security {
         let _sid_guard = LocalFreeGuard(HLOCAL(sid_pwstr.0.cast()));
         let sid_str = unsafe { sid_pwstr.to_string() }.ok()?;
         super::is_valid_windows_sid(&sid_str).then_some(sid_str)
+    }
+}
+
+/// Resolves the active interactive user's `LocalAppData` directory (returns `None` when no
+/// interactive user is logged in or on non-Windows hosts).
+pub fn resolve_interactive_local_appdata() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_security::resolve_interactive_local_appdata()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Resolves the active interactive user's profile directory (`C:\Users\<User>`) (returns `None`
+/// when no interactive user is logged in or on non-Windows hosts).
+pub fn resolve_interactive_profile_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_security::resolve_interactive_profile_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

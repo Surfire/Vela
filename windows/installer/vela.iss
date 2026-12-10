@@ -97,7 +97,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 ; Elevated `--install-service` stages `vela-win.exe` into `%ProgramFiles%\Vela\vela-win.exe` with
 ; restricted ACLs and registers `VelaHostService` exclusively against that protected path.
-Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Tasks: installservice
+; Runs whenever the user selected `installservice` OR `VelaHostService` is already installed
+; (so upgrades never leave `%ProgramFiles%\Vela\vela-win.exe` on a stale binary).
+Filename: "{app}\vela-win.exe"; Parameters: "--install-service"; StatusMsg: "{cm:InstallingService}"; Flags: runhidden waituntilterminated shellexec; Verb: runas; Check: ShouldInstallOrUpgradeService
 Filename: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases"; Flags: shellexec nowait skipifsilent; Tasks: vddguide
 Filename: "{app}\vela-win.exe"; Description: "{cm:LaunchProgram,Vela Host}"; Flags: nowait postinstall skipifsilent
 
@@ -157,6 +159,11 @@ end;
 function IsVelaServiceInstalled(): Boolean;
 begin
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VelaHostService');
+end;
+
+function ShouldInstallOrUpgradeService(): Boolean;
+begin
+  Result := WizardIsTaskSelected('installservice') or IsVelaServiceInstalled();
 end;
 
 function IsLegacyServiceLockingAppDir(): Boolean;

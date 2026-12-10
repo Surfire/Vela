@@ -318,6 +318,20 @@ pub fn probe_capture_backend(prefer_codec: VideoCodec) -> CaptureBackendStatus {
     }
 }
 
+/// Probes whether the active capture display is currently outputting Windows HDR10 PQ.
+pub fn is_display_hdr(prefer_virtual_display: bool, target_device_name: Option<&str>) -> bool {
+    #[cfg(windows)]
+    {
+        sources::win32::resolve_target_hmonitor(prefer_virtual_display, target_device_name)
+            .is_some_and(sources::win32::detect_monitor_hdr_mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (prefer_virtual_display, target_device_name);
+        false
+    }
+}
+
 /// Exercises the full shared D3D11 GPU VideoProcessor + DXGI Device Manager zero-copy + Media
 /// Foundation Async/Sync hardware encoder pipeline using a synthetic GPU test texture.
 pub fn probe_gpu_encoder_pipeline(
