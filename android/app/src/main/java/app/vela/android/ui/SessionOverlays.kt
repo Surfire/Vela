@@ -2,9 +2,12 @@ package app.vela.android.ui
 
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -46,11 +49,15 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -747,7 +754,40 @@ fun BoxScope.SessionImeAndVoiceOverlay(
 }
 
 /**
- * More / Connection Status / Display & Quality Tuning / Telemetry HUD Sheet content.
+ * Pure progressive-disclosure helpers for [SessionMoreSheetContent].
+ */
+internal fun shouldShowMultiHostSwitcherCard(hosts: List<SessionHostSummary>): Boolean =
+    hosts.size > 1
+
+internal fun shouldShowDisplayPlacementInMoreSheet(uiState: SessionUiState): Boolean =
+    !uiState.hostSupportsDisplaySwitch || uiState.activeDisplayId.isBlank() || uiState.activeDisplayId == "virtual"
+
+internal fun formatMoreSheetAdvancedSummary(
+    uiState: SessionUiState,
+    maxPanelRefreshHz: Int
+): String {
+    val hzLabel = if (uiState.preferredRefreshHz == 60) "60Hz" else "自动 ${maxPanelRefreshHz}Hz"
+    val colorLabel = when (uiState.videoColorMode) {
+        "10bit_420" -> "10-bit"
+        "444" -> "4:4:4"
+        "8bit_420" -> "8-bit"
+        else -> "自动画质"
+    }
+    return buildList {
+        add(hzLabel)
+        add(colorLabel)
+        if (uiState.telemetryHudEnabled) add("遥测开")
+        if (!uiState.clientCursorEnabled) add("主机光标")
+    }.joinToString(" · ")
+}
+
+/**
+ * Clean, zero-scroll-by-default More Sheet with progressive disclosure:
+ * - Primary layer: compact connection status header, multi-host switcher (when >1 host),
+ *   display target pills, 1-row Control Center quick-action tiles, and disconnect action.
+ * - Collapsible "高级设置" accordion (collapsed by default with live summary): refresh rate,
+ *   video color mode, virtual display placement (only in virtual mode), client cursor,
+ *   Ctrl↔⌘ swap, telemetry HUD, and macOS AX focus inspector.
  */
 @Composable
 fun SessionMoreSheetContent(
@@ -773,6 +813,8 @@ fun SessionMoreSheetContent(
     onDisconnect: () -> Unit
 ) {
     val hasPulledWindows = windowsList.any { it.onVirtual }
+    val showMultiHostCard = shouldShowMultiHostSwitcherCard(uiState.connectedHosts)
+    val showDisplayPlacement = shouldShowDisplayPlacementInMoreSheet(uiState)
     val pathKind = remember(uiState.connectedAddr) { ConnectionPathClassifier.classify(uiState.connectedAddr) }
     val primaryStatusLine = if (uiState.isConnected) {
         when {
@@ -784,15 +826,31 @@ fun SessionMoreSheetContent(
     } else {
         uiState.statusText
     }
+    var advancedExpanded by remember { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (advancedExpanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "moreAdvancedChevron"
+    )
+    val advancedSummary = remember(
+        uiState.preferredRefreshHz,
+        uiState.videoColorMode,
+        uiState.telemetryHudEnabled,
+        uiState.clientCursorEnabled,
+        maxPanelRefreshHz
+    ) {
+        formatMoreSheetAdvancedSummary(uiState, maxPanelRefreshHz)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
-            .padding(bottom = 24.dp),
+            .padding(bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Clean connection status card with honest transport path badge
+        // 1. Compact connection status card (+ quick "+ 连接主机" when single-host)
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
@@ -800,27 +858,48 @@ fun SessionMoreSheetContent(
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(9.dp)
+                        .size(8.5.dp)
                         .background(
                             if (uiState.isConnected) VelaColors.ConnectedGreen else VelaColors.DestructiveRed,
                             CircleShape
                         )
                 )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = primaryStatusLine,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = VelaColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = primaryStatusLine,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (uiState.isConnected) {
+                            val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+                            Surface(
+                                color = badgeColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.36f))
+                            ) {
+                                Text(
+                                    text = pathKind.label,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = badgeColor,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = "${uiState.hostName} · ${if (uiState.isPortrait) "竖屏" else "横屏"}",
                         fontSize = 12.sp,
@@ -829,27 +908,29 @@ fun SessionMoreSheetContent(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (uiState.isConnected) {
-                    val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+                if (!showMultiHostCard) {
                     Surface(
-                        color = badgeColor.copy(alpha = 0.16f),
+                        color = VelaColors.AccentCyan.copy(alpha = 0.15f),
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.4f))
+                        border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.42f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onConnectOtherHost)
                     ) {
                         Text(
-                            text = pathKind.label,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = badgeColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            text = "+ 多主机",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.AccentCyan,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                         )
                     }
                 }
             }
         }
 
-        // Multi-host switcher + "+ 连接其他主机" (Mac + Windows concurrent warm standby)
-        if (uiState.connectedHosts.isNotEmpty()) {
+        // 2. Multi-host switcher (shown only when >1 saved/connected hosts exist)
+        if (showMultiHostCard) {
             SessionMultiHostSwitcherCard(
                 hosts = uiState.connectedHosts,
                 onSelectHost = onSwitchHost,
@@ -858,58 +939,15 @@ fun SessionMoreSheetContent(
             )
         }
 
-        // 1-tap Remote Audio Mute / Unmute chip
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val audioChipColor = if (uiState.remoteAudioEnabled) VelaColors.AccentCyan else VelaColors.TextSecondary
+        // 3. Display target switcher (Virtual / Physical Primary / Secondary)
+        if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
             Surface(
-                color = if (uiState.remoteAudioEnabled) VelaColors.AccentCyan.copy(alpha = 0.16f) else VelaColors.CardSurface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (uiState.remoteAudioEnabled) VelaColors.AccentCyan.copy(alpha = 0.45f) else VelaColors.Hairline
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable(onClick = onToggleRemoteAudio)
+                color = VelaColors.CardSurface,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, VelaColors.Hairline),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = if (uiState.remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
-                        contentDescription = if (uiState.remoteAudioEnabled) "声音开启" else "已静音",
-                        tint = audioChipColor,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = if (uiState.remoteAudioEnabled) "声音开启" else "已静音",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (uiState.remoteAudioEnabled) VelaColors.TextPrimary else VelaColors.TextSecondary
-                    )
-                }
-            }
-        }
-
-        // Progressive-disclosure display, quality, input, and telemetry tuning
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, VelaColors.Hairline),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
+                Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
                     SessionMoreOptionPillRow(
                         label = "显示目标",
                         options = uiState.hostDisplays.map { it.id to it.displayLabel },
@@ -917,94 +955,205 @@ fun SessionMoreSheetContent(
                         onSelect = onSelectDisplayTarget
                     )
                 }
+            }
+        }
 
-                SessionMoreOptionPillRow(
-                    label = "刷新率",
-                    options = listOf(
-                        0 to "自动 (${maxPanelRefreshHz}Hz)",
-                        60 to "60Hz"
-                    ),
-                    selectedKey = if (uiState.preferredRefreshHz == 60) 60 else 0,
-                    onSelect = onSelectRefreshHz
-                )
-
-                SessionMoreOptionPillRow(
-                    label = "副屏位置",
-                    options = listOf(
-                        "right" to "右侧拼接",
-                        "left" to "左侧拼接",
-                        "corner" to "独立防误入"
-                    ),
-                    selectedKey = uiState.displayPlacement,
-                    onSelect = onSelectDisplayPlacement
-                )
-
-                SessionMoreOptionPillRow(
-                    label = "色彩画质",
-                    options = listOf(
-                        "auto" to "自动",
-                        "10bit_420" to "10-bit",
-                        "444" to "4:4:4",
-                        "8bit_420" to "8-bit"
-                    ),
-                    selectedKey = uiState.videoColorMode,
-                    onSelect = onSelectVideoColorMode
-                )
-
-                SessionSwitchRow(
-                    label = "本地低延迟光标",
-                    checked = uiState.clientCursorEnabled,
-                    onCheckedChange = onToggleClientCursor
-                )
-
-                if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)) {
-                    SessionSwitchRow(
-                        label = "外接键盘 Ctrl ↔ ⌘ 互换",
-                        checked = uiState.swapCtrlAndCmd,
-                        onCheckedChange = onToggleSwapCtrlCmd
-                    )
-                }
-
-                // Client virtual microphone uplink stays hidden until host virtual-mic drivers are available.
-                SessionSwitchRow(
-                    label = "性能遥测浮层 (RTT / FPS)",
-                    checked = uiState.telemetryHudEnabled,
-                    onCheckedChange = onToggleTelemetryHud
+        // 4. Control-Center Quick Action Tiles (high-frequency daily controls in 1 crisp row)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SessionQuickActionTile(
+                icon = if (uiState.remoteAudioEnabled) VelaIcons.VolumeOn else VelaIcons.VolumeOff,
+                label = if (uiState.remoteAudioEnabled) "声音开" else "已静音",
+                active = uiState.remoteAudioEnabled,
+                onClick = onToggleRemoteAudio,
+                modifier = Modifier.weight(1f)
+            )
+            SessionQuickActionTile(
+                icon = VelaIcons.Lock,
+                label = if (uiState.orientationLocked) "已锁方向" else "锁定方向",
+                active = uiState.orientationLocked,
+                onClick = onToggleOrientationLock,
+                modifier = Modifier.weight(1f)
+            )
+            SessionQuickActionTile(
+                icon = VelaIcons.UploadFile,
+                label = "发文件",
+                active = false,
+                enabled = uiState.isConnected,
+                onClick = onSendFileToHost,
+                modifier = Modifier.weight(1f)
+            )
+            if (hasPulledWindows) {
+                SessionQuickActionTile(
+                    icon = VelaIcons.ReturnWindows,
+                    label = "窗口归位",
+                    active = false,
+                    onClick = onReturnAllWindows,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
 
-        SessionSheetActionRow(
-            icon = VelaIcons.UploadFile,
-            title = "发送文件到电脑",
-            tint = if (uiState.isConnected) VelaColors.TextPrimary else VelaColors.TextTertiary,
-            onClick = onSendFileToHost
-        )
+        // 5. Collapsible Advanced Settings (collapsed by default with live 1-line summary)
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, VelaColors.Hairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { advancedExpanded = !advancedExpanded }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "高级设置",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextPrimary
+                        )
+                        Text(
+                            text = advancedSummary,
+                            fontSize = 11.5.sp,
+                            color = VelaColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = VelaIcons.ChevronDown,
+                        contentDescription = if (advancedExpanded) "收起高级设置" else "展开高级设置",
+                        tint = VelaColors.TextSecondary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .rotate(chevronRotation)
+                    )
+                }
 
-        if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs) && uiState.isConnected) {
-            SessionSheetActionRow(
-                icon = VelaIcons.PointerArrow,
-                title = "语义检查当前焦点 (AX)",
-                subtitle = "读取当前 macOS 无障碍节点信息",
-                onClick = onInspectAxCenter
-            )
+                AnimatedVisibility(
+                    visible = advancedExpanded,
+                    enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                    exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(0.75.dp)
+                                .background(VelaColors.Divider)
+                        )
+
+                        SessionMoreOptionPillRow(
+                            label = "刷新率",
+                            options = listOf(
+                                0 to "自动 (${maxPanelRefreshHz}Hz)",
+                                60 to "60Hz"
+                            ),
+                            selectedKey = if (uiState.preferredRefreshHz == 60) 60 else 0,
+                            onSelect = onSelectRefreshHz
+                        )
+
+                        SessionMoreOptionPillRow(
+                            label = "色彩画质",
+                            options = listOf(
+                                "auto" to "自动",
+                                "10bit_420" to "10-bit",
+                                "444" to "4:4:4",
+                                "8bit_420" to "8-bit"
+                            ),
+                            selectedKey = uiState.videoColorMode,
+                            onSelect = onSelectVideoColorMode
+                        )
+
+                        if (showDisplayPlacement) {
+                            SessionMoreOptionPillRow(
+                                label = "副屏位置",
+                                options = listOf(
+                                    "right" to "右侧拼接",
+                                    "left" to "左侧拼接",
+                                    "corner" to "独立防误入"
+                                ),
+                                selectedKey = uiState.displayPlacement,
+                                onSelect = onSelectDisplayPlacement
+                            )
+                        }
+
+                        SessionSwitchRow(
+                            label = "本地低延迟光标",
+                            checked = uiState.clientCursorEnabled,
+                            onCheckedChange = onToggleClientCursor
+                        )
+
+                        if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)) {
+                            SessionSwitchRow(
+                                label = "外接键盘 Ctrl ↔ ⌘ 互换",
+                                checked = uiState.swapCtrlAndCmd,
+                                onCheckedChange = onToggleSwapCtrlCmd
+                            )
+                        }
+
+                        // Client virtual microphone uplink stays hidden until host virtual-mic drivers are available.
+                        SessionSwitchRow(
+                            label = "性能遥测浮层 (RTT / FPS)",
+                            checked = uiState.telemetryHudEnabled,
+                            onCheckedChange = onToggleTelemetryHud
+                        )
+
+                        if (!WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs) && uiState.isConnected) {
+                            Surface(
+                                color = VelaColors.OledBlack.copy(alpha = 0.35f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, VelaColors.Hairline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onInspectAxCenter)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = VelaIcons.PointerArrow,
+                                        contentDescription = null,
+                                        tint = VelaColors.TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = "语义检查当前焦点 (AX)",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = VelaColors.TextPrimary
+                                        )
+                                        Text(
+                                            text = "调试用：读取当前 macOS 无障碍节点信息",
+                                            fontSize = 11.sp,
+                                            color = VelaColors.TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        SessionSheetActionRow(
-            icon = VelaIcons.Lock,
-            title = if (uiState.orientationLocked) "取消方向锁定" else "锁定屏幕方向",
-            tint = if (uiState.orientationLocked) VelaColors.AccentCyan else VelaColors.TextPrimary,
-            onClick = onToggleOrientationLock
-        )
-
-        if (hasPulledWindows) {
-            SessionSheetActionRow(
-                icon = VelaIcons.ReturnWindows,
-                title = "全部窗口归位",
-                onClick = onReturnAllWindows
-            )
-        }
-
+        // 6. Clean disconnect row
         SessionSheetActionRow(
             icon = VelaIcons.CloseX,
             title = if (uiState.standbyHostCount > 0) "断开当前主机" else "断开连接",
@@ -1012,6 +1161,67 @@ fun SessionMoreSheetContent(
             tint = VelaColors.DestructiveRed,
             onClick = onDisconnect
         )
+    }
+}
+
+@Composable
+private fun SessionQuickActionTile(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = when {
+        active -> VelaColors.AccentCyan.copy(alpha = 0.16f)
+        else -> VelaColors.CardSurface
+    }
+    val borderColor = when {
+        active -> VelaColors.AccentCyan.copy(alpha = 0.45f)
+        else -> VelaColors.Hairline
+    }
+    val iconTint = when {
+        !enabled -> VelaColors.TextTertiary
+        active -> VelaColors.AccentCyan
+        else -> VelaColors.TextPrimary
+    }
+    val textTint = when {
+        !enabled -> VelaColors.TextTertiary
+        active -> VelaColors.TextPrimary
+        else -> VelaColors.TextSecondary
+    }
+    Surface(
+        color = bgColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .height(64.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = iconTint,
+                modifier = Modifier.size(19.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 11.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                color = textTint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
