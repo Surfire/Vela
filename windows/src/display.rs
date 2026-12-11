@@ -5,6 +5,7 @@
 //! when available and falling back seamlessly to the active physical monitor otherwise.
 
 use serde::{Deserialize, Serialize};
+use vela_protocol::HostDisplayInfo;
 
 /// Dynamic Windows Virtual Display Driver (IddCx) lifecycle and mode controller.
 #[path = "vdd.rs"]
@@ -215,6 +216,318 @@ pub fn target_monitor_bounds(prefer_virtual: bool) -> (i32, i32, i32, i32) {
     match select_active_display(&monitors, prefer_virtual).1 {
         Some(m) => (m.left, m.top, i32::from(m.width), i32::from(m.height)),
         None => (0, 0, 1920, 1080),
+    }
+}
+
+/// Parsed display target requested by a client (`DisplayTargetControl`) or saved in
+/// [`crate::session::WorkspaceProfile`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayTargetRequest {
+    /// Adaptive virtual display (`"virtual"`).
+    Virtual,
+    /// Host's primary physical display (`"primary"`).
+    Primary,
+    /// Specific physical monitor identified by Win32 device name (`"physical:<device_name>"`).
+    Physical(String),
+}
+
+/// Concrete resolution of a requested display target against active host monitors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDisplayTarget {
+    pub request: DisplayTargetRequest,
+    pub active_display_id: String,
+    pub is_virtual: bool,
+    pub monitor: Option<MonitorDescriptor>,
+}
+
+impl ResolvedDisplayTarget {
+    /// Returns desktop pixel bounds `(left, top, width, height)` for the resolved monitor,
+    /// defaulting to `(0, 0, 1920, 1080)` when no monitor descriptor is available.
+    pub fn bounds(&self) -> (i32, i32, i32, i32) {
+        match self.monitor.as_ref() {
+            Some(m) => (m.left, m.top, i32::from(m.width), i32::from(m.height)),
+            None => (0, 0, 1920, 1080),
+        }
+    }
+}
+
+/// Parses and validates a wire/persisted display target string:
+/// - `"virtual"` -> `Some(DisplayTargetRequest::Virtual)`
+/// - `"primary"` -> `Some(DisplayTargetRequest::Primary)`
+/// - `"physical:<device_name>"` (non-empty `<device_name>` without control chars, `<= 64` bytes)
+///   -> `Some(DisplayTargetRequest::Physical(device_name))`
+pub fn parse_display_target(raw: &str) -> Option<DisplayTargetRequest> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("virtual") {
+        return Some(DisplayTargetRequest::Virtual);
+    }
+    if trimmed.eq_ignore_ascii_case("primary") {
+        return Some(DisplayTargetRequest::Primary);
+    }
+    if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("physical:") {
+        let dev = trimmed[9..].trim();
+        if !dev.is_empty() && dev.len() <= 64 && !dev.chars().any(char::is_control) {
+            return Some(DisplayTargetRequest::Physical(dev.to_string()));
+        }
+    }
+    None
+}
+
+/// Canonicalizes a display target string into `"virtual"`, `"primary"`, or `"physical:<dev>"`.
+/// Returns `None` for empty or unrecognized strings.
+pub fn sanitize_display_target(raw: &str) -> Option<String> {
+    match parse_display_target(raw)? {
+        DisplayTargetRequest::Virtual => Some("virtual".to_string()),
+        DisplayTargetRequest::Primary => Some("primary".to_string()),
+        DisplayTargetRequest::Physical(dev) => Some(format!("physical:{dev}")),
+    }
+}
+
+fn find_primary_physical_index(monitors: &[MonitorDescriptor]) -> Option<usize> {
+    monitors
+        .iter()
+        .position(|m| !m.is_virtual && m.is_primary)
+        .or_else(|| monitors.iter().position(|m| !m.is_virtual))
+}
+
+/// Maps a Win32 monitor `device_name` (if known) to its canonical protocol display ID
+/// (`"virtual"`, `"primary"`, or `"physical:<device_name>"`) within `monitors`.
+pub fn display_id_for_device(monitors: &[MonitorDescriptor], device_name: Option<&str>) -> String {
+    if let Some(dev) = device_name.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(idx) = monitors
+            .iter()
+            .position(|m| m.device_name.eq_ignore_ascii_case(dev))
+    {
+        if monitors[idx].is_virtual {
+            return "virtual".to_string();
+        }
+        if Some(idx) == find_primary_physical_index(monitors) {
+            return "primary".to_string();
+        }
+        return format!("physical:{}", monitors[idx].device_name.trim());
+    }
+    "primary".to_string()
+}
+
+fn base_physical_label(m: &MonitorDescriptor, is_primary: bool, ord: usize) -> String {
+    let adapter = m.adapter_string.trim();
+    if !adapter.is_empty() {
+        return adapter.to_string();
+    }
+    let dev = m.device_name.trim();
+    if !dev.is_empty() {
+        return dev.trim_start_matches(r"\\.\").to_string();
+    }
+    if is_primary {
+        "Primary Display".to_string()
+    } else {
+        format!("Display {ord}")
+    }
+}
+
+/// Builds the protocol `Vec<HostDisplayInfo>` list advertised in `ControlMessage::HostDisplaysUpdate`.
+pub fn build_host_display_list(
+    monitors: &[MonitorDescriptor],
+    virtual_supported: bool,
+) -> Vec<HostDisplayInfo> {
+    build_host_display_list_with_virtual_hint(monitors, virtual_supported, None)
+}
+
+/// Builds `Vec<HostDisplayInfo>` with an optional `(width, height, scale)` geometry hint for
+/// `"virtual"` when no virtual display is currently attached (e.g. while viewing `"primary"`).
+pub fn build_host_display_list_with_virtual_hint(
+    monitors: &[MonitorDescriptor],
+    virtual_supported: bool,
+    virtual_hint: Option<(u16, u16, u8)>,
+) -> Vec<HostDisplayInfo> {
+    let active_virtual = monitors.iter().find(|m| m.is_virtual);
+    let mut out = Vec::new();
+
+    if virtual_supported || active_virtual.is_some() {
+        let (vw, vh, vs) = match active_virtual {
+            Some(vm) => (vm.width.max(360), vm.height.max(360), vm.scale.clamp(1, 3)),
+            None => match virtual_hint {
+                Some((w, h, s)) if w > 0 && h > 0 => (w.max(360), h.max(360), s.clamp(1, 3)),
+                _ => (1920, 1080, 1),
+            },
+        };
+        out.push(HostDisplayInfo {
+            id: "virtual".to_string(),
+            name: "虚拟副屏".to_string(),
+            width: vw,
+            height: vh,
+            scale: vs,
+            is_primary: false,
+            is_virtual: true,
+        });
+    }
+
+    let primary_idx = find_primary_physical_index(monitors);
+    let mut ordered_physical_indices = Vec::new();
+    if let Some(pidx) = primary_idx {
+        ordered_physical_indices.push(pidx);
+    }
+    for (idx, m) in monitors.iter().enumerate() {
+        if !m.is_virtual && Some(idx) != primary_idx {
+            ordered_physical_indices.push(idx);
+        }
+    }
+
+    let base_labels: Vec<String> = ordered_physical_indices
+        .iter()
+        .enumerate()
+        .map(|(ord, &idx)| base_physical_label(&monitors[idx], Some(idx) == primary_idx, ord + 1))
+        .collect();
+
+    for (ord, &idx) in ordered_physical_indices.iter().enumerate() {
+        let m = &monitors[idx];
+        let is_primary = Some(idx) == primary_idx;
+        let base = &base_labels[ord];
+        let duplicate_label = base_labels
+            .iter()
+            .filter(|other| other.eq_ignore_ascii_case(base))
+            .count()
+            > 1;
+        let name = if duplicate_label {
+            let short_dev = m.device_name.trim().trim_start_matches(r"\\.\");
+            if !short_dev.is_empty() {
+                format!("{base} ({short_dev})")
+            } else {
+                format!("{base} (#{})", ord + 1)
+            }
+        } else {
+            base.clone()
+        };
+        let id = if is_primary {
+            "primary".to_string()
+        } else {
+            let dev = m.device_name.trim();
+            if dev.is_empty() {
+                format!("physical:display-{}", ord + 1)
+            } else {
+                format!("physical:{dev}")
+            }
+        };
+        out.push(HostDisplayInfo {
+            id,
+            name,
+            width: m.width.max(360),
+            height: m.height.max(360),
+            scale: m.scale.clamp(1, 3),
+            is_primary,
+            is_virtual: false,
+        });
+    }
+
+    if out.is_empty() {
+        out.push(HostDisplayInfo {
+            id: "primary".to_string(),
+            name: "Primary Display".to_string(),
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            is_primary: true,
+            is_virtual: false,
+        });
+    }
+
+    out
+}
+
+/// Resolves a requested display target (`"virtual"`, `"primary"`, or `"physical:<device_name>"`)
+/// against `monitors` without mutating any display settings.
+///
+/// If a requested secondary `"physical:<device_name>"` monitor is no longer connected, falls back
+/// gracefully to the host's primary physical monitor (`"primary"`).
+pub fn resolve_display_target(
+    target: &str,
+    monitors: &[MonitorDescriptor],
+) -> ResolvedDisplayTarget {
+    let request = parse_display_target(target).unwrap_or(DisplayTargetRequest::Virtual);
+    let primary_idx = find_primary_physical_index(monitors);
+
+    match &request {
+        DisplayTargetRequest::Virtual => {
+            let vm = monitors.iter().find(|m| m.is_virtual).cloned();
+            ResolvedDisplayTarget {
+                request,
+                active_display_id: "virtual".to_string(),
+                is_virtual: true,
+                monitor: vm,
+            }
+        }
+        DisplayTargetRequest::Primary => {
+            if let Some(idx) = primary_idx {
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: "primary".to_string(),
+                    is_virtual: false,
+                    monitor: Some(monitors[idx].clone()),
+                }
+            } else if let Some(first) = monitors.first() {
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: if first.is_virtual {
+                        "virtual".to_string()
+                    } else {
+                        "primary".to_string()
+                    },
+                    is_virtual: first.is_virtual,
+                    monitor: Some(first.clone()),
+                }
+            } else {
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: "primary".to_string(),
+                    is_virtual: false,
+                    monitor: None,
+                }
+            }
+        }
+        DisplayTargetRequest::Physical(dev) => {
+            if let Some(idx) = monitors
+                .iter()
+                .position(|m| !m.is_virtual && m.device_name.eq_ignore_ascii_case(dev))
+            {
+                let m = &monitors[idx];
+                let id = if Some(idx) == primary_idx {
+                    "primary".to_string()
+                } else {
+                    format!("physical:{}", m.device_name.trim())
+                };
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: id,
+                    is_virtual: false,
+                    monitor: Some(m.clone()),
+                }
+            } else if let Some(idx) = primary_idx {
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: "primary".to_string(),
+                    is_virtual: false,
+                    monitor: Some(monitors[idx].clone()),
+                }
+            } else if let Some(first) = monitors.first() {
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: if first.is_virtual {
+                        "virtual".to_string()
+                    } else {
+                        "primary".to_string()
+                    },
+                    is_virtual: first.is_virtual,
+                    monitor: Some(first.clone()),
+                }
+            } else {
+                ResolvedDisplayTarget {
+                    request,
+                    active_display_id: "primary".to_string(),
+                    is_virtual: false,
+                    monitor: None,
+                }
+            }
+        }
     }
 }
 
@@ -636,5 +949,145 @@ mod tests {
         assert_eq!(dpi_percent_to_scale(200), 2);
         assert_eq!(dpi_percent_to_scale(250), 3);
         assert_eq!(dpi_percent_to_scale(300), 3);
+    }
+
+    #[test]
+    fn sanitizes_and_parses_display_targets() {
+        assert_eq!(
+            sanitize_display_target("  VIRTUAL "),
+            Some("virtual".to_string())
+        );
+        assert_eq!(
+            sanitize_display_target("Primary"),
+            Some("primary".to_string())
+        );
+        assert_eq!(
+            sanitize_display_target(r" PHYSICAL:\\.\DISPLAY3 "),
+            Some(r"physical:\\.\DISPLAY3".to_string())
+        );
+        assert_eq!(sanitize_display_target(""), None);
+        assert_eq!(sanitize_display_target("physical:   "), None);
+        assert_eq!(sanitize_display_target("physical:bad\nname"), None);
+        assert_eq!(sanitize_display_target("mirror"), None);
+    }
+
+    #[test]
+    fn builds_host_display_list_and_resolves_targets_across_multi_monitor_layouts() {
+        let secondary_left = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".into(),
+            adapter_string: "NVIDIA GeForce RTX 4080".into(),
+            is_primary: false,
+            is_virtual: false,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        };
+        let primary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "NVIDIA GeForce RTX 4080".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            refresh_hz: 144,
+        };
+        let virtual_disp = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 2160,
+            width: 2560,
+            height: 1600,
+            scale: 2,
+            refresh_hz: 120,
+        };
+        let monitors = [
+            secondary_left.clone(),
+            virtual_disp.clone(),
+            primary.clone(),
+        ];
+
+        let list = build_host_display_list(&monitors, true);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "virtual");
+        assert!(list[0].is_virtual && !list[0].is_primary);
+        assert_eq!(
+            (list[0].width, list[0].height, list[0].scale),
+            (2560, 1600, 2)
+        );
+
+        assert_eq!(list[1].id, "primary");
+        assert!(list[1].is_primary && !list[1].is_virtual);
+        assert_eq!(list[1].name, "NVIDIA GeForce RTX 4080 (DISPLAY1)");
+        assert_eq!(
+            (list[1].width, list[1].height, list[1].scale),
+            (3840, 2160, 2)
+        );
+
+        assert_eq!(list[2].id, r"physical:\\.\DISPLAY3");
+        assert!(!list[2].is_primary && !list[2].is_virtual);
+        assert_eq!(list[2].name, "NVIDIA GeForce RTX 4080 (DISPLAY3)");
+        assert_eq!(
+            (list[2].width, list[2].height, list[2].scale),
+            (1920, 1080, 1)
+        );
+
+        // Even when VDD is torn down (only physical monitors active), `virtual_supported == true`
+        // keeps `"virtual"` selectable with the hint geometry.
+        let physical_only = [primary.clone(), secondary_left.clone()];
+        let list_no_active_vdd =
+            build_host_display_list_with_virtual_hint(&physical_only, true, Some((2800, 1752, 2)));
+        assert_eq!(list_no_active_vdd.len(), 3);
+        assert_eq!(list_no_active_vdd[0].id, "virtual");
+        assert_eq!(
+            (
+                list_no_active_vdd[0].width,
+                list_no_active_vdd[0].height,
+                list_no_active_vdd[0].scale
+            ),
+            (2800, 1752, 2)
+        );
+
+        // When no VDD driver is installed (`virtual_supported == false`), `"virtual"` is omitted.
+        let list_physical_host = build_host_display_list(&physical_only, false);
+        assert_eq!(list_physical_host.len(), 2);
+        assert_eq!(list_physical_host[0].id, "primary");
+        assert_eq!(list_physical_host[1].id, r"physical:\\.\DISPLAY3");
+
+        // Target resolution across virtual, primary, secondary physical, and disconnected fallback:
+        let res_virt = resolve_display_target("virtual", &monitors);
+        assert!(res_virt.is_virtual);
+        assert_eq!(res_virt.active_display_id, "virtual");
+        assert_eq!(res_virt.bounds(), (3840, 2160, 2560, 1600));
+
+        let res_prim = resolve_display_target("primary", &monitors);
+        assert!(!res_prim.is_virtual);
+        assert_eq!(res_prim.active_display_id, "primary");
+        assert_eq!(res_prim.bounds(), (0, 0, 3840, 2160));
+
+        let res_sec = resolve_display_target(r"physical:\\.\display3", &monitors);
+        assert!(!res_sec.is_virtual);
+        assert_eq!(res_sec.active_display_id, r"physical:\\.\DISPLAY3");
+        assert_eq!(res_sec.bounds(), (-1920, 0, 1920, 1080));
+
+        // Targeting primary by `physical:\\.\DISPLAY1` canonicalizes cleanly to `"primary"`.
+        let res_prim_by_dev = resolve_display_target(r"physical:\\.\DISPLAY1", &monitors);
+        assert!(!res_prim_by_dev.is_virtual);
+        assert_eq!(res_prim_by_dev.active_display_id, "primary");
+        assert_eq!(res_prim_by_dev.bounds(), (0, 0, 3840, 2160));
+
+        // Targeting an unplugged physical monitor falls back cleanly to `"primary"`.
+        let res_missing = resolve_display_target(r"physical:\\.\DISPLAY9", &monitors);
+        assert!(!res_missing.is_virtual);
+        assert_eq!(res_missing.active_display_id, "primary");
+        assert_eq!(res_missing.bounds(), (0, 0, 3840, 2160));
     }
 }

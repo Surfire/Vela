@@ -30,7 +30,7 @@ use vela_win::cursor::CursorTrackerController;
 use vela_win::display::vdd::{
     DisplayPlacement, VirtualDisplayManager, VirtualDisplayResult, VirtualDisplaySpec,
 };
-use vela_win::display::{self, DisplayModeStatus};
+use vela_win::display::{self, DisplayModeStatus, MonitorDescriptor};
 use vela_win::input;
 use vela_win::lock_screen::{self, LockStateMonitor, LockStateSnapshot};
 use vela_win::mdns::MdnsAdvertiser;
@@ -281,12 +281,67 @@ fn run_service_companion_ui(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct SessionDisplayBinding {
+    device_name: Option<String>,
+    is_virtual_override: Option<bool>,
+}
+
+fn resolve_target_bounds_against_monitors(
+    monitors: &[MonitorDescriptor],
+    binding: &SessionDisplayBinding,
+    vdd_active_device: Option<&str>,
+    prefer_virtual_default: bool,
+) -> (i32, i32, i32, i32) {
+    if let Some(ref dev) = binding.device_name
+        && let Some(bounds) = display::find_monitor_bounds_for_device(monitors, dev)
+    {
+        return bounds;
+    }
+    if binding.is_virtual_override == Some(false) {
+        return display::select_active_display(monitors, false)
+            .1
+            .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
+            .unwrap_or((0, 0, 1920, 1080));
+    }
+    let effective_prefer_virtual = binding
+        .is_virtual_override
+        .unwrap_or(prefer_virtual_default);
+    if effective_prefer_virtual
+        && let Some(vdd_dev) = vdd_active_device
+        && let Some(bounds) = display::find_monitor_bounds_for_device(monitors, vdd_dev)
+    {
+        return bounds;
+    }
+    display::select_active_display(monitors, effective_prefer_virtual)
+        .1
+        .map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
+        .unwrap_or((0, 0, 1920, 1080))
+}
+
+fn resolve_live_target_bounds(
+    session_target: &RwLock<SessionDisplayBinding>,
+    vdd: &VirtualDisplayManager,
+    prefer_virtual_flag: &AtomicBool,
+) -> (i32, i32, i32, i32) {
+    let binding = session_target.read().map(|g| g.clone()).unwrap_or_default();
+    let monitors = display::enumerate_monitors();
+    let vdd_dev = vdd.active_device_name();
+    resolve_target_bounds_against_monitors(
+        &monitors,
+        &binding,
+        vdd_dev.as_deref(),
+        prefer_virtual_flag.load(Ordering::Relaxed),
+    )
+}
+
 /// Live OS-backed `HostPlatform` bridging `SessionController` to Win32/WGC/MF/WASAPI/VDD/UIA backends.
 struct LiveWindowsPlatform {
     host_name: String,
     p2p_endpoint_id: String,
     config: Arc<RwLock<HostConfig>>,
     prefer_virtual_flag: Arc<AtomicBool>,
+    session_target: Arc<RwLock<SessionDisplayBinding>>,
     vdd: Arc<VirtualDisplayManager>,
     input_worker: input::Win32InputWorker,
     windows_mgr: WindowManager,
@@ -316,6 +371,7 @@ impl LiveWindowsPlatform {
             p2p_endpoint_id,
             config,
             prefer_virtual_flag,
+            session_target: Arc::new(RwLock::new(SessionDisplayBinding::default())),
             vdd,
             input_worker: input::Win32InputWorker::spawn(),
             windows_mgr: WindowManager::new(),
@@ -336,11 +392,16 @@ impl LiveWindowsPlatform {
         self.prefer_virtual_flag.load(Ordering::Relaxed)
     }
 
+    fn effective_prefer_virtual(&self) -> bool {
+        self.session_target
+            .read()
+            .ok()
+            .and_then(|g| g.is_virtual_override)
+            .unwrap_or_else(|| self.prefer_virtual())
+    }
+
     fn resolved_monitor_bounds(&self) -> (i32, i32, i32, i32) {
-        self.vdd
-            .active_device_name()
-            .and_then(|dev| display::monitor_bounds_for_device(&dev))
-            .unwrap_or_else(|| display::target_monitor_bounds(self.prefer_virtual()))
+        resolve_live_target_bounds(&self.session_target, &self.vdd, &self.prefer_virtual_flag)
     }
 }
 
@@ -358,7 +419,58 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn display_status(&self) -> DisplayModeStatus {
-        display::probe_displays(self.prefer_virtual())
+        if let Some(dev) = self
+            .session_target
+            .read()
+            .ok()
+            .and_then(|g| g.device_name.clone())
+        {
+            let monitors = display::enumerate_monitors();
+            if let Some(m) = monitors
+                .iter()
+                .find(|m| m.device_name.eq_ignore_ascii_case(&dev))
+            {
+                let label = if m.adapter_string.trim().is_empty() {
+                    m.device_name.clone()
+                } else {
+                    m.adapter_string.clone()
+                };
+                return DisplayModeStatus {
+                    has_virtual_display: m.is_virtual,
+                    active_monitor_name: label,
+                    width: m.width.max(640),
+                    height: m.height.max(480),
+                    scale: m.scale.clamp(1, 3),
+                };
+            }
+        }
+        display::probe_displays(self.effective_prefer_virtual())
+    }
+
+    fn prefers_virtual_display(&self) -> bool {
+        self.prefer_virtual()
+    }
+
+    fn virtual_display_supported(&self) -> bool {
+        self.vdd.detected_driver().is_available()
+            || display::enumerate_monitors().iter().any(|m| m.is_virtual)
+    }
+
+    fn enumerate_displays(&self) -> Vec<MonitorDescriptor> {
+        display::enumerate_monitors()
+    }
+
+    fn bind_session_display_target(&self, device_name: Option<String>, is_virtual: bool) {
+        if let Ok(mut guard) = self.session_target.write() {
+            guard.device_name = device_name;
+            guard.is_virtual_override = Some(is_virtual);
+        }
+    }
+
+    fn clear_session_display_target(&self) {
+        if let Ok(mut guard) = self.session_target.write() {
+            *guard = SessionDisplayBinding::default();
+        }
     }
 
     fn clipboard_sync_enabled(&self) -> bool {
@@ -374,7 +486,7 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn ensure_virtual_display(&self, spec: VirtualDisplaySpec) -> Option<VirtualDisplayResult> {
-        if !self.prefer_virtual() {
+        if !self.effective_prefer_virtual() {
             let _ = self.vdd.restore_and_release();
             return None;
         }
@@ -386,11 +498,15 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn active_display_device_name(&self) -> Option<String> {
-        self.vdd.active_device_name()
+        self.session_target
+            .read()
+            .ok()
+            .and_then(|g| g.device_name.clone())
+            .or_else(|| self.vdd.active_device_name())
     }
 
     fn is_active_display_hdr(&self, target_device_name: Option<&str>) -> bool {
-        vela_win::capture::is_display_hdr(self.prefer_virtual(), target_device_name)
+        vela_win::capture::is_display_hdr(self.effective_prefer_virtual(), target_device_name)
     }
 
     fn restore_virtual_display(&self) {
@@ -581,20 +697,29 @@ impl HostPlatform for LiveWindowsPlatform {
         video_tx: mpsc::Sender<EncodedVideoFrame>,
         still_tx: Option<mpsc::Sender<EncodedStillFrame>>,
     ) -> Option<StartedVideoSession> {
+        let prefer_virtual = self.effective_prefer_virtual();
+        let bound_dev = self
+            .session_target
+            .read()
+            .ok()
+            .and_then(|g| g.device_name.clone());
+        let target_device_name = req.target_device_name.or(bound_dev).or_else(|| {
+            prefer_virtual
+                .then(|| self.vdd.active_device_name())
+                .flatten()
+        });
         let cfg = CaptureConfig {
             width: req.width,
             height: req.height,
             fps: req.fps,
             bitrate_kbps: req.bitrate_kbps,
             codec: req.codec,
-            prefer_virtual_display: self.prefer_virtual(),
+            prefer_virtual_display: prefer_virtual,
             hide_cursor: req.hide_cursor,
         };
         let extras = CaptureExtras {
             color_mode: req.color_mode,
-            target_device_name: req
-                .target_device_name
-                .or_else(|| self.vdd.active_device_name()),
+            target_device_name,
         };
         let control = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
         // Disable unsolicited 250ms PNG still-overlay readbacks during normal unlocked HEVC/H.264
@@ -620,16 +745,11 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn start_cursor_tracker(&self, tx: mpsc::Sender<(CursorUpdateHeader, Bytes)>) {
+        let session_target = Arc::clone(&self.session_target);
         let vdd = Arc::clone(&self.vdd);
         let prefer_virtual = Arc::clone(&self.prefer_virtual_flag);
         self.cursor.start_with_bounds(
-            move || {
-                vdd.active_device_name()
-                    .and_then(|dev| display::monitor_bounds_for_device(&dev))
-                    .unwrap_or_else(|| {
-                        display::target_monitor_bounds(prefer_virtual.load(Ordering::Relaxed))
-                    })
-            },
+            move || resolve_live_target_bounds(&session_target, &vdd, &prefer_virtual),
             move |hdr, png| {
                 let _ = tx.try_send((hdr, png));
             },
@@ -1529,7 +1649,11 @@ mod windows_shell {
             } else {
                 pairing.to_qr_svg().unwrap_or_default()
             };
-            let disp = display::probe_displays(cfg.prefer_virtual_display);
+            let disp = self
+                .platform
+                .as_ref()
+                .map(|p| p.display_status())
+                .unwrap_or_else(|| display::probe_displays(cfg.prefer_virtual_display));
             let vdd_kind = detect_installed_vdd_driver();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
@@ -1567,7 +1691,11 @@ mod windows_shell {
             } else {
                 format!("Ready to Pair · :{}", id.port)
             };
-            let disp = display::probe_displays(cfg.prefer_virtual_display);
+            let disp = self
+                .platform
+                .as_ref()
+                .map(|p| p.display_status())
+                .unwrap_or_else(|| display::probe_displays(cfg.prefer_virtual_display));
             let detail_line = Some(if disp.has_virtual_display {
                 if is_zh {
                     format!("虚拟显示器 · {}×{}", disp.width, disp.height)
@@ -2291,5 +2419,99 @@ mod tests {
         assert!(is_addr_in_use(&in_use));
         assert!(!is_addr_in_use(&denied));
         assert!(!is_addr_in_use(&TransportError::Closed));
+    }
+
+    #[test]
+    fn live_target_bounds_follows_active_physical_or_virtual_session_target() {
+        let primary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "Dell U2723QE".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            refresh_hz: 60,
+        };
+        let virtual_disp = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 2160,
+            width: 2560,
+            height: 1600,
+            scale: 2,
+            refresh_hz: 120,
+        };
+        let secondary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".into(),
+            adapter_string: "LG UltraFine".into(),
+            is_primary: false,
+            is_virtual: false,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        };
+        let monitors = [primary, virtual_disp, secondary];
+
+        // Default with no session override and `prefer_virtual = true` selects virtual display.
+        assert_eq!(
+            resolve_target_bounds_against_monitors(
+                &monitors,
+                &SessionDisplayBinding::default(),
+                Some(r"\\.\DISPLAY2"),
+                true,
+            ),
+            (3840, 2160, 2560, 1600)
+        );
+
+        // Explicit physical primary override ignores static `prefer_virtual = true` and VDD device.
+        assert_eq!(
+            resolve_target_bounds_against_monitors(
+                &monitors,
+                &SessionDisplayBinding {
+                    device_name: Some(r"\\.\DISPLAY1".into()),
+                    is_virtual_override: Some(false),
+                },
+                Some(r"\\.\DISPLAY2"),
+                true,
+            ),
+            (0, 0, 3840, 2160)
+        );
+
+        // Explicit secondary physical monitor (`\\.\DISPLAY3`) maps strictly to its negative-origin bounds.
+        assert_eq!(
+            resolve_target_bounds_against_monitors(
+                &monitors,
+                &SessionDisplayBinding {
+                    device_name: Some(r"\\.\DISPLAY3".into()),
+                    is_virtual_override: Some(false),
+                },
+                Some(r"\\.\DISPLAY2"),
+                true,
+            ),
+            (-1920, 0, 1920, 1080)
+        );
+
+        // Unplugged secondary physical monitor falls back to physical primary, NEVER virtual display!
+        assert_eq!(
+            resolve_target_bounds_against_monitors(
+                &monitors,
+                &SessionDisplayBinding {
+                    device_name: Some(r"\\.\DISPLAY9".into()),
+                    is_virtual_override: Some(false),
+                },
+                Some(r"\\.\DISPLAY2"),
+                true,
+            ),
+            (0, 0, 3840, 2160)
+        );
     }
 }

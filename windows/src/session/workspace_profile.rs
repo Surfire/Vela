@@ -7,6 +7,7 @@
 
 use crate::capture::VideoColorMode;
 use crate::config;
+use crate::display::sanitize_display_target;
 use crate::display::vdd::DisplayPlacement;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -28,6 +29,8 @@ pub struct WorkspaceProfile {
     pub color_mode: String,
     #[serde(default = "default_preferred_scale")]
     pub preferred_scale: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_display_target: Option<String>,
     #[serde(default)]
     pub updated_at_epoch_sec: u64,
 }
@@ -55,6 +58,7 @@ impl Default for WorkspaceProfile {
             target_refresh_hz: default_refresh_hz(),
             color_mode: default_color_mode_wire(),
             preferred_scale: default_preferred_scale(),
+            preferred_display_target: None,
             updated_at_epoch_sec: 0,
         }
     }
@@ -70,6 +74,10 @@ impl WorkspaceProfile {
             .as_wire()
             .to_string();
         self.preferred_scale = self.preferred_scale.clamp(1, 3);
+        self.preferred_display_target = self
+            .preferred_display_target
+            .as_deref()
+            .and_then(sanitize_display_target);
         self
     }
 
@@ -280,6 +288,7 @@ mod tests {
                 target_refresh_hz: 120,
                 color_mode: "10bit_420".into(),
                 preferred_scale: 2,
+                preferred_display_target: Some(" PRIMARY ".into()),
                 updated_at_epoch_sec: 1000,
             }
         ));
@@ -290,6 +299,7 @@ mod tests {
                 target_refresh_hz: 90,
                 color_mode: "8bit_420".into(),
                 preferred_scale: 2,
+                preferred_display_target: Some(r"physical:\\.\DISPLAY3".into()),
                 updated_at_epoch_sec: 1001,
             }
         ));
@@ -302,11 +312,58 @@ mod tests {
         assert_eq!(pixel.target_refresh_hz, 120);
         assert_eq!(pixel.color_mode_enum(), VideoColorMode::Hdr10Bit420);
         assert_eq!(pixel.preferred_scale, 2);
+        assert_eq!(pixel.preferred_display_target.as_deref(), Some("primary"));
 
         let pad = reloaded.get("MATEPAD 11").unwrap();
         assert_eq!(pad.placement(), DisplayPlacement::Left);
         assert_eq!(pad.target_refresh_hz, 90);
         assert_eq!(pad.color_mode_enum(), VideoColorMode::Sdr8Bit420);
+        assert_eq!(
+            pad.preferred_display_target.as_deref(),
+            Some(r"physical:\\.\DISPLAY3")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backward_compatible_with_legacy_v05_json_and_sanitizes_invalid_targets() {
+        let dir =
+            std::env::temp_dir().join(format!("vela-win-workspace-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("workspace-profiles.json");
+
+        let legacy_json = r#"{
+  "version": 1,
+  "profiles": {
+    "macbook pro": {
+      "display_placement": "right",
+      "target_refresh_hz": 120,
+      "color_mode": "auto",
+      "preferred_scale": 2,
+      "updated_at_epoch_sec": 500
+    },
+    "bad target device": {
+      "display_placement": "corner",
+      "target_refresh_hz": 60,
+      "color_mode": "auto",
+      "preferred_scale": 1,
+      "preferred_display_target": "bogus:target",
+      "updated_at_epoch_sec": 501
+    }
+  }
+}"#;
+        std::fs::write(&path, legacy_json.as_bytes()).unwrap();
+        let store = WorkspaceProfileStore::load(&path);
+        assert_eq!(store.len(), 2);
+        let mac = store.get("MacBook Pro").unwrap();
+        assert_eq!(mac.preferred_display_target, None);
+        assert_eq!(mac.placement(), DisplayPlacement::Right);
+        assert_eq!(mac.target_refresh_hz, 120);
+
+        let bad = store.get("bad target device").unwrap();
+        assert_eq!(bad.preferred_display_target, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -332,6 +389,7 @@ mod tests {
                     target_refresh_hz: 60,
                     color_mode: "auto".into(),
                     preferred_scale: 1,
+                    preferred_display_target: None,
                     updated_at_epoch_sec: i,
                 }
             ));
