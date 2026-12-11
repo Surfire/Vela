@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, FastInputPacket, InputEvent, VideoCodec,
-    WindowInfo, WindowThumbnailEntry,
+    AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputPacket,
+    InputEvent, VideoCodec, WindowInfo, WindowThumbnailEntry,
 };
 use vela_transport::{TransportError, VelaServer};
 use vela_win::audio::WasapiLoopbackController;
@@ -597,6 +597,15 @@ impl HostPlatform for LiveWindowsPlatform {
     ) -> Vec<WindowThumbnailEntry> {
         self.windows_mgr
             .capture_window_thumbnails(max_width, max_height)
+    }
+
+    fn capture_display_thumbnails(
+        &self,
+        max_width: u16,
+        max_height: u16,
+    ) -> Vec<DisplayThumbnailEntry> {
+        let monitors = display::enumerate_monitors();
+        display::capture_display_thumbnails(&monitors, max_width, max_height)
     }
 
     fn query_foreground_app(&self) -> Option<ActiveAppInfo> {

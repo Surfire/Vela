@@ -6,16 +6,20 @@
 #[path = "interaction.rs"]
 pub mod interaction;
 
+use crate::display::{MonitorDescriptor, selectable_monitor_targets};
 use crate::png_util;
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use vela_protocol::{WindowInfo, WindowThumbnailEntry};
+use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
 
 /// Normalized edge dimension (pixels) for pushed Windows app icons (32x32 RGBA PNG).
 pub const APP_ICON_SIZE: u16 = 32;
 /// Hard batch cap on captured window thumbnails per request.
 pub const MAX_WINDOW_THUMBNAILS: usize = 16;
+/// Hard dimension caps on downscaled monitor preview thumbnails (`<= 512x320`).
+pub const MAX_DISPLAY_THUMBNAIL_WIDTH: u16 = 512;
+pub const MAX_DISPLAY_THUMBNAIL_HEIGHT: u16 = 320;
 /// Minimum top-level window dimensions (pixels) eligible for auto-follow onto the virtual display.
 pub const AUTO_FOLLOW_MIN_WIDTH: i32 = 200;
 pub const AUTO_FOLLOW_MIN_HEIGHT: i32 = 120;
@@ -483,16 +487,97 @@ pub fn encode_rgba_png_base64(rgba: &[u8], width: u16, height: u16) -> Option<St
     Some(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
+/// Pure-Rust monitor thumbnail builder shared by Win32 GDI desktop capture and cross-platform tests.
+///
+/// Maps each active monitor to its canonical protocol `display_id` (`"virtual"`, `"primary"`, or
+/// `"physical:<device_name>"`), clamps target dimensions to `<= max_width.min(512) x max_height.min(320)`
+/// preserving aspect ratio without upscaling, converts BGRA -> opaque RGBA (`force_opaque = true`),
+/// and encodes compressed PNG base64.
+pub fn capture_display_thumbnails_with<F>(
+    monitors: &[MonitorDescriptor],
+    max_width: u16,
+    max_height: u16,
+    mut grabber: F,
+) -> Vec<DisplayThumbnailEntry>
+where
+    F: FnMut(&MonitorDescriptor, u16, u16) -> Option<Vec<u8>>,
+{
+    if monitors.is_empty() || max_width == 0 || max_height == 0 {
+        return Vec::new();
+    }
+    let capped_w = max_width.min(MAX_DISPLAY_THUMBNAIL_WIDTH);
+    let capped_h = max_height.min(MAX_DISPLAY_THUMBNAIL_HEIGHT);
+    let targets = selectable_monitor_targets(monitors);
+    let mut out = Vec::with_capacity(targets.len());
+
+    for (display_id, mon) in targets {
+        if mon.width < 16 || mon.height < 16 {
+            continue;
+        }
+        let Some((dst_w, dst_h)) = compute_thumbnail_dimensions(
+            i32::from(mon.width),
+            i32::from(mon.height),
+            capped_w,
+            capped_h,
+        ) else {
+            continue;
+        };
+        let Some(bgra) = grabber(&mon, dst_w, dst_h) else {
+            continue;
+        };
+        let expected_bytes = usize::from(dst_w) * usize::from(dst_h) * 4;
+        if bgra.len() < expected_bytes {
+            continue;
+        }
+        let rgba = bgra_to_rgba(&bgra[..expected_bytes], None, true);
+        let Some(png_b64) = encode_rgba_png_base64(&rgba, dst_w, dst_h) else {
+            continue;
+        };
+        out.push(DisplayThumbnailEntry {
+            display_id,
+            width: dst_w,
+            height: dst_h,
+            jpeg_base64: png_b64,
+        });
+    }
+    out
+}
+
+/// Captures downscaled preview thumbnails (`DisplayThumbnailEntry`) for all active host monitors.
+///
+/// On Windows, blits each monitor's desktop rectangle `(left, top, width, height)` via
+/// `GetDC(None)` + `StretchBlt(HALFTONE)` into `dst_w x dst_h` (`<= 512x320`), forces opaque alpha,
+/// and encodes compressed PNG base64 (decoded natively by Android `BitmapFactory` and macOS `NSImage`).
+pub fn capture_display_thumbnails(
+    monitors: &[MonitorDescriptor],
+    max_width: u16,
+    max_height: u16,
+) -> Vec<DisplayThumbnailEntry> {
+    if monitors.is_empty() || max_width == 0 || max_height == 0 {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::capture_display_thumbnails_win32(monitors, max_width, max_height)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (monitors, max_width, max_height);
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, SavedWindowRect, bgra_to_rgba, compute_pulled_rect,
-        compute_thumbnail_dimensions, encode_rgba_png_base64, is_auto_follow_window_size,
-        is_center_in_monitor, scale_rgba_bilinear,
+        APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, MonitorDescriptor, SavedWindowRect, bgra_to_rgba,
+        capture_display_thumbnails_with, compute_pulled_rect, compute_thumbnail_dimensions,
+        encode_rgba_png_base64, is_auto_follow_window_size, is_center_in_monitor,
+        scale_rgba_bilinear,
     };
     use std::ffi::c_void;
     use std::path::Path;
-    use vela_protocol::{WindowInfo, WindowThumbnailEntry};
+    use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
@@ -1085,54 +1170,29 @@ mod windows_impl {
         encode_rgba_png_base64(&resized, APP_ICON_SIZE, APP_ICON_SIZE)
     }
 
-    // ---- Window Thumbnails (`PrintWindow` + `HALFTONE` `StretchBlt` + compressed PNG) ----
+    // ---- Window & Display Thumbnails (`HALFTONE` `StretchBlt` + compressed PNG) ----
 
-    fn capture_single_window_thumbnail(
-        hwnd: HWND,
-        screen_dc: HDC,
-        max_width: u16,
-        max_height: u16,
-    ) -> Option<WindowThumbnailEntry> {
-        if unsafe { IsIconic(hwnd).as_bool() } {
+    #[allow(clippy::too_many_arguments)]
+    fn stretch_blt_to_top_down_bgra(
+        ref_dc: HDC,
+        src_dc: HDC,
+        src_left: i32,
+        src_top: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_w: u16,
+        dst_h: u16,
+    ) -> Option<Vec<u8>> {
+        if src_w <= 0 || src_h <= 0 || dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
-        let src_w = rect.right - rect.left;
-        let src_h = rect.bottom - rect.top;
-        if src_w < 16 || src_h < 16 {
-            return None;
-        }
-        let (dst_w, dst_h) = compute_thumbnail_dimensions(src_w, src_h, max_width, max_height)?;
-
-        let src_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
-        if src_dc.is_invalid() {
-            return None;
-        }
-        let _src_dc_guard = MemDcGuard(src_dc);
-
-        let src_bmp = unsafe { CreateCompatibleBitmap(screen_dc, src_w, src_h) };
-        if src_bmp.is_invalid() {
-            return None;
-        }
-        let _src_bmp_guard = BitmapGuard(src_bmp);
-        let _src_sel = SelectedObjGuard::select(src_dc, src_bmp.into())?;
-
-        // Render full DWM content (falls back to flags=0 for legacy non-DWM windows).
-        let printed =
-            print_window(hwnd, src_dc, PW_RENDERFULLCONTENT) || print_window(hwnd, src_dc, 0);
-        if !printed {
-            return None;
-        }
-
-        let dst_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        let dst_dc = unsafe { CreateCompatibleDC(Some(ref_dc)) };
         if dst_dc.is_invalid() {
             return None;
         }
         let _dst_dc_guard = MemDcGuard(dst_dc);
 
-        let dst_bmp =
-            unsafe { CreateCompatibleBitmap(screen_dc, i32::from(dst_w), i32::from(dst_h)) };
+        let dst_bmp = unsafe { CreateCompatibleBitmap(ref_dc, i32::from(dst_w), i32::from(dst_h)) };
         if dst_bmp.is_invalid() {
             return None;
         }
@@ -1152,8 +1212,8 @@ mod windows_impl {
                     i32::from(dst_w),
                     i32::from(dst_h),
                     Some(src_dc),
-                    0,
-                    0,
+                    src_left,
+                    src_top,
                     src_w,
                     src_h,
                     SRCCOPY,
@@ -1193,7 +1253,49 @@ mod windows_impl {
         if lines == 0 {
             return None;
         }
+        Some(bgra)
+    }
 
+    fn capture_single_window_thumbnail(
+        hwnd: HWND,
+        screen_dc: HDC,
+        max_width: u16,
+        max_height: u16,
+    ) -> Option<WindowThumbnailEntry> {
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return None;
+        }
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        let src_w = rect.right - rect.left;
+        let src_h = rect.bottom - rect.top;
+        if src_w < 16 || src_h < 16 {
+            return None;
+        }
+        let (dst_w, dst_h) = compute_thumbnail_dimensions(src_w, src_h, max_width, max_height)?;
+
+        let src_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if src_dc.is_invalid() {
+            return None;
+        }
+        let _src_dc_guard = MemDcGuard(src_dc);
+
+        let src_bmp = unsafe { CreateCompatibleBitmap(screen_dc, src_w, src_h) };
+        if src_bmp.is_invalid() {
+            return None;
+        }
+        let _src_bmp_guard = BitmapGuard(src_bmp);
+        let _src_sel = SelectedObjGuard::select(src_dc, src_bmp.into())?;
+
+        // Render full DWM content (falls back to flags=0 for legacy non-DWM windows).
+        let printed =
+            print_window(hwnd, src_dc, PW_RENDERFULLCONTENT) || print_window(hwnd, src_dc, 0);
+        if !printed {
+            return None;
+        }
+
+        let bgra =
+            stretch_blt_to_top_down_bgra(screen_dc, src_dc, 0, 0, src_w, src_h, dst_w, dst_h)?;
         let rgba = bgra_to_rgba(&bgra, None, true);
         let png_b64 = encode_rgba_png_base64(&rgba, dst_w, dst_h)?;
         Some(WindowThumbnailEntry {
@@ -1201,6 +1303,34 @@ mod windows_impl {
             width: dst_w,
             height: dst_h,
             jpeg_base64: png_b64,
+        })
+    }
+
+    pub fn capture_display_thumbnails_win32(
+        monitors: &[MonitorDescriptor],
+        max_width: u16,
+        max_height: u16,
+    ) -> Vec<DisplayThumbnailEntry> {
+        if crate::service::is_running_as_system() {
+            let _ = crate::lock_screen::switch_current_thread_to_input_desktop();
+        }
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return Vec::new();
+        }
+        let _dc_guard = ScreenDcGuard(screen_dc);
+
+        capture_display_thumbnails_with(monitors, max_width, max_height, |mon, dst_w, dst_h| {
+            stretch_blt_to_top_down_bgra(
+                screen_dc,
+                screen_dc,
+                mon.left,
+                mon.top,
+                i32::from(mon.width),
+                i32::from(mon.height),
+                dst_w,
+                dst_h,
+            )
         })
     }
 
@@ -1523,5 +1653,101 @@ mod tests {
             select_activated_follow_window_id(&windows, Some(10), &suppressed, true, true, true),
             None
         );
+    }
+
+    #[test]
+    fn capture_display_thumbnails_maps_canonical_ids_clamps_512x320_and_forces_opaque_png() {
+        let secondary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".into(),
+            adapter_string: "Secondary HDMI".into(),
+            is_primary: false,
+            is_virtual: false,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        };
+        let virtual_mon = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".into(),
+            adapter_string: "SudoMaker Virtual Display".into(),
+            is_primary: false,
+            is_virtual: true,
+            left: 3840,
+            top: 0,
+            width: 2560,
+            height: 1600,
+            scale: 2,
+            refresh_hz: 120,
+        };
+        let primary = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_string: "Dell U2723QE".into(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            refresh_hz: 144,
+        };
+        let monitors = [secondary, virtual_mon, primary];
+
+        // Request oversized 1024x1024 -> clamped to 512x320 max bounds while preserving aspect.
+        let entries = capture_display_thumbnails_with(&monitors, 1024, 1024, |mon, dw, dh| {
+            if mon.device_name == r"\\.\DISPLAY3" {
+                // Verify fail-soft per monitor: if one monitor blt fails, others still succeed.
+                return None;
+            }
+            // Emit BGRA with alpha=0 to verify force_opaque=true sets alpha=255 in PNG output.
+            let mut bgra = vec![0u8; usize::from(dw) * usize::from(dh) * 4];
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[0] = 0x10; // B
+                px[1] = 0x20; // G
+                px[2] = 0x30; // R
+                px[3] = 0x00; // A (0 from GDI)
+            }
+            Some(bgra)
+        });
+
+        assert_eq!(entries.len(), 2);
+        // 1st: virtual 2560x1600 (16:10) fits exactly 512x320.
+        assert_eq!(entries[0].display_id, "virtual");
+        assert_eq!((entries[0].width, entries[0].height), (512, 320));
+        // 2nd: primary 3840x2160 (16:9) inside 512x320 -> 512x288.
+        assert_eq!(entries[1].display_id, "primary");
+        assert_eq!((entries[1].width, entries[1].height), (512, 288));
+
+        // Decode PNG and verify valid PNG signature + opaque RGBA pixel values.
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&entries[0].jpeg_base64)
+            .expect("valid base64");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let idat_offset = 8 + 4 + 4 + 13 + 4;
+        let idat_len =
+            u32::from_be_bytes(png[idat_offset..idat_offset + 4].try_into().unwrap()) as usize;
+        let mut raw = Vec::new();
+        ZlibDecoder::new(&png[idat_offset + 8..idat_offset + 8 + idat_len])
+            .read_to_end(&mut raw)
+            .unwrap();
+        assert_eq!(raw.len(), 320 * (1 + 512 * 4));
+        // Filter byte 0 (None) followed by RGBA [0x30, 0x20, 0x10, 0xFF].
+        assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
+
+        // Also verify secondary physical ID mapping when all monitors succeed at 384x240.
+        let all_three = capture_display_thumbnails_with(&monitors, 384, 240, |_mon, dw, dh| {
+            Some(vec![128u8; usize::from(dw) * usize::from(dh) * 4])
+        });
+        assert_eq!(all_three.len(), 3);
+        assert_eq!(all_three[0].display_id, "virtual");
+        assert_eq!((all_three[0].width, all_three[0].height), (384, 240));
+        assert_eq!(all_three[1].display_id, "primary");
+        assert_eq!((all_three[1].width, all_three[1].height), (384, 216));
+        assert_eq!(all_three[2].display_id, r"physical:\\.\DISPLAY3");
+        assert_eq!((all_three[2].width, all_three[2].height), (384, 216));
+
+        assert!(capture_display_thumbnails_with(&monitors, 0, 240, |_, _, _| None).is_empty());
     }
 }

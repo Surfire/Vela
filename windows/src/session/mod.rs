@@ -63,8 +63,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
-    AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket,
-    InputEvent, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo, WindowThumbnailEntry,
+    AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, DisplayThumbnailEntry,
+    FastInputPacket, InputEvent, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo,
+    WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::{AbrController, VelaServer, VelaSession};
@@ -75,6 +76,9 @@ pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
 /// Debounce delay after a remote click/key/shortcut before checking for newly opened windows.
 pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(220);
+/// Grace window keeping WGC/DXGI + Media Foundation capture warm (`CaptureControl::set_paused(true)`)
+/// on `VideoStreamControl { paused: true }` for sub-20ms fast IDR resume before tearing down to 0 idle footprint.
+pub const WARM_PAUSE_GRACE_DURATION: Duration = Duration::from_secs(30);
 
 /// Shared handle allowing the desktop UI/tray to disconnect the active session cleanly.
 #[derive(Clone, Default)]
@@ -282,6 +286,13 @@ pub trait HostPlatform: Send + Sync + 'static {
         _max_width: u16,
         _max_height: u16,
     ) -> Vec<WindowThumbnailEntry> {
+        Vec::new()
+    }
+    fn capture_display_thumbnails(
+        &self,
+        _max_width: u16,
+        _max_height: u16,
+    ) -> Vec<DisplayThumbnailEntry> {
         Vec::new()
     }
 
@@ -707,16 +718,18 @@ struct ActiveVideoHandles {
     still_pump: Option<tokio::task::JoinHandle<()>>,
     shared_ctrl: Arc<Mutex<Option<Arc<CaptureControl>>>>,
     latest_video_ids: Arc<AtomicU64>,
+    video_paused_flag: Arc<AtomicBool>,
 }
 
 impl ActiveVideoHandles {
-    fn new() -> Self {
+    fn new(video_paused_flag: Arc<AtomicBool>) -> Self {
         Self {
             started: None,
             video_pump: None,
             still_pump: None,
             shared_ctrl: Arc::new(Mutex::new(None)),
             latest_video_ids: Arc::new(AtomicU64::new(0)),
+            video_paused_flag,
         }
     }
 
@@ -745,6 +758,8 @@ impl ActiveVideoHandles {
         latest_abr: Arc<Mutex<AbrAction>>,
     ) {
         self.stop().await;
+        let (base_gop, base_frame) =
+            unpack_video_ids(self.latest_video_ids.load(Ordering::Acquire));
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
         let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
@@ -755,14 +770,20 @@ impl ActiveVideoHandles {
             let sess_v = Arc::clone(session);
             let ctrl_v = Arc::clone(&started.control);
             let ids_v = Arc::clone(&self.latest_video_ids);
+            let paused_v = Arc::clone(&self.video_paused_flag);
             self.video_pump = Some(tokio::spawn(async move {
-                while let Some(frame) = v_rx.recv().await {
+                while let Some(mut frame) = v_rx.recv().await {
+                    if paused_v.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    frame.header.gop_id = frame.header.gop_id.saturating_add(base_gop);
+                    frame.header.frame_id = frame.header.frame_id.saturating_add(base_frame);
                     if let Some(ref t) = telemetry {
                         t.record_encode_us(frame.encode_us);
                     }
                     ids_v.store(
                         pack_video_ids(frame.header.gop_id, frame.header.frame_id),
-                        Ordering::Relaxed,
+                        Ordering::Release,
                     );
                     match sess_v.send_video_frame(frame.header, frame.payload).await {
                         Ok(true) => {
@@ -788,8 +809,14 @@ impl ActiveVideoHandles {
             }));
 
             let sess_s = Arc::clone(session);
+            let paused_s = Arc::clone(&self.video_paused_flag);
             self.still_pump = Some(tokio::spawn(async move {
-                while let Some(still) = s_rx.recv().await {
+                while let Some(mut still) = s_rx.recv().await {
+                    if paused_s.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    still.header.gop_id = still.header.gop_id.saturating_add(base_gop);
+                    still.header.frame_id = still.header.frame_id.saturating_add(base_frame);
                     if sess_s
                         .send_still_frame(still.header, still.payload)
                         .await
@@ -844,6 +871,15 @@ pub async fn handle_session(
     session: Arc<VelaSession>,
     platform: Arc<dyn HostPlatform>,
     status_tx: watch::Sender<SessionStatusSnapshot>,
+) -> Result<()> {
+    handle_session_with_grace(session, platform, status_tx, WARM_PAUSE_GRACE_DURATION).await
+}
+
+async fn handle_session_with_grace(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    status_tx: watch::Sender<SessionStatusSnapshot>,
+    warm_pause_grace: Duration,
 ) -> Result<()> {
     let remote_ip = session.remote_address().ip();
     let remote_addr = session.remote_label();
@@ -1061,7 +1097,7 @@ pub async fn handle_session(
         })
     };
 
-    let mut video_handles = ActiveVideoHandles::new();
+    let mut video_handles = ActiveVideoHandles::new(Arc::clone(&video_paused_flag));
     let abr_task = {
         let sess_abr = Arc::clone(&session);
         let abr_ref = Arc::clone(&abr);
@@ -1147,6 +1183,7 @@ pub async fn handle_session(
     let mut active_target_is_virtual = false;
     let mut active_display_id = "virtual".to_string();
     let mut video_paused = false;
+    let mut warm_pause_deadline: Option<tokio::time::Instant> = None;
 
     let persist_profile = |store: &Option<Arc<WorkspaceProfileStore>>,
                            client_name: &str,
@@ -1172,9 +1209,28 @@ pub async fn handle_session(
 
     let session_result: Result<()> = async {
         loop {
-            let msg = match session.recv_control().await {
-                Ok(m) => m,
-                Err(_) => break,
+            let msg = tokio::select! {
+                biased;
+                recv_res = session.recv_control() => match recv_res {
+                    Ok(m) => m,
+                    Err(_) => break,
+                },
+                _ = async {
+                    match warm_pause_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    warm_pause_deadline = None;
+                    if video_paused {
+                        info!(
+                            "Warm-pause grace ({:.1}s) expired while still paused; tearing down capture for 0 idle footprint",
+                            warm_pause_grace.as_secs_f32()
+                        );
+                        video_handles.stop().await;
+                    }
+                    continue;
+                }
             };
 
             match msg {
@@ -1189,6 +1245,12 @@ pub async fn handle_session(
                     pairing_token: _,
                     client_id,
                 } => {
+                    warm_pause_deadline = None;
+                    video_paused = false;
+                    video_paused_flag.store(false, Ordering::Release);
+                    if has_completed_hello {
+                        video_handles.stop().await;
+                    }
                     active_profile_key = client_id
                         .as_deref()
                         .map(str::trim)
@@ -1568,6 +1630,7 @@ pub async fn handle_session(
                         ctrl.set_hide_cursor(supports_client_cursor);
                     }
                     if has_completed_hello && new_effective_color != prev_effective_color {
+                        warm_pause_deadline = None;
                         let desktop_is_hdr =
                             platform.is_active_display_hdr(active_device_name.as_deref());
                         let new_profile = resolve_capture_color_profile(
@@ -1613,6 +1676,8 @@ pub async fn handle_session(
                                     Arc::clone(&latest_abr),
                                 )
                                 .await;
+                        } else {
+                            video_handles.stop().await;
                         }
                     }
 
@@ -1694,6 +1759,7 @@ pub async fn handle_session(
                         && (active_device_name.is_some()
                             || platform.active_display_device_name().is_some())
                     {
+                        warm_pause_deadline = None;
                         video_handles.stop().await;
 
                         let spec = VirtualDisplaySpec {
@@ -1822,6 +1888,7 @@ pub async fn handle_session(
                     );
                     if changed {
                         if has_completed_hello {
+                            warm_pause_deadline = None;
                             let effective_color = effective_video_color_mode(
                                 current_color_mode,
                                 client_supports_hevc_10bit,
@@ -1871,6 +1938,8 @@ pub async fn handle_session(
                                         Arc::clone(&latest_abr),
                                     )
                                     .await;
+                            } else {
+                                video_handles.stop().await;
                             }
                         }
                     } else if !video_paused
@@ -1934,6 +2003,23 @@ pub async fn handle_session(
                         .unwrap_or_default();
                         let _ = sess_t
                             .send_control(&ControlMessage::WindowThumbnailsResponse { thumbnails })
+                            .await;
+                    });
+                }
+                ControlMessage::DisplayThumbnailsRequest {
+                    max_width,
+                    max_height,
+                } => {
+                    let sess_t = Arc::clone(&session);
+                    let plat_t = Arc::clone(&platform);
+                    tokio::spawn(async move {
+                        let thumbnails = tokio::task::spawn_blocking(move || {
+                            plat_t.capture_display_thumbnails(max_width, max_height)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = sess_t
+                            .send_control(&ControlMessage::DisplayThumbnailsResponse { thumbnails })
                             .await;
                     });
                 }
@@ -2137,41 +2223,48 @@ pub async fn handle_session(
                             })
                             .await?;
 
-                        if has_completed_hello && !video_paused {
-                            if geom_changed || video_handles.control().is_none() {
-                                let abr_max_fps =
-                                    abr.lock().unwrap_or_else(|e| e.into_inner()).max_fps();
-                                let target_kbps = latest_abr
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .target_bitrate_kbps
-                                    .max(2_000);
-                                let req = VideoSessionRequest {
-                                    width: enc_w,
-                                    height: enc_h,
-                                    fps: abr_max_fps,
-                                    bitrate_kbps: target_kbps,
-                                    codec: current_codec,
-                                    hide_cursor: client_cursor_enabled,
-                                    color_mode: effective_color,
-                                    target_device_name: active_device_name.clone(),
-                                };
-                                video_handles
-                                    .restart(
-                                        &session,
-                                        &platform,
-                                        req,
-                                        telemetry.clone(),
-                                        Arc::clone(&abr),
-                                        Arc::clone(&latest_abr),
-                                    )
-                                    .await;
-                            } else if let Some(ctrl) = video_handles.control() {
-                                ctrl.request_keyframe();
+                        if has_completed_hello {
+                            if geom_changed {
+                                warm_pause_deadline = None;
+                                video_handles.stop().await;
+                            }
+                            if !video_paused {
+                                if geom_changed || video_handles.control().is_none() {
+                                    let abr_max_fps =
+                                        abr.lock().unwrap_or_else(|e| e.into_inner()).max_fps();
+                                    let target_kbps = latest_abr
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .target_bitrate_kbps
+                                        .max(2_000);
+                                    let req = VideoSessionRequest {
+                                        width: enc_w,
+                                        height: enc_h,
+                                        fps: abr_max_fps,
+                                        bitrate_kbps: target_kbps,
+                                        codec: current_codec,
+                                        hide_cursor: client_cursor_enabled,
+                                        color_mode: effective_color,
+                                        target_device_name: active_device_name.clone(),
+                                    };
+                                    video_handles
+                                        .restart(
+                                            &session,
+                                            &platform,
+                                            req,
+                                            telemetry.clone(),
+                                            Arc::clone(&abr),
+                                            Arc::clone(&latest_abr),
+                                        )
+                                        .await;
+                                } else if let Some(ctrl) = video_handles.control() {
+                                    ctrl.request_keyframe();
+                                }
                             }
                         }
                     } else {
                         if has_completed_hello {
+                            warm_pause_deadline = None;
                             video_handles.stop().await;
                         }
 
@@ -2305,7 +2398,8 @@ pub async fn handle_session(
                         continue;
                     }
 
-                    // CRITICAL: Always stop active capture before mutating display target or VDD.
+                    // CRITICAL: Always stop active capture and clear warm-pause grace before mutating display target or VDD.
+                    warm_pause_deadline = None;
                     video_handles.stop().await;
 
                     match parsed_target {
@@ -2479,15 +2573,21 @@ pub async fn handle_session(
                 ControlMessage::VideoStreamControl { paused } => {
                     if paused {
                         video_paused = true;
-                        video_paused_flag.store(true, Ordering::Relaxed);
-                        video_handles.stop().await;
+                        video_paused_flag.store(true, Ordering::Release);
                         stop_cursor_pump(&mut cursor_pump_task, &platform);
+                        if let Some(ctrl) = video_handles.control() {
+                            ctrl.set_paused(true);
+                            warm_pause_deadline =
+                                Some(tokio::time::Instant::now() + warm_pause_grace);
+                        } else {
+                            warm_pause_deadline = None;
+                        }
                         status.bitrate_kbps = 0;
                         let _ = status_tx.send(status.clone());
                     } else {
-                        let was_paused = video_paused;
+                        warm_pause_deadline = None;
                         video_paused = false;
-                        video_paused_flag.store(false, Ordering::Relaxed);
+                        video_paused_flag.store(false, Ordering::Release);
                         let action = *latest_abr.lock().unwrap_or_else(|e| e.into_inner());
                         let resume_kbps = action.target_bitrate_kbps.max(2_000);
                         status.bitrate_kbps = resume_kbps;
@@ -2497,9 +2597,15 @@ pub async fn handle_session(
                             if client_cursor_enabled && cursor_pump_task.is_none() {
                                 restart_cursor_pump(&mut cursor_pump_task, &platform, &session);
                             }
-                            if was_paused || video_handles.control().is_none() {
-                                let abr_max_fps =
-                                    abr.lock().unwrap_or_else(|e| e.into_inner()).max_fps();
+                            let abr_max_fps =
+                                abr.lock().unwrap_or_else(|e| e.into_inner()).max_fps();
+                            if let Some(ctrl) = video_handles.control() {
+                                ctrl.set_target_fps(abr_max_fps);
+                                ctrl.set_target_bitrate_kbps(resume_kbps);
+                                ctrl.set_hide_cursor(client_cursor_enabled);
+                                ctrl.request_keyframe();
+                                ctrl.set_paused(false);
+                            } else {
                                 let effective_color = effective_video_color_mode(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
@@ -2524,8 +2630,6 @@ pub async fn handle_session(
                                         Arc::clone(&latest_abr),
                                     )
                                     .await;
-                            } else if let Some(ctrl) = video_handles.control() {
-                                ctrl.request_keyframe();
                             }
                         }
                     }
@@ -2732,6 +2836,8 @@ mod tests {
         initial_lock: Mutex<LockStateSnapshot>,
         gdi_lock_captures: AtomicUsize,
         emit_synthetic_still: AtomicBool,
+        emit_keyframes_on_resume: AtomicBool,
+        display_thumb_delay_ms: AtomicU64,
         profile_store: Option<Arc<WorkspaceProfileStore>>,
         telemetry: Option<Arc<SessionTelemetry>>,
         client_mic: Option<Arc<ClientMicReceiver>>,
@@ -2789,6 +2895,8 @@ mod tests {
                 initial_lock: Mutex::new(LockStateSnapshot::default()),
                 gdi_lock_captures: AtomicUsize::new(0),
                 emit_synthetic_still: AtomicBool::new(false),
+                emit_keyframes_on_resume: AtomicBool::new(false),
+                display_thumb_delay_ms: AtomicU64::new(0),
                 profile_store: None,
                 telemetry: None,
                 client_mic: None,
@@ -2990,7 +3098,43 @@ mod tests {
                     payload: Bytes::from_static(b"\x89PNGmock-still"),
                 });
             }
-            Some(StartedVideoSession::new(ctrl, None))
+            let join_handle = if self.emit_keyframes_on_resume.load(Ordering::SeqCst) {
+                let ctrl_loop = Arc::clone(&ctrl);
+                Some(std::thread::spawn(move || {
+                    let mut last_kf_gen = ctrl_loop.keyframe_generation();
+                    let mut next_gop: u32 = 1;
+                    let mut next_frame: u32 = 1;
+                    while !ctrl_loop.is_stopped() && !video_tx.is_closed() {
+                        if ctrl_loop.is_paused() {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        let cur_kf_gen = ctrl_loop.keyframe_generation();
+                        if cur_kf_gen != last_kf_gen {
+                            last_kf_gen = cur_kf_gen;
+                            next_gop = next_gop.saturating_add(1);
+                            next_frame = next_frame.saturating_add(1);
+                            let _ = video_tx.blocking_send(EncodedVideoFrame {
+                                header: VideoFrameHeader {
+                                    gop_id: next_gop,
+                                    frame_id: next_frame,
+                                    pts_us: u64::from(next_frame) * 1_000,
+                                    width: req.width,
+                                    height: req.height,
+                                    codec: req.codec,
+                                    flags: VIDEO_FLAG_KEYFRAME,
+                                },
+                                payload: Bytes::from_static(b"\x00\x00\x00\x01\x65mock-warm-idr"),
+                                encode_us: 2_100,
+                            });
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }))
+            } else {
+                None
+            };
+            Some(StartedVideoSession::new(ctrl, join_handle))
         }
         fn start_audio_stream(&self, tx: mpsc::Sender<(AudioFrameHeader, Bytes)>) {
             self.audio_on.store(true, Ordering::SeqCst);
@@ -3177,6 +3321,23 @@ mod tests {
                 height: max_height.min(200),
                 jpeg_base64: "iVBORw0KGgo=".into(),
             }]
+        }
+        fn capture_display_thumbnails(
+            &self,
+            max_width: u16,
+            max_height: u16,
+        ) -> Vec<DisplayThumbnailEntry> {
+            let delay_ms = self.display_thumb_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let monitors = self.monitors.lock().unwrap().clone();
+            crate::windows_mgr::capture_display_thumbnails_with(
+                &monitors,
+                max_width,
+                max_height,
+                |_mon, dw, dh| Some(vec![0x90u8; usize::from(dw) * usize::from(dh) * 4]),
+            )
         }
         fn probe_lock_state(&self) -> LockStateSnapshot {
             self.initial_lock.lock().unwrap().clone()
@@ -5267,15 +5428,16 @@ mod tests {
                 ..
             }
         ));
+        let warm_ctrl = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
         assert!(
-            platform
-                .video_control
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .is_stopped(),
-            "active video capture must stop immediately on VideoStreamControl(paused=true)"
+            warm_ctrl.is_paused() && !warm_ctrl.is_stopped(),
+            "active video capture must enter warm-paused state immediately on VideoStreamControl(paused=true)"
         );
         assert!(
             !platform.cursor_on.load(Ordering::SeqCst),
@@ -5288,8 +5450,8 @@ mod tests {
             "warm standby must keep virtual display alive without tearing it down"
         );
 
-        // 2. While paused, display target & color quality changes update session state & emit
-        // control messages cleanly WITHOUT restarting video capture prematurely!
+        // 2. While paused, display target & color quality changes tear down the stale warm capture
+        // and emit control messages cleanly WITHOUT restarting video capture prematurely!
         client
             .send_control(&ControlMessage::DisplayTargetControl {
                 target: "primary".into(),
@@ -5311,6 +5473,10 @@ mod tests {
                 ..
             } if active_display_id == "primary"
         ));
+        assert!(
+            warm_ctrl.is_stopped(),
+            "DisplayTargetControl must tear down warm-paused capture when topology changes"
+        );
 
         client
             .send_control(&ControlMessage::VideoQualityControl {
@@ -5375,6 +5541,319 @@ mod tests {
         server.close();
     }
 
+    #[tokio::test]
+    async fn display_thumbnails_request_runs_off_control_loop_and_returns_canonical_previews() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        platform.display_thumb_delay_ms.store(120, Ordering::SeqCst);
+        platform.monitors.lock().unwrap().push(MonitorDescriptor {
+            device_name: r"\\.\DISPLAY3".into(),
+            adapter_string: "LG UltraGear".into(),
+            is_primary: false,
+            is_virtual: false,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 120,
+        });
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "vivo QuickSwitcher".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_control().await.unwrap(); // HelloAck
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let _ = client.recv_control().await.unwrap(); // HostDisplaysUpdate
+        let _ = client.recv_control().await.unwrap(); // ScreenLockState
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Fire DisplayThumbnailsRequest (120ms GDI work on spawn_blocking) followed immediately by Ping.
+        client
+            .send_control(&ControlMessage::DisplayThumbnailsRequest {
+                max_width: 384,
+                max_height: 240,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 901_000 })
+            .await
+            .unwrap();
+
+        // Pong MUST arrive BEFORE DisplayThumbnailsResponse, proving the control loop never stalls!
+        let first = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first, ControlMessage::Pong { ts_us: 901_000, .. }),
+            "expected Pong before DisplayThumbnailsResponse, got {first:?}"
+        );
+
+        let second = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        let ControlMessage::DisplayThumbnailsResponse { thumbnails } = second else {
+            panic!("expected DisplayThumbnailsResponse, got {second:?}");
+        };
+        assert_eq!(thumbnails.len(), 3);
+        assert_eq!(thumbnails[0].display_id, "virtual");
+        assert_eq!((thumbnails[0].width, thumbnails[0].height), (384, 240));
+        assert_eq!(thumbnails[1].display_id, "primary");
+        assert_eq!((thumbnails[1].width, thumbnails[1].height), (384, 216));
+        assert_eq!(thumbnails[2].display_id, r"physical:\\.\DISPLAY3");
+        assert_eq!((thumbnails[2].width, thumbnails[2].height), (384, 216));
+        for entry in &thumbnails {
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(&entry.jpeg_base64)
+                .expect("valid base64 thumbnail");
+            assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        }
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn video_stream_control_warm_pause_resumes_same_capture_control_and_expires_after_grace()
+    {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        platform
+            .emit_keyframes_on_resume
+            .store(true, Ordering::SeqCst);
+        let (status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        // Use a 180ms warm-pause grace window so we can verify BOTH sub-20ms warm resume (<180ms)
+        // AND automatic 0-footprint idle teardown once the grace window expires (>180ms).
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session_with_grace(sess, plat_ref, status_tx, Duration::from_millis(180))
+                .await
+                .unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "WarmResume Phone".into(),
+                width: 2560,
+                height: 1600,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_control().await.unwrap(); // HelloAck
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let _ = client.recv_control().await.unwrap(); // HostDisplaysUpdate
+        let _ = client.recv_control().await.unwrap(); // ScreenLockState
+        let first_media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first_media,
+            ReceivedMedia::Video { header, .. } if header.gop_id == 1 && header.is_keyframe()
+        ));
+
+        client
+            .send_control(&ControlMessage::ClientCapabilities {
+                max_refresh_hz: 120,
+                form_factor: "phone".into(),
+                display_placement: "corner".into(),
+                supports_hevc_10bit: true,
+                supports_hevc_444: false,
+                supports_client_cursor: true,
+                supports_stylus: false,
+                supports_client_mic: false,
+                color_primaries: None,
+                color_transfer: None,
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let initial_ctrl = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        let kf_gen_before = initial_ctrl.keyframe_generation();
+        assert_eq!(platform.video_requests.lock().unwrap().len(), 1);
+
+        // 1. Pause & resume WITHIN the warm grace window:
+        // Must reuse the EXACT SAME `CaptureControl` (NO cold start_video_session!) and emit IDR!
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: true })
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 111_000 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong {
+                ts_us: 111_000,
+                fps: 0,
+                bitrate_kbps: 0,
+                ..
+            }
+        ));
+        assert!(initial_ctrl.is_paused());
+        assert!(!initial_ctrl.is_stopped());
+        assert!(!platform.cursor_on.load(Ordering::SeqCst));
+        assert_eq!(status_rx.borrow().bitrate_kbps, 0);
+
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: false })
+            .await
+            .unwrap();
+        let warm_resumed = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("warm resumed IDR frame timeout")
+            .expect("warm resumed IDR frame");
+        assert!(matches!(
+            warm_resumed,
+            ReceivedMedia::Video { header, .. } if header.gop_id == 2 && header.is_keyframe()
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ctrl_after_warm = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert!(
+            Arc::ptr_eq(&initial_ctrl, &ctrl_after_warm),
+            "warm resume within grace window must reuse the same hot CaptureControl without cold restart"
+        );
+        assert_eq!(
+            platform.video_requests.lock().unwrap().len(),
+            1,
+            "warm resume must NOT call start_video_session again"
+        );
+        assert!(!ctrl_after_warm.is_paused());
+        assert!(!ctrl_after_warm.is_stopped());
+        assert_eq!(ctrl_after_warm.keyframe_generation(), kf_gen_before + 1);
+        assert!(platform.cursor_on.load(Ordering::SeqCst));
+        assert!(status_rx.borrow().bitrate_kbps >= 2_000);
+
+        // 2. Pause BEYOND the warm grace window (>180ms):
+        // Grace timer tears down capture to true 0 idle footprint, and subsequent resume cold-restarts cleanly.
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: true })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            initial_ctrl.is_stopped(),
+            "expired warm-pause grace timer must stop capture for 0 idle footprint"
+        );
+        // Ping/Pong still stays responsive after grace teardown!
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 222_000 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong {
+                ts_us: 222_000,
+                fps: 0,
+                bitrate_kbps: 0,
+                ..
+            }
+        ));
+
+        client
+            .send_control(&ControlMessage::VideoStreamControl { paused: false })
+            .await
+            .unwrap();
+        let cold_resumed = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("cold resumed IDR frame timeout")
+            .expect("cold resumed IDR frame");
+        assert!(matches!(
+            cold_resumed,
+            ReceivedMedia::Video { header, .. } if header.gop_id == 3 && header.is_keyframe()
+        ));
+        assert_eq!(platform.video_requests.lock().unwrap().len(), 2);
+        let ctrl_after_cold = platform
+            .video_control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert!(!Arc::ptr_eq(&initial_ctrl, &ctrl_after_cold));
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
     #[test]
     fn golden_control_vectors_match_windows_session_and_vela_domain() {
         #[derive(serde::Deserialize)]
@@ -5396,7 +5875,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let golden: GoldenFile = serde_json::from_str(&raw).expect("valid golden JSON");
         assert_eq!(golden.schema_version, "0.5.0");
-        assert!(golden.vectors.len() >= 30);
+        assert_eq!(golden.vectors.len(), 39);
 
         let mut dedup = ClipboardDedup::default();
         let mic = ClientMicReceiver::new();
@@ -5405,6 +5884,8 @@ mod tests {
         let mut saw_host_displays = false;
         let mut saw_display_target = false;
         let mut saw_video_stream_control = false;
+        let mut saw_display_thumbnails_req = false;
+        let mut saw_display_thumbnails_resp = false;
 
         for v in &golden.vectors {
             let msg: ControlMessage = serde_json::from_str(&v.canonical_json)
@@ -5489,6 +5970,19 @@ mod tests {
                     saw_video_stream_control = true;
                     assert!(paused);
                 }
+                ControlMessage::DisplayThumbnailsRequest {
+                    max_width,
+                    max_height,
+                } => {
+                    saw_display_thumbnails_req = true;
+                    assert_eq!((max_width, max_height), (384, 240));
+                }
+                ControlMessage::DisplayThumbnailsResponse { thumbnails } => {
+                    saw_display_thumbnails_resp = true;
+                    assert_eq!(thumbnails.len(), 1);
+                    assert_eq!(thumbnails[0].display_id, "primary");
+                    assert_eq!((thumbnails[0].width, thumbnails[0].height), (384, 216));
+                }
                 _ => {}
             }
         }
@@ -5498,6 +5992,8 @@ mod tests {
                 && saw_host_displays
                 && saw_display_target
                 && saw_video_stream_control
+                && saw_display_thumbnails_req
+                && saw_display_thumbnails_resp
         );
     }
 }

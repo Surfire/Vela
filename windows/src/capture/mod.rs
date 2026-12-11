@@ -193,6 +193,7 @@ impl Default for CaptureConfig {
 #[derive(Debug)]
 pub struct CaptureControl {
     stop: AtomicBool,
+    paused: AtomicBool,
     target_fps: AtomicU32,
     target_bitrate_kbps: AtomicU32,
     force_keyframe_gen: AtomicU64,
@@ -203,6 +204,7 @@ impl CaptureControl {
     pub fn new(initial_fps: u8, initial_bitrate_kbps: u32, hide_cursor: bool) -> Arc<Self> {
         Arc::new(Self {
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             target_fps: AtomicU32::new(u32::from(initial_fps.clamp(15, 120))),
             target_bitrate_kbps: AtomicU32::new(initial_bitrate_kbps.clamp(2_000, 50_000)),
             force_keyframe_gen: AtomicU64::new(1),
@@ -216,6 +218,14 @@ impl CaptureControl {
 
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     pub fn set_target_fps(&self, fps: u8) {
@@ -589,6 +599,7 @@ pub const CAPTURE_START_FAST_RETRY_ATTEMPTS: u32 = 6;
 pub const CAPTURE_START_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 pub const CAPTURE_RECOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 pub const CAPTURE_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+pub const CAPTURE_WARM_PAUSE_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
 pub const CAPTURE_CONSECUTIVE_ERROR_THRESHOLD: u32 = 3;
 
 pub fn capture_start_retry_delay(attempt: u32) -> std::time::Duration {
@@ -651,6 +662,11 @@ pub fn spawn_capture_loop_with_still(
             let mut last_kf_gen: u64 = 0;
 
             while !control.is_stopped() && !video_tx.is_closed() {
+                if control.is_paused() {
+                    pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
+                    continue;
+                }
+
                 let mut pipeline =
                     match CapturePipeline::start_with_extras(config.clone(), extras.clone()) {
                         Ok(p) => {
@@ -699,9 +715,24 @@ pub fn spawn_capture_loop_with_still(
                 let mut still_debouncer = StillFrameDebouncer::new();
                 let mut consecutive_errors: u32 = 0;
                 let mut needs_recovery = false;
+                let mut was_paused = false;
+                let mut resume_force_kf = false;
                 let mut next_frame_deadline = std::time::Instant::now();
 
                 while !control.is_stopped() && !video_tx.is_closed() {
+                    if control.is_paused() {
+                        was_paused = true;
+                        pacer.wait(CAPTURE_WARM_PAUSE_SLICE);
+                        continue;
+                    }
+                    if was_paused {
+                        was_paused = false;
+                        resume_force_kf = true;
+                        next_frame_deadline = std::time::Instant::now();
+                        stats_window_start = std::time::Instant::now();
+                        stats_frames = 0;
+                    }
+
                     let target_fps = control.target_fps();
                     let frame_budget =
                         std::time::Duration::from_micros(1_000_000 / u64::from(target_fps));
@@ -725,13 +756,14 @@ pub fn spawn_capture_loop_with_still(
                     }
 
                     let cur_kf_gen = control.keyframe_generation();
-                    let force_kf = cur_kf_gen != last_kf_gen;
+                    let force_kf = (cur_kf_gen != last_kf_gen) || resume_force_kf;
 
                     match pipeline.poll_encoded_frame(force_kf) {
                         Ok(Some(frame)) => {
                             consecutive_errors = 0;
                             if force_kf && frame.header.is_keyframe() {
                                 last_kf_gen = cur_kf_gen;
+                                resume_force_kf = false;
                             }
                             still_debouncer.on_motion_frame(
                                 frame.header.gop_id,
@@ -1433,13 +1465,22 @@ mod tests {
     }
 
     #[test]
-    fn capture_control_clamps_and_tracks_keyframe_generation() {
+    fn capture_control_clamps_tracks_keyframe_generation_and_warm_pause_state() {
         let ctrl = CaptureControl::new(120, 45_000, true);
         assert_eq!(ctrl.target_fps(), 120);
         assert_eq!(ctrl.target_bitrate_kbps(), 45_000);
         assert!(ctrl.hide_cursor());
+        assert!(!ctrl.is_paused());
+        assert!(!ctrl.is_stopped());
+
+        ctrl.set_paused(true);
+        assert!(ctrl.is_paused());
+        assert!(!ctrl.is_stopped());
+
         let g0 = ctrl.keyframe_generation();
         ctrl.request_keyframe();
+        ctrl.set_paused(false);
+        assert!(!ctrl.is_paused());
         assert_eq!(ctrl.keyframe_generation(), g0 + 1);
         ctrl.set_target_fps(240);
         assert_eq!(ctrl.target_fps(), 120);
@@ -1542,6 +1583,31 @@ mod tests {
         control.stop();
         handle.join().expect("capture thread should exit cleanly");
         assert!(stop_at.elapsed() < std::time::Duration::from_millis(250));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn spawn_capture_loop_warm_pause_sleeps_in_10ms_slices_and_stops_promptly() {
+        let control = CaptureControl::new(60, 20_000, false);
+        control.set_paused(true);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let handle = spawn_capture_loop_with_still(
+            CaptureConfig::default(),
+            CaptureExtras::default(),
+            Arc::clone(&control),
+            tx,
+            None,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(control.is_paused());
+        assert!(!handle.is_finished());
+
+        let stop_at = std::time::Instant::now();
+        control.stop();
+        handle
+            .join()
+            .expect("paused capture thread should exit cleanly");
+        assert!(stop_at.elapsed() < std::time::Duration::from_millis(80));
     }
 
     #[test]

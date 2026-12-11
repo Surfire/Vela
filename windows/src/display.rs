@@ -7,6 +7,11 @@
 use serde::{Deserialize, Serialize};
 use vela_protocol::HostDisplayInfo;
 
+pub use crate::windows_mgr::{
+    MAX_DISPLAY_THUMBNAIL_HEIGHT, MAX_DISPLAY_THUMBNAIL_WIDTH, capture_display_thumbnails,
+    capture_display_thumbnails_with,
+};
+
 /// Dynamic Windows Virtual Display Driver (IddCx) lifecycle and mode controller.
 #[path = "vdd.rs"]
 pub mod vdd;
@@ -307,6 +312,47 @@ pub fn display_id_for_device(monitors: &[MonitorDescriptor], device_name: Option
         return format!("physical:{}", monitors[idx].device_name.trim());
     }
     "primary".to_string()
+}
+
+/// Returns active monitors paired with their canonical protocol `display_id`
+/// (`"virtual"`, `"primary"`, or `"physical:<device_name>"`) in the same order advertised by
+/// [`build_host_display_list`].
+pub fn selectable_monitor_targets(
+    monitors: &[MonitorDescriptor],
+) -> Vec<(String, MonitorDescriptor)> {
+    let mut out = Vec::with_capacity(monitors.len());
+    if let Some(vm) = monitors.iter().find(|m| m.is_virtual) {
+        let id = if vm.device_name.trim().is_empty() {
+            "virtual".to_string()
+        } else {
+            display_id_for_device(monitors, Some(&vm.device_name))
+        };
+        out.push((id, vm.clone()));
+    }
+
+    let primary_idx = find_primary_physical_index(monitors);
+    let mut ordered_physical_indices = Vec::new();
+    if let Some(pidx) = primary_idx {
+        ordered_physical_indices.push(pidx);
+    }
+    for (idx, m) in monitors.iter().enumerate() {
+        if !m.is_virtual && Some(idx) != primary_idx {
+            ordered_physical_indices.push(idx);
+        }
+    }
+
+    for (ord, &idx) in ordered_physical_indices.iter().enumerate() {
+        let m = &monitors[idx];
+        let id = if Some(idx) == primary_idx {
+            "primary".to_string()
+        } else if !m.device_name.trim().is_empty() {
+            display_id_for_device(monitors, Some(&m.device_name))
+        } else {
+            format!("physical:display-{}", ord + 1)
+        };
+        out.push((id, m.clone()));
+    }
+    out
 }
 
 fn base_physical_label(m: &MonitorDescriptor, is_primary: bool, ord: usize) -> String {
