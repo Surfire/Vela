@@ -72,6 +72,7 @@ public final class HostSessionController: @unchecked Sendable {
     private let fileQueue = DispatchQueue(label: "app.vela.host.files", qos: .utility)
     private let displayBoundsLock = NSLock()
     private var cachedDisplayBounds: CGRect = .zero
+    private var cachedDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var appActivationObserver: NSObjectProtocol?
     private var appLaunchObserver: NSObjectProtocol?
     private var screenLockedObserver: NSObjectProtocol?
@@ -227,23 +228,41 @@ public final class HostSessionController: @unchecked Sendable {
         return CGDisplayBounds(CGMainDisplayID())
     }
 
-    private func updateCachedDisplayBounds(_ bounds: CGRect? = nil) {
-        let resolved = bounds ?? currentActiveDisplayBounds()
+    private func currentActiveDisplayID() -> CGDirectDisplayID {
+        if activeDisplayTargetId == "virtual", let vd = displayManager.displayID {
+            return vd
+        }
+        if activeDisplayID != kCGNullDirectDisplay {
+            return activeDisplayID
+        }
+        return CGMainDisplayID()
+    }
+
+    private func updateCachedDisplayBounds(_ bounds: CGRect? = nil, displayID: CGDirectDisplayID? = nil) {
+        let resolvedBounds = bounds ?? currentActiveDisplayBounds()
+        let resolvedDisplayID = displayID ?? currentActiveDisplayID()
         displayBoundsLock.withLock {
-            cachedDisplayBounds = resolved
+            cachedDisplayBounds = resolvedBounds
+            cachedDisplayID = resolvedDisplayID
         }
     }
 
-    private func snapshotDisplayBounds() -> CGRect {
-        let snap = displayBoundsLock.withLock { cachedDisplayBounds }
-        if snap.width > 1 && snap.height > 1 {
+    private func snapshotDisplayTarget() -> (displayID: CGDirectDisplayID, bounds: CGRect) {
+        let snap: (CGDirectDisplayID, CGRect) = displayBoundsLock.withLock { (cachedDisplayID, cachedDisplayBounds) }
+        if snap.1.width > 1 && snap.1.height > 1 {
             return snap
         }
-        let fresh = currentActiveDisplayBounds()
+        let freshBounds = currentActiveDisplayBounds()
+        let freshID = currentActiveDisplayID()
         displayBoundsLock.withLock {
-            cachedDisplayBounds = fresh
+            cachedDisplayBounds = freshBounds
+            cachedDisplayID = freshID
         }
-        return fresh
+        return (freshID, freshBounds)
+    }
+
+    private func snapshotDisplayBounds() -> CGRect {
+        snapshotDisplayTarget().bounds
     }
 
     /// Computes host Ping->Pong processing latency in microseconds from monotonic uptime timestamps.
@@ -734,7 +753,8 @@ public final class HostSessionController: @unchecked Sendable {
             inputEngine.handleScroll(xNorm: x, yNorm: y, dx: dx, dy: dy, phase: phase, displayBounds: bounds)
 
         case let .switchSpace(dir):
-            inputEngine.switchSpace(direction: dir, displayBounds: bounds)
+            let target = snapshotDisplayTarget()
+            inputEngine.switchSpace(direction: dir, displayBounds: target.bounds, displayID: target.displayID)
 
         case let .pinchZoom(delta, x, y):
             inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: bounds)
@@ -1162,7 +1182,8 @@ public final class HostSessionController: @unchecked Sendable {
             clipboardSync?.handleIncomingText(text)
 
         case let .switchSpace(dir):
-            inputEngine.switchSpace(direction: dir, displayBounds: snapshotDisplayBounds())
+            let target = snapshotDisplayTarget()
+            inputEngine.switchSpace(direction: dir, displayBounds: target.bounds, displayID: target.displayID)
 
         case let .pinchZoom(delta, x, y):
             inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())

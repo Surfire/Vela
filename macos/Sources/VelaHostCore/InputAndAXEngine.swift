@@ -79,6 +79,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var isStylusEraser: Bool = false
     private var isScrollInMomentum: Bool = false
     private var lastPinchZoomUptime: TimeInterval = 0
+    private let spaceSwitcher = MacOSSpaceSwitcher()
     public static let pinchZoomDebounceIntervalSec: TimeInterval = 0.12
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
@@ -806,35 +807,33 @@ public final class InputAndAXEngine: @unchecked Sendable {
         lastUptime > 0 && (nowUptime - lastUptime) < minInterval
     }
 
-    /// Switches macOS Spaces via native `⌃→` (direction > 0) or `⌃←` (direction < 0) posted to `.cghidEventTap`.
+    /// Switches macOS Spaces via native WindowServer Dock-swipe events posted to `.cgSessionEventTap`
+    /// (with macOS 27+ IOHID queue augmentation and Space boundary clamping), targeting `displayID` /
+    /// `displayBounds` without polluting `.hidSystemState` idle telemetry or relying on keyboard hotkeys.
     /// Gated on macOS physical HID idle unless `forceBorrow == true`.
     @discardableResult
-    public func switchSpace(direction: Int8, displayBounds: CGRect? = nil, forceBorrow: Bool = false) -> Bool {
-        guard let keycode = Self.spaceSwitchKeycode(for: direction) else { return false }
+    public func switchSpace(
+        direction: Int8,
+        displayBounds: CGRect? = nil,
+        displayID: CGDirectDisplayID? = nil,
+        forceBorrow: Bool = false
+    ) -> Bool {
+        guard Self.spaceSwitchKeycode(for: direction) != nil else { return false }
         guard forceBorrow || !isMacPhysicalHidActive() else { return false }
 
+        let cursorPt: CGPoint?
         if let bounds = displayBounds, bounds.width > 0, bounds.height > 0 {
-            let pt = currentVirtualCursorPoint(in: bounds)
-            if let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                move.post(tap: .cgSessionEventTap)
-            }
+            cursorPt = currentVirtualCursorPoint(in: bounds)
+        } else {
+            cursorPt = nil
         }
 
-        if let down = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: true),
-           let up = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keycode, keyDown: false) {
-            down.flags = .maskControl
-            up.flags = .maskControl
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-        }
-
-        // Explicitly clear synthetic Control modifier flags so Control never sticks after the hotkey.
-        if let clearFlags = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: 59, keyDown: false) {
-            clearFlags.type = .flagsChanged
-            clearFlags.flags = []
-            clearFlags.post(tap: .cghidEventTap)
-        }
-        return true
+        return spaceSwitcher.switchSpace(
+            direction: direction,
+            displayID: displayID,
+            displayBounds: displayBounds,
+            cursorPoint: cursorPt
+        )
     }
 
     /// Positions the pointer at `(xNorm, yNorm)` on the virtual display and synthesizes `⌘=` (zoom in)

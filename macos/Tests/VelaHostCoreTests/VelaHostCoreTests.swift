@@ -3719,4 +3719,119 @@ final class VelaHostCoreTests: XCTestCase {
             )
         )
     }
+
+    func testMacOSSpaceSwitcherSerializationAndBoundaryGuard() {
+        // OS version gating: macOS 27+ uses augmented DockSwipe, macOS <= 26 uses classic DockSwipe.
+        XCTAssertFalse(MacOSSpaceSwitcher.requiresAugmentedDockSwipe(osMajorVersion: 15))
+        XCTAssertFalse(MacOSSpaceSwitcher.requiresAugmentedDockSwipe(osMajorVersion: 26))
+        XCTAssertTrue(MacOSSpaceSwitcher.requiresAugmentedDockSwipe(osMajorVersion: 27))
+        XCTAssertTrue(MacOSSpaceSwitcher.requiresAugmentedDockSwipe(osMajorVersion: 28))
+
+        // Sign conventions for Natural Scrolling ON vs OFF on macOS 27+ and legacy macOS.
+        XCTAssertEqual(MacOSSpaceSwitcher.modernDockSwipeSign(direction: 1, naturalScrolling: true), -1.0)
+        XCTAssertEqual(MacOSSpaceSwitcher.modernDockSwipeSign(direction: -1, naturalScrolling: true), 1.0)
+        XCTAssertEqual(MacOSSpaceSwitcher.modernDockSwipeSign(direction: 1, naturalScrolling: false), 1.0)
+        XCTAssertEqual(MacOSSpaceSwitcher.modernDockSwipeSign(direction: -1, naturalScrolling: false), -1.0)
+        XCTAssertEqual(MacOSSpaceSwitcher.legacyDockSwipeSign(direction: 1), 1.0)
+        XCTAssertEqual(MacOSSpaceSwitcher.legacyDockSwipeSign(direction: -1), -1.0)
+
+        // 16.16 fixed-point preserves smallest non-zero sign for minimal progress.
+        XCTAssertEqual(MacOSSpaceSwitcher.fixedPoint16_16(0.0), 0)
+        XCTAssertEqual(MacOSSpaceSwitcher.fixedPoint16_16(0.000016), 1)
+        XCTAssertEqual(MacOSSpaceSwitcher.fixedPoint16_16(-0.000016), -1)
+        XCTAssertEqual(MacOSSpaceSwitcher.fixedPoint16_16(0.000001), 1)
+        XCTAssertEqual(MacOSSpaceSwitcher.fixedPoint16_16(-0.000001), -1)
+        XCTAssertEqual(MacOSSpaceSwitcher.fixedPoint16_16(1.5), 98304)
+
+        // IOHID queue payload sizes: 68 bytes for Began/Changed (no velocity), 96 bytes for Ended (with velocity).
+        let beganPayload = MacOSSpaceSwitcher.buildDockSwipeIOHIDPayload(
+            timestamp: 0x0102030405060708,
+            phase: 1,
+            progress: -0.000016,
+            velocityX: 0.0
+        )
+        XCTAssertEqual(beganPayload.count, 68)
+        let endedPayload = MacOSSpaceSwitcher.buildDockSwipeIOHIDPayload(
+            timestamp: 0x0102030405060708,
+            phase: 4,
+            progress: -0.000016,
+            velocityX: -2000.0
+        )
+        XCTAssertEqual(endedPayload.count, 96)
+
+        // Format v2 CGEvent augmentation appends big-endian Tag (len, 4205) + payload; non-v2 rejected.
+        let validV2 = Data([0x00, 0x00, 0x00, 0x02, 0xAA, 0xBB])
+        let augmented = MacOSSpaceSwitcher.augmentCGEventData(validV2, iohidPayload: endedPayload)
+        XCTAssertNotNil(augmented)
+        XCTAssertEqual(augmented?.count, validV2.count + 4 + endedPayload.count)
+        if let aug = augmented {
+            let tagOffset = validV2.count
+            let lenBE = (UInt16(aug[tagOffset]) << 8) | UInt16(aug[tagOffset + 1])
+            let fieldBE = (UInt16(aug[tagOffset + 2]) << 8) | UInt16(aug[tagOffset + 3])
+            XCTAssertEqual(lenBE, 96)
+            XCTAssertEqual(fieldBE, 4205)
+        }
+        XCTAssertNil(MacOSSpaceSwitcher.augmentCGEventData(Data([0x00, 0x00, 0x00, 0x01, 0xAA]), iohidPayload: endedPayload))
+
+        // Boundary + burst prediction prevents overshooting 0 or spaceCount-1 (avoids macOS 27 Dock wedge).
+        XCTAssertEqual(
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 1, currentIndex: 0, predictedIndex: nil, predictedAgeSec: nil, direction: 1),
+            .blockedAtBoundary
+        )
+        XCTAssertEqual(
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: nil, predictedAgeSec: nil, direction: -1),
+            .blockedAtBoundary
+        )
+        XCTAssertEqual(
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 2, predictedIndex: nil, predictedAgeSec: nil, direction: 1),
+            .blockedAtBoundary
+        )
+        XCTAssertEqual(
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: nil, predictedAgeSec: nil, direction: 1),
+            .proceed(targetIndex: 1)
+        )
+        // Rapid burst: CGS still reports index 0 while predicted index is 2 -> block further +1 overshoot.
+        XCTAssertEqual(
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: 2, predictedAgeSec: 0.2, direction: 1),
+            .blockedAtBoundary
+        )
+        // Once prediction expires (>= 0.75s), revert to authoritative currentIndex.
+        XCTAssertEqual(
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: 2, predictedAgeSec: 0.9, direction: 1),
+            .proceed(targetIndex: 1)
+        )
+    }
+
+    func testLiveMacOSSpaceSwitchRoundTripWhenOptedIn() throws {
+        guard ProcessInfo.processInfo.environment["VELA_LIVE_SPACE_TEST"] == "1" else {
+            return
+        }
+        let mainID = CGMainDisplayID()
+        let mainBounds = CGDisplayBounds(mainID)
+        let before = try XCTUnwrap(MacOSSpaceSwitcher.queryDisplaySpaces(for: mainID))
+        XCTAssertGreaterThanOrEqual(before.spaceIds.count, 2, "Live test requires >=2 Spaces on main display")
+
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 })
+        if before.currentIndex == 0 {
+            XCTAssertFalse(engine.switchSpace(direction: -1, displayBounds: mainBounds, displayID: mainID))
+        }
+
+        let dir: Int8 = (before.currentIndex < before.spaceIds.count - 1) ? 1 : -1
+        let hidBefore = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        XCTAssertTrue(engine.switchSpace(direction: dir, displayBounds: mainBounds, displayID: mainID))
+        Thread.sleep(forTimeInterval: 0.55)
+
+        let mid = try XCTUnwrap(MacOSSpaceSwitcher.queryDisplaySpaces(for: mainID))
+        let hidAfter = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        XCTAssertNotEqual(mid.spaceIds[mid.currentIndex], before.spaceIds[before.currentIndex], "Active Space should have switched")
+        if hidBefore >= 3.0 {
+            XCTAssertGreaterThanOrEqual(hidAfter, 2.0, "DockSwipe must not reset physical .hidSystemState keyDown idle")
+        }
+
+        // Switch immediately back (within prediction TTL!) to also verify burst-safe reversal.
+        XCTAssertTrue(engine.switchSpace(direction: -dir, displayBounds: mainBounds, displayID: mainID))
+        Thread.sleep(forTimeInterval: 0.65)
+        let restored = try XCTUnwrap(MacOSSpaceSwitcher.queryDisplaySpaces(for: mainID))
+        XCTAssertEqual(restored.spaceIds[restored.currentIndex], before.spaceIds[before.currentIndex], "Active Space should return to original")
+    }
 }

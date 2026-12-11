@@ -679,9 +679,11 @@ pub fn dispatch_fast_input(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32
 }
 
 /// Dispatches `SwitchSpace` (`Ctrl+Win+Left` / `Ctrl+Win+Right`) via Win32 `SendInput`.
+/// Uses a brief modifier settling interval so Windows 11 Explorer reliably catches the shell
+/// Virtual Desktop hotkey without dropping the arrow key or triggering a stray Start Menu open.
 pub fn dispatch_switch_space(direction: i8) {
     if let Some(chord) = switch_space_chord(direction) {
-        send_translated_chord_tap(&chord);
+        send_translated_shell_chord_tap(&chord);
     }
 }
 
@@ -697,6 +699,19 @@ pub fn send_translated_chord_tap(chord: &TranslatedKeyChord) {
     #[cfg(windows)]
     {
         windows_impl::send_chord_tap(chord);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = chord;
+    }
+}
+
+/// Sends a shell-level shortcut chord with short modifier settling delays between modifier down,
+/// primary key tap, and modifier release (reliable for Windows 11 Explorer `Ctrl+Win+Arrow`).
+pub fn send_translated_shell_chord_tap(chord: &TranslatedKeyChord) {
+    #[cfg(windows)]
+    {
+        windows_impl::send_spaced_chord_tap(chord, std::time::Duration::from_millis(12));
     }
     #[cfg(not(windows))]
     {
@@ -974,6 +989,29 @@ mod windows_impl {
             seq.push(vk_input(m, true, is_extended_vk(m)));
         }
         send_inputs(&seq);
+    }
+
+    pub fn send_spaced_chord_tap(chord: &TranslatedKeyChord, settle: Duration) {
+        let mod_downs: Vec<INPUT> = chord
+            .modifiers
+            .iter()
+            .map(|&m| vk_input(m, false, is_extended_vk(m)))
+            .collect();
+        let key_tap = [
+            vk_input(chord.key, false, chord.is_extended),
+            vk_input(chord.key, true, chord.is_extended),
+        ];
+        let mod_ups: Vec<INPUT> = chord
+            .modifiers
+            .iter()
+            .rev()
+            .map(|&m| vk_input(m, true, is_extended_vk(m)))
+            .collect();
+        send_inputs(&mod_downs);
+        std::thread::sleep(settle);
+        send_inputs(&key_tap);
+        std::thread::sleep(settle);
+        send_inputs(&mod_ups);
     }
 
     pub fn dispatch_stylus_win32(pkt: &FastInputPacket, monitor_bounds: (i32, i32, i32, i32)) {

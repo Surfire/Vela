@@ -2468,7 +2468,10 @@ class SessionActivity : FragmentActivity() {
             onCollapseDock = { sessionStore.setDockExpanded(false) },
             onExpandDock = { sessionStore.setDockExpanded(true) },
             onSendKeyTap = { keycode, modifiers -> client.sendKeyTap(keycode, modifiers) },
-            onSwitchSpace = { direction -> client.sendSwitchSpace(direction) }
+            onSwitchSpace = { direction ->
+                inputDispatcher?.flushNow()
+                client.sendSwitchSpace(direction)
+            }
         )
 
         // In-window Immersive OLED Bottom Sheets (never opens a separate Dialog window,
