@@ -190,6 +190,16 @@
       "name": "video_stream_control_paused",
       "canonical_json": "{\"VideoStreamControl\":{\"paused\":true}}",
       "expected_discriminant": 40
+    },
+    {
+      "name": "display_thumbnails_request",
+      "canonical_json": "{\"DisplayThumbnailsRequest\":{\"max_width\":384,\"max_height\":240}}",
+      "expected_discriminant": 41
+    },
+    {
+      "name": "display_thumbnails_response",
+      "canonical_json": "{\"DisplayThumbnailsResponse\":{\"thumbnails\":[{\"display_id\":\"primary\",\"width\":384,\"height\":216,\"jpeg_base64\":\"/9j/4AAQ\"}]}}",
+      "expected_discriminant": 42
     }
   ]
 }

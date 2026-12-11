@@ -772,6 +772,16 @@ pub struct HostDisplayInfo {
     pub is_virtual: bool,
 }
 
+/// Downscaled preview thumbnail for one selectable host display (`display_id` matches `HostDisplayInfo.id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayThumbnailEntry {
+    pub display_id: String,
+    pub width: u16,
+    pub height: u16,
+    /// Base64-encoded compressed JPEG or PNG thumbnail bytes (decoded natively by Android & macOS).
+    pub jpeg_base64: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -1004,6 +1014,16 @@ pub enum ControlMessage {
     VideoStreamControl {
         #[serde(default)]
         paused: bool,
+    },
+    /// Client -> Host: request downscaled preview thumbnails for all active host displays
+    /// (used on-demand by the full-screen Quick Switcher preview carousel).
+    DisplayThumbnailsRequest {
+        max_width: u16,
+        max_height: u16,
+    },
+    /// Host -> Client: downscaled preview thumbnails for selectable host displays.
+    DisplayThumbnailsResponse {
+        thumbnails: Vec<DisplayThumbnailEntry>,
     },
 }
 
@@ -1478,6 +1498,24 @@ mod tests {
                 },
             ),
             (40u8, ControlMessage::VideoStreamControl { paused: true }),
+            (
+                41u8,
+                ControlMessage::DisplayThumbnailsRequest {
+                    max_width: 384,
+                    max_height: 240,
+                },
+            ),
+            (
+                42u8,
+                ControlMessage::DisplayThumbnailsResponse {
+                    thumbnails: vec![DisplayThumbnailEntry {
+                        display_id: "primary".into(),
+                        width: 384,
+                        height: 216,
+                        jpeg_base64: "/9j/4AAQ".into(),
+                    }],
+                },
+            ),
         ];
         for (expected_discriminant, m) in msgs {
             let wire = encode_control(&m).unwrap();
