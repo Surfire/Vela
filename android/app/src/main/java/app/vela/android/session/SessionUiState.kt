@@ -83,6 +83,63 @@ data class SessionTelemetrySnapshot(
 }
 
 /**
+ * Parsed descriptor of one selectable display target advertised by a v0.6 host
+ * (`ControlMessage::HostDisplaysUpdate`).
+ */
+data class HostDisplayOption(
+    val id: String,
+    val name: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val scale: Int = 1,
+    val isPrimary: Boolean = false,
+    val isVirtual: Boolean = false
+) {
+    val displayLabel: String
+        get() = when {
+            isVirtual || id == "virtual" -> name.ifBlank { "虚拟副屏" }
+            isPrimary || id == "primary" -> name.ifBlank { "主屏" }
+            else -> name.ifBlank { id }
+        }
+}
+
+/**
+ * Parsed payload of `ControlMessage::HostDisplaysUpdate`.
+ */
+data class HostDisplaysUpdatePayload(
+    val displays: List<HostDisplayOption>,
+    val activeDisplayId: String,
+    val virtualSupported: Boolean
+)
+
+/**
+ * Connection lifecycle status of one host slot inside a multi-host session.
+ */
+enum class HostSlotStatus {
+    ACTIVE,
+    WARM_STANDBY,
+    CONNECTING,
+    RECONNECTING,
+    DISCONNECTED,
+    SAVED
+}
+
+/**
+ * Compact UI projection of a connected, warm-standby, or saved host for the More sheet
+ * and Quick Switcher overlay.
+ */
+data class SessionHostSummary(
+    val hostId: String,
+    val hostName: String,
+    val hostOs: String,
+    val status: HostSlotStatus,
+    val isActive: Boolean,
+    val rttMs: Float = 0f,
+    val activeDisplayId: String = "",
+    val supportsV06Controls: Boolean = false
+)
+
+/**
  * Pure immutable UDF UI state for an active remote session.
  *
  * Isolation invariant: `VelaVideoSurfaceSlot` NEVER collects or reads this state, ensuring
@@ -90,6 +147,7 @@ data class SessionTelemetrySnapshot(
  * `SurfaceView` video container.
  */
 data class SessionUiState(
+    val activeHostId: String = "",
     val hostName: String = "My Computer",
     val hostOs: String = "macos",
     val statusText: String = "正在连接…",
@@ -134,6 +192,12 @@ data class SessionUiState(
     val hostAudioSupported: Boolean = false,
     val hostP2pEndpointId: String = "",
     val hostFileTransferSupported: Boolean = false,
+    val hostDisplays: List<HostDisplayOption> = emptyList(),
+    val activeDisplayId: String = "",
+    val hostSupportsDisplaySwitch: Boolean = false,
+    val hostVirtualDisplaySupported: Boolean = true,
+    val connectedHosts: List<SessionHostSummary> = emptyList(),
+    val standbyHostCount: Int = 0,
     val activeAppBundleId: String = "",
     val activeAppName: String = "",
     val activeAppIsTerminal: Boolean = false,
@@ -202,6 +266,45 @@ object SessionControlParser {
             title = title,
             text = text,
             actions = actions
+        )
+    }
+
+    fun parseHostDisplaysUpdate(obj: JSONObject): HostDisplaysUpdatePayload {
+        val arr = obj.optJSONArray("displays")
+        val displays = if (arr != null && arr.length() > 0) {
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    val name = item.optString("name", "").trim()
+                    val width = item.optInt("width", 0).coerceAtLeast(0)
+                    val height = item.optInt("height", 0).coerceAtLeast(0)
+                    val scale = item.optInt("scale", 1).coerceIn(1, 4)
+                    val isPrimary = item.optBoolean("is_primary", id == "primary")
+                    val isVirtual = item.optBoolean("is_virtual", id == "virtual")
+                    add(
+                        HostDisplayOption(
+                            id = id,
+                            name = name,
+                            width = width,
+                            height = height,
+                            scale = scale,
+                            isPrimary = isPrimary,
+                            isVirtual = isVirtual
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val activeId = obj.optString("active_display_id", "").trim()
+        val virtualSupported = obj.optBoolean("virtual_supported", displays.any { it.isVirtual })
+        return HostDisplaysUpdatePayload(
+            displays = displays,
+            activeDisplayId = activeId,
+            virtualSupported = virtualSupported
         )
     }
 }

@@ -76,11 +76,11 @@ class GoldenControlVectorsTest {
     }
 
     @Test
-    fun all34GoldenVectorsParseAndMatchKotlinClientAndHostSchemas() {
+    fun all37GoldenVectorsParseAndMatchKotlinClientAndHostSchemas() {
         val doc = loadGoldenJson()
         assertEquals("0.5.0", doc.getString("schema_version"))
         val vectors = doc.getJSONArray("vectors")
-        assertEquals(34, vectors.length())
+        assertEquals(37, vectors.length())
 
         val bridge = CapturingBridge()
         val client = VelaNativeClient(bridge)
@@ -363,6 +363,47 @@ class GoldenControlVectorsTest {
                     assertEquals(true, JSONObject(bridge.lastJson).getJSONObject("AudioMicControl").getBoolean("mic_enabled"))
                     checkedClientVectors++
                 }
+                "host_displays_update" -> {
+                    val parsed = SessionControlParser.parseHostDisplaysUpdate(
+                        JSONObject(canonicalRaw).getJSONObject("HostDisplaysUpdate")
+                    )
+                    assertEquals(2, parsed.displays.size)
+                    assertEquals("virtual", parsed.displays[0].id)
+                    assertEquals("虚拟副屏", parsed.displays[0].name)
+                    assertTrue(parsed.displays[0].isVirtual)
+                    assertEquals("primary", parsed.displays[1].id)
+                    assertTrue(parsed.displays[1].isPrimary)
+                    assertEquals("primary", parsed.activeDisplayId)
+                    assertTrue(parsed.virtualSupported)
+                    store.onHostDisplaysUpdate(parsed.displays, parsed.activeDisplayId, parsed.virtualSupported)
+                    assertTrue(store.current.hostSupportsDisplaySwitch)
+                    assertEquals("primary", store.current.activeDisplayId)
+                    assertEquals(2, store.current.hostDisplays.size)
+                    checkedHostVectors++
+                }
+                "display_target_control" -> {
+                    val exp = JSONObject(canonicalRaw).getJSONObject("DisplayTargetControl")
+                    assertTrue(client.sendDisplayTarget(exp.getString("target")))
+                    assertEquals(
+                        exp.getString("target"),
+                        JSONObject(bridge.lastJson).getJSONObject("DisplayTargetControl").getString("target")
+                    )
+                    checkedClientVectors++
+                }
+                "video_stream_control_paused" -> {
+                    val exp = JSONObject(canonicalRaw).getJSONObject("VideoStreamControl")
+                    assertTrue(client.sendVideoStreamControl(exp.getBoolean("paused")))
+                    assertEquals(
+                        exp.getBoolean("paused"),
+                        JSONObject(bridge.lastJson).getJSONObject("VideoStreamControl").getBoolean("paused")
+                    )
+                    assertTrue(client.sendVideoStreamControl(false))
+                    assertEquals(
+                        false,
+                        JSONObject(bridge.lastJson).getJSONObject("VideoStreamControl").getBoolean("paused")
+                    )
+                    checkedClientVectors++
+                }
                 else -> {
                     assertNotNull("Unexpected golden vector $name must still parse cleanly", canonicalRaw)
                 }
@@ -370,6 +411,6 @@ class GoldenControlVectorsTest {
         }
 
         client.disconnect()
-        assertEquals(34, checkedClientVectors + checkedHostVectors)
+        assertEquals(37, checkedClientVectors + checkedHostVectors)
     }
 }

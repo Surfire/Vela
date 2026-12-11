@@ -100,6 +100,7 @@ import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
 import app.vela.android.input.VsyncInputDispatcher
 import app.vela.android.prefs.DeviceFormFactor
+import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaDisplayProfile
@@ -108,7 +109,11 @@ import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.session.FocusBorrowNotice
+import app.vela.android.session.HostSessionSlot
+import app.vela.android.session.HostSessionSpec
+import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.LockScreenDecision
+import app.vela.android.session.MultiHostSessionHub
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
@@ -121,6 +126,7 @@ import app.vela.android.transport.VelaNativeCallback
 import app.vela.android.transport.VelaNativeClient
 import app.vela.android.transport.VelaRfbCallback
 import app.vela.android.transport.VelaRfbClient
+import app.vela.android.ui.DockHandleAnchor
 import app.vela.android.ui.ImmersiveOledSheet
 import app.vela.android.ui.SessionBottomDockBar
 import app.vela.android.ui.SessionImeAndVoiceOverlay
@@ -168,7 +174,7 @@ data class MacWindowItem(
     val onVirtual: Boolean
 )
 
-class SessionActivity : FragmentActivity(), VelaNativeCallback {
+class SessionActivity : FragmentActivity() {
     companion object {
         internal const val GEOMETRY_RESIZE_DEBOUNCE_MS = 250L
         internal const val UNLOCK_RETRY_WATCHDOG_MS = 5500L
@@ -176,6 +182,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         internal const val WINDOWS_AUTO_BIOMETRIC_DELAY_MS = 220L
         internal const val WINDOWS_UNLOCK_FALLBACK_RETURN_DELAY_MS = 180L
         internal const val MAX_INCOMING_FILE_BYTES: Long = 512L * 1024L * 1024L
+        internal const val STANDBY_KEEPALIVE_INTERVAL_MS = 15_000L
 
         /**
          * Serial teardown coordinator preventing unawaited `onDestroy()` socket/handle teardown
@@ -187,8 +194,86 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val client = VelaNativeClient()
+    private val sessionHub = MultiHostSessionHub.createAndroid()
+    private val detachedNoopClient = VelaNativeClient()
+    private val client: VelaNativeClient
+        get() = sessionHub.activeSlot?.nativeClient ?: detachedNoopClient
     private val rfbClient = VelaRfbClient()
+    private val slotReconnectRunnables = HashMap<String, Runnable>()
+    private var standbyKeepaliveJob: Job? = null
+    private var collapsedHandlePortraitAnchor by mutableStateOf(DockHandleAnchor())
+    private var collapsedHandleLandscapeAnchor by mutableStateOf(DockHandleAnchor())
+
+    private inner class SlotNativeCallback(private val hostId: String) : VelaNativeCallback {
+        override fun onConnected(remoteAddr: String, fingerprintHex: String) =
+            onSlotConnected(hostId, remoteAddr, fingerprintHex)
+
+        override fun onDisconnected(reason: String) =
+            onSlotDisconnected(hostId, reason)
+
+        override fun onError(error: String) =
+            onSlotError(hostId, error)
+
+        override fun onControlJson(json: String) =
+            onSlotControlJson(hostId, json)
+
+        override fun onVideoFrame(
+            gopId: Int,
+            frameId: Int,
+            ptsUs: Long,
+            width: Int,
+            height: Int,
+            codec: Int,
+            flags: Int,
+            payload: ByteArray
+        ) = onSlotVideoFrame(hostId, gopId, frameId, ptsUs, width, height, codec, flags, payload)
+
+        override fun onStillFrame(
+            gopId: Int,
+            frameId: Int,
+            width: Int,
+            height: Int,
+            format: Int,
+            payload: ByteArray
+        ) = onSlotStillFrame(hostId, gopId, frameId, width, height, format, payload)
+
+        override fun onAudioFrame(
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            codec: Int,
+            payload: ByteArray
+        ) = onSlotAudioFrame(hostId, seq, ptsUs, sampleRate, channels, codec, payload)
+
+        override fun onFileReceived(
+            transferId: Long,
+            path: String,
+            sizeBytes: Long,
+            sha256Hex: String
+        ) = onSlotFileReceived(hostId, transferId, path, sizeBytes, sha256Hex)
+
+        override fun onCursorUpdate(
+            visible: Boolean,
+            hotX: Int,
+            hotY: Int,
+            width: Int,
+            height: Int,
+            xNorm: Float,
+            yNorm: Float,
+            shapeHash: Long,
+            pngBytes: ByteArray?
+        ) = onSlotCursorUpdate(hostId, visible, hotX, hotY, width, height, xNorm, yNorm, shapeHash, pngBytes)
+
+        override fun onNdkFirstFrame(width: Int, height: Int) =
+            onSlotNdkFirstFrame(hostId, width, height)
+
+        override fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) =
+            onSlotNdkVideoStats(hostId, fps, gopId, frameId, width, height)
+
+        override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) =
+            onSlotNdkVideoFrameMeta(hostId, gopId, frameId, width, height)
+    }
     private var presenter: FrameSurfacePresenter? = null
     private var audioPlayer: VelaAudioPlayer? = null
     private var micCapture: VelaMicCapture? = null
@@ -393,6 +478,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
 
         customShortcuts = VelaShortcutPrefs.load(this)
+        collapsedHandlePortraitAnchor = DockHandleAnchor.load(this, isPortrait = true)
+        collapsedHandleLandscapeAnchor = DockHandleAnchor.load(this, isPortrait = false)
         val initialDirectTouch = VelaAppPrefs.loadDefaultDirectTouch(this)
         val initialRemoteAudio = VelaAppPrefs.isRemoteAudioEnabled(this)
         hardwareCapabilities = VelaHardwareCapabilities.probe(this)
@@ -424,8 +511,37 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val initialOs = savedHostEntry?.normalizedOs?.takeIf { it.isNotBlank() }
             ?: intentOs.takeIf { it.isNotBlank() }
             ?: "macos"
+        val effectiveInitialHostId = connectHostId.ifBlank {
+            savedHostEntry?.id
+                ?: "session-${connectLanIp.ifBlank { connectRemoteIp.ifBlank { connectHostName } }}-$connectPort"
+        }
+        connectHostId = effectiveInitialHostId
+        val initialRfbUser = savedHostEntry?.rfbUsername
+            ?.takeIf { it.isNotBlank() }
+            ?: getSharedPreferences("vela_hosts", Context.MODE_PRIVATE)
+                .getString("rfb_username", "")
+                .orEmpty()
+        val initialSpec = HostSessionSpec(
+            hostId = effectiveInitialHostId,
+            hostName = connectHostName,
+            hostOs = initialOs,
+            lanIp = connectLanIp,
+            remoteIp = connectRemoteIp,
+            port = connectPort,
+            fingerprint = connectPinnedFp.ifBlank { savedHostEntry?.fingerprint.orEmpty() },
+            p2pEndpointId = connectP2pEndpointId.ifBlank { savedHostEntry?.p2pEndpointId.orEmpty() },
+            pairingToken = connectPairingToken,
+            rfbUsername = initialRfbUser,
+            preferredDisplayTarget = savedHostEntry?.preferredDisplayTarget
+        )
+        sessionHub.openOrGetSlot(
+            spec = initialSpec,
+            initialAudioEnabled = initialRemoteAudio,
+            makeActive = true
+        )
 
         sessionStore.initialize(
+            hostId = effectiveInitialHostId,
             hostName = connectHostName,
             hostOs = initialOs,
             directTouchMode = initialDirectTouch,
@@ -439,6 +555,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             telemetryHudEnabled = initialTelemetryHud,
             isPortrait = initialPortrait
         )
+        refreshHostSummaries()
 
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         inputDispatcher = VsyncInputDispatcher { ev -> dispatchCoalescedInput(ev) }
@@ -485,7 +602,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
         setContent {
             LaunchedEffect(Unit) {
-                initiateConnect(isAutoReconnect = false)
+                initiateConnectForSlot(connectHostId, isAutoReconnect = false)
             }
 
             VelaTheme {
@@ -591,60 +708,94 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         intentionalDisconnect = true
         stopClientMicCapture(notifyHost = !alreadyMarked && sessionStore.current.isConnected)
         stopTelemetryPingLoop()
+        stopStandbyKeepaliveLoop()
         clearPendingUnlockRetry()
         reconnectBackoff.cancel()
         reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         reconnectRunnable = null
-        if (!alreadyMarked) {
-            client.sendDisconnect()
+        for (runnable in slotReconnectRunnables.values) {
+            mainHandler.removeCallbacks(runnable)
+        }
+        slotReconnectRunnables.clear()
+        for (slot in sessionHub.allSlots()) {
+            slot.intentionalDisconnect = true
+            slot.reconnectBackoff.cancel()
+            if (!alreadyMarked && slot.isConnected) {
+                slot.transport.sendDisconnect()
+            }
         }
     }
 
     private fun initiateConnect(isAutoReconnect: Boolean) {
-        if (intentionalDisconnect || isDestroyed || isFinishing) return
-        val generation = ++connectGeneration
-        val savedForSession = if (connectHostId.isNotBlank()) {
-            VelaHostStore.load(this).hosts.firstOrNull { it.id == connectHostId }
-        } else {
-            null
+        val activeId = sessionHub.activeHostId ?: connectHostId
+        if (activeId.isNotBlank()) {
+            initiateConnectForSlot(activeId, isAutoReconnect)
         }
-        val effectiveFp = connectPinnedFp.ifBlank {
+    }
+
+    private fun initiateConnectForSlot(hostId: String, isAutoReconnect: Boolean) {
+        if (intentionalDisconnect || isDestroyed || isFinishing) return
+        val slot = sessionHub.getSlot(hostId) ?: return
+        if (slot.intentionalDisconnect) return
+        val nativeClient = slot.nativeClient ?: return
+        val generation = ++slot.connectGeneration
+        if (sessionHub.isActive(hostId)) {
+            connectGeneration = generation
+        }
+        slot.status = if (isAutoReconnect) HostSlotStatus.RECONNECTING else HostSlotStatus.CONNECTING
+        val savedForSession = VelaHostStore.load(this).hosts.firstOrNull { it.id == hostId }
+        val effectiveFp = slot.spec.fingerprint.ifBlank {
             savedForSession?.fingerprint.orEmpty()
         }
-        val effectiveP2pId = connectP2pEndpointId.ifBlank {
+        val effectiveP2pId = slot.spec.p2pEndpointId.ifBlank {
             savedForSession?.p2pEndpointId.orEmpty().trim()
         }
         val p2pEnabled = VelaAppPrefs.isP2pEnabled(this@SessionActivity)
         val customRelayUrl = VelaAppPrefs.getCustomRelayUrl(this@SessionActivity)
+        val endpoints = slot.spec.connectEndpoints
+        val port = slot.spec.port
+        refreshHostSummaries()
+
         lifecycleScope.launch(Dispatchers.IO) {
             // Wait for any previous session's serial teardown to finish cleanly before dialing.
             try {
                 sessionTeardownExecutor.submit {}.get(1500L, TimeUnit.MILLISECONDS)
             } catch (_: Throwable) {
             }
-            if (!isAutoReconnect) {
+            if (!isAutoReconnect && sessionHub.isActive(hostId)) {
                 withContext(Dispatchers.Main) {
-                    sessionStore.onInitialConnectAttempt()
+                    if (sessionHub.isActive(hostId)) {
+                        sessionStore.onInitialConnectAttempt()
+                    }
                 }
             }
-            helloAckedForCurrentConn = false
-            val ok = client.connectEx(
-                endpoints = connectCandidates,
+            slot.helloAcked = false
+            if (sessionHub.isActive(hostId)) {
+                helloAckedForCurrentConn = false
+            }
+            val ok = nativeClient.connectEx(
+                endpoints = endpoints,
                 pinnedFingerprint = effectiveFp,
                 p2pEndpointId = effectiveP2pId,
                 p2pEnabled = p2pEnabled,
                 customRelayUrl = customRelayUrl,
-                callback = this@SessionActivity
+                callback = SlotNativeCallback(hostId)
             )
             if (!ok) {
                 mainHandler.post {
-                    if (generation != connectGeneration || intentionalDisconnect || isDestroyed || isFinishing) {
+                    if (generation != slot.connectGeneration || slot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing) {
                         return@post
                     }
                     if (isAutoReconnect) {
-                        scheduleAutoReconnect()
+                        scheduleAutoReconnectForSlot(hostId)
                     } else {
-                        sessionStore.onInitialConnectFailed(connectPort)
+                        slot.status = HostSlotStatus.DISCONNECTED
+                        slot.reconnectExhausted = true
+                        slot.statusText = "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
+                        if (sessionHub.isActive(hostId)) {
+                            sessionStore.onInitialConnectFailed(port)
+                        }
+                        refreshHostSummaries()
                     }
                 }
             }
@@ -652,39 +803,348 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     }
 
     private fun scheduleAutoReconnect() {
+        val activeId = sessionHub.activeHostId ?: connectHostId
+        if (activeId.isNotBlank()) {
+            scheduleAutoReconnectForSlot(activeId)
+        }
+    }
+
+    private fun scheduleAutoReconnectForSlot(hostId: String) {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
-        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-        val delayMs = reconnectBackoff.nextDelayMs()
+        val slot = sessionHub.getSlot(hostId) ?: return
+        if (slot.intentionalDisconnect) return
+        slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+        val delayMs = slot.reconnectBackoff.nextDelayMs()
         if (delayMs == null) {
-            sessionStore.onAutoReconnectExhausted()
+            slot.status = HostSlotStatus.DISCONNECTED
+            slot.reconnectExhausted = true
+            slot.statusText = "连接中断，自动重连失败"
+            if (sessionHub.isActive(hostId)) {
+                sessionStore.onAutoReconnectExhausted()
+            }
+            refreshHostSummaries()
             return
         }
-        sessionStore.onAutoReconnectScheduled(
-            attempt = reconnectBackoff.attemptCount,
-            maxAttempts = reconnectBackoff.maxAttempts
-        )
+        slot.status = HostSlotStatus.RECONNECTING
+        slot.reconnectExhausted = false
+        slot.statusText = "连接中断，正在自动重连 (${slot.reconnectBackoff.attemptCount}/${slot.reconnectBackoff.maxAttempts})…"
+        if (sessionHub.isActive(hostId)) {
+            sessionStore.onAutoReconnectScheduled(
+                attempt = slot.reconnectBackoff.attemptCount,
+                maxAttempts = slot.reconnectBackoff.maxAttempts
+            )
+        }
+        refreshHostSummaries()
         val task = Runnable {
-            if (intentionalDisconnect || isDestroyed || isFinishing || reconnectBackoff.isCancelled) {
+            slotReconnectRunnables.remove(hostId)
+            val latestSlot = sessionHub.getSlot(hostId) ?: return@Runnable
+            if (latestSlot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing || latestSlot.reconnectBackoff.isCancelled) {
                 return@Runnable
             }
-            initiateConnect(isAutoReconnect = true)
+            initiateConnectForSlot(hostId, isAutoReconnect = true)
         }
-        reconnectRunnable = task
+        slotReconnectRunnables[hostId] = task
         mainHandler.postDelayed(task, delayMs)
     }
 
     private fun retryManualReconnect() {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
-        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-        reconnectRunnable = null
-        reconnectBackoff.reset()
+        val activeSlot = sessionHub.activeSlot ?: return
+        slotReconnectRunnables.remove(activeSlot.hostId)?.let { mainHandler.removeCallbacks(it) }
+        activeSlot.reconnectBackoff.reset()
+        activeSlot.reconnectExhausted = false
+        activeSlot.authRejected = false
+        activeSlot.lastError = ""
+        activeSlot.status = HostSlotStatus.RECONNECTING
+        activeSlot.statusText = "正在重新连接…"
         sessionStore.onManualReconnectStarted()
-        initiateConnect(isAutoReconnect = false)
+        initiateConnectForSlot(activeSlot.hostId, isAutoReconnect = false)
     }
 
     private fun startSessionForegroundService(remoteAddr: String) {
-        // Start dataSync foreground service silently (no intrusive notification dialog on first connect).
-        VelaSessionService.start(this, remoteAddr = remoteAddr, hostName = connectHostName)
+        updateForegroundServiceNotification(fallbackAddr = remoteAddr)
+    }
+
+    private fun updateForegroundServiceNotification(fallbackAddr: String = "") {
+        val active = sessionHub.activeSlot
+        val addr = active?.connectedAddr?.ifBlank { fallbackAddr } ?: fallbackAddr
+        val name = active?.spec?.hostName ?: connectHostName
+        VelaSessionService.start(
+            context = this,
+            remoteAddr = addr,
+            hostName = name,
+            standbyCount = sessionHub.standbyCount
+        )
+    }
+
+    private fun refreshHostSummaries() {
+        val savedHosts = try {
+            VelaHostStore.load(this).hosts
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        sessionStore.updateHostSummaries(sessionHub.buildHostSummaries(savedHosts))
+    }
+
+    private fun ensureStandbyKeepaliveLoop() {
+        if (sessionHub.standbyCount <= 0 || intentionalDisconnect || isDestroyed || isFinishing) {
+            stopStandbyKeepaliveLoop()
+            return
+        }
+        if (standbyKeepaliveJob?.isActive == true) return
+        standbyKeepaliveJob = lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive && sessionHub.standbyCount > 0 && !intentionalDisconnect && !isDestroyed && !isFinishing) {
+                delay(STANDBY_KEEPALIVE_INTERVAL_MS)
+                if (intentionalDisconnect || isDestroyed || isFinishing) break
+                val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                sessionHub.sendStandbyKeepalivePings(nowUs)
+            }
+        }
+    }
+
+    private fun stopStandbyKeepaliveLoop() {
+        standbyKeepaliveJob?.cancel()
+        standbyKeepaliveJob = null
+    }
+
+    private fun syncActiveHostFieldsFromSlot(slot: HostSessionSlot<Surface>) {
+        connectHostId = slot.hostId
+        connectHostName = slot.spec.hostName
+        connectLanIp = slot.spec.lanIp
+        connectRemoteIp = slot.spec.remoteIp
+        connectPort = slot.spec.port
+        connectPinnedFp = slot.spec.fingerprint
+        connectP2pEndpointId = slot.spec.p2pEndpointId
+        connectPairingToken = slot.spec.pairingToken
+        connectCandidates = slot.spec.connectEndpoints
+        rfbCandidates = VelaRfbClient.buildRfbEndpoints(slot.spec.lanIp, slot.spec.remoteIp)
+        rfbSuggestedUsername = slot.rfbSuggestedUsername
+        hasConnectedOnce = slot.hasConnectedOnce
+        helloAckedForCurrentConn = slot.helloAcked
+        isMacLocked = slot.remoteLocked
+        remoteLockedFlag.set(slot.remoteLocked)
+        macScreenSharingAvailable = slot.screenSharingAvailable
+        windowsList = slot.windowsList
+        windowThumbnails = emptyMap()
+        remoteVideoWidth = slot.remoteVideoWidth
+        remoteVideoHeight = slot.remoteVideoHeight
+        if (remoteVideoWidth > 0 && remoteVideoHeight > 0) {
+            relayoutVideoViews()
+        }
+        refreshBiometricVaultState()
+    }
+
+    private fun projectSlotToSessionStore(slot: HostSessionSlot<Surface>) {
+        sessionStore.projectActiveHostSnapshot(
+            hostId = slot.hostId,
+            hostName = slot.spec.hostName,
+            hostOs = slot.spec.hostOs,
+            statusText = slot.statusText,
+            lastError = slot.lastError,
+            connectedAddr = slot.connectedAddr,
+            isConnected = slot.isConnected,
+            hasFirstFrame = slot.hasFirstFrame,
+            isReconnecting = slot.status == HostSlotStatus.RECONNECTING,
+            reconnectExhausted = slot.reconnectExhausted,
+            authRejected = slot.authRejected,
+            hostAudioSupported = slot.hostAudioSupported,
+            hostP2pEndpointId = slot.hostP2pEndpointId,
+            hostFileTransferSupported = slot.hostFileTransferSupported,
+            hostDisplays = slot.displays,
+            activeDisplayId = slot.activeDisplayId,
+            hostSupportsDisplaySwitch = slot.supportsV06Controls,
+            hostVirtualDisplaySupported = slot.virtualDisplaySupported,
+            activeAppBundleId = slot.activeAppBundleId,
+            activeAppName = slot.activeAppName,
+            activeAppIsTerminal = slot.activeAppIsTerminal,
+            negotiatedColorPrimaries = slot.negotiatedColorPrimaries,
+            negotiatedColorTransfer = slot.negotiatedColorTransfer,
+            remoteAudioEnabled = slot.audioEnabled,
+            rttMs = slot.rttMs
+        )
+    }
+
+    private fun prepareOutgoingActiveHostForSwitch() {
+        inputDispatcher?.flushNow()
+        stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
+        stopTelemetryPingLoop()
+        stopNdkTelemetryPolling()
+        if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
+            stopRfbUnlock(hideUi = true)
+        }
+        showWindowsPasswordDialog = false
+        windowsUnlockError = ""
+        clearPendingUnlockRetry()
+        autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoBiometricRunnable = null
+        pendingAutoBiometricUnlock = false
+        videoCursorOverlay?.clearShapes()
+        presenter?.clearStillOverlay()
+        presenter?.detachSurface()
+        videoDecodeRoute.onDisconnected()
+    }
+
+    private fun switchOrConnectHost(targetHostId: String) {
+        if (targetHostId.isBlank() || intentionalDisconnect || isDestroyed || isFinishing) return
+        if (sessionHub.isActive(targetHostId)) return
+        val existingSlot = sessionHub.getSlot(targetHostId)
+        if (existingSlot != null) {
+            switchToExistingHost(targetHostId)
+            return
+        }
+        val savedHost = VelaHostStore.load(this).hosts.firstOrNull { it.id == targetHostId }
+        if (savedHost == null) {
+            showToast("未找到该主机配置", 1600L)
+            return
+        }
+        connectAdditionalHost(savedHost)
+    }
+
+    private fun switchToExistingHost(targetHostId: String) {
+        if (sessionHub.isActive(targetHostId)) return
+        prepareOutgoingActiveHostForSwitch()
+        val result = sessionHub.switchToHost(targetHostId = targetHostId, currentSurface = null) ?: return
+        val incoming = result.activeSlot
+        syncActiveHostFieldsFromSlot(incoming)
+        projectSlotToSessionStore(incoming)
+        audioPlayer?.setMuted(!incoming.audioEnabled)
+        if (incoming.isConnected) {
+            if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
+                clipboardBridge?.start()
+            }
+            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
+                attachActiveVideoSurface(surface, allowKeyframeRequest = true)
+            }
+            syncNdkVideoConfig(
+                colorPrimaries = incoming.negotiatedColorPrimaries,
+                colorTransfer = incoming.negotiatedColorTransfer
+            )
+            startTelemetryPingLoopIfNeeded()
+            incoming.nativeClient?.requestWindows()
+        } else {
+            clipboardBridge?.stop()
+            launchPreviewBitmap = null
+            loadLaunchPreviewSnapshotAsync(incoming.hostId)
+        }
+        refreshHostSummaries()
+        updateForegroundServiceNotification()
+        ensureStandbyKeepaliveLoop()
+        showAmbientBadge("已切换 · ${incoming.spec.hostName}", 1200L)
+    }
+
+    private fun connectAdditionalHost(savedHost: SavedVelaHost) {
+        if (sessionHub.getSlot(savedHost.id) != null) {
+            switchToExistingHost(savedHost.id)
+            return
+        }
+        if (sessionHub.slotCount >= MultiHostSessionHub.MAX_CONCURRENT_HOSTS) {
+            showToast("最多同时连接 ${MultiHostSessionHub.MAX_CONCURRENT_HOSTS} 台主机", 2000L)
+            return
+        }
+        prepareOutgoingActiveHostForSwitch()
+        clipboardBridge?.stop()
+        val newSlot = sessionHub.openOrGetSlot(
+            spec = HostSessionSpec.fromSavedHost(savedHost),
+            initialAudioEnabled = sessionStore.current.remoteAudioEnabled,
+            makeActive = true
+        ) ?: run {
+            showToast("最多同时连接 ${MultiHostSessionHub.MAX_CONCURRENT_HOSTS} 台主机", 2000L)
+            return
+        }
+        syncActiveHostFieldsFromSlot(newSlot)
+        projectSlotToSessionStore(newSlot)
+        launchPreviewBitmap = null
+        loadLaunchPreviewSnapshotAsync(newSlot.hostId)
+        refreshHostSummaries()
+        updateForegroundServiceNotification()
+        ensureStandbyKeepaliveLoop()
+        initiateConnectForSlot(newSlot.hostId, isAutoReconnect = false)
+        showToast("正在连接 ${savedHost.name}（原主机保持待机）", 1800L)
+    }
+
+    private fun handleConnectOtherHostAction() {
+        val openIds = sessionHub.allSlots().mapTo(HashSet()) { it.hostId }
+        val candidates = VelaHostStore.load(this).hosts.filter { it.id !in openIds && it.hasAnyEndpoint }
+        when {
+            candidates.isEmpty() -> {
+                showToast("暂无其他已保存主机，请返回首页扫码添加", 2200L)
+            }
+            candidates.size == 1 -> {
+                sessionStore.setShowMoreSheet(false)
+                connectAdditionalHost(candidates.first())
+            }
+            else -> {
+                showToast("请点击下方列表中的其他电脑进行并行连接", 2000L)
+            }
+        }
+    }
+
+    private fun disconnectSingleHost(hostId: String) {
+        val closingSlot = sessionHub.getSlot(hostId) ?: return
+        slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+        closingSlot.reconnectBackoff.cancel()
+        val wasActive = sessionHub.isActive(hostId)
+        if (wasActive) {
+            prepareOutgoingActiveHostForSwitch()
+        }
+        val transportToClose = closingSlot.transport
+        val result = sessionHub.closeSlot(
+            hostId = hostId,
+            currentSurface = null,
+            disconnectTransport = false
+        ) ?: return
+        sessionTeardownExecutor.execute {
+            transportToClose.disconnect()
+        }
+        if (result.shouldFinishSession) {
+            finish()
+            return
+        }
+        val nextActive = result.newActiveSlot
+        if (wasActive && nextActive != null) {
+            syncActiveHostFieldsFromSlot(nextActive)
+            projectSlotToSessionStore(nextActive)
+            audioPlayer?.setMuted(!nextActive.audioEnabled)
+            if (nextActive.isConnected) {
+                if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
+                    clipboardBridge?.start()
+                }
+                videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
+                    attachActiveVideoSurface(surface, allowKeyframeRequest = true)
+                }
+                startTelemetryPingLoopIfNeeded()
+                nextActive.nativeClient?.requestWindows()
+            }
+            showAmbientBadge("已切换 · ${nextActive.spec.hostName}", 1200L)
+        } else {
+            showToast("已断开 ${result.closedHostName}", 1500L)
+        }
+        refreshHostSummaries()
+        updateForegroundServiceNotification()
+        ensureStandbyKeepaliveLoop()
+    }
+
+    private fun selectDisplayTarget(targetId: String) {
+        val active = sessionHub.activeSlot ?: return
+        if (!active.supportsV06Controls) return
+        if (targetId == active.activeDisplayId) return
+        if (sessionHub.requestDisplayTarget(active.hostId, targetId)) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                VelaHostStore.updateHostMetadata(
+                    context = this@SessionActivity,
+                    hostId = active.hostId,
+                    preferredDisplayTarget = targetId
+                )
+            }
+            sessionStore.onHostDisplaysUpdate(
+                displays = active.displays,
+                activeDisplayId = active.activeDisplayId,
+                virtualSupported = active.virtualDisplaySupported
+            )
+            refreshHostSummaries()
+            val label = active.displays.firstOrNull { it.id == targetId }?.displayLabel ?: targetId
+            showAmbientBadge("显示目标 · $label", 1400L)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -822,35 +1282,46 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun handleNetworkRoamingEvent(label: String) {
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            val activeSlot = sessionHub.activeSlot
             val snap = sessionStore.current
-            if (snap.isConnected) {
+            val backgroundSlots = sessionHub.allSlots().filter { it.hostId != activeSlot?.hostId && it.isConnected }
+            if (backgroundSlots.isNotEmpty()) {
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val rebound = client.rebindNetwork()
-                    val refreshedPath = client.getCurrentPathLabel()
+                    for (bg in backgroundSlots) {
+                        bg.nativeClient?.rebindNetwork()
+                    }
+                }
+            }
+            if (snap.isConnected && activeSlot != null) {
+                val activeId = activeSlot.hostId
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val rebound = activeSlot.nativeClient?.rebindNetwork() == true
+                    val refreshedPath = activeSlot.nativeClient?.getCurrentPathLabel()
                     withContext(Dispatchers.Main) {
-                        if (intentionalDisconnect || isDestroyed || isFinishing) return@withContext
+                        if (intentionalDisconnect || isDestroyed || isFinishing || !sessionHub.isActive(activeId)) {
+                            return@withContext
+                        }
                         if (!refreshedPath.isNullOrBlank()) {
+                            activeSlot.connectedAddr = refreshedPath
                             sessionStore.onPathLabelRefreshed(refreshedPath)
                         }
                         if (rebound) {
                             showAmbientBadge("$label · 已平滑迁移", 2000L)
-                        } else if (hasConnectedOnce) {
-                            reconnectBackoff.onNetworkAvailable()
-                            reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-                            reconnectRunnable = null
+                        } else if (activeSlot.hasConnectedOnce) {
+                            activeSlot.reconnectBackoff.onNetworkAvailable()
+                            slotReconnectRunnables.remove(activeId)?.let { mainHandler.removeCallbacks(it) }
                             sessionStore.onNetworkRoamingReconnect(label, clearError = false)
                             showToast("$label，正在快速重连…", 1800L)
-                            initiateConnect(isAutoReconnect = true)
+                            initiateConnectForSlot(activeId, isAutoReconnect = true)
                         }
                     }
                 }
-            } else if (hasConnectedOnce || snap.reconnectExhausted || snap.isReconnecting) {
-                if (reconnectBackoff.onNetworkAvailable()) {
-                    reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-                    reconnectRunnable = null
+            } else if (activeSlot != null && (activeSlot.hasConnectedOnce || snap.reconnectExhausted || snap.isReconnecting)) {
+                if (activeSlot.reconnectBackoff.onNetworkAvailable()) {
+                    slotReconnectRunnables.remove(activeSlot.hostId)?.let { mainHandler.removeCallbacks(it) }
                     sessionStore.onNetworkRoamingReconnect(label, clearError = true)
                     showToast("$label，正在恢复连接…", 1800L)
-                    initiateConnect(isAutoReconnect = true)
+                    initiateConnectForSlot(activeSlot.hostId, isAutoReconnect = true)
                 }
             }
         }
@@ -1081,7 +1552,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val attachedNdk = videoDecodeRoute.onSurfaceAvailable(
             surface = surface,
             tryAttachNdk = sessionStore.current.isConnected,
-            attachNdk = { client.attachVideoSurface(it) }
+            attachNdk = { sessionHub.attachSurfaceToActive(it) }
         )
         if (attachedNdk) {
             syncNdkVideoConfig()
@@ -1106,7 +1577,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
     private fun detachActiveVideoSurface() {
         stopNdkTelemetryPolling()
         if (videoDecodeRoute.onSurfaceDestroyed()) {
-            client.detachVideoSurface()
+            sessionHub.detachAllSurfaces()
         }
         presenter?.detachSurface()
     }
@@ -1189,7 +1660,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         telemetryPingJob = null
     }
 
-    private fun sendCurrentClientCapabilities() {
+    private fun sendCurrentClientCapabilities(targetClient: VelaNativeClient = client) {
         val snap = sessionStore.current
         val spec = currentTargetDisplaySpec()
         val formFactorStr = when (spec.formFactor) {
@@ -1197,7 +1668,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             DeviceFormFactor.FOLDABLE -> "foldable"
             DeviceFormFactor.PHONE -> "phone"
         }
-        client.sendClientCapabilities(
+        targetClient.sendClientCapabilities(
             maxRefreshHz = effectiveTargetRefreshHz(),
             formFactor = formFactorStr,
             displayPlacement = snap.displayPlacement,
@@ -1622,11 +2093,28 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             onAccept = { offer -> acceptIncomingFileOffer(offer) }
         )
 
+        val activeHandleAnchor = if (uiState.isPortrait) {
+            collapsedHandlePortraitAnchor
+        } else {
+            collapsedHandleLandscapeAnchor
+        }
         SessionBottomDockBar(
             uiState = uiState,
             windowsList = windowsList,
             appIcons = appIcons,
             customShortcuts = customShortcuts,
+            collapsedHandleAnchor = activeHandleAnchor,
+            onCollapsedHandleAnchorCommitted = { snapped ->
+                val clamped = snapped.clamped()
+                if (uiState.isPortrait) {
+                    collapsedHandlePortraitAnchor = clamped
+                } else {
+                    collapsedHandleLandscapeAnchor = clamped
+                }
+                DockHandleAnchor.save(this@SessionActivity, uiState.isPortrait, clamped)
+            },
+            onQuickSwitchHost = { targetHostId -> switchOrConnectHost(targetHostId) },
+            onQuickSwitchDisplay = { targetDisplayId -> selectDisplayTarget(targetDisplayId) },
             onToggleDirectTouch = {
                 val next = sessionStore.toggleDirectTouchMode()
                 showToast(if (next) "直触模式" else "触控板模式", 1400L)
@@ -1677,6 +2165,15 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 uiState = uiState,
                 windowsList = windowsList,
                 maxPanelRefreshHz = hardwareCapabilities.maxRefreshHz,
+                onSwitchHost = { targetHostId ->
+                    sessionStore.setShowMoreSheet(false)
+                    switchOrConnectHost(targetHostId)
+                },
+                onDisconnectHost = { targetHostId ->
+                    disconnectSingleHost(targetHostId)
+                },
+                onConnectOtherHost = { handleConnectOtherHostAction() },
+                onSelectDisplayTarget = { targetId -> selectDisplayTarget(targetId) },
                 onToggleRemoteAudio = { toggleRemoteAudioMute() },
                 onToggleClientMic = { enabled -> toggleClientMic(enabled) },
                 onSelectRefreshHz = { selectedHz ->
@@ -1774,8 +2271,13 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                 },
                 onDisconnect = {
                     sessionStore.setShowMoreSheet(false)
-                    markIntentionalDisconnect()
-                    finish()
+                    val activeId = sessionHub.activeHostId
+                    if (activeId != null && sessionHub.slotCount > 1) {
+                        disconnectSingleHost(activeId)
+                    } else {
+                        markIntentionalDisconnect()
+                        finish()
+                    }
                 }
             )
         }
@@ -2857,79 +3359,108 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         sr.startListening(intent)
     }
 
-    // MARK: - VelaNativeCallback (called from Rust QUIC tokio threads)
+    // MARK: - Per-slot VelaNativeCallback handlers (called from Rust QUIC tokio threads)
 
-    override fun onConnected(remoteAddr: String, fingerprintHex: String) {
-        android.util.Log.i("Vela", "onConnected remote=$remoteAddr")
+    private fun onSlotConnected(hostId: String, remoteAddr: String, fingerprintHex: String) {
+        android.util.Log.i("Vela", "onConnected host=$hostId remote=$remoteAddr")
         mainHandler.post {
-            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
-            helloAckedForCurrentConn = false
-            reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-            reconnectRunnable = null
+            val slot = sessionHub.getSlot(hostId) ?: return@post
+            if (slot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing) return@post
+            val slotClient = slot.nativeClient ?: return@post
+            val isActive = sessionHub.isActive(hostId)
+            slot.helloAcked = false
+            slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
 
             val (cw, ch) = currentContainerSize()
             val spec = currentTargetDisplaySpec()
-            lastSentContainerW = cw
-            lastSentContainerH = ch
-            lastSentDisplayW = spec.pixelWidth
-            lastSentDisplayH = spec.pixelHeight
-            lastSentPortrait = spec.isPortrait
+            if (isActive) {
+                helloAckedForCurrentConn = false
+                lastSentContainerW = cw
+                lastSentContainerH = ch
+                lastSentDisplayW = spec.pixelWidth
+                lastSentDisplayH = spec.pixelHeight
+                lastSentPortrait = spec.isPortrait
+            }
 
             // Mark connected and arm the native `NdkVideoDecoder` BEFORE sending `Hello` so Frame #0
             // IDR cannot race ahead of surface attach on fast LAN/USB links. Passing
             // `allowKeyframeRequest = false` sends zero QUIC control frames, preserving the protocol
             // invariant that `ControlMessage::Hello` is strictly Stream 0 message #1.
-            val wasReconnect = hasConnectedOnce || sessionStore.current.isReconnecting
+            val wasReconnect = slot.hasConnectedOnce || slot.status == HostSlotStatus.RECONNECTING
             val pathKind = ConnectionPathClassifier.classify(remoteAddr)
             val connectedLabel = if (wasReconnect) {
                 "已自动重连 · ${pathKind.label}"
             } else {
                 "已连接 · ${pathKind.label}"
             }
-            sessionStore.onConnected(remoteAddr = remoteAddr, connectedLabel = connectedLabel)
-            sessionStore.setPortrait(spec.isPortrait)
-            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                attachActiveVideoSurface(surface, allowKeyframeRequest = false)
+            sessionHub.onSlotConnected(
+                hostId = hostId,
+                remoteAddr = remoteAddr,
+                connectedLabel = connectedLabel,
+                currentSurface = null,
+                attachSurfaceIfActive = false
+            )
+            if (isActive) {
+                sessionStore.onConnected(remoteAddr = remoteAddr, connectedLabel = connectedLabel)
+                sessionStore.setPortrait(spec.isPortrait)
+                videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
+                    attachActiveVideoSurface(surface, allowKeyframeRequest = false)
+                }
             }
 
             val clientId = VelaNativeClient.getClientFingerprint()
-            val sent = client.sendHello(
+            val sent = slotClient.sendHello(
                 clientName = "${Build.MANUFACTURER} ${Build.MODEL}",
                 width = spec.pixelWidth,
                 height = spec.pixelHeight,
                 scale = spec.scale,
                 portrait = spec.isPortrait,
                 hevc = true,
-                pairingToken = connectPairingToken.ifBlank { null },
+                pairingToken = slot.spec.pairingToken.ifBlank { null },
                 clientId = clientId
             )
             android.util.Log.i(
                 "Vela",
-                "sendHello ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${connectPairingToken.isNotBlank()} ok=$sent"
+                "sendHello host=$hostId ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${slot.spec.pairingToken.isNotBlank()} ok=$sent"
             )
 
-            showToast(connectedLabel, 1800L)
-            mainHandler.postDelayed({
-                if (sessionStore.current.isConnected && !intentionalDisconnect && !isDestroyed && !isFinishing) {
-                    showAmbientBadge("${effectiveTargetRefreshHz()}Hz · ${pathKind.label}", 2400L)
-                }
-            }, 2000L)
+            if (isActive) {
+                showToast(connectedLabel, 1800L)
+                mainHandler.postDelayed({
+                    if (sessionHub.isActive(hostId) && sessionStore.current.isConnected && !intentionalDisconnect && !isDestroyed && !isFinishing) {
+                        showAmbientBadge("${effectiveTargetRefreshHz()}Hz · ${pathKind.label}", 2400L)
+                    }
+                }, 2000L)
+                audioPlayer?.setMuted(!slot.audioEnabled)
+            }
             acquireLowLatencyWifiLock()
 
-            audioPlayer?.setMuted(!sessionStore.current.remoteAudioEnabled)
             lifecycleScope.launch(Dispatchers.IO) {
-                client.setDownloadDir(resolveDownloadDir().absolutePath)
+                slotClient.setDownloadDir(resolveDownloadDir().absolutePath)
             }
 
             // Persist TOFU fingerprint & migrate any pre-TOFU `lan:<ip>` biometric vault entry cleanly
-            if (connectPinnedFp.isBlank() && fingerprintHex.length == 64) {
-                val previousVaultKey = currentVaultHostKey()
-                connectPinnedFp = fingerprintHex
-                val newVaultKey = currentVaultHostKey()
+            if (slot.spec.fingerprint.isBlank() && fingerprintHex.length == 64) {
+                val previousVaultKey = VelaCredentialVault.resolveHostKey(
+                    fingerprint = slot.spec.fingerprint,
+                    lanIp = slot.spec.lanIp,
+                    remoteIp = slot.spec.remoteIp,
+                    hostName = slot.spec.hostName
+                )
+                slot.spec = slot.spec.copy(fingerprint = fingerprintHex)
+                if (isActive) {
+                    connectPinnedFp = fingerprintHex
+                }
+                val newVaultKey = VelaCredentialVault.resolveHostKey(
+                    fingerprint = fingerprintHex,
+                    lanIp = slot.spec.lanIp,
+                    remoteIp = slot.spec.remoteIp,
+                    hostName = slot.spec.hostName
+                )
                 lifecycleScope.launch(Dispatchers.IO) {
                     VelaHostStore.updateHostMetadata(
                         context = this@SessionActivity,
-                        hostId = connectHostId.ifBlank { null },
+                        hostId = hostId.ifBlank { null },
                         fingerprint = fingerprintHex
                     )
                     VelaCredentialVault.migrateHostKey(
@@ -2937,102 +3468,152 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         oldHostKey = previousVaultKey,
                         newHostKey = newVaultKey
                     )
-                    refreshBiometricVaultState()
+                    if (sessionHub.isActive(hostId)) {
+                        refreshBiometricVaultState()
+                    }
                 }
-            } else {
+            } else if (isActive) {
                 refreshBiometricVaultState()
             }
 
-            startSessionForegroundService(remoteAddr)
+            refreshHostSummaries()
+            updateForegroundServiceNotification(fallbackAddr = remoteAddr)
+            ensureStandbyKeepaliveLoop()
         }
     }
 
-    override fun onDisconnected(reason: String) {
-        android.util.Log.w("Vela", "onDisconnected reason=$reason")
+    private fun onSlotDisconnected(hostId: String, reason: String) {
+        android.util.Log.w("Vela", "onDisconnected host=$hostId reason=$reason")
         mainHandler.post {
-            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
-            helloAckedForCurrentConn = false
-            acceptedIncomingFiles.clear()
-            stopClientMicCapture(notifyHost = false)
-            stopTelemetryPingLoop()
-            if (videoDecodeRoute.onDisconnected()) {
-                client.detachVideoSurface()
-            }
-            videoCursorOverlay?.clearShapes()
-            clipboardBridge?.stop()
-
-            if (app.vela.android.session.SessionDisconnectClassifier.isAuthRejected(reason)) {
-                reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
-                reconnectRunnable = null
-                reconnectBackoff.cancel()
-                val msg = app.vela.android.session.SessionDisconnectClassifier.formatAuthRejectedMessage(
+            val slot = sessionHub.getSlot(hostId) ?: return@post
+            if (slot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing) return@post
+            val isActive = sessionHub.isActive(hostId)
+            val isAuthRejected = app.vela.android.session.SessionDisconnectClassifier.isAuthRejected(reason)
+            val authMsg = if (isAuthRejected) {
+                app.vela.android.session.SessionDisconnectClassifier.formatAuthRejectedMessage(
                     reason = reason,
-                    hadPairingToken = connectPairingToken.isNotBlank()
+                    hadPairingToken = slot.spec.pairingToken.isNotBlank()
                 )
-                sessionStore.onAuthRejected(msg)
+            } else {
+                "连接已断开"
+            }
+            sessionHub.onSlotDisconnected(hostId, authRejected = isAuthRejected, statusText = authMsg)
+
+            if (isActive) {
+                helloAckedForCurrentConn = false
+                acceptedIncomingFiles.clear()
+                stopClientMicCapture(notifyHost = false)
+                stopTelemetryPingLoop()
+                if (videoDecodeRoute.onDisconnected()) {
+                    slot.transport.detachVideoSurface()
+                }
+                videoCursorOverlay?.clearShapes()
+                clipboardBridge?.stop()
+            }
+
+            if (isAuthRejected) {
+                slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+                slot.reconnectBackoff.cancel()
+                if (isActive) {
+                    sessionStore.onAuthRejected(authMsg)
+                }
+                refreshHostSummaries()
+                updateForegroundServiceNotification()
+                ensureStandbyKeepaliveLoop()
                 return@post
             }
 
-            sessionStore.onDisconnected()
-            if (!sessionStore.current.isReconnecting) {
-                scheduleAutoReconnect()
+            if (isActive) {
+                sessionStore.onDisconnected()
             }
+            if (slot.status != HostSlotStatus.RECONNECTING) {
+                scheduleAutoReconnectForSlot(hostId)
+            }
+            refreshHostSummaries()
+            updateForegroundServiceNotification()
+            ensureStandbyKeepaliveLoop()
         }
     }
 
-    override fun onError(error: String) {
-        android.util.Log.e("Vela", "onError error=$error")
+    private fun onSlotError(hostId: String, error: String) {
+        android.util.Log.e("Vela", "onError host=$hostId error=$error")
         mainHandler.post {
-            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
-            stopClientMicCapture(notifyHost = false)
-            stopTelemetryPingLoop()
-            sessionStore.onConnectionError(error)
-            if (videoDecodeRoute.onDisconnected()) {
-                client.detachVideoSurface()
+            val slot = sessionHub.getSlot(hostId) ?: return@post
+            if (slot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing) return@post
+            val isActive = sessionHub.isActive(hostId)
+            slot.lastError = error
+            if (slot.status != HostSlotStatus.RECONNECTING) {
+                slot.status = HostSlotStatus.DISCONNECTED
+                slot.statusText = "连接错误: $error"
             }
-            videoCursorOverlay?.clearShapes()
-            clipboardBridge?.stop()
+            if (slot.surfaceAttached) {
+                slot.transport.detachVideoSurface()
+                slot.surfaceAttached = false
+            }
+            if (isActive) {
+                stopClientMicCapture(notifyHost = false)
+                stopTelemetryPingLoop()
+                sessionStore.onConnectionError(error)
+                videoDecodeRoute.onDisconnected()
+                videoCursorOverlay?.clearShapes()
+                clipboardBridge?.stop()
+            }
+            refreshHostSummaries()
         }
     }
 
-    override fun onControlJson(json: String) {
+    private fun onSlotControlJson(hostId: String, json: String) {
         mainHandler.post {
             try {
+                val slot = sessionHub.getSlot(hostId) ?: return@post
+                if (slot.intentionalDisconnect || intentionalDisconnect || isDestroyed || isFinishing) return@post
+                val slotClient = slot.nativeClient ?: return@post
+                val isActive = sessionHub.isActive(hostId)
                 val root = JSONObject(json)
                 when {
                     root.has("HelloAck") -> {
-                        helloAckedForCurrentConn = true
-                        hasConnectedOnce = true
-                        reconnectBackoff.reset()
-                        if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
-                            clipboardBridge?.start()
-                        }
+                        slot.helloAcked = true
+                        slot.hasConnectedOnce = true
+                        slot.reconnectBackoff.reset()
                         val o = root.getJSONObject("HelloAck")
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
-                        updateRemoteVideoSize(w, h)
-                        applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
-                        sendCurrentClientCapabilities()
+                        if (w > 0 && h > 0) {
+                            slot.remoteVideoWidth = w
+                            slot.remoteVideoHeight = h
+                        }
+                        sendCurrentClientCapabilities(slotClient)
                         val colorMode = sessionStore.current.videoColorMode
                         if (colorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
-                            client.sendVideoQuality(colorMode)
+                            slotClient.sendVideoQuality(colorMode)
                         }
-                        syncNdkVideoConfig(colorMode = colorMode)
-                        startTelemetryPingLoopIfNeeded()
-                        if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !sessionStore.current.hasFirstFrame) {
-                            // Only fall back to clearing the launch continuity overlay if running against
-                            // a legacy libvela_ffi without NDK telemetry; modern builds report real decode
-                            // via `onNdkFirstFrame` or `startNdkTelemetryPolling`.
-                            mainHandler.postDelayed({
-                                if (!ndkTelemetryActive.get() &&
-                                    videoDecodeRoute.ndkActive &&
-                                    sessionStore.current.isConnected &&
-                                    !sessionStore.current.hasFirstFrame &&
-                                    currentLockDecision().keepLiveStream
-                                ) {
-                                    sessionStore.onFirstFrameRendered()
-                                }
-                            }, 2500L)
+                        if (isActive) {
+                            helloAckedForCurrentConn = true
+                            hasConnectedOnce = true
+                            if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
+                                clipboardBridge?.start()
+                            }
+                            updateRemoteVideoSize(w, h)
+                            applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
+                            syncNdkVideoConfig(colorMode = colorMode)
+                            startTelemetryPingLoopIfNeeded()
+                            if (videoDecodeRoute.ndkActive && w > 0 && h > 0 && !sessionStore.current.hasFirstFrame) {
+                                // Only fall back to clearing the launch continuity overlay if running against
+                                // a legacy libvela_ffi without NDK telemetry; modern builds report real decode
+                                // via `onNdkFirstFrame` or `startNdkTelemetryPolling`.
+                                mainHandler.postDelayed({
+                                    if (!ndkTelemetryActive.get() &&
+                                        sessionHub.isActive(hostId) &&
+                                        videoDecodeRoute.ndkActive &&
+                                        sessionStore.current.isConnected &&
+                                        !sessionStore.current.hasFirstFrame &&
+                                        currentLockDecision().keepLiveStream
+                                    ) {
+                                        slot.hasFirstFrame = true
+                                        sessionStore.onFirstFrameRendered()
+                                    }
+                                }, 2500L)
+                            }
                         }
                     }
                     root.has("HostCapabilities") -> {
@@ -3041,38 +3622,78 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val audioSupported = o.optBoolean("audio_supported", false)
                         val p2pEndpointId = o.optString("p2p_endpoint_id", "").trim()
                         val fileTransferSupported = o.optBoolean("file_transfer_supported", false)
-                        sessionStore.onHostCapabilities(
+                        val previousP2p = slot.spec.p2pEndpointId
+                        sessionHub.onHostCapabilities(
+                            hostId = hostId,
                             hostOs = resolvedOs,
                             audioSupported = audioSupported,
                             p2pEndpointId = p2pEndpointId,
                             fileTransferSupported = fileTransferSupported
                         )
-                        if (WindowsLockUnlockPolicy.isWindowsHost(resolvedOs) && showRfbUnlockUi) {
-                            stopRfbUnlock(hideUi = true)
-                        }
-                        val p2pChanged = p2pEndpointId.isNotEmpty() && p2pEndpointId != connectP2pEndpointId
-                        if (p2pChanged) {
-                            connectP2pEndpointId = p2pEndpointId
+                        val p2pChanged = p2pEndpointId.isNotEmpty() && p2pEndpointId != previousP2p
+                        if (isActive) {
+                            sessionStore.onHostCapabilities(
+                                hostOs = resolvedOs,
+                                audioSupported = audioSupported,
+                                p2pEndpointId = p2pEndpointId,
+                                fileTransferSupported = fileTransferSupported
+                            )
+                            if (WindowsLockUnlockPolicy.isWindowsHost(resolvedOs) && showRfbUnlockUi) {
+                                stopRfbUnlock(hideUi = true)
+                            }
+                            if (p2pChanged) {
+                                connectP2pEndpointId = p2pEndpointId
+                            }
+                            if (audioSupported) {
+                                audioPlayer?.setMuted(!slot.audioEnabled)
+                            }
                         }
                         VelaHostStore.updateHostMetadata(
                             context = this@SessionActivity,
-                            hostId = connectHostId.ifBlank { null },
+                            hostId = hostId.ifBlank { null },
                             p2pEndpointId = if (p2pChanged) p2pEndpointId else null,
                             hostOs = resolvedOs
                         )
-                        if (audioSupported) {
-                            val enabled = sessionStore.current.remoteAudioEnabled
-                            audioPlayer?.setMuted(!enabled)
-                            client.sendAudioControl(enabled)
+                        refreshHostSummaries()
+                    }
+                    root.has("HostDisplaysUpdate") -> {
+                        val o = root.getJSONObject("HostDisplaysUpdate")
+                        val payload = SessionControlParser.parseHostDisplaysUpdate(o)
+                        val updateRes = sessionHub.onHostDisplaysUpdate(hostId, payload)
+                        if (updateRes?.autoSwitchedTarget != null) {
+                            android.util.Log.i(
+                                "Vela",
+                                "Auto-applied saved display target host=$hostId target=${updateRes.autoSwitchedTarget}"
+                            )
                         }
+                        if (isActive) {
+                            sessionStore.onHostDisplaysUpdate(
+                                displays = slot.displays,
+                                activeDisplayId = slot.activeDisplayId,
+                                virtualSupported = slot.virtualDisplaySupported
+                            )
+                        }
+                        refreshHostSummaries()
                     }
                     root.has("Pong") -> {
                         val o = root.getJSONObject("Pong")
                         val sample = SessionControlParser.parsePong(o)
                         val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
-                        sessionStore.onPongReceived(sample = sample, nowUs = nowUs)
+                        val measuredUs = when {
+                            sample.tsUs > 0L && nowUs >= sample.tsUs && (nowUs - sample.tsUs) <= 60_000_000L ->
+                                nowUs - sample.tsUs
+                            sample.hostRttUs > 0L -> sample.hostRttUs
+                            else -> 0L
+                        }
+                        if (measuredUs > 0L) {
+                            slot.rttMs = measuredUs / 1000f
+                        }
+                        if (isActive) {
+                            sessionStore.onPongReceived(sample = sample, nowUs = nowUs)
+                        }
                     }
                     root.has("AxInspectResponse") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("AxInspectResponse")
                         val snapshot = SessionControlParser.parseAxInspectResponse(o)
                         if (snapshot.hasContent) {
@@ -3082,10 +3703,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         }
                     }
                     root.has("ClipboardPush") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("ClipboardPush")
                         clipboardBridge?.applyRemoteText(o.optString("text"))
                     }
                     root.has("ClipboardImage") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("ClipboardImage")
                         clipboardBridge?.applyRemoteImage(
                             mime = o.optString("mime"),
@@ -3094,6 +3717,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         )
                     }
                     root.has("FileOffer") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("FileOffer")
                         val transferId = o.optLong("transfer_id", 0L)
                         val safeName = VelaFileTransferUtils.sanitizeFilename(o.optString("filename"))
@@ -3102,7 +3726,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         if (transferId > 0L) {
                             if (sizeBytes < 0L || sizeBytes > MAX_INCOMING_FILE_BYTES) {
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    client.sendFileResponse(
+                                    slotClient.sendFileResponse(
                                         transferId = transferId,
                                         accepted = false,
                                         reason = "文件超过 512 MB 限制"
@@ -3120,6 +3744,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         }
                     }
                     root.has("FileResponse") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("FileResponse")
                         val transferId = o.optLong("transfer_id", 0L)
                         val accepted = o.optBoolean("accepted", false)
@@ -3129,7 +3754,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                             if (accepted) {
                                 sessionStore.setFileTransferBanner("正在发送 ${pending.filename}…")
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    val started = client.sendFile(transferId, pending.tempFile.absolutePath)
+                                    val started = slotClient.sendFile(transferId, pending.tempFile.absolutePath)
                                     if (!started) {
                                         pendingOutgoingFiles.remove(transferId)
                                         pending.tempFile.delete()
@@ -3151,6 +3776,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         }
                     }
                     root.has("FileProgress") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("FileProgress")
                         val transferId = o.optLong("transfer_id", 0L)
                         val bytesDone = o.optLong("bytes_done", 0L)
@@ -3179,16 +3805,25 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     root.has("DisplayChanged") -> {
                         val o = root.getJSONObject("DisplayChanged")
                         val dc = SessionControlParser.parseDisplayChanged(o)
-                        updateRemoteVideoSize(dc.width, dc.height)
-                        // Always apply color primaries/transfer (including null -> SDR reset) so switching
-                        // from an HDR monitor to an SDR/legacy display never leaves MediaCodec stuck in PQ/HLG.
-                        sessionStore.onDisplayColorSpaceChanged(dc.colorPrimaries, dc.colorTransfer)
-                        syncNdkVideoConfig(
-                            colorPrimaries = dc.colorPrimaries,
-                            colorTransfer = dc.colorTransfer
-                        )
+                        if (dc.width > 0 && dc.height > 0) {
+                            slot.remoteVideoWidth = dc.width
+                            slot.remoteVideoHeight = dc.height
+                        }
+                        slot.negotiatedColorPrimaries = dc.colorPrimaries
+                        slot.negotiatedColorTransfer = dc.colorTransfer
+                        if (isActive) {
+                            updateRemoteVideoSize(dc.width, dc.height)
+                            // Always apply color primaries/transfer (including null -> SDR reset) so switching
+                            // from an HDR monitor to an SDR/legacy display never leaves MediaCodec stuck in PQ/HLG.
+                            sessionStore.onDisplayColorSpaceChanged(dc.colorPrimaries, dc.colorTransfer)
+                            syncNdkVideoConfig(
+                                colorPrimaries = dc.colorPrimaries,
+                                colorTransfer = dc.colorTransfer
+                            )
+                        }
                     }
                     root.has("FocusRequiredNotice") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("FocusRequiredNotice")
                         val notice = FocusBorrowNotice(
                             reason = o.optString("reason"),
@@ -3219,13 +3854,17 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 )
                             )
                         }
-                        windowsList = items
-                        val activeIds = items.mapTo(HashSet(items.size)) { it.windowId }
-                        if (windowThumbnails.keys.any { it !in activeIds }) {
-                            windowThumbnails = windowThumbnails.filterKeys { it in activeIds }
+                        slot.windowsList = items
+                        if (isActive) {
+                            windowsList = items
+                            val activeIds = items.mapTo(HashSet(items.size)) { it.windowId }
+                            if (windowThumbnails.keys.any { it !in activeIds }) {
+                                windowThumbnails = windowThumbnails.filterKeys { it in activeIds }
+                            }
                         }
                     }
                     root.has("WindowThumbnailsResponse") -> {
+                        if (!isActive) return@post
                         val arr = root.getJSONObject("WindowThumbnailsResponse").optJSONArray("thumbnails")
                         if (arr != null && arr.length() > 0) {
                             val entries = ArrayList<Pair<Int, String>>(arr.length())
@@ -3252,7 +3891,9 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                     }
                                     if (decoded.isNotEmpty()) {
                                         withContext(Dispatchers.Main) {
-                                            windowThumbnails = windowThumbnails + decoded
+                                            if (sessionHub.isActive(hostId)) {
+                                                windowThumbnails = windowThumbnails + decoded
+                                            }
                                         }
                                     }
                                 }
@@ -3260,6 +3901,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         }
                     }
                     root.has("AppIconsResponse") -> {
+                        if (!isActive) return@post
                         val arr = root.getJSONObject("AppIconsResponse").optJSONArray("icons")
                         if (arr != null && arr.length() > 0) {
                             val entries = ArrayList<Pair<String, String>>(arr.length())
@@ -3295,13 +3937,22 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                     }
                     root.has("ActiveAppChanged") -> {
                         val o = root.getJSONObject("ActiveAppChanged")
-                        sessionStore.onActiveAppChanged(
-                            bundleId = o.optString("bundle_id"),
-                            appName = o.optString("app_name"),
-                            isTerminal = o.optBoolean("is_terminal", false)
-                        )
+                        val bundleId = o.optString("bundle_id")
+                        val appName = o.optString("app_name")
+                        val isTerminal = o.optBoolean("is_terminal", false)
+                        slot.activeAppBundleId = bundleId
+                        slot.activeAppName = appName
+                        slot.activeAppIsTerminal = isTerminal
+                        if (isActive) {
+                            sessionStore.onActiveAppChanged(
+                                bundleId = bundleId,
+                                appName = appName,
+                                isTerminal = isTerminal
+                            )
+                        }
                     }
                     root.has("TextInputFocus") -> {
+                        if (!isActive) return@post
                         val o = root.getJSONObject("TextInputFocus")
                         val active = o.optBoolean("active", false)
                         lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat().coerceIn(0f, 1f)
@@ -3322,6 +3973,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                         val locked = o.optBoolean("locked", false)
                         val sharingAvail = o.optBoolean("screen_sharing_available", true)
                         val suggestedUser = o.optString("suggested_username").orEmpty()
+                        slot.remoteLocked = locked
+                        slot.screenSharingAvailable = sharingAvail
+                        if (suggestedUser.isNotBlank() && slot.rfbSuggestedUsername.isBlank()) {
+                            slot.rfbSuggestedUsername = suggestedUser
+                        }
+                        if (!isActive) return@post
                         macScreenSharingAvailable = sharingAvail
                         if (suggestedUser.isNotBlank() && rfbSuggestedUsername.isBlank()) {
                             rfbSuggestedUsername = suggestedUser
@@ -3362,9 +4019,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 if (decision.keepLiveStream) {
                                     // Case A: Windows SYSTEM service active — keep live Winlogon stream visible.
                                     if (videoDecodeRoute.ndkActive && remoteVideoWidth > 0 && remoteVideoHeight > 0) {
+                                        slot.hasFirstFrame = true
                                         sessionStore.onFirstFrameRendered()
                                     }
-                                    client.requestKeyframe()
+                                    slotClient.requestKeyframe()
                                     if (
                                         decision.canSendSas &&
                                         hasSavedBiometricCredential &&
@@ -3410,7 +4068,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
                                 rfbError = ""
                                 showRfbUnlockUi = false
                                 if (videoDecodeRoute.ndkActive) {
-                                    client.requestKeyframe()
+                                    slotClient.requestKeyframe()
+                                    slot.hasFirstFrame = true
                                     sessionStore.onFirstFrameRendered()
                                 }
                                 showToast(WindowsLockUnlockPolicy.unlockedToastText(activeHostOs), 1800L)
@@ -4148,36 +4807,52 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
-    override fun onNdkFirstFrame(width: Int, height: Int) {
+    private fun onSlotNdkFirstFrame(hostId: String, width: Int, height: Int) {
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         ndkTelemetryActive.set(true)
         mainHandler.post {
-            if (intentionalDisconnect || isDestroyed || isFinishing) return@post
+            if (intentionalDisconnect || isDestroyed || isFinishing || !sessionHub.isActive(hostId)) return@post
+            val slot = sessionHub.getSlot(hostId)
             if (width > 0 && height > 0) {
+                slot?.remoteVideoWidth = width
+                slot?.remoteVideoHeight = height
                 updateRemoteVideoSize(width, height)
             }
+            slot?.hasFirstFrame = true
             sessionStore.onFirstFrameRendered()
         }
     }
 
-    override fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
-        if (intentionalDisconnect) return
+    private fun onSlotNdkVideoStats(hostId: String, fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         ndkTelemetryActive.set(true)
         if (!sessionStore.current.hasFirstFrame && fps > 0) {
-            mainHandler.post { sessionStore.onFirstFrameRendered() }
+            mainHandler.post {
+                if (sessionHub.isActive(hostId)) {
+                    sessionHub.getSlot(hostId)?.hasFirstFrame = true
+                    sessionStore.onFirstFrameRendered()
+                }
+            }
         }
         presenter?.onExternalFpsReport(fps, gopId, frameId, width, height)
     }
 
-    override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) {
-        if (intentionalDisconnect) return
+    private fun onSlotNdkVideoFrameMeta(hostId: String, gopId: Int, frameId: Int, width: Int, height: Int) {
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         ndkTelemetryActive.set(true)
         if (!sessionStore.current.hasFirstFrame) {
-            mainHandler.post { sessionStore.onFirstFrameRendered() }
+            mainHandler.post {
+                if (sessionHub.isActive(hostId)) {
+                    sessionHub.getSlot(hostId)?.hasFirstFrame = true
+                    sessionStore.onFirstFrameRendered()
+                }
+            }
         }
         presenter?.onExternalVideoFrameMeta(gopId, frameId, width, height, renderedFramesDelta = 1)
     }
 
-    override fun onVideoFrame(
+    private fun onSlotVideoFrame(
+        hostId: String,
         gopId: Int,
         frameId: Int,
         ptsUs: Long,
@@ -4187,28 +4862,38 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         flags: Int,
         payload: ByteArray
     ) {
-        if (intentionalDisconnect) return
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         val fallback = videoDecodeRoute.onKotlinVideoFrame { it.isValid }
         if (fallback.shouldDetachNdk) {
             android.util.Log.w("Vela", "NDK video decoder fell back to Kotlin MediaCodec; re-attaching surface")
             stopNdkTelemetryPolling()
-            client.detachVideoSurface()
+            sessionHub.detachAllSurfaces()
             presenter?.setTargetRefreshHz(effectiveTargetRefreshHz().toFloat())
             fallback.surfaceToReattachToKotlin?.let { surf ->
                 val isKeyframe = (flags and 0x01) != 0
                 presenter?.attachSurface(surf, requestKeyframe = !isKeyframe)
             }
             if (width > 0 && height > 0) {
-                mainHandler.post { updateRemoteVideoSize(width, height) }
+                mainHandler.post {
+                    if (sessionHub.isActive(hostId)) {
+                        updateRemoteVideoSize(width, height)
+                    }
+                }
             }
         }
         if (!sessionStore.current.hasFirstFrame) {
-            mainHandler.post { sessionStore.onFirstFrameRendered() }
+            mainHandler.post {
+                if (sessionHub.isActive(hostId)) {
+                    sessionHub.getSlot(hostId)?.hasFirstFrame = true
+                    sessionStore.onFirstFrameRendered()
+                }
+            }
         }
         presenter?.submitVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload)
     }
 
-    override fun onStillFrame(
+    private fun onSlotStillFrame(
+        hostId: String,
         gopId: Int,
         frameId: Int,
         width: Int,
@@ -4216,9 +4901,14 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         format: Int,
         payload: ByteArray
     ) {
-        if (intentionalDisconnect) return
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         if (!sessionStore.current.hasFirstFrame) {
-            mainHandler.post { sessionStore.onFirstFrameRendered() }
+            mainHandler.post {
+                if (sessionHub.isActive(hostId)) {
+                    sessionHub.getSlot(hostId)?.hasFirstFrame = true
+                    sessionStore.onFirstFrameRendered()
+                }
+            }
         }
         // In NDK zero-GC mode, never cover the live HWC SurfaceView with 250ms-polled desktop
         // StillFrame PNGs (which caused stale-frame-over-motion and layer-composition flicker);
@@ -4228,7 +4918,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
-    override fun onCursorUpdate(
+    private fun onSlotCursorUpdate(
+        hostId: String,
         visible: Boolean,
         hotX: Int,
         hotY: Int,
@@ -4239,6 +4930,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         shapeHash: Long,
         pngBytes: ByteArray?
     ) {
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         val decoded: Bitmap? = if (pngBytes != null && pngBytes.isNotEmpty()) {
             try {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
@@ -4249,6 +4941,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
             null
         }
         mainHandler.post {
+            if (!sessionHub.isActive(hostId)) return@post
             if (visible && xNorm.isFinite() && yNorm.isFinite()) {
                 trackedCursorXNorm = xNorm.coerceIn(0f, 1f)
                 trackedCursorYNorm = yNorm.coerceIn(0f, 1f)
@@ -4269,6 +4962,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
 
     private fun toggleRemoteAudioMute() {
         val nextEnabled = !sessionStore.current.remoteAudioEnabled
+        sessionHub.activeSlot?.audioEnabled = nextEnabled
         sessionStore.setRemoteAudioEnabled(nextEnabled)
         audioPlayer?.setMuted(!nextEnabled)
         client.sendAudioControl(nextEnabled)
@@ -4419,7 +5113,8 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         }
     }
 
-    override fun onAudioFrame(
+    private fun onSlotAudioFrame(
+        hostId: String,
         seq: Int,
         ptsUs: Long,
         sampleRate: Int,
@@ -4427,11 +5122,12 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         codec: Int,
         payload: ByteArray
     ) {
-        if (intentionalDisconnect) return
+        if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         audioPlayer?.enqueueFrame(seq, ptsUs, sampleRate, channels, codec, payload)
     }
 
-    override fun onFileReceived(
+    private fun onSlotFileReceived(
+        hostId: String,
         transferId: Long,
         path: String,
         sizeBytes: Long,
@@ -4441,8 +5137,10 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         val offer = acceptedIncomingFiles.remove(transferId)
         if (offer == null) {
             runCatching { file.delete() }
-            mainHandler.post { sessionStore.setFileTransferBanner(null) }
-            android.util.Log.w("Vela", "Discarded unexpected incoming file #$transferId without accepted FileOffer")
+            if (sessionHub.isActive(hostId)) {
+                mainHandler.post { sessionStore.setFileTransferBanner(null) }
+            }
+            android.util.Log.w("Vela", "Discarded unexpected incoming file #$transferId from $hostId without accepted FileOffer")
             return
         }
         if (!VelaFileTransferUtils.verifyIncomingFileSha256(offer.sha256Hex, sha256Hex)) {
@@ -4481,6 +5179,7 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         imeGlobalLayoutListener = null
         stopClientMicCapture(notifyHost = false)
         stopTelemetryPingLoop()
+        stopStandbyKeepaliveLoop()
         stopNdkTelemetryPolling()
         releaseMousePointerCapture()
         unregisterNetworkRoamingCallback()
@@ -4515,17 +5214,19 @@ class SessionActivity : FragmentActivity(), VelaNativeCallback {
         inputDispatcher?.release()
         inputDispatcher = null
         if (videoDecodeRoute.onSurfaceDestroyed()) {
-            client.detachVideoSurface()
+            sessionHub.detachAllSurfaces()
         }
         videoCursorOverlay?.clearShapes()
         speechRecognizer?.destroy()
         gestureEngine?.release()
         presenter?.release()
-        val nativeClient = client
+        val closedSlots = sessionHub.closeAll(disconnectTransportsImmediately = false)
         val nativeRfb = rfbClient
         sessionTeardownExecutor.execute {
             nativeRfb.disconnect()
-            nativeClient.disconnect()
+            for (slot in closedSlots) {
+                slot.transport.disconnect()
+            }
         }
     }
 }

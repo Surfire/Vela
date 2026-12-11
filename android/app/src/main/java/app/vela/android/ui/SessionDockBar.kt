@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -105,6 +106,10 @@ fun BoxScope.SessionBottomDockBar(
     windowsList: List<MacWindowItem>,
     appIcons: Map<String, ImageBitmap>,
     customShortcuts: List<VelaShortcut>,
+    collapsedHandleAnchor: DockHandleAnchor = DockHandleAnchor(),
+    onCollapsedHandleAnchorCommitted: (DockHandleAnchor) -> Unit = {},
+    onQuickSwitchHost: (hostId: String) -> Unit = {},
+    onQuickSwitchDisplay: (displayId: String) -> Unit = {},
     onToggleDirectTouch: () -> Unit,
     onShowKeyboard: () -> Unit,
     onToggleVoice: () -> Unit,
@@ -119,6 +124,18 @@ fun BoxScope.SessionBottomDockBar(
 ) {
     val composeView = LocalView.current
     val imeVisible = uiState.imeVisible
+    val quickSwitcherItems = remember(
+        uiState.activeHostId,
+        uiState.hostName,
+        uiState.hostOs,
+        uiState.isConnected,
+        uiState.connectedHosts,
+        uiState.hostSupportsDisplaySwitch,
+        uiState.hostDisplays,
+        uiState.activeDisplayId
+    ) {
+        buildQuickSwitcherItems(uiState)
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -427,49 +444,24 @@ fun BoxScope.SessionBottomDockBar(
                 }
             }
         }
-
-        // Collapsed Expand Handle: Bottom-center >=48dp touch target — ZERO Android 10+ edge-back conflict!
-        AnimatedVisibility(
-            visible = !uiState.dockExpanded && !imeVisible,
-            enter = fadeIn() + slideInVertically { it / 2 },
-            exit = fadeOut() + slideOutVertically { it / 2 },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(88.dp)
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .semantics { contentDescription = "展开工具栏" }
-                    .clickable {
-                        VelaHaptics.tick(composeView)
-                        onExpandDock()
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Surface(
-                    color = VelaColors.GlassPill,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, VelaColors.HairlineStrong)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(26.dp)
-                                .height(3.5.dp)
-                                .background(VelaColors.AccentCyan.copy(alpha = 0.85f), RoundedCornerShape(2.dp))
-                        )
-                    }
-                }
-            }
-        }
     }
+
+    // Redesigned Collapsed Handle: Auto-Dim + Draggable Edge Snap + Swipe-Space + Inward Scrub Quick Switcher
+    CollapsedDockHandleLayer(
+        visible = !uiState.dockExpanded && !imeVisible,
+        anchor = collapsedHandleAnchor,
+        switcherItems = quickSwitcherItems,
+        onAnchorCommitted = onCollapsedHandleAnchorCommitted,
+        onExpandDock = onExpandDock,
+        onSwitchSpace = onSwitchSpace,
+        onSelectSwitcherItem = { picked ->
+            when (picked) {
+                is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
+                is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.displayId)
+            }
+        },
+        modifier = Modifier.fillMaxSize()
+    )
 }
 
 @Composable

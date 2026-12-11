@@ -722,6 +722,25 @@ class VelaNativeClient internal constructor(
             ).toString()
         )
 
+    fun sendDisplayTarget(target: String): Boolean {
+        val clean = target.trim()
+        if (clean.isEmpty()) return false
+        return sendControlJson(
+            JSONObject().put(
+                "DisplayTargetControl",
+                JSONObject().put("target", clean)
+            ).toString()
+        )
+    }
+
+    fun sendVideoStreamControl(paused: Boolean): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "VideoStreamControl",
+                JSONObject().put("paused", paused)
+            ).toString()
+        )
+
     fun sendPing(tsUs: Long): Boolean =
         sendControlJson(
             JSONObject().put(

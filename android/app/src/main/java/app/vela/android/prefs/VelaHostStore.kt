@@ -21,8 +21,13 @@ data class SavedVelaHost(
     val hostOs: String = "",
     val rfbUsername: String = "",
     val lastConnectedMs: Long = 0L,
-    val pairingToken: String = ""
+    val pairingToken: String = "",
+    val preferredDisplayTarget: String? = null
 ) {
+    val effectivePreferredDisplayTarget: String
+        get() = preferredDisplayTarget?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_MOBILE_DISPLAY_TARGET
+
     val hasAnyEndpoint: Boolean
         get() = lanIp.isNotBlank() || remoteIp.isNotBlank() || p2pEndpointId.isNotBlank()
 
@@ -63,13 +68,24 @@ data class SavedVelaHost(
         if (pairingToken.isNotBlank()) {
             put("pairing_token", pairingToken)
         }
+        val cleanDisplayTarget = preferredDisplayTarget?.trim()
+        if (!cleanDisplayTarget.isNullOrEmpty()) {
+            put("preferred_display_target", cleanDisplayTarget)
+        }
     }
 
     companion object {
+        const val DEFAULT_MOBILE_DISPLAY_TARGET = "virtual"
+
         fun fromJson(obj: JSONObject): SavedVelaHost? {
             val id = obj.optString("id").trim()
             if (id.isEmpty()) return null
             val port = obj.optInt("port", 47890).takeIf { it in 1..65535 } ?: 47890
+            val preferredTarget = if (obj.has("preferred_display_target") && !obj.isNull("preferred_display_target")) {
+                obj.optString("preferred_display_target").trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             return SavedVelaHost(
                 id = id,
                 name = obj.optString("name").trim().ifEmpty { "My Computer" },
@@ -81,7 +97,8 @@ data class SavedVelaHost(
                 hostOs = obj.optString("host_os").trim().lowercase(),
                 rfbUsername = obj.optString("rfb_username").trim(),
                 lastConnectedMs = obj.optLong("last_connected_ms", 0L),
-                pairingToken = obj.optString("pairing_token").trim()
+                pairingToken = obj.optString("pairing_token").trim(),
+                preferredDisplayTarget = preferredTarget
             )
         }
     }
@@ -257,7 +274,9 @@ object VelaHostStore {
         lanIp: String? = null,
         rfbUsername: String? = null,
         pairingToken: String? = null,
-        clearPairingToken: Boolean = false
+        clearPairingToken: Boolean = false,
+        preferredDisplayTarget: String? = null,
+        clearPreferredDisplayTarget: Boolean = false
     ): Snapshot = updateHostMetadata(
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         hostId = hostId,
@@ -267,7 +286,9 @@ object VelaHostStore {
         lanIp = lanIp,
         rfbUsername = rfbUsername,
         pairingToken = pairingToken,
-        clearPairingToken = clearPairingToken
+        clearPairingToken = clearPairingToken,
+        preferredDisplayTarget = preferredDisplayTarget,
+        clearPreferredDisplayTarget = clearPreferredDisplayTarget
     )
 
     internal fun updateHostMetadata(
@@ -279,7 +300,9 @@ object VelaHostStore {
         lanIp: String? = null,
         rfbUsername: String? = null,
         pairingToken: String? = null,
-        clearPairingToken: Boolean = false
+        clearPairingToken: Boolean = false,
+        preferredDisplayTarget: String? = null,
+        clearPreferredDisplayTarget: Boolean = false
     ): Snapshot {
         val snap = load(prefs)
         val targetId = hostId?.takeIf { it.isNotBlank() } ?: snap.selectedHostId ?: return snap
@@ -292,13 +315,19 @@ object VelaHostStore {
                     pairingToken != null -> pairingToken.trim()
                     else -> host.pairingToken
                 }
+                val resolvedDisplayTarget = when {
+                    clearPreferredDisplayTarget -> null
+                    preferredDisplayTarget != null -> preferredDisplayTarget.trim().takeIf { it.isNotEmpty() }
+                    else -> host.preferredDisplayTarget
+                }
                 host.copy(
                     fingerprint = fingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.fingerprint,
                     p2pEndpointId = p2pEndpointId?.trim()?.takeIf { it.isNotEmpty() } ?: host.p2pEndpointId,
                     hostOs = hostOs?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.hostOs,
                     lanIp = lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: host.lanIp,
                     rfbUsername = rfbUsername?.trim()?.takeIf { it.isNotEmpty() } ?: host.rfbUsername,
-                    pairingToken = resolvedToken
+                    pairingToken = resolvedToken,
+                    preferredDisplayTarget = resolvedDisplayTarget
                 )
             }
         }

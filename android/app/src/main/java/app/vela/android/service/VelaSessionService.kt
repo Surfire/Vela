@@ -45,7 +45,8 @@ class VelaSessionService : Service() {
             else -> {
                 val remoteAddr = intent?.getStringExtra(EXTRA_REMOTE_ADDR).orEmpty()
                 val hostName = intent?.getStringExtra(EXTRA_HOST_NAME).orEmpty()
-                startSessionForeground(remoteAddr, hostName)
+                val standbyCount = intent?.getIntExtra(EXTRA_STANDBY_COUNT, 0)?.coerceAtLeast(0) ?: 0
+                startSessionForeground(remoteAddr, hostName, standbyCount)
                 return START_NOT_STICKY
             }
         }
@@ -87,7 +88,7 @@ class VelaSessionService : Service() {
         super.onDestroy()
     }
 
-    private fun startSessionForeground(remoteAddr: String, hostName: String) {
+    private fun startSessionForeground(remoteAddr: String, hostName: String, standbyCount: Int) {
         ensureNotificationChannel()
 
         val resumeIntent = Intent(this, SessionActivity::class.java).apply {
@@ -110,11 +111,11 @@ class VelaSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val contentText = when {
-            remoteAddr.isNotBlank() -> "已连接 $remoteAddr"
-            hostName.isNotBlank() -> "已连接 $hostName"
-            else -> "远程副屏会话运行中"
-        }
+        val contentText = formatNotificationContentText(
+            hostName = hostName,
+            remoteAddr = remoteAddr,
+            standbyCount = standbyCount
+        )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vela_notification)
@@ -174,15 +175,40 @@ class VelaSessionService : Service() {
         const val ACTION_DISCONNECT_REQUEST = "app.vela.android.action.SESSION_DISCONNECT_REQUEST"
         const val EXTRA_REMOTE_ADDR = "remote_addr"
         const val EXTRA_HOST_NAME = "host_name"
+        const val EXTRA_STANDBY_COUNT = "standby_count"
 
         private const val REQ_RESUME = 2001
         private const val REQ_DISCONNECT = 2002
 
-        fun start(context: Context, remoteAddr: String, hostName: String = "") {
+        internal fun formatNotificationContentText(
+            hostName: String,
+            remoteAddr: String,
+            standbyCount: Int
+        ): String {
+            val cleanHost = hostName.trim()
+            val cleanAddr = remoteAddr.trim()
+            val cleanStandby = standbyCount.coerceAtLeast(0)
+            return when {
+                cleanStandby > 0 && cleanHost.isNotEmpty() -> "已连接 $cleanHost（+$cleanStandby 台待机）"
+                cleanStandby > 0 && cleanAddr.isNotEmpty() -> "已连接 $cleanAddr（+$cleanStandby 台待机）"
+                cleanStandby > 0 -> "远程副屏运行中（+$cleanStandby 台待机）"
+                cleanHost.isNotEmpty() -> "已连接 $cleanHost"
+                cleanAddr.isNotEmpty() -> "已连接 $cleanAddr"
+                else -> "远程副屏会话运行中"
+            }
+        }
+
+        fun start(
+            context: Context,
+            remoteAddr: String,
+            hostName: String = "",
+            standbyCount: Int = 0
+        ) {
             val intent = Intent(context, VelaSessionService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_REMOTE_ADDR, remoteAddr)
                 putExtra(EXTRA_HOST_NAME, hostName)
+                putExtra(EXTRA_STANDBY_COUNT, standbyCount.coerceAtLeast(0))
             }
             try {
                 ContextCompat.startForegroundService(context, intent)

@@ -1,0 +1,672 @@
+package app.vela.android.session
+
+import android.view.Surface
+import app.vela.android.MacWindowItem
+import app.vela.android.prefs.SavedVelaHost
+import app.vela.android.transport.ReconnectBackoff
+import app.vela.android.transport.VelaNativeClient
+
+/**
+ * Pure-JVM testable transport boundary for one host slot inside [MultiHostSessionHub].
+ * Production code wraps a dedicated [VelaNativeClient] per host via [VelaNativeClientTransport].
+ */
+interface HostSessionTransport<S : Any> {
+    fun attachVideoSurface(surface: S): Boolean
+    fun detachVideoSurface()
+    fun sendVideoStreamControl(paused: Boolean): Boolean
+    fun sendDisplayTarget(target: String): Boolean
+    fun sendAudioControl(enabled: Boolean): Boolean
+    fun sendAudioMicControl(micEnabled: Boolean): Boolean
+    fun requestKeyframe(): Boolean
+    fun sendPing(tsUs: Long): Boolean
+    fun sendDisconnect(): Boolean
+    fun disconnect()
+}
+
+/**
+ * Production [HostSessionTransport] backed by an independent Rust QUIC/mTLS [VelaNativeClient] handle.
+ */
+class VelaNativeClientTransport(
+    val client: VelaNativeClient
+) : HostSessionTransport<Surface> {
+    override fun attachVideoSurface(surface: Surface): Boolean = client.attachVideoSurface(surface)
+    override fun detachVideoSurface() = client.detachVideoSurface()
+    override fun sendVideoStreamControl(paused: Boolean): Boolean = client.sendVideoStreamControl(paused)
+    override fun sendDisplayTarget(target: String): Boolean = client.sendDisplayTarget(target)
+    override fun sendAudioControl(enabled: Boolean): Boolean = client.sendAudioControl(enabled)
+    override fun sendAudioMicControl(micEnabled: Boolean): Boolean = client.sendAudioMicControl(micEnabled)
+    override fun requestKeyframe(): Boolean = client.requestKeyframe()
+    override fun sendPing(tsUs: Long): Boolean = client.sendPing(tsUs)
+    override fun sendDisconnect(): Boolean = client.sendDisconnect()
+    override fun disconnect() = client.disconnect()
+}
+
+/**
+ * Connection identity and persisted preferences for a host slot.
+ */
+data class HostSessionSpec(
+    val hostId: String,
+    val hostName: String,
+    val hostOs: String = "macos",
+    val lanIp: String = "",
+    val remoteIp: String = "",
+    val port: Int = 47890,
+    val fingerprint: String = "",
+    val p2pEndpointId: String = "",
+    val pairingToken: String = "",
+    val rfbUsername: String = "",
+    val preferredDisplayTarget: String? = null
+) {
+    val effectivePreferredDisplayTarget: String
+        get() = preferredDisplayTarget?.trim()?.takeIf { it.isNotEmpty() }
+            ?: SavedVelaHost.DEFAULT_MOBILE_DISPLAY_TARGET
+
+    val connectEndpoints: List<String>
+        get() = buildList {
+            val cleanLan = lanIp.trim()
+            val cleanRemote = remoteIp.trim()
+            if (cleanLan.isNotEmpty()) add("$cleanLan:$port")
+            if (cleanRemote.isNotEmpty() && cleanRemote != cleanLan) add("$cleanRemote:$port")
+        }
+
+    companion object {
+        fun fromSavedHost(host: SavedVelaHost): HostSessionSpec = HostSessionSpec(
+            hostId = host.id,
+            hostName = host.name,
+            hostOs = host.normalizedOs.ifBlank { "macos" },
+            lanIp = host.lanIp,
+            remoteIp = host.remoteIp,
+            port = host.port,
+            fingerprint = host.fingerprint,
+            p2pEndpointId = host.p2pEndpointId,
+            pairingToken = host.pairingToken,
+            rfbUsername = host.rfbUsername,
+            preferredDisplayTarget = host.preferredDisplayTarget
+        )
+    }
+}
+
+/**
+ * Isolated per-host session state owned by [MultiHostSessionHub].
+ */
+class HostSessionSlot<S : Any>(
+    val hostId: String,
+    var spec: HostSessionSpec,
+    val transport: HostSessionTransport<S>,
+    val nativeClient: VelaNativeClient? = null,
+    initialAudioEnabled: Boolean = true
+) {
+    var status: HostSlotStatus = HostSlotStatus.CONNECTING
+    var connectedAddr: String = ""
+    var statusText: String = "正在连接…"
+    var lastError: String = ""
+    var hasConnectedOnce: Boolean = false
+    var helloAcked: Boolean = false
+    var hasFirstFrame: Boolean = false
+    var reconnectExhausted: Boolean = false
+    var authRejected: Boolean = false
+    var supportsV06Controls: Boolean = false
+    var virtualDisplaySupported: Boolean = true
+    var displays: List<HostDisplayOption> = emptyList()
+    var activeDisplayId: String = ""
+    var preferredDisplayTargetApplied: Boolean = false
+    var hostAudioSupported: Boolean = false
+    var hostP2pEndpointId: String = spec.p2pEndpointId
+    var hostFileTransferSupported: Boolean = false
+    var remoteLocked: Boolean = false
+    var screenSharingAvailable: Boolean = true
+    var rfbSuggestedUsername: String = spec.rfbUsername
+    var rttMs: Float = 0f
+    var remoteVideoWidth: Int = 0
+    var remoteVideoHeight: Int = 0
+    var negotiatedColorPrimaries: String? = null
+    var negotiatedColorTransfer: String? = null
+    var activeAppBundleId: String = ""
+    var activeAppName: String = ""
+    var activeAppIsTerminal: Boolean = false
+    var windowsList: List<MacWindowItem> = emptyList()
+    var audioEnabled: Boolean = initialAudioEnabled
+    var connectGeneration: Int = 0
+    val reconnectBackoff: ReconnectBackoff = ReconnectBackoff(
+        jitterFraction = ReconnectBackoff.DEFAULT_JITTER_FRACTION
+    )
+    @Volatile
+    var intentionalDisconnect: Boolean = false
+    var surfaceAttached: Boolean = false
+    var videoPausedByStandby: Boolean = false
+
+    val isConnected: Boolean
+        get() = status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY
+
+    fun toSummary(activeHostId: String?): SessionHostSummary = SessionHostSummary(
+        hostId = hostId,
+        hostName = spec.hostName,
+        hostOs = spec.hostOs,
+        status = status,
+        isActive = hostId == activeHostId,
+        rttMs = rttMs,
+        activeDisplayId = activeDisplayId,
+        supportsV06Controls = supportsV06Controls
+    )
+}
+
+/**
+ * Result of switching the single active host slot.
+ */
+data class HostSwitchResult<S : Any>(
+    val switched: Boolean,
+    val previousHostId: String?,
+    val activeHostId: String,
+    val activeSlot: HostSessionSlot<S>,
+    val attachedNdkSurface: Boolean
+)
+
+/**
+ * Result of closing a single host slot.
+ */
+data class CloseSlotResult<S : Any>(
+    val closedHostId: String,
+    val closedHostName: String,
+    val newActiveSlot: HostSessionSlot<S>?,
+    val shouldFinishSession: Boolean
+)
+
+/**
+ * Result of handling a `ControlMessage::HostDisplaysUpdate` on a slot.
+ */
+data class DisplaysUpdateResult(
+    val isActiveSlot: Boolean,
+    val autoSwitchedTarget: String?,
+    val pausedForStandby: Boolean
+)
+
+/**
+ * Multi-host concurrent session coordinator enforcing a strict Single-Owner Active Boundary:
+ *
+ * - Supports up to [MAX_CONCURRENT_HOSTS] (4) simultaneous mTLS/QUIC connections (e.g. Mac + Windows).
+ * - At any instant, ONLY [activeHostId] owns the native `SurfaceView` / `NdkVideoDecoder`,
+ *   audio playback, clipboard sync, and input routing (ZERO split-brain, ZERO double decode).
+ * - Non-active connected slots stay in Warm Standby: `Surface` detached, `AudioControl(false)`,
+ *   and `VideoStreamControl(paused = true)` ONLY when the host advertised v0.6 capability via
+ *   `HostDisplaysUpdate` (never sent to legacy v0.5 hosts).
+ */
+class MultiHostSessionHub<S : Any>(
+    private val isSurfaceValid: (S) -> Boolean = { true },
+    private val transportFactory: (HostSessionSpec) -> Pair<HostSessionTransport<S>, VelaNativeClient?>
+) {
+    companion object {
+        const val MAX_CONCURRENT_HOSTS = 4
+
+        fun createAndroid(): MultiHostSessionHub<Surface> = MultiHostSessionHub(
+            isSurfaceValid = { it.isValid },
+            transportFactory = {
+                val native = VelaNativeClient()
+                VelaNativeClientTransport(native) to native
+            }
+        )
+    }
+
+    private val slotOrder = ArrayList<String>()
+    private val slots = LinkedHashMap<String, HostSessionSlot<S>>()
+
+    @Volatile
+    var activeHostId: String? = null
+        private set
+
+    val activeSlot: HostSessionSlot<S>?
+        get() = activeHostId?.let { slots[it] }
+
+    val slotCount: Int
+        get() = slots.size
+
+    val standbyCount: Int
+        get() = slots.values.count { it.hostId != activeHostId && it.status == HostSlotStatus.WARM_STANDBY }
+
+    fun getSlot(hostId: String): HostSessionSlot<S>? = slots[hostId]
+
+    fun allSlots(): List<HostSessionSlot<S>> = slotOrder.mapNotNull { slots[it] }
+
+    fun isActive(hostId: String): Boolean = hostId == activeHostId
+
+    /**
+     * Opens a new slot for [spec] (or returns the existing slot if already open).
+     * Returns `null` if [MAX_CONCURRENT_HOSTS] is already reached for a new host.
+     */
+    fun openOrGetSlot(
+        spec: HostSessionSpec,
+        initialAudioEnabled: Boolean = true,
+        makeActive: Boolean = slots.isEmpty(),
+        currentSurface: S? = null
+    ): HostSessionSlot<S>? {
+        val existing = slots[spec.hostId]
+        if (existing != null) {
+            existing.spec = spec.copy(
+                preferredDisplayTarget = spec.preferredDisplayTarget ?: existing.spec.preferredDisplayTarget
+            )
+            if (makeActive && activeHostId != existing.hostId) {
+                switchToHost(existing.hostId, currentSurface)
+            }
+            return existing
+        }
+        if (slots.size >= MAX_CONCURRENT_HOSTS) {
+            return null
+        }
+
+        val (transport, nativeClient) = transportFactory(spec)
+        val slot = HostSessionSlot(
+            hostId = spec.hostId,
+            spec = spec,
+            transport = transport,
+            nativeClient = nativeClient,
+            initialAudioEnabled = initialAudioEnabled
+        )
+        slots[spec.hostId] = slot
+        slotOrder.add(spec.hostId)
+
+        if (makeActive) {
+            val prev = activeSlot
+            if (prev != null && prev.hostId != slot.hostId) {
+                demoteSlotToStandby(prev)
+            }
+            activeHostId = slot.hostId
+        }
+        return slot
+    }
+
+    /**
+     * Marks a slot connected after mTLS/QUIC handshake succeeds.
+     *
+     * Enforces single-owner video surface: ONLY the active slot may attach [currentSurface];
+     * a background slot enters [HostSlotStatus.WARM_STANDBY] immediately with no surface attached.
+     */
+    fun onSlotConnected(
+        hostId: String,
+        remoteAddr: String,
+        connectedLabel: String,
+        currentSurface: S? = null,
+        attachSurfaceIfActive: Boolean = true
+    ): Boolean {
+        val slot = slots[hostId] ?: return false
+        slot.connectedAddr = remoteAddr
+        slot.statusText = connectedLabel
+        slot.lastError = ""
+        slot.reconnectExhausted = false
+        slot.authRejected = false
+        slot.helloAcked = false
+        slot.negotiatedColorPrimaries = null
+        slot.negotiatedColorTransfer = null
+        slot.preferredDisplayTargetApplied = false
+
+        return if (hostId == activeHostId) {
+            slot.status = HostSlotStatus.ACTIVE
+            slot.videoPausedByStandby = false
+            if (attachSurfaceIfActive && currentSurface != null && isSurfaceValid(currentSurface)) {
+                val attached = slot.transport.attachVideoSurface(currentSurface)
+                slot.surfaceAttached = attached
+                attached
+            } else {
+                false
+            }
+        } else {
+            slot.status = HostSlotStatus.WARM_STANDBY
+            if (slot.surfaceAttached) {
+                slot.transport.detachVideoSurface()
+                slot.surfaceAttached = false
+            }
+            if (slot.supportsV06Controls) {
+                slot.transport.sendVideoStreamControl(paused = true)
+                slot.videoPausedByStandby = true
+            }
+            false
+        }
+    }
+
+    /**
+     * Handles `ControlMessage::HostCapabilities` on a slot. Background slots immediately
+     * mute host audio so warm-standby hosts never stream audio over the wire.
+     */
+    fun onHostCapabilities(
+        hostId: String,
+        hostOs: String,
+        audioSupported: Boolean,
+        p2pEndpointId: String,
+        fileTransferSupported: Boolean
+    ): HostSessionSlot<S>? {
+        val slot = slots[hostId] ?: return null
+        if (hostOs.isNotBlank()) {
+            slot.spec = slot.spec.copy(hostOs = hostOs.trim().lowercase())
+        }
+        slot.hostAudioSupported = audioSupported
+        if (p2pEndpointId.isNotBlank()) {
+            slot.hostP2pEndpointId = p2pEndpointId
+            slot.spec = slot.spec.copy(p2pEndpointId = p2pEndpointId)
+        }
+        slot.hostFileTransferSupported = fileTransferSupported
+
+        if (audioSupported) {
+            if (hostId == activeHostId) {
+                slot.transport.sendAudioControl(slot.audioEnabled)
+            } else {
+                slot.transport.sendAudioControl(false)
+            }
+        }
+        return slot
+    }
+
+    /**
+     * Handles `ControlMessage::HostDisplaysUpdate` (which also advertises v0.6 capability).
+     *
+     * - On initial connect, automatically sends `DisplayTargetControl(preferred)` when the
+     *   host's saved `preferredDisplayTarget` (defaulting to `"virtual"` on mobile) differs from
+     *   [HostDisplaysUpdatePayload.activeDisplayId] AND exists in [HostDisplaysUpdatePayload.displays].
+     * - If the slot is currently in Warm Standby and was not yet paused (e.g. capability arrived
+     *   after backgrounding), immediately sends `VideoStreamControl(paused = true)`.
+     */
+    fun onHostDisplaysUpdate(
+        hostId: String,
+        payload: HostDisplaysUpdatePayload
+    ): DisplaysUpdateResult? {
+        val slot = slots[hostId] ?: return null
+        slot.supportsV06Controls = true
+        slot.displays = payload.displays
+        slot.activeDisplayId = payload.activeDisplayId
+        slot.virtualDisplaySupported = payload.virtualSupported
+
+        var autoSwitched: String? = null
+        if (!slot.preferredDisplayTargetApplied) {
+            slot.preferredDisplayTargetApplied = true
+            val preferred = slot.spec.effectivePreferredDisplayTarget
+            val targetAvailable = payload.displays.any { it.id == preferred }
+            if (preferred != payload.activeDisplayId && targetAvailable) {
+                if (slot.transport.sendDisplayTarget(preferred)) {
+                    autoSwitched = preferred
+                }
+            }
+        }
+
+        var pausedForStandby = false
+        if (hostId != activeHostId && slot.status == HostSlotStatus.WARM_STANDBY && !slot.videoPausedByStandby) {
+            if (slot.transport.sendVideoStreamControl(paused = true)) {
+                slot.videoPausedByStandby = true
+                pausedForStandby = true
+            }
+        }
+
+        return DisplaysUpdateResult(
+            isActiveSlot = hostId == activeHostId,
+            autoSwitchedTarget = autoSwitched,
+            pausedForStandby = pausedForStandby
+        )
+    }
+
+    /**
+     * Requests a display target switch on [hostId]. Strictly gated on v0.6 capability so
+     * `DisplayTargetControl` is NEVER sent to an older v0.5 host that did not emit
+     * `HostDisplaysUpdate`.
+     */
+    fun requestDisplayTarget(hostId: String, targetId: String): Boolean {
+        val slot = slots[hostId] ?: return false
+        val cleanTarget = targetId.trim()
+        if (cleanTarget.isEmpty() || !slot.supportsV06Controls || !slot.isConnected) {
+            return false
+        }
+        slot.spec = slot.spec.copy(preferredDisplayTarget = cleanTarget)
+        slot.preferredDisplayTargetApplied = true
+        val sent = slot.transport.sendDisplayTarget(cleanTarget)
+        if (sent) {
+            slot.activeDisplayId = cleanTarget
+        }
+        return sent
+    }
+
+    /**
+     * Instant warm-standby switch to [targetHostId]:
+     * 1. Detaches surface & pauses outgoing active slot (gating `VideoStreamControl` on v0.6).
+     * 2. Binds [activeHostId] to [targetHostId].
+     * 3. If incoming slot is connected, attaches [currentSurface], unpauses video (if v0.6),
+     *    requests a fresh IDR keyframe, and restores `AudioControl`.
+     */
+    fun switchToHost(
+        targetHostId: String,
+        currentSurface: S? = null
+    ): HostSwitchResult<S>? {
+        val target = slots[targetHostId] ?: return null
+        val previousId = activeHostId
+        if (previousId == targetHostId) {
+            return HostSwitchResult(
+                switched = false,
+                previousHostId = previousId,
+                activeHostId = targetHostId,
+                activeSlot = target,
+                attachedNdkSurface = target.surfaceAttached
+            )
+        }
+
+        val previous = previousId?.let { slots[it] }
+        if (previous != null) {
+            demoteSlotToStandby(previous)
+        }
+
+        activeHostId = targetHostId
+        var attached = false
+        if (target.isConnected) {
+            target.status = HostSlotStatus.ACTIVE
+            if (currentSurface != null && isSurfaceValid(currentSurface)) {
+                attached = target.transport.attachVideoSurface(currentSurface)
+                target.surfaceAttached = attached
+            }
+            if (target.supportsV06Controls && target.videoPausedByStandby) {
+                target.transport.sendVideoStreamControl(paused = false)
+                target.videoPausedByStandby = false
+            }
+            target.transport.requestKeyframe()
+            if (target.hostAudioSupported) {
+                target.transport.sendAudioControl(target.audioEnabled)
+            }
+        }
+
+        return HostSwitchResult(
+            switched = true,
+            previousHostId = previousId,
+            activeHostId = targetHostId,
+            activeSlot = target,
+            attachedNdkSurface = attached
+        )
+    }
+
+    /**
+     * Attaches [surface] ONLY to the active slot if it is connected.
+     */
+    fun attachSurfaceToActive(surface: S): Boolean {
+        val slot = activeSlot ?: return false
+        if (!slot.isConnected || !isSurfaceValid(surface)) return false
+        val attached = slot.transport.attachVideoSurface(surface)
+        slot.surfaceAttached = attached
+        return attached
+    }
+
+    /**
+     * Detaches the surface from whichever slot currently holds it (enforcing zero stray holders).
+     */
+    fun detachAllSurfaces() {
+        for (slot in slots.values) {
+            if (slot.surfaceAttached) {
+                slot.transport.detachVideoSurface()
+                slot.surfaceAttached = false
+            }
+        }
+    }
+
+    /**
+     * Records a transport disconnect on [hostId]. Detaches surface if held.
+     */
+    fun onSlotDisconnected(hostId: String, authRejected: Boolean = false, statusText: String = "连接已断开"): HostSessionSlot<S>? {
+        val slot = slots[hostId] ?: return null
+        slot.helloAcked = false
+        slot.hasFirstFrame = false
+        slot.negotiatedColorPrimaries = null
+        slot.negotiatedColorTransfer = null
+        slot.videoPausedByStandby = false
+        if (slot.surfaceAttached) {
+            slot.transport.detachVideoSurface()
+            slot.surfaceAttached = false
+        }
+        slot.authRejected = authRejected
+        slot.status = HostSlotStatus.DISCONNECTED
+        slot.statusText = statusText
+        if (authRejected) {
+            slot.reconnectExhausted = true
+        }
+        return slot
+    }
+
+    /**
+     * Closes only [hostId] and smoothly falls back to another connected (or remaining) slot
+     * if [hostId] was active. If no slots remain, signals `shouldFinishSession = true`.
+     */
+    fun closeSlot(
+        hostId: String,
+        currentSurface: S? = null,
+        disconnectTransport: Boolean = true
+    ): CloseSlotResult<S>? {
+        val closing = slots.remove(hostId) ?: return null
+        slotOrder.remove(hostId)
+        closing.intentionalDisconnect = true
+        if (closing.surfaceAttached) {
+            closing.transport.detachVideoSurface()
+            closing.surfaceAttached = false
+        }
+        if (closing.isConnected) {
+            closing.transport.sendDisconnect()
+        }
+        if (disconnectTransport) {
+            closing.transport.disconnect()
+        }
+
+        if (activeHostId != hostId) {
+            return CloseSlotResult(
+                closedHostId = hostId,
+                closedHostName = closing.spec.hostName,
+                newActiveSlot = activeSlot,
+                shouldFinishSession = false
+            )
+        }
+
+        activeHostId = null
+        val fallback = slots.values.firstOrNull { it.status == HostSlotStatus.WARM_STANDBY }
+            ?: slots.values.firstOrNull { it.isConnected }
+            ?: slots.values.firstOrNull()
+
+        if (fallback == null) {
+            return CloseSlotResult(
+                closedHostId = hostId,
+                closedHostName = closing.spec.hostName,
+                newActiveSlot = null,
+                shouldFinishSession = true
+            )
+        }
+
+        switchToHost(fallback.hostId, currentSurface)
+        return CloseSlotResult(
+            closedHostId = hostId,
+            closedHostName = closing.spec.hostName,
+            newActiveSlot = fallback,
+            shouldFinishSession = false
+        )
+    }
+
+    /**
+     * Marks all open slots as intentionally disconnecting, sends `Disconnect` on connected slots,
+     * detaches surfaces, and returns the closed slots so callers can tear down native handles on a
+     * background teardown executor.
+     */
+    fun closeAll(disconnectTransportsImmediately: Boolean = true): List<HostSessionSlot<S>> {
+        val closed = allSlots()
+        for (slot in closed) {
+            slot.intentionalDisconnect = true
+            if (slot.surfaceAttached) {
+                slot.transport.detachVideoSurface()
+                slot.surfaceAttached = false
+            }
+            if (slot.isConnected) {
+                slot.transport.sendDisconnect()
+            }
+            if (disconnectTransportsImmediately) {
+                slot.transport.disconnect()
+            }
+        }
+        slots.clear()
+        slotOrder.clear()
+        activeHostId = null
+        return closed
+    }
+
+    /**
+     * Sends lightweight keepalive `Ping` packets on all warm-standby slots to keep NAT bindings
+     * and QUIC connections alive without decoding video.
+     */
+    fun sendStandbyKeepalivePings(nowUs: Long): Int {
+        var sent = 0
+        for (slot in slots.values) {
+            if (slot.hostId != activeHostId && slot.status == HostSlotStatus.WARM_STANDBY) {
+                if (slot.transport.sendPing(nowUs)) {
+                    sent += 1
+                }
+            }
+        }
+        return sent
+    }
+
+    /**
+     * Builds the ordered host list for the More sheet and Quick Switcher overlay:
+     * active host first, then warm-standby hosts, then connecting/reconnecting/disconnected slots,
+     * followed by saved hosts not currently open.
+     */
+    fun buildHostSummaries(savedHosts: List<SavedVelaHost>): List<SessionHostSummary> {
+        val openList = allSlots().map { it.toSummary(activeHostId) }.sortedWith(
+            compareBy<SessionHostSummary>(
+                { !it.isActive },
+                {
+                    when (it.status) {
+                        HostSlotStatus.ACTIVE -> 0
+                        HostSlotStatus.WARM_STANDBY -> 1
+                        HostSlotStatus.CONNECTING -> 2
+                        HostSlotStatus.RECONNECTING -> 3
+                        HostSlotStatus.DISCONNECTED -> 4
+                        HostSlotStatus.SAVED -> 5
+                    }
+                }
+            )
+        )
+        val openIds = openList.mapTo(HashSet(openList.size)) { it.hostId }
+        val savedOnly = savedHosts
+            .filter { it.id !in openIds && it.hasAnyEndpoint }
+            .map { host ->
+                SessionHostSummary(
+                    hostId = host.id,
+                    hostName = host.name,
+                    hostOs = host.normalizedOs.ifBlank { "macos" },
+                    status = HostSlotStatus.SAVED,
+                    isActive = false
+                )
+            }
+        return openList + savedOnly
+    }
+
+    private fun demoteSlotToStandby(slot: HostSessionSlot<S>) {
+        if (slot.surfaceAttached) {
+            slot.transport.detachVideoSurface()
+            slot.surfaceAttached = false
+        }
+        if (slot.isConnected) {
+            slot.status = HostSlotStatus.WARM_STANDBY
+            if (slot.supportsV06Controls) {
+                slot.transport.sendVideoStreamControl(paused = true)
+                slot.videoPausedByStandby = true
+            }
+            if (slot.hostAudioSupported) {
+                slot.transport.sendAudioControl(false)
+            }
+        }
+    }
+}

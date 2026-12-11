@@ -63,7 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
 import app.vela.android.session.AxInspectSnapshot
+import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.PendingIncomingFileOffer
+import app.vela.android.session.SessionHostSummary
 import app.vela.android.session.SessionUiState
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
@@ -752,6 +754,10 @@ fun SessionMoreSheetContent(
     uiState: SessionUiState,
     windowsList: List<MacWindowItem>,
     maxPanelRefreshHz: Int,
+    onSwitchHost: (hostId: String) -> Unit = {},
+    onDisconnectHost: (hostId: String) -> Unit = {},
+    onConnectOtherHost: () -> Unit = {},
+    onSelectDisplayTarget: (targetId: String) -> Unit = {},
     onToggleRemoteAudio: () -> Unit,
     onToggleClientMic: (Boolean) -> Unit = {},
     onSelectRefreshHz: (Int) -> Unit,
@@ -842,6 +848,16 @@ fun SessionMoreSheetContent(
             }
         }
 
+        // Multi-host switcher + "+ 连接其他主机" (Mac + Windows concurrent warm standby)
+        if (uiState.connectedHosts.isNotEmpty()) {
+            SessionMultiHostSwitcherCard(
+                hosts = uiState.connectedHosts,
+                onSelectHost = onSwitchHost,
+                onDisconnectHost = onDisconnectHost,
+                onConnectOtherHost = onConnectOtherHost
+            )
+        }
+
         // 1-tap Remote Audio Mute / Unmute chip
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -893,6 +909,15 @@ fun SessionMoreSheetContent(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
+                    SessionMoreOptionPillRow(
+                        label = "显示目标",
+                        options = uiState.hostDisplays.map { it.id to it.displayLabel },
+                        selectedKey = uiState.activeDisplayId,
+                        onSelect = onSelectDisplayTarget
+                    )
+                }
+
                 SessionMoreOptionPillRow(
                     label = "刷新率",
                     options = listOf(
@@ -982,10 +1007,164 @@ fun SessionMoreSheetContent(
 
         SessionSheetActionRow(
             icon = VelaIcons.CloseX,
-            title = "断开连接",
+            title = if (uiState.standbyHostCount > 0) "断开当前主机" else "断开连接",
+            subtitle = if (uiState.standbyHostCount > 0) "其余 ${uiState.standbyHostCount} 台待机主机保持连接" else null,
             tint = VelaColors.DestructiveRed,
             onClick = onDisconnect
         )
+    }
+}
+
+@Composable
+private fun SessionMultiHostSwitcherCard(
+    hosts: List<SessionHostSummary>,
+    onSelectHost: (String) -> Unit,
+    onDisconnectHost: (String) -> Unit,
+    onConnectOtherHost: () -> Unit
+) {
+    val openCount = hosts.count { it.status != HostSlotStatus.SAVED }
+    Surface(
+        color = VelaColors.CardSurface,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, VelaColors.Hairline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (openCount > 1) "多主机切换（$openCount 台在线）" else "主机切换",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = VelaColors.TextSecondary
+                )
+                Surface(
+                    color = VelaColors.AccentCyan.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onConnectOtherHost)
+                ) {
+                    Text(
+                        text = "+ 连接其他主机",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = VelaColors.AccentCyan,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                hosts.forEach { host ->
+                    val dotColor = when {
+                        host.isActive -> VelaColors.ConnectedGreen
+                        host.status == HostSlotStatus.WARM_STANDBY -> VelaColors.AccentCyan
+                        host.status == HostSlotStatus.CONNECTING || host.status == HostSlotStatus.RECONNECTING ->
+                            VelaColors.WarningAmber
+                        else -> VelaColors.TextTertiary
+                    }
+                    val statusLabel = when {
+                        host.isActive -> "当前"
+                        host.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切"
+                        host.status == HostSlotStatus.CONNECTING -> "连接中…"
+                        host.status == HostSlotStatus.RECONNECTING -> "重连中…"
+                        host.status == HostSlotStatus.DISCONNECTED -> "已断开"
+                        else -> "点击并行连接"
+                    }
+                    val osTag = when {
+                        host.hostOs.equals("windows", ignoreCase = true) -> "Win"
+                        host.hostOs.equals("macos", ignoreCase = true) || host.hostOs.equals("mac", ignoreCase = true) -> "Mac"
+                        else -> "PC"
+                    }
+                    Surface(
+                        color = if (host.isActive) {
+                            VelaColors.AccentCyan.copy(alpha = 0.14f)
+                        } else {
+                            VelaColors.OledBlack.copy(alpha = 0.35f)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (host.isActive) VelaColors.AccentCyan.copy(alpha = 0.55f) else VelaColors.Hairline
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectHost(host.hostId) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.5.dp)
+                                    .background(dotColor, CircleShape)
+                            )
+                            Surface(
+                                color = VelaColors.ElevatedSurface,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(0.75.dp, VelaColors.Hairline)
+                            ) {
+                                Text(
+                                    text = osTag,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = host.hostName,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = statusLabel,
+                                    fontSize = 11.sp,
+                                    color = if (host.isActive || host.status == HostSlotStatus.WARM_STANDBY) {
+                                        VelaColors.AccentCyan
+                                    } else {
+                                        VelaColors.TextSecondary
+                                    },
+                                    maxLines = 1
+                                )
+                            }
+                            if (host.status != HostSlotStatus.SAVED) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(VelaColors.ElevatedSurface)
+                                        .clickable { onDisconnectHost(host.hostId) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = VelaIcons.CloseX,
+                                        contentDescription = "断开 ${host.hostName}",
+                                        tint = VelaColors.TextSecondary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

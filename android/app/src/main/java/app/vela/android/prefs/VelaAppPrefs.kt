@@ -24,6 +24,10 @@ object VelaAppPrefs {
     private const val KEY_SWAP_CTRL_CMD = "swap_ctrl_cmd"
     private const val KEY_AUTO_ACCEPT_FILES = "auto_accept_files"
     private const val KEY_TELEMETRY_HUD_ENABLED = "telemetry_hud_enabled"
+    private const val KEY_DOCK_HANDLE_PORTRAIT_EDGE = "dock_handle_portrait_edge"
+    private const val KEY_DOCK_HANDLE_PORTRAIT_RATIO = "dock_handle_portrait_ratio"
+    private const val KEY_DOCK_HANDLE_LANDSCAPE_EDGE = "dock_handle_landscape_edge"
+    private const val KEY_DOCK_HANDLE_LANDSCAPE_RATIO = "dock_handle_landscape_ratio"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -277,4 +281,37 @@ object VelaAppPrefs {
 
     fun setTelemetryHudEnabled(context: Context, enabled: Boolean) =
         setTelemetryHudEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun getDockHandleAnchorRaw(prefs: SharedPreferences, isPortrait: Boolean): Pair<String, Float> {
+        val edgeKey = if (isPortrait) KEY_DOCK_HANDLE_PORTRAIT_EDGE else KEY_DOCK_HANDLE_LANDSCAPE_EDGE
+        val ratioKey = if (isPortrait) KEY_DOCK_HANDLE_PORTRAIT_RATIO else KEY_DOCK_HANDLE_LANDSCAPE_RATIO
+        val edge = prefs.getString(edgeKey, "bottom")?.trim()?.lowercase().orEmpty().ifEmpty { "bottom" }
+        val ratio = prefs.getFloat(ratioKey, 0.5f)
+        return edge to ratio
+    }
+
+    internal fun setDockHandleAnchorRaw(
+        prefs: SharedPreferences,
+        isPortrait: Boolean,
+        edgeKeyName: String,
+        ratio: Float
+    ) {
+        val edgeKey = if (isPortrait) KEY_DOCK_HANDLE_PORTRAIT_EDGE else KEY_DOCK_HANDLE_LANDSCAPE_EDGE
+        val ratioKey = if (isPortrait) KEY_DOCK_HANDLE_PORTRAIT_RATIO else KEY_DOCK_HANDLE_LANDSCAPE_RATIO
+        prefs.edit()
+            .putString(edgeKey, edgeKeyName.trim().lowercase().ifEmpty { "bottom" })
+            .putFloat(ratioKey, if (ratio.isFinite()) ratio else 0.5f)
+            .apply()
+    }
+
+    fun getDockHandleAnchorRaw(context: Context, isPortrait: Boolean): Pair<String, Float> =
+        getDockHandleAnchorRaw(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), isPortrait)
+
+    fun setDockHandleAnchorRaw(context: Context, isPortrait: Boolean, edgeKeyName: String, ratio: Float) =
+        setDockHandleAnchorRaw(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            isPortrait,
+            edgeKeyName,
+            ratio
+        )
 }

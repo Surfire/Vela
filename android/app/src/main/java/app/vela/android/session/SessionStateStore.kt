@@ -61,6 +61,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     private val rttWindow = RttWindowBuffer(capacity = 32)
 
     fun initialize(
+        hostId: String = "",
         hostName: String,
         hostOs: String,
         directTouchMode: Boolean,
@@ -77,6 +78,7 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         rttWindow.reset()
         _state.update {
             it.copy(
+                activeHostId = hostId,
                 hostName = hostName.ifBlank { "My Computer" },
                 hostOs = hostOs.ifBlank { it.hostOs },
                 directTouchMode = directTouchMode,
@@ -490,6 +492,105 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setListeningVoice(listening: Boolean) {
         _state.update { it.copy(isListeningVoice = listening) }
+    }
+
+    fun onHostDisplaysUpdate(
+        displays: List<HostDisplayOption>,
+        activeDisplayId: String,
+        virtualSupported: Boolean
+    ) {
+        _state.update {
+            it.copy(
+                hostDisplays = displays,
+                activeDisplayId = activeDisplayId,
+                hostSupportsDisplaySwitch = true,
+                hostVirtualDisplaySupported = virtualSupported
+            )
+        }
+    }
+
+    fun updateHostSummaries(summaries: List<SessionHostSummary>) {
+        val standby = summaries.count { !it.isActive && it.status == HostSlotStatus.WARM_STANDBY }
+        _state.update {
+            it.copy(
+                connectedHosts = summaries,
+                standbyHostCount = standby
+            )
+        }
+    }
+
+    fun projectActiveHostSnapshot(
+        hostId: String,
+        hostName: String,
+        hostOs: String,
+        statusText: String,
+        lastError: String,
+        connectedAddr: String,
+        isConnected: Boolean,
+        hasFirstFrame: Boolean,
+        isReconnecting: Boolean,
+        reconnectExhausted: Boolean,
+        authRejected: Boolean,
+        hostAudioSupported: Boolean,
+        hostP2pEndpointId: String,
+        hostFileTransferSupported: Boolean,
+        hostDisplays: List<HostDisplayOption>,
+        activeDisplayId: String,
+        hostSupportsDisplaySwitch: Boolean,
+        hostVirtualDisplaySupported: Boolean,
+        activeAppBundleId: String,
+        activeAppName: String,
+        activeAppIsTerminal: Boolean,
+        negotiatedColorPrimaries: String?,
+        negotiatedColorTransfer: String?,
+        remoteAudioEnabled: Boolean,
+        rttMs: Float
+    ) {
+        rttWindow.reset()
+        if (rttMs > 0f) {
+            rttWindow.record(rttMs)
+        }
+        _state.update {
+            it.copy(
+                activeHostId = hostId,
+                hostName = hostName.ifBlank { "My Computer" },
+                hostOs = hostOs.ifBlank { "macos" },
+                statusText = statusText,
+                lastError = lastError,
+                connectedAddr = connectedAddr,
+                isConnected = isConnected,
+                hasFirstFrame = hasFirstFrame,
+                isReconnecting = isReconnecting,
+                reconnectExhausted = reconnectExhausted,
+                authRejected = authRejected,
+                liveFps = 0,
+                liveStillActive = false,
+                micStreamingEnabled = false,
+                focusNotice = null,
+                axInspectSnapshot = null,
+                hostAudioSupported = hostAudioSupported,
+                hostP2pEndpointId = hostP2pEndpointId,
+                hostFileTransferSupported = hostFileTransferSupported,
+                hostDisplays = hostDisplays,
+                activeDisplayId = activeDisplayId,
+                hostSupportsDisplaySwitch = hostSupportsDisplaySwitch,
+                hostVirtualDisplaySupported = hostVirtualDisplaySupported,
+                activeAppBundleId = activeAppBundleId,
+                activeAppName = activeAppName,
+                activeAppIsTerminal = activeAppIsTerminal,
+                negotiatedColorPrimaries = negotiatedColorPrimaries,
+                negotiatedColorTransfer = negotiatedColorTransfer,
+                remoteAudioEnabled = remoteAudioEnabled,
+                telemetry = it.telemetry.copy(
+                    rttMs = rttMs,
+                    p95RttMs = rttWindow.currentP95Ms(),
+                    clientFps = 0,
+                    hostFps = 0,
+                    stillActive = false,
+                    sampleCount = if (rttMs > 0f) 1 else 0
+                )
+            )
+        }
     }
 
     fun setImeVisible(visible: Boolean) {
