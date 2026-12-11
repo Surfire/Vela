@@ -1006,16 +1006,16 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
-    /// Computes even, aspect-preserving thumbnail dimensions (`>= 16px`) inside
-    /// `min(maxWidth, 512) x min(maxHeight, 320)`.
+    /// Computes even, aspect-preserving HD thumbnail dimensions (`>= 16px`) inside
+    /// `min(maxWidth, 960) x min(maxHeight, 960)` so both landscape and portrait screens stay crisp.
     public static func computeDisplayThumbnailDimensions(
         sourceWidth: Int,
         sourceHeight: Int,
         maxWidth: UInt16,
         maxHeight: UInt16
     ) -> (width: Int, height: Int) {
-        let boundW = max(16, min(512, Int(maxWidth))) & ~1
-        let boundH = max(16, min(320, Int(maxHeight))) & ~1
+        let boundW = max(16, min(960, Int(maxWidth))) & ~1
+        let boundH = max(16, min(960, Int(maxHeight))) & ~1
         let srcW = max(1, sourceWidth)
         let srcH = max(1, sourceHeight)
         let scale = min(Double(boundW) / Double(srcW), Double(boundH) / Double(srcH), 1.0)
@@ -1066,7 +1066,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     cfg.capturesAudio = false
 
                     guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
-                          let jpegData = Self.encodeJPEG(cgImage, quality: 0.72)
+                          let jpegData = Self.encodeJPEG(cgImage, quality: 0.85)
                     else { return nil }
 
                     let entry = VelaDisplayThumbnailEntry(

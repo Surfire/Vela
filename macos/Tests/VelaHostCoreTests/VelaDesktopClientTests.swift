@@ -914,16 +914,20 @@ final class VelaDesktopClientTests: XCTestCase {
             .displayThumbnailsResponse(thumbnails: [])
         )
 
-        // Dimension clamping: aspect-preserving inside min(maxWidth, 512) x min(maxHeight, 320), >= 16px, even
-        let d1 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 3840, sourceHeight: 2160, maxWidth: 384, maxHeight: 240)
-        XCTAssertEqual(d1.width, 384)
-        XCTAssertEqual(d1.height, 216)
+        // Dimension clamping: aspect-preserving inside min(maxWidth, 960) x min(maxHeight, 960), >= 16px, even
+        let d1 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 3840, sourceHeight: 2160, maxWidth: 960, maxHeight: 960)
+        XCTAssertEqual(d1.width, 960)
+        XCTAssertEqual(d1.height, 540)
 
-        let d2 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 6016, sourceHeight: 3384, maxWidth: 1024, maxHeight: 768)
-        XCTAssertLessThanOrEqual(d2.width, 512)
-        XCTAssertLessThanOrEqual(d2.height, 320)
+        let d2 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 6016, sourceHeight: 3384, maxWidth: 1600, maxHeight: 1600)
+        XCTAssertLessThanOrEqual(d2.width, 960)
+        XCTAssertLessThanOrEqual(d2.height, 960)
         XCTAssertEqual(d2.width % 2, 0)
         XCTAssertEqual(d2.height % 2, 0)
+
+        let dPortrait = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 1260, sourceHeight: 2800, maxWidth: 960, maxHeight: 960)
+        XCTAssertEqual(dPortrait.height, 960)
+        XCTAssertEqual(dPortrait.width, 432)
 
         let d3 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 1920, sourceHeight: 1080, maxWidth: 8, maxHeight: 8)
         XCTAssertEqual(d3.width, 16)

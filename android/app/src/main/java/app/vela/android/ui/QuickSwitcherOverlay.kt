@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -33,6 +34,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -76,33 +78,27 @@ fun QuickSwitcherOverlay(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.72f))
     ) {
-        val isLandscape = maxWidth > maxHeight
-
-        // Adaptive card geometry:
-        // - Portrait: ~68% width (up to 42% height, ~16:10 aspect) with neighbors peeking left & right
-        // - Landscape: ~46% base width (~51.5% at 1.12x focus) & ~56% base height (~62.7% at 1.12x)
-        //   with 2-3 neighbor cards gracefully visible side-by-side
-        val cardWidth = if (isLandscape) {
-            (maxWidth * 0.44f).coerceIn(210.dp, 420.dp)
-        } else {
-            (maxWidth * 0.66f).coerceIn(200.dp, 360.dp)
-        }
-        val cardHeight = if (isLandscape) {
-            (cardWidth * 0.58f).coerceAtMost((maxHeight * 0.55f).coerceAtLeast(136.dp))
-        } else {
-            (cardWidth * 0.64f).coerceAtMost((maxHeight * 0.40f).coerceAtLeast(148.dp))
-        }
+        val stageWidth = maxWidth
+        val stageHeight = maxHeight
+        val isPhoneLandscape = stageWidth > stageHeight
+        // Uniform carousel stride tuned cleanly per phone orientation so mixed portrait/landscape
+        // cards glide smoothly without overlapping or collapsing.
         val cardStridePx = with(density) {
-            (cardWidth * if (isLandscape) 0.90f else 0.92f).toPx()
+            val baseSlotW = if (isPhoneLandscape) {
+                (stageWidth * 0.44f).coerceIn(220.dp, 400.dp)
+            } else {
+                (stageWidth * 0.72f).coerceIn(220.dp, 360.dp)
+            }
+            (baseSlotW * if (isPhoneLandscape) 0.90f else 0.92f).toPx()
         }
 
         Column(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Spacer(modifier = Modifier.height(if (isLandscape) 8.dp else 28.dp))
+            Spacer(modifier = Modifier.height(if (isPhoneLandscape) 8.dp else 24.dp))
 
-            // Full-bleed horizontal CoverFlow stage
+            // Full-bleed horizontal CoverFlow stage with true per-card Portrait vs Landscape bezels
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -120,14 +116,25 @@ fun QuickSwitcherOverlay(
                             0.58f + 0.42f * focus
                         }
                         val isFocused = !inCancelZone && focus > 0.55f
+                        val preview = previewThumbnails[item.previewKey]
+                        val screenAspect = resolveScreenAspect(item, preview)
+                        val isCardPortrait = screenAspect < 0.92f
+                        val (cardW, cardH) = computePreviewCardSize(
+                            stageWidth = stageWidth,
+                            stageHeight = stageHeight,
+                            isPhoneLandscape = isPhoneLandscape,
+                            screenAspect = screenAspect,
+                            isCardPortrait = isCardPortrait
+                        )
 
                         QuickSwitcherPreviewCard(
                             item = item,
-                            previewBitmap = previewThumbnails[item.previewKey],
+                            previewBitmap = preview,
                             isFocused = isFocused,
-                            isLandscape = isLandscape,
+                            isPhoneLandscape = isPhoneLandscape,
+                            isCardPortrait = isCardPortrait,
                             modifier = Modifier
-                                .size(width = cardWidth, height = cardHeight)
+                                .size(width = cardW, height = cardH)
                                 .zIndex(focus)
                                 .graphicsLayer {
                                     translationX = distance * cardStridePx
@@ -147,14 +154,14 @@ fun QuickSwitcherOverlay(
                     .padding(
                         start = 24.dp,
                         end = 24.dp,
-                        bottom = if (isLandscape) 42.dp else 56.dp
+                        bottom = if (isPhoneLandscape) 34.dp else 54.dp
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(if (isLandscape) 5.dp else 8.dp)
+                verticalArrangement = Arrangement.spacedBy(if (isPhoneLandscape) 5.dp else 8.dp)
             ) {
                 Text(
                     text = focusedItem.title,
-                    fontSize = if (isLandscape) 16.sp else 18.sp,
+                    fontSize = if (isPhoneLandscape) 16.sp else 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (inCancelZone) VelaColors.TextSecondary else VelaColors.TextPrimary,
                     maxLines = 1,
@@ -219,15 +226,70 @@ fun QuickSwitcherOverlay(
     }
 }
 
+private fun resolveScreenAspect(
+    item: QuickSwitcherItem,
+    previewBitmap: ImageBitmap?
+): Float {
+    if (previewBitmap != null && previewBitmap.width > 0 && previewBitmap.height > 0) {
+        return (previewBitmap.width.toFloat() / previewBitmap.height.toFloat()).coerceIn(0.42f, 2.35f)
+    }
+    if (item is QuickSwitcherItem.DisplayItem && item.width > 0 && item.height > 0) {
+        return (item.width.toFloat() / item.height.toFloat()).coerceIn(0.42f, 2.35f)
+    }
+    return 16f / 10f
+}
+
+private fun computePreviewCardSize(
+    stageWidth: Dp,
+    stageHeight: Dp,
+    isPhoneLandscape: Boolean,
+    screenAspect: Float,
+    isCardPortrait: Boolean
+): Pair<Dp, Dp> {
+    // Fit exact screen aspect ratio inside distinct Portrait vs Landscape bounding boxes so
+    // vertical virtual displays look unmistakably upright and desktop monitors look wide & crisp.
+    val maxBoxW: Dp
+    val maxBoxH: Dp
+    if (isPhoneLandscape) {
+        if (isCardPortrait) {
+            maxBoxW = (stageWidth * 0.28f).coerceIn(120.dp, 220.dp)
+            maxBoxH = (stageHeight * 0.62f).coerceIn(170.dp, 320.dp)
+        } else {
+            maxBoxW = (stageWidth * 0.49f).coerceIn(230.dp, 450.dp)
+            maxBoxH = (stageHeight * 0.60f).coerceIn(150.dp, 300.dp)
+        }
+    } else {
+        if (isCardPortrait) {
+            maxBoxW = (stageWidth * 0.52f).coerceIn(150.dp, 230.dp)
+            maxBoxH = (stageHeight * 0.44f).coerceIn(220.dp, 390.dp)
+        } else {
+            maxBoxW = (stageWidth * 0.76f).coerceIn(220.dp, 380.dp)
+            maxBoxH = (stageHeight * 0.36f).coerceIn(145.dp, 265.dp)
+        }
+    }
+
+    val boxAspect = maxBoxW.value / maxBoxH.value.coerceAtLeast(1f)
+    return if (screenAspect >= boxAspect) {
+        val w = maxBoxW
+        val h = (w.value / screenAspect).dp.coerceAtLeast(108.dp)
+        w to h
+    } else {
+        val h = maxBoxH
+        val w = (h.value * screenAspect).dp.coerceAtLeast(108.dp)
+        w to h
+    }
+}
+
 @Composable
 private fun QuickSwitcherPreviewCard(
     item: QuickSwitcherItem,
     previewBitmap: ImageBitmap?,
     isFocused: Boolean,
-    isLandscape: Boolean,
+    isPhoneLandscape: Boolean,
+    isCardPortrait: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val cardShape = RoundedCornerShape(18.dp)
+    val cardShape = RoundedCornerShape(if (isCardPortrait) 22.dp else 16.dp)
     val borderColor = when {
         isFocused -> VelaColors.AccentCyan
         item.isActive -> VelaColors.HairlineStrong
@@ -251,6 +313,7 @@ private fun QuickSwitcherPreviewCard(
         is QuickSwitcherItem.HostItem -> item.osShortTag
         is QuickSwitcherItem.DisplayItem -> item.displayKindTag
     }
+    val orientationTag = if (isCardPortrait) "竖屏" else "横屏"
 
     Surface(
         color = Color(0xFF0A0F14),
@@ -264,7 +327,8 @@ private fun QuickSwitcherPreviewCard(
                 Image(
                     bitmap = previewBitmap,
                     contentDescription = item.title,
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
+                    filterQuality = FilterQuality.High,
                     modifier = Modifier.fillMaxSize()
                 )
                 // Soft top/bottom vignette so glass pills remain legible on light desktops
@@ -273,10 +337,10 @@ private fun QuickSwitcherPreviewCard(
                         .fillMaxSize()
                         .background(
                             Brush.verticalGradient(
-                                0.0f to Color.Black.copy(alpha = 0.44f),
-                                0.30f to Color.Transparent,
-                                0.72f to Color.Transparent,
-                                1.0f to Color.Black.copy(alpha = 0.34f)
+                                0.0f to Color.Black.copy(alpha = 0.36f),
+                                0.24f to Color.Transparent,
+                                0.78f to Color.Transparent,
+                                1.0f to Color.Black.copy(alpha = 0.28f)
                             )
                         )
                 )
@@ -284,11 +348,11 @@ private fun QuickSwitcherPreviewCard(
                 ScreenPreviewPlaceholder(
                     item = item,
                     isFocused = isFocused,
-                    isLandscape = isLandscape
+                    isLandscape = isPhoneLandscape
                 )
             }
 
-            // Compact top-left glass header pill (status dot + OS / display kind tag)
+            // Compact top-left glass header pill (status dot + OS/display tag + Portrait/Landscape cue)
             Surface(
                 color = VelaColors.GlassPillHigh.copy(alpha = 0.86f),
                 shape = CircleShape,
@@ -298,22 +362,22 @@ private fun QuickSwitcherPreviewCard(
                 ),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(10.dp)
+                    .padding(8.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(6.5.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(dotColor)
                     )
                     Text(
-                        text = badgeTag,
-                        fontSize = 10.5.sp,
+                        text = "$badgeTag · $orientationTag",
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VelaColors.TextPrimary
                     )

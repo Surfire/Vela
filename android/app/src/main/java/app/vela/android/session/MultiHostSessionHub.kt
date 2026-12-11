@@ -15,7 +15,7 @@ interface HostSessionTransport<S : Any> {
     fun detachVideoSurface()
     fun sendVideoStreamControl(paused: Boolean): Boolean
     fun sendDisplayTarget(target: String): Boolean
-    fun requestDisplayThumbnails(maxWidth: Int = 384, maxHeight: Int = 240): Boolean = false
+    fun requestDisplayThumbnails(maxWidth: Int = 960, maxHeight: Int = 960): Boolean = false
     fun sendAudioControl(enabled: Boolean): Boolean
     fun sendAudioMicControl(micEnabled: Boolean): Boolean
     fun requestKeyframe(): Boolean
@@ -430,8 +430,8 @@ class MultiHostSessionHub<S : Any>(
      */
     fun requestDisplayThumbnailsForSlot(
         hostId: String,
-        maxWidth: Int = 384,
-        maxHeight: Int = 240,
+        maxWidth: Int = 960,
+        maxHeight: Int = 960,
         nowMs: Long = System.currentTimeMillis(),
         minIntervalMs: Long = DISPLAY_THUMBNAIL_REQUEST_MIN_INTERVAL_MS
     ): Boolean {
@@ -454,8 +454,8 @@ class MultiHostSessionHub<S : Any>(
      * (`supportsV06Controls == true`), throttled per slot to once every [minIntervalMs] ms.
      */
     fun requestDisplayThumbnailsFromAllV06Slots(
-        maxWidth: Int = 384,
-        maxHeight: Int = 240,
+        maxWidth: Int = 960,
+        maxHeight: Int = 960,
         nowMs: Long = System.currentTimeMillis(),
         minIntervalMs: Long = DISPLAY_THUMBNAIL_REQUEST_MIN_INTERVAL_MS
     ): Int {

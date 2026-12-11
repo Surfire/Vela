@@ -1312,9 +1312,8 @@ class SessionActivity : FragmentActivity() {
 
         val srcW = sv.width.coerceAtLeast(1)
         val srcH = sv.height.coerceAtLeast(1)
-        val maxW = if (srcW >= srcH) 480f else 270f
-        val maxH = if (srcW >= srcH) 270f else 480f
-        val scale = minOf(maxW / srcW, maxH / srcH, 1f)
+        val maxEdge = 960f
+        val scale = minOf(maxEdge / maxOf(srcW, srcH), 1f)
         val outW = (srcW * scale).toInt().coerceAtLeast(64)
         val outH = (srcH * scale).toInt().coerceAtLeast(64)
 
@@ -1413,7 +1412,7 @@ class SessionActivity : FragmentActivity() {
         val activeSlot = sessionHub.activeSlot
         captureActiveSurfacePreviewAsync(activeSlot?.hostId, activeSlot?.activeDisplayId.orEmpty())
         lifecycleScope.launch(Dispatchers.IO) {
-            sessionHub.requestDisplayThumbnailsFromAllV06Slots(maxWidth = 384, maxHeight = 240)
+            sessionHub.requestDisplayThumbnailsFromAllV06Slots(maxWidth = 960, maxHeight = 960)
         }
     }
 
@@ -3998,8 +3997,8 @@ class SessionActivity : FragmentActivity() {
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     sessionHub.requestDisplayThumbnailsForSlot(
                                         hostId = hostId,
-                                        maxWidth = 384,
-                                        maxHeight = 240
+                                        maxWidth = 960,
+                                        maxHeight = 960
                                     )
                                 }
                             }

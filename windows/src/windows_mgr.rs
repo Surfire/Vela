@@ -17,9 +17,9 @@ use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
 pub const APP_ICON_SIZE: u16 = 32;
 /// Hard batch cap on captured window thumbnails per request.
 pub const MAX_WINDOW_THUMBNAILS: usize = 16;
-/// Hard dimension caps on downscaled monitor preview thumbnails (`<= 512x320`).
-pub const MAX_DISPLAY_THUMBNAIL_WIDTH: u16 = 512;
-pub const MAX_DISPLAY_THUMBNAIL_HEIGHT: u16 = 320;
+/// Hard dimension caps on downscaled HD monitor preview thumbnails (`<= 960x960`).
+pub const MAX_DISPLAY_THUMBNAIL_WIDTH: u16 = 960;
+pub const MAX_DISPLAY_THUMBNAIL_HEIGHT: u16 = 960;
 /// Minimum top-level window dimensions (pixels) eligible for auto-follow onto the virtual display.
 pub const AUTO_FOLLOW_MIN_WIDTH: i32 = 200;
 pub const AUTO_FOLLOW_MIN_HEIGHT: i32 = 120;
@@ -1695,8 +1695,8 @@ mod tests {
         };
         let monitors = [secondary, virtual_mon, primary];
 
-        // Request oversized 1024x1024 -> clamped to 512x320 max bounds while preserving aspect.
-        let entries = capture_display_thumbnails_with(&monitors, 1024, 1024, |mon, dw, dh| {
+        // Request oversized 1600x1600 -> clamped to 960x960 max bounds while preserving aspect.
+        let entries = capture_display_thumbnails_with(&monitors, 1600, 1600, |mon, dw, dh| {
             if mon.device_name == r"\\.\DISPLAY3" {
                 // Verify fail-soft per monitor: if one monitor blt fails, others still succeed.
                 return None;
@@ -1713,12 +1713,12 @@ mod tests {
         });
 
         assert_eq!(entries.len(), 2);
-        // 1st: virtual 2560x1600 (16:10) fits exactly 512x320.
+        // 1st: virtual 2560x1600 (16:10) fits exactly 960x600.
         assert_eq!(entries[0].display_id, "virtual");
-        assert_eq!((entries[0].width, entries[0].height), (512, 320));
-        // 2nd: primary 3840x2160 (16:9) inside 512x320 -> 512x288.
+        assert_eq!((entries[0].width, entries[0].height), (960, 600));
+        // 2nd: primary 3840x2160 (16:9) inside 960x960 -> 960x540.
         assert_eq!(entries[1].display_id, "primary");
-        assert_eq!((entries[1].width, entries[1].height), (512, 288));
+        assert_eq!((entries[1].width, entries[1].height), (960, 540));
 
         // Decode PNG and verify valid PNG signature + opaque RGBA pixel values.
         let png = base64::engine::general_purpose::STANDARD
@@ -1732,7 +1732,7 @@ mod tests {
         ZlibDecoder::new(&png[idat_offset + 8..idat_offset + 8 + idat_len])
             .read_to_end(&mut raw)
             .unwrap();
-        assert_eq!(raw.len(), 320 * (1 + 512 * 4));
+        assert_eq!(raw.len(), 600 * (1 + 960 * 4));
         // Filter byte 0 (None) followed by RGBA [0x30, 0x20, 0x10, 0xFF].
         assert_eq!(&raw[1..5], &[0x30, 0x20, 0x10, 0xFF]);
 
