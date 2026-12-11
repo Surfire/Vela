@@ -5,6 +5,35 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-11
+
+> **多主机热待机秒切、全端虚拟屏 ↔ 实体屏自由切换、全屏 960px 高清 CoverFlow 切屏预览、macOS 原生动画手势切桌面与桌面互控全面升级（正式版 GA）**——打通 Mac / Windows / Android 多设备无缝协同工作流：同时连接多台电脑并支持 20ms 级热待机秒切，全端自由切换虚拟副屏与物理显示器，手机端展开/收起态工具栏均可直接上滑呼出高清预览卡片松手秒切，并全面修复 macOS 14–27+ 原生平滑切桌面、实体屏转横屏切回虚拟屏自动适配以及精简控制中心风格「更多」菜单。
+
+### Added & Changed
+
+#### Core Protocol（向后兼容 v0.5 的 v0.6 协议扩展）
+- **新增 5 个尾部控制消息（Discriminants `38`–`42`）**：`HostDisplaysUpdate`、`DisplayTargetControl`（`"virtual"` / `"primary"` / `"physical:<id>"`）、`VideoStreamControl { paused }`（多主机零功耗热待机）以及按需缩略图协议 `DisplayThumbnailsRequest` / `DisplayThumbnailsResponse`，同步补齐跨 Rust / Swift / Kotlin / Windows 黄金测试向量。
+
+#### 全屏高清 CoverFlow 切屏预览 & 毫秒级热切换（Android · macOS · Windows）
+- **960px 高清实时屏幕预览 + 横竖屏比例区分**：三端按需生成 `960×960` 等比高清缩略图（macOS JPEG Q85 / Windows PNG / Android `PixelCopy` 0ms 当前屏截图），渲染采用 `FilterQuality.High` + `ContentScale.Fit` 不裁切；卡片自动按目标显示器真实长宽比区分竖屏修长框与横屏宽屏框并标注 `竖屏 / 横屏`，同步适配手机竖屏与横屏视口。
+- **全屏跟手 CoverFlow 滑动交互（展开态 & 收起态双入口）**：收起态微胶囊（3s 自动隐身、长按 450ms 任意边缘吸附、侧边防系统返回冲突）与**展开态底部工具栏**均支持直接**上滑呼出全屏预览**、1:1 跟手左右选屏（动态边距可达性保证单手一次滑遍全部屏幕）、松手无黑屏过渡切换，滑回底部取消区安全取消且不误触按键。
+- **20ms 级热待机秒切与零黑屏过渡**：macOS `CapturePipeline` 与 Windows `CaptureControl` 新增 30s 热暂停宽限窗口与单调 `(gop_id, frame_id)` 保护；Android 切换时先绑定 Surface 再恢复推流并叠加静态预览过渡帧，彻底消除切换黑屏与多余关键帧爆发。
+- **多主机同时在线（最多 4 台）**：macOS `VelaViewerSessionPool`（顶部主机标签栏、`+` 并行建连、`⌘1..⌘4` / `⌃Tab`）与 Android `MultiHostSessionHub` 支持同时保持多台 Mac/Windows 在线，后台主机零 GPU/零带宽/零音频冲突。
+
+#### 全端显示模式自由切换 & 跨屏方向自动适配
+- **虚拟副屏 ↔ 实体主屏 / 多物理屏自由热切**：PC/Mac 默认直控主屏、手机/平板默认虚拟副屏，按主机持久化记忆；切离虚拟屏自动还窗并销毁虚拟屏（零幽灵副屏残留），切换实体屏绝不篡改物理分辨率/DPI。
+- **实体屏旋转后切回虚拟屏自动适配**：Android 按主机独立追踪 `VirtualDisplayOrientationSpec`，在实体屏或另一台主机旋转手机后切回 `"virtual"` 时，先序发送 `SetOrientation` 再发 `DisplayTargetControl("virtual")`，虚拟屏一步以当前横竖屏分辨率成型（同时覆盖取消方向锁定与多主机切回场景）。
+
+#### macOS 原生平滑切桌面（兼容 macOS 14–27+）& 桌面互控升级
+- **原生 DockSwipe 手势切桌面（含流畅过渡动画）**：新增 `MacOSSpaceSwitcher`，放弃会被新版 macOS 忽略且污染 `.hidSystemState` 的合成键盘 `⌃←/⌃→`，改用 `.cgSessionEventTap` 原生 WindowServer DockSwipe 手势（macOS 27+ 自动附加 IOHID fluid-touch 队列属性 `tag 4205` 与伴随事件、读取自然滚动方向，macOS 14–26 走经典路径），内置 `SLSCopyManagedDisplaySpaces` 首尾桌面防越界护栏并保留原生平滑滑动动画；同步加固 Windows `Ctrl+Win+←/→` 分段时序与 Android 发送前指针刷写。
+- **macOS Desktop Viewer 全面升级**：零拷贝 `VTDecompressionSession` + `IOSurface` 硬件解码、32 帧视频重排窗口、`VelaViewerDisplayPlanner` Retina HiDPI 自适应、原生全屏与悬浮控制栏、已保存主机、Bonjour 自动发现、AudioToolbox 音频与远程硬件光标。
+- **Windows 虚拟屏任务栏自动拉窗 & 跨 DPI 精准还窗**：虚拟屏下点击底部任务栏或 `Alt+Tab` 自动拉取主屏窗口，断开时完整恢复原显示器位置、最大化状态与跨 DPI 尺寸。
+
+#### Android 精简「更多」菜单
+- **控制中心风格分层重构**：首屏聚焦连接状态卡（单主机合并 `+ 多主机` 入口）、显示目标胶囊、单行高频快捷磁贴（声音 / 方向锁 / 发文件 / 窗口归位）与断开按钮，单屏免滚动操作；将刷新率、色彩画质、副屏位置（实体屏自动隐藏）、本地光标、键位互换、性能遥测与 AX 焦点检查折叠进默认收起的「高级设置」并提供实时单行摘要。
+
+---
+
 ## [0.6.0-rc.1] - 2026-12-11
 
 > **多主机同时在线热切换、全端显示模式自由切换（虚拟副屏 ↔ 实体主屏/多物理屏）与手机端隐形微胶囊手势中枢（预发布候选版）**——全面打通 PC/Mac 与手机/平板的多设备工作流：同时保持 Mac 与 Windows 在线并毫秒级热切换，全端支持虚拟副屏与实体显示器热切换且不篡改物理屏分辨率，手机端收起工具栏升级为自动隐身、任意边缘可拖动、支持按住上滑预览松手秒切的微胶囊中枢。

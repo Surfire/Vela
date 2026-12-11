@@ -109,7 +109,7 @@ Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https:
 - Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
 
 ### 2. Windows Host (Windows 11 / 10 2004+ · x64)
-- **Installer (Recommended)**: **`Vela-0.5.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
+- **Installer (Recommended)**: **`Vela-0.6.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
 - **Portable ZIP**: **`Vela-windows-x64-portable.zip`** — unzip and run with zero registry footprint.
 - **Adaptive Virtual Display (Recommended)**: Install an open-source driver such as [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA; Vela auto-detects it for dynamic Mac-like virtual screens.
 

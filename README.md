@@ -109,7 +109,7 @@
 - 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
 
 ### 2. Windows 宿主（Windows 11 / 10 2004+ · x64）
-- **安装版（推荐）**：下载 **`Vela-0.5.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
+- **安装版（推荐）**：下载 **`Vela-0.6.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
 - **便携版**：下载 **`Vela-windows-x64-portable.zip`** —— 解压即用，零注册表残留。
 - **启用自适应虚拟副屏（推荐）**：安装开源虚拟显示器驱动（如 [Virtual Display Driver / MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）后，Vela 会自动检测并启用与 Mac 同款的动态虚拟副屏与旋转秒切。
 
