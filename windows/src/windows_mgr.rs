@@ -20,13 +20,14 @@ pub const MAX_WINDOW_THUMBNAILS: usize = 16;
 pub const AUTO_FOLLOW_MIN_WIDTH: i32 = 200;
 pub const AUTO_FOLLOW_MIN_HEIGHT: i32 = 120;
 
-/// Saved original window rectangle before pulling onto the target Vela monitor.
+/// Saved original window rectangle and maximized state before pulling onto the target Vela monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedWindowRect {
     pub left: i32,
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    pub was_maximized: bool,
 }
 
 /// Manages window enumeration, pull/return state, app icon extraction, and thumbnail capture.
@@ -270,6 +271,48 @@ pub fn select_auto_follow_window_ids(
         .collect()
 }
 
+/// Selects the currently activated foreground top-level window on a physical monitor when the
+/// remote user clicks an existing app in the virtual display's taskbar or switches via `Alt+Tab`.
+///
+/// Obeys the same safety boundaries as [`select_auto_follow_window_ids`]: requires active remote
+/// input, idle physical host HID, an active multi-monitor virtual display, excludes shell/system
+/// and Vela windows, and honors `suppressed_return_ids` for windows explicitly sent back.
+pub fn select_activated_follow_window_id(
+    windows: &[WindowInfo],
+    foreground_window_id: Option<u32>,
+    suppressed_return_ids: &HashSet<u32>,
+    remote_active: bool,
+    local_hid_idle: bool,
+    has_multi_monitor_vdd: bool,
+) -> Option<u32> {
+    if !remote_active || !local_hid_idle || !has_multi_monitor_vdd {
+        return None;
+    }
+    let fg_id = foreground_window_id.filter(|&id| id != 0)?;
+    if suppressed_return_ids.contains(&fg_id) {
+        return None;
+    }
+    windows
+        .iter()
+        .find(|w| {
+            w.window_id == fg_id && !w.is_on_virtual_display && !is_auto_follow_excluded_window(w)
+        })
+        .map(|w| w.window_id)
+}
+
+/// Returns the active foreground top-level window ID (`HWND` low 32 bits matching
+/// `WindowInfo::window_id`), or `None` on non-Windows hosts or when no foreground window exists.
+pub fn foreground_window_id() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows_impl::foreground_window_id_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Checks on Windows whether a live `HWND` is eligible for auto-follow onto the virtual display
 /// (visible, non-minimized, non-shell/tool window, and at least `200x120` px).
 pub fn should_auto_follow_hwnd(window_id: u32) -> bool {
@@ -301,6 +344,7 @@ pub fn compute_pulled_rect(
         top,
         width: w,
         height: h,
+        was_maximized: orig.was_maximized,
     }
 }
 
@@ -465,12 +509,13 @@ mod windows_impl {
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE,
-        GetAncestor, GetClassLongPtrW, GetClassNameW, GetIconInfo, GetShellWindow,
-        GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+        GetAncestor, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo,
+        GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
-        IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_RESTORE,
-        SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
-        ShowWindow, WINDOWPLACEMENT, WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
+        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -707,6 +752,19 @@ mod windows_impl {
         ctx.windows
     }
 
+    pub fn foreground_window_id_win32() -> Option<u32> {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return None;
+        }
+        // Match `is_eligible_user_window` (GA_ROOTOWNER) so activating an app that has an owned
+        // dialog resolves to its enumerated top-level owner window.
+        let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
+        let target = if root.0.is_null() { fg } else { root };
+        let id = (target.0 as usize & 0xFFFF_FFFF) as u32;
+        if id == 0 { None } else { Some(id) }
+    }
+
     pub fn move_window_to_monitor(
         window_id: u32,
         target_monitor: (i32, i32, i32, i32),
@@ -715,8 +773,9 @@ mod windows_impl {
         if hwnd.0.is_null() {
             return None;
         }
-        let is_iconic_or_zoomed = unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() };
-        let rect = if is_iconic_or_zoomed {
+        let was_iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+        let rect = if was_iconic || was_maximized {
             let mut wp = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -738,8 +797,9 @@ mod windows_impl {
             top: rect.top,
             width: (rect.right - rect.left).max(320),
             height: (rect.bottom - rect.top).max(240),
+            was_maximized,
         };
-        if is_iconic_or_zoomed {
+        if was_iconic || was_maximized {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
@@ -755,6 +815,9 @@ mod windows_impl {
                 dst.height,
                 SWP_NOZORDER,
             );
+            if was_maximized {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
             let _ = SetForegroundWindow(hwnd);
         }
         Some(orig)
@@ -762,10 +825,16 @@ mod windows_impl {
 
     pub fn restore_window_rect(window_id: u32, rect: SavedWindowRect) {
         let hwnd = HWND(window_id as usize as *mut c_void);
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return;
         }
         unsafe {
+            // Must exit maximized/minimized state before SetWindowPos can move back across monitors.
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            // Apply twice so Per-Monitor-V2 DPI apps finish WM_DPICHANGED on the target monitor
+            // during the first call and then snap to exact original coordinates on the second.
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -775,6 +844,18 @@ mod windows_impl {
                 rect.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.width,
+                rect.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if rect.was_maximized {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
         }
     }
 
@@ -1190,8 +1271,10 @@ mod tests {
             top: 100,
             width: 3000,
             height: 2000,
+            was_maximized: true,
         };
         let dst = compute_pulled_rect(huge, (1920, 0, 1920, 1080));
+        assert!(dst.was_maximized);
         assert_eq!(dst.width, 1920 - 48);
         assert_eq!(dst.height, 1080 - 48);
         assert_eq!(dst.left, 1920 + 24);
@@ -1380,5 +1463,65 @@ mod tests {
         assert!(!is_auto_follow_window_size(200, 119));
         assert!(is_auto_follow_window_size(200, 120));
         assert!(is_auto_follow_window_size(1280, 720));
+    }
+
+    #[test]
+    fn select_activated_follow_pulls_existing_primary_window_and_respects_suppression_and_guards() {
+        let mk = |id: u32, bundle: &str, title: &str, on_vdd: bool| WindowInfo {
+            window_id: id,
+            pid: id as i32,
+            app_name: bundle.to_string(),
+            bundle_id: bundle.to_string(),
+            title: title.to_string(),
+            display_index: u8::from(!on_vdd),
+            is_on_virtual_display: on_vdd,
+        };
+
+        let windows = vec![
+            mk(10, "code.exe", "Existing VS Code on Primary", false),
+            mk(11, "notepad.exe", "Already on Virtual Display", true),
+            mk(12, "vela-win.exe", "Vela Host", false),
+            mk(13, "explorer.exe", "Taskbar", false),
+        ];
+        let empty = HashSet::new();
+
+        // Clicking an existing primary-monitor window in the virtual taskbar activates it -> pull!
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(10), &empty, true, true, true),
+            Some(10)
+        );
+        // Guards: must never pull if remote inactive, local HID active, or no VDD.
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(10), &empty, false, true, true),
+            None
+        );
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(10), &empty, true, false, true),
+            None
+        );
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(10), &empty, true, true, false),
+            None
+        );
+        // Already on virtual display or excluded shell/host windows -> never re-pulled.
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(11), &empty, true, true, true),
+            None
+        );
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(12), &empty, true, true, true),
+            None
+        );
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(13), &empty, true, true, true),
+            None
+        );
+        // Explicitly returned window stays suppressed while still foreground.
+        let mut suppressed = HashSet::new();
+        suppressed.insert(10);
+        assert_eq!(
+            select_activated_follow_window_id(&windows, Some(10), &suppressed, true, true, true),
+            None
+        );
     }
 }

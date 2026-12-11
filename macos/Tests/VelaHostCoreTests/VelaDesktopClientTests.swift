@@ -1,0 +1,591 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import VideoToolbox
+import XCTest
+@testable import VelaHostCore
+
+final class VelaDesktopClientTests: XCTestCase {
+    // MARK: - VelaViewerDisplayPlanner Tests
+
+    func testDisplayPlannerAutoMatchesMacLogicalScaleOnWindowsAndMacHosts() {
+        // Retina 14" MacBook Pro (1800×1169 logical, 2x Retina) connecting to Windows:
+        // Requests 3840×2160 @ 200% DPI (= 1920×1080 logical -> 94% 1:1 match to Mac icon scale!).
+        let winTarget = VelaViewerDisplayPlanner.plan(
+            mode: .auto,
+            logicalSize: CGSize(width: 1200, height: 760),
+            backingScale: 2.0,
+            isFullScreen: false,
+            hostOs: "windows",
+            screenLogicalSize: CGSize(width: 1800, height: 1169)
+        )
+        XCTAssertEqual(winTarget, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape))
+
+        // macOS Host (CGVirtualDisplay supports custom Retina dims) -> exact 1:1 native Retina pixels.
+        let macTarget = VelaViewerDisplayPlanner.plan(
+            mode: .auto,
+            logicalSize: CGSize(width: 1512, height: 982),
+            backingScale: 2.0,
+            isFullScreen: true,
+            hostOs: "macos",
+            screenLogicalSize: CGSize(width: 1512, height: 982)
+        )
+        XCTAssertEqual(macTarget, VelaViewerDisplayTarget(width: 3024, height: 1964, scale: 2, orientation: .landscape))
+
+        // Large 5K / 2560pt Studio Display connecting to Windows -> 2560×1440 @ 100% 1:1 logical match.
+        let bigDisplayTarget = VelaViewerDisplayPlanner.plan(
+            mode: .auto,
+            logicalSize: CGSize(width: 2560, height: 1440),
+            backingScale: 2.0,
+            isFullScreen: true,
+            hostOs: "windows",
+            screenLogicalSize: CGSize(width: 2560, height: 1440)
+        )
+        XCTAssertEqual(bigDisplayTarget, VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape))
+    }
+
+    func testDisplayPlannerAutoSelects1080p1xOnNonRetinaMacBookOrLowBandwidth() {
+        let nonRetina = VelaViewerDisplayPlanner.plan(
+            mode: .auto,
+            logicalSize: CGSize(width: 1920, height: 1080),
+            backingScale: 1.0,
+            isFullScreen: true,
+            hostOs: "windows",
+            screenLogicalSize: CGSize(width: 1920, height: 1080)
+        )
+        XCTAssertEqual(nonRetina, VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape))
+    }
+
+    func testRecommendedAutoRefreshHzSwitchesBetweenLan120AndWan60() {
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.recommendedAutoRefreshHz(screenMaxHz: 120, rttMs: 4, isLikelyWanRoute: false),
+            120
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.recommendedAutoRefreshHz(screenMaxHz: 120, rttMs: 34, isLikelyWanRoute: true),
+            60
+        )
+        XCTAssertEqual(
+            VelaViewerDisplayPlanner.recommendedAutoRefreshHz(screenMaxHz: 120, rttMs: nil, isLikelyWanRoute: true),
+            60
+        )
+    }
+
+    func testDisplayPlannerFixedPresets() {
+        let hd = VelaViewerDisplayPlanner.plan(
+            mode: .hd1080p,
+            logicalSize: CGSize(width: 1200, height: 800),
+            backingScale: 2.0,
+            isFullScreen: false
+        )
+        XCTAssertEqual(hd, VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape))
+
+        let qhd = VelaViewerDisplayPlanner.plan(
+            mode: .qhd1440p,
+            logicalSize: CGSize(width: 1200, height: 800),
+            backingScale: 2.0,
+            isFullScreen: false
+        )
+        XCTAssertEqual(qhd, VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape))
+
+        let uhd = VelaViewerDisplayPlanner.plan(
+            mode: .uhd4k,
+            logicalSize: CGSize(width: 1200, height: 800),
+            backingScale: 2.0,
+            isFullScreen: false
+        )
+        XCTAssertEqual(uhd, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape))
+    }
+
+    func testDisplayPlannerCorrectiveFallbackFixesOversizedDpiAndStaleProfile() {
+        // Case 1: Windows VDD fell back to 1920×1080 while keeping scale=2 (960×540 logical giant icons!)
+        let fix1 = VelaViewerDisplayPlanner.correctiveFallbackTarget(
+            mode: .auto,
+            requestedTarget: VelaViewerDisplayTarget(width: 3024, height: 1964, scale: 2, orientation: .landscape),
+            resolvedWidth: 1920,
+            resolvedHeight: 1080,
+            resolvedScale: 2
+        )
+        XCTAssertEqual(fix1, VelaViewerDisplayTarget(width: 1920, height: 1080, scale: 1, orientation: .landscape))
+
+        // Case 2: Client explicitly requested scale=1, host restored stale profile scale=2 even at 3024px
+        let fix2 = VelaViewerDisplayPlanner.correctiveFallbackTarget(
+            mode: .native1x,
+            requestedTarget: VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape),
+            resolvedWidth: 2560,
+            resolvedHeight: 1440,
+            resolvedScale: 2
+        )
+        XCTAssertEqual(fix2, VelaViewerDisplayTarget(width: 2560, height: 1440, scale: 1, orientation: .landscape))
+
+        // Case 3: Client requested 4K @2x, host restored stale profile scale=1 -> must correct back to 2x!
+        let fix3 = VelaViewerDisplayPlanner.correctiveFallbackTarget(
+            mode: .auto,
+            requestedTarget: VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape),
+            resolvedWidth: 3840,
+            resolvedHeight: 2160,
+            resolvedScale: 1
+        )
+        XCTAssertEqual(fix3, VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape))
+
+        // Case 4: Genuine 4K @2x needs NO correction
+        let noFix = VelaViewerDisplayPlanner.correctiveFallbackTarget(
+            mode: .auto,
+            requestedTarget: VelaViewerDisplayTarget(width: 3840, height: 2160, scale: 2, orientation: .landscape),
+            resolvedWidth: 3840,
+            resolvedHeight: 2160,
+            resolvedScale: 2
+        )
+        XCTAssertNil(noFix)
+    }
+
+    // MARK: - VelaSavedHostsStore Tests
+
+    func testSavedHostsStorePersistsAtomicallyWith0600AndDeduplicatesByFingerprint() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-saved-hosts-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent("saved-hosts.json")
+
+        let store1 = VelaSavedHostsStore(fileURL: storeURL)
+        XCTAssertTrue(store1.list().isEmpty)
+
+        let fp = String(repeating: "a1", count: 32)
+        let first = store1.upsert(
+            VelaSavedHost(
+                name: "SURFIRE-SERVER",
+                hostOs: "windows",
+                lanIp: "192.168.1.62",
+                tailscaleIp: "100.64.0.12",
+                port: 47890,
+                fingerprint: fp,
+                p2pEndpointId: "p2p-win-01",
+                pairingToken: "secret-tok-1",
+                displayMode: .auto,
+                preferredRefreshHz: 120,
+                audioEnabled: true,
+                lastConnectedAt: 1000
+            )
+        )
+        XCTAssertEqual(store1.list().count, 1)
+
+        // Verify POSIX permissions are 0600 (owner rw only, protecting pairing tokens).
+        let attrs = try FileManager.default.attributesOfItem(atPath: storeURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600)
+
+        // Upsert same fingerprint with updated LAN IP and empty token -> preserves ID & token!
+        let merged = store1.upsert(
+            VelaSavedHost(
+                name: "",
+                hostOs: "windows",
+                lanIp: "192.168.1.88",
+                port: 47890,
+                fingerprint: fp.uppercased(),
+                pairingToken: "",
+                displayMode: .qhd1440p,
+                preferredRefreshHz: 60,
+                audioEnabled: false,
+                lastConnectedAt: 2000
+            )
+        )
+        XCTAssertEqual(merged.id, first.id)
+        XCTAssertEqual(merged.name, "SURFIRE-SERVER")
+        XCTAssertEqual(merged.lanIp, "192.168.1.88")
+        XCTAssertEqual(merged.tailscaleIp, "100.64.0.12")
+        XCTAssertEqual(merged.pairingToken, "secret-tok-1")
+        XCTAssertEqual(merged.displayMode, .qhd1440p)
+        XCTAssertEqual(merged.preferredRefreshHz, 60)
+        XCTAssertFalse(merged.audioEnabled)
+        XCTAssertEqual(store1.list().count, 1)
+
+        // Reload from disk in a fresh store instance -> survives restart.
+        let store2 = VelaSavedHostsStore(fileURL: storeURL)
+        let loaded = store2.list()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded[0].id, first.id)
+        XCTAssertEqual(loaded[0].lanIp, "192.168.1.88")
+        XCTAssertEqual(loaded[0].candidatesCSV, "192.168.1.88:47890,100.64.0.12:47890")
+
+        // Rename & delete work cleanly.
+        XCTAssertTrue(store2.rename(id: first.id, newName: "书房工作站"))
+        XCTAssertEqual(store2.list().first?.name, "书房工作站")
+        XCTAssertTrue(store2.delete(id: first.id))
+        XCTAssertTrue(VelaSavedHostsStore(fileURL: storeURL).list().isEmpty)
+    }
+
+    func testSavedHostsStoreRecoversGracefullyFromCorruptFile() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-corrupt-hosts-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let storeURL = dir.appendingPathComponent("saved-hosts.json")
+        try Data("{not-valid-json".utf8).write(to: storeURL)
+
+        let store = VelaSavedHostsStore(fileURL: storeURL)
+        XCTAssertTrue(store.list().isEmpty)
+    }
+
+    // MARK: - Zero-Copy Annex-B Parser Tests
+
+    func testAnnexBParserHandlesMixed3ByteAnd4ByteStartCodesAndWritesLengthPrefixed() {
+        let annexB = Data([
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA,       // 4-byte start code, 3-byte VPS
+            0x00, 0x00, 0x01, 0x42, 0x01, 0xBB, 0xCC,       // 3-byte start code, 4-byte SPS
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDD, 0xEE  // 4-byte start code, 4-byte IDR
+        ])
+        let ranges = VelaAnnexBParser.nalUnitRanges(in: annexB)
+        XCTAssertEqual(ranges.count, 3)
+        XCTAssertEqual(annexB[ranges[0]], Data([0x40, 0x01, 0xAA]))
+        XCTAssertEqual(annexB[ranges[1]], Data([0x42, 0x01, 0xBB, 0xCC]))
+        XCTAssertEqual(annexB[ranges[2]], Data([0x26, 0x01, 0xDD, 0xEE]))
+
+        var out = [UInt8](repeating: 0, count: 4 + 3 + 4 + 4)
+        let written = out.withUnsafeMutableBytes { raw in
+            VelaAnnexBParser.writeLengthPrefixed(
+                from: annexB,
+                ranges: [ranges[0], ranges[2]],
+                into: raw.baseAddress!,
+                capacity: raw.count
+            )
+        }
+        XCTAssertEqual(written, out.count)
+        XCTAssertEqual(
+            out,
+            [
+                0x00, 0x00, 0x00, 0x03, 0x40, 0x01, 0xAA,
+                0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xDD, 0xEE,
+            ]
+        )
+    }
+
+    // MARK: - Cursor Wire Header & Host Control Codec Tests
+
+    func testCursorUpdateBinaryDecodingRoundTrip() {
+        var bytes = Data()
+        bytes.append(1) // visible = true
+        bytes.append(1) // hasImage = true
+        bytes.append(contentsOf: [0x00, 0x04]) // hotX = 4
+        bytes.append(contentsOf: [0x00, 0x08]) // hotY = 8
+        bytes.append(contentsOf: [0x00, 0x20]) // width = 32
+        bytes.append(contentsOf: [0x00, 0x20]) // height = 32
+        var xBits = Float(0.25).bitPattern.bigEndian
+        var yBits = Float(0.75).bitPattern.bigEndian
+        withUnsafeBytes(of: &xBits) { bytes.append(contentsOf: $0) }
+        withUnsafeBytes(of: &yBits) { bytes.append(contentsOf: $0) }
+        var hashBE = UInt64(0x1122334455667788).bigEndian
+        withUnsafeBytes(of: &hashBE) { bytes.append(contentsOf: $0) }
+        let fakePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])
+        var lenBE = UInt32(fakePng.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { bytes.append(contentsOf: $0) }
+        bytes.append(fakePng)
+
+        let decoded = VelaDecodedCursorUpdate.decode(bytes)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.visible, true)
+        XCTAssertEqual(decoded?.hasImage, true)
+        XCTAssertEqual(decoded?.hotX, 4)
+        XCTAssertEqual(decoded?.hotY, 8)
+        XCTAssertEqual(decoded?.width, 32)
+        XCTAssertEqual(decoded?.height, 32)
+        XCTAssertEqual(decoded?.xNorm ?? -1, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(decoded?.yNorm ?? -1, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(decoded?.shapeHash, 0x1122334455667788)
+        XCTAssertEqual(decoded?.pngData, fakePng)
+    }
+
+    func testProtocolCodecClientEncodersAndHostControlDecoders() {
+        let helloAckData = ProtocolCodec.helloAck(
+            hostName: "SURFIRE-SERVER",
+            width: 2560,
+            height: 1600,
+            scale: 1,
+            orientation: .landscape,
+            codec: .hevc
+        )!
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(helloAckData),
+            .helloAck(
+                hostName: "SURFIRE-SERVER",
+                displayWidth: 2560,
+                displayHeight: 1600,
+                scale: 1,
+                orientation: .landscape,
+                activeCodec: .hevc
+            )
+        )
+
+        let pongData = ProtocolCodec.pong(tsUs: 123_456, rttUs: 4_500, fps: 120, bitrateKbps: 18_500)!
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(pongData),
+            .pong(tsUs: 123_456, rttUs: 4_500, fps: 120, bitrateKbps: 18_500)
+        )
+
+        let setOri = ProtocolCodec.setOrientation(orientation: .landscape, width: 2560, height: 1440, scale: 1)!
+        if case let .setOrientation(ori, w, h, s) = ProtocolCodec.decodeControl(setOri) {
+            XCTAssertEqual(ori, .landscape)
+            XCTAssertEqual(w, 2560)
+            XCTAssertEqual(h, 1440)
+            XCTAssertEqual(s, 1)
+        } else {
+            XCTFail("Expected SetOrientation round-trip")
+        }
+
+        let audioCtrl = ProtocolCodec.audioControl(enabled: true)!
+        if case let .audioControl(enabled) = ProtocolCodec.decodeControl(audioCtrl) {
+            XCTAssertTrue(enabled)
+        } else {
+            XCTFail("Expected AudioControl round-trip")
+        }
+    }
+
+    // MARK: - VelaViewerAudioPlayer PCM16 + Opus Decode Tests
+
+    func testViewerAudioPlayerDecodesPCM16AndOpusPackets() {
+        let player = VelaViewerAudioPlayer()
+
+        // 1. PCM16 little-endian decode accuracy
+        let pcm16 = AudioCaptureEncoder.encodePCM16LittleEndian([0.5, -0.5, 0.25, -0.25])
+        let pcmFrame = VelaDecodedAudioFrame(
+            seq: 1,
+            ptsUs: 0,
+            sampleRate: 48_000,
+            channels: 2,
+            codec: VelaAudioCodec.pcm16.rawValue,
+            payload: pcm16
+        )
+        let decodedPcm = player.decodeToInterleavedFloat32(pcmFrame)
+        XCTAssertEqual(decodedPcm?.count, 4)
+        XCTAssertEqual(decodedPcm?[0] ?? 0, 0.5, accuracy: 0.002)
+        XCTAssertEqual(decodedPcm?[1] ?? 0, -0.5, accuracy: 0.002)
+
+        // 2. Real Apple AudioToolbox Opus encode -> decode round-trip (960 stereo frames = 1920 floats)
+        final class PacketCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var packets: [(codec: UInt8, payload: Data)] = []
+            func append(_ codec: UInt8, _ payload: Data) {
+                lock.withLock { packets.append((codec, payload)) }
+            }
+        }
+        let collector = PacketCollector()
+        let encoder = AudioCaptureEncoder(preferOpus: true) { _, _, _, _, codec, data in
+            collector.append(codec, data)
+        }
+        var sine = [Float](repeating: 0, count: AudioCaptureEncoder.framesPerPacket * 2)
+        for i in 0..<AudioCaptureEncoder.framesPerPacket {
+            let v = sinf(Float(i) * 2.0 * .pi * 440.0 / 48_000.0) * 0.4
+            sine[i * 2] = v
+            sine[i * 2 + 1] = v
+        }
+        // Encode 2 consecutive 20ms packets: packet 1 trims Opus priming (~120 frames = 2.5ms),
+        // packet 2 produces full 960 stereo frames (1920 floats) with non-zero 440Hz signal energy.
+        encoder.processInterleavedFloat32(samples: sine, ptsUs: 0)
+        encoder.processInterleavedFloat32(samples: sine, ptsUs: 20_000)
+        XCTAssertEqual(collector.packets.count, 2)
+        if collector.packets.count == 2 {
+            let p1 = collector.packets[0]
+            let d1 = player.decodeToInterleavedFloat32(
+                VelaDecodedAudioFrame(seq: 1, ptsUs: 0, sampleRate: 48_000, channels: 2, codec: p1.codec, payload: p1.payload)
+            )
+            XCTAssertNotNil(d1)
+            XCTAssertGreaterThan(d1?.count ?? 0, 0)
+            XCTAssertEqual((d1?.count ?? 1) % 2, 0)
+
+            let p2 = collector.packets[1]
+            let d2 = player.decodeToInterleavedFloat32(
+                VelaDecodedAudioFrame(seq: 2, ptsUs: 20_000, sampleRate: 48_000, channels: 2, codec: p2.codec, payload: p2.payload)
+            )
+            XCTAssertEqual(d2?.count, AudioCaptureEncoder.framesPerPacket * 2)
+            let peak = d2?.map { abs($0) }.max() ?? 0
+            XCTAssertGreaterThan(peak, 0.1, "Decoded Opus 440Hz sine wave should preserve real signal energy")
+        }
+    }
+
+    // MARK: - Real Hardware VideoToolbox HEVC Encode -> Decode -> Gap Recovery E2E Test
+
+    func testHardwareVideoDecoderDecodesRealHevcStreamAndRecoversFromDroppedReferenceFrame() throws {
+        // Encode 8 real IPPP HEVC frames using macOS hardware VTCompressionSession -> Annex-B.
+        let width: Int32 = 640
+        let height: Int32 = 360
+        final class EncodedCollector: @unchecked Sendable {
+            var frames: [(isKey: Bool, annexB: Data)] = []
+        }
+        let collector = EncodedCollector()
+
+        var compSessionOpt: VTCompressionSession?
+        let createSt = VTCompressionSessionCreate(
+            allocator: nil,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &compSessionOpt
+        )
+        try XCTSkipIf(createSt != noErr || compSessionOpt == nil, "HEVC VTCompressionSession unavailable")
+        let compSession = compSessionOpt!
+        defer { VTCompressionSessionInvalidate(compSession) }
+
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: 60 as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(compSession)
+
+        func encodeFrame(index: Int, forceKey: Bool) throws {
+            var pbOpt: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            let pbSt = CVPixelBufferCreate(
+                nil, Int(width), Int(height), kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt
+            )
+            XCTAssertEqual(pbSt, kCVReturnSuccess)
+            guard let pb = pbOpt else { return }
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                memset(base, Int32((index * 31) & 0xFF), CVPixelBufferGetBytesPerRow(pb) * Int(height))
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+
+            let pts = CMTime(value: CMTimeValue(index) * 16_666, timescale: 1_000_000)
+            let frameProps: CFDictionary? = forceKey
+                ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+                : nil
+            let st = VTCompressionSessionEncodeFrame(
+                compSession,
+                imageBuffer: pb,
+                presentationTimeStamp: pts,
+                duration: .invalid,
+                frameProperties: frameProps,
+                infoFlagsOut: nil
+            ) { status, _, sampleBuffer in
+                guard status == noErr, let sb = sampleBuffer else { return }
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+                let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+                let isKey = !notSync
+
+                var annexB = Data()
+                let sc: [UInt8] = [0, 0, 0, 1]
+                if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
+                    var count = 0
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                        fmt, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                        parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil
+                    )
+                    for idx in 0..<count {
+                        var ptr: UnsafePointer<UInt8>?
+                        var sz = 0
+                        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr,
+                            parameterSetSizeOut: &sz, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+                        ) == noErr, let ptr {
+                            annexB.append(contentsOf: sc)
+                            annexB.append(ptr, count: sz)
+                        }
+                    }
+                }
+                if let bb = CMSampleBufferGetDataBuffer(sb) {
+                    var totalLen = 0
+                    var dataPtr: UnsafeMutablePointer<CChar>?
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
+                       let dataPtr {
+                        var off = 0
+                        while off + 4 <= totalLen {
+                            let b0 = UInt32(UInt8(bitPattern: dataPtr[off]))
+                            let b1 = UInt32(UInt8(bitPattern: dataPtr[off + 1]))
+                            let b2 = UInt32(UInt8(bitPattern: dataPtr[off + 2]))
+                            let b3 = UInt32(UInt8(bitPattern: dataPtr[off + 3]))
+                            let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+                            off += 4
+                            if nalLen > 0 && off + nalLen <= totalLen {
+                                annexB.append(contentsOf: sc)
+                                annexB.append(UnsafeRawPointer(dataPtr.advanced(by: off)).assumingMemoryBound(to: UInt8.self), count: nalLen)
+                            }
+                            off += nalLen
+                        }
+                    }
+                }
+                collector.frames.append((isKey: isKey, annexB: annexB))
+            }
+            XCTAssertEqual(st, noErr)
+        }
+
+        // GOP 1: frames 0..5 (0 = IDR, 1..5 = P); GOP 2: frames 6..7 (6 = IDR, 7 = P)
+        for i in 0..<8 {
+            try encodeFrame(index: i, forceKey: i == 0 || i == 6)
+        }
+        VTCompressionSessionCompleteFrames(compSession, untilPresentationTimeStamp: .invalid)
+        XCTAssertEqual(collector.frames.count, 8)
+
+        let decoder = VelaHardwareVideoDecoder()
+
+        // Feed continuous frames 0, 1, 2, 3 -> all 4 must decode into IOSurface-backed BGRA buffers!
+        for idx in 0..<4 {
+            let f = collector.frames[idx]
+            let frame = VelaDecodedVideoFrame(
+                gopId: 1,
+                frameId: UInt32(idx + 1),
+                ptsUs: UInt64(idx) * 16_666,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: f.isKey ? 0x01 : 0x00,
+                annexB: f.annexB
+            )
+            let outcome = decoder.decode(frame)
+            if case let .decoded(pb, isTenBit) = outcome {
+                XCTAssertFalse(isTenBit)
+                XCTAssertEqual(CVPixelBufferGetWidth(pb), Int(width))
+                XCTAssertEqual(CVPixelBufferGetHeight(pb), Int(height))
+                XCTAssertNotNil(CVPixelBufferGetIOSurface(pb), "Decoded frame must be zero-copy IOSurface-backed")
+            } else {
+                XCTFail("Expected continuous frame \(idx) to decode cleanly, got \(outcome)")
+            }
+        }
+        XCTAssertEqual(decoder.decodedFrameCount, 4)
+        XCTAssertEqual(decoder.decodeErrorCount, 0)
+
+        // Simulate WAN dropped reference P-frame #5 (index 4 skipped): feed frame #6 (index 5)!
+        // Must detect the continuity gap BEFORE feeding broken P-frame to VideoToolbox (0 decode errors!).
+        let skippedAfterGap = VelaDecodedVideoFrame(
+            gopId: 1,
+            frameId: 6,
+            ptsUs: 5 * 16_666,
+            width: UInt16(width),
+            height: UInt16(height),
+            codec: .hevc,
+            flags: 0x00,
+            annexB: collector.frames[5].annexB
+        )
+        if case .needsKeyframe = decoder.decode(skippedAfterGap) {
+            // Expected: caught cleanly without triggering -12909!
+        } else {
+            XCTFail("Expected continuity guard to return .needsKeyframe on skipped reference frame")
+        }
+        XCTAssertEqual(decoder.continuityGapCount, 1)
+        XCTAssertEqual(decoder.decodeErrorCount, 0)
+
+        // Recovery on GOP 2 IDR (index 6) + subsequent P-frame (index 7) -> immediate clean decode!
+        for idx in 6..<8 {
+            let f = collector.frames[idx]
+            let frame = VelaDecodedVideoFrame(
+                gopId: 2,
+                frameId: UInt32(idx + 1),
+                ptsUs: UInt64(idx) * 16_666,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: f.isKey ? 0x01 : 0x00,
+                annexB: f.annexB
+            )
+            if case .decoded = decoder.decode(frame) {
+                // Cleanly recovered!
+            } else {
+                XCTFail("Expected clean recovery on GOP 2 frame \(idx)")
+            }
+        }
+        XCTAssertEqual(decoder.decodedFrameCount, 6)
+        XCTAssertEqual(decoder.decodeErrorCount, 0)
+    }
+}

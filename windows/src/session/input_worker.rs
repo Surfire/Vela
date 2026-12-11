@@ -201,6 +201,7 @@ impl SessionInputState {
                         down: false,
                         use_current_pos,
                     });
+                    let mut allow_auto_follow = true;
                     if button == MouseButton::Left
                         && let Some(down_px) = self.left_down_px.take()
                     {
@@ -216,9 +217,13 @@ impl SessionInputState {
                         };
                         if is_non_drag_click(down_px, up_px) {
                             platform.probe_editable_focus_after_click(up_px.0, up_px.1, bounds);
+                        } else {
+                            // Drag gestures (e.g. intentionally dragging a window onto the physical
+                            // monitor) must not trigger auto-follow pull-back.
+                            allow_auto_follow = false;
                         }
                     }
-                    if !is_locked_flag.load(Ordering::Relaxed) {
+                    if allow_auto_follow && !is_locked_flag.load(Ordering::Relaxed) {
                         trigger_auto_follow = true;
                     }
                 }

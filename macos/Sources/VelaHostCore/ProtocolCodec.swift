@@ -537,8 +537,58 @@ public enum ProtocolCodec {
         encodeJSON(["Ping": ["ts_us": tsUs]])
     }
 
+    public static func audioControl(enabled: Bool) -> Data? {
+        encodeJSON(["AudioControl": ["enabled": enabled]])
+    }
+
     public static func audioMicControl(micEnabled: Bool) -> Data? {
         encodeJSON(["AudioMicControl": ["mic_enabled": micEnabled]])
+    }
+
+    public static func setOrientation(
+        orientation: VelaOrientation,
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8
+    ) -> Data? {
+        encodeJSON([
+            "SetOrientation": [
+                "orientation": orientation.rawValue,
+                "width": width,
+                "height": height,
+                "scale": scale,
+            ]
+        ])
+    }
+
+    public static func confirmFocusBorrow(
+        xNorm: Double,
+        yNorm: Double,
+        button: VelaMouseButton = .left
+    ) -> Data? {
+        encodeJSON([
+            "Input": [
+                "ConfirmFocusBorrow": [
+                    "x_norm": xNorm,
+                    "y_norm": yNorm,
+                    "button": button.rawValue,
+                ]
+            ]
+        ])
+    }
+
+    public static func switchSpace(direction: Int8) -> Data? {
+        encodeJSON(["SwitchSpace": ["direction": direction]])
+    }
+
+    public static func pinchZoom(scaleDelta: Double, xNorm: Double, yNorm: Double) -> Data? {
+        encodeJSON([
+            "PinchZoom": [
+                "scale_delta": scaleDelta,
+                "x_norm": xNorm,
+                "y_norm": yNorm,
+            ]
+        ])
     }
 
     public static func helloAck(
@@ -833,4 +883,121 @@ public enum ProtocolCodec {
             ]
         ])
     }
+
+    /// Decodes Host -> Client `ControlMessage` JSON frames for macOS Desktop Viewer.
+    public static func decodeHostControl(_ data: Data) -> VelaHostControlMessage? {
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        if let str = raw as? String {
+            return str == "Disconnect" ? .disconnect : nil
+        }
+        guard let dict = raw as? [String: Any], let (key, val) = dict.first else {
+            return nil
+        }
+        switch key {
+        case "HelloAck":
+            guard let o = val as? [String: Any] else { return nil }
+            return .helloAck(
+                hostName: o["host_name"] as? String ?? "",
+                displayWidth: UInt16(max(0, min(Int(UInt16.max), (o["display_width"] as? NSNumber)?.intValue ?? 0))),
+                displayHeight: UInt16(max(0, min(Int(UInt16.max), (o["display_height"] as? NSNumber)?.intValue ?? 0))),
+                scale: UInt8(max(1, min(3, (o["scale"] as? NSNumber)?.intValue ?? 1))),
+                orientation: VelaOrientation(rawValue: o["orientation"] as? String ?? "Landscape") ?? .landscape,
+                activeCodec: VelaVideoCodec(rawValue: o["active_codec"] as? String ?? "Hevc") ?? .hevc
+            )
+
+        case "HostCapabilities":
+            guard let o = val as? [String: Any] else { return nil }
+            return .hostCapabilities(
+                hostOs: (o["host_os"] as? String ?? "unknown").lowercased(),
+                audioSupported: (o["audio_supported"] as? Bool) ?? false,
+                p2pEndpointId: o["p2p_endpoint_id"] as? String ?? "",
+                fileTransferSupported: (o["file_transfer_supported"] as? Bool) ?? false
+            )
+
+        case "DisplayChanged":
+            guard let o = val as? [String: Any] else { return nil }
+            return .displayChanged(
+                width: UInt16(max(0, min(Int(UInt16.max), (o["width"] as? NSNumber)?.intValue ?? 0))),
+                height: UInt16(max(0, min(Int(UInt16.max), (o["height"] as? NSNumber)?.intValue ?? 0))),
+                scale: UInt8(max(1, min(3, (o["scale"] as? NSNumber)?.intValue ?? 1))),
+                orientation: VelaOrientation(rawValue: o["orientation"] as? String ?? "Landscape") ?? .landscape,
+                colorPrimaries: o["color_primaries"] as? String,
+                colorTransfer: o["color_transfer"] as? String
+            )
+
+        case "Pong":
+            guard let o = val as? [String: Any] else { return nil }
+            return .pong(
+                tsUs: (o["ts_us"] as? NSNumber)?.uint64Value ?? 0,
+                rttUs: UInt32(max(0, min(Int64(UInt32.max), (o["rtt_us"] as? NSNumber)?.int64Value ?? 0))),
+                fps: UInt8(max(0, min(Int(UInt8.max), (o["fps"] as? NSNumber)?.intValue ?? 0))),
+                bitrateKbps: UInt32(max(0, min(Int64(UInt32.max), (o["bitrate_kbps"] as? NSNumber)?.int64Value ?? 0)))
+            )
+
+        case "ClipboardPush":
+            guard let o = val as? [String: Any] else { return nil }
+            return .clipboardPush(text: o["text"] as? String ?? "")
+
+        case "ClipboardImage":
+            guard let o = val as? [String: Any] else { return nil }
+            return .clipboardImage(
+                mime: o["mime"] as? String ?? "image/png",
+                dataBase64: o["data_base64"] as? String ?? "",
+                contentHash: o["content_hash"] as? String ?? ""
+            )
+
+        case "FocusRequiredNotice":
+            guard let o = val as? [String: Any] else { return nil }
+            return .focusRequiredNotice(
+                reason: o["reason"] as? String ?? "目标电脑物理键鼠活跃中",
+                xNorm: (o["x_norm"] as? NSNumber)?.doubleValue ?? 0.5,
+                yNorm: (o["y_norm"] as? NSNumber)?.doubleValue ?? 0.5
+            )
+
+        case "ScreenLockState":
+            guard let o = val as? [String: Any] else { return nil }
+            return .screenLockState(
+                locked: (o["locked"] as? Bool) ?? false,
+                screenSharingAvailable: (o["screen_sharing_available"] as? Bool) ?? false,
+                suggestedUsername: o["suggested_username"] as? String ?? ""
+            )
+
+        default:
+            return nil
+        }
+    }
+}
+
+/// Typed Host -> Client control messages consumed by macOS Desktop Viewer.
+public enum VelaHostControlMessage: Sendable, Equatable {
+    case helloAck(
+        hostName: String,
+        displayWidth: UInt16,
+        displayHeight: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation,
+        activeCodec: VelaVideoCodec
+    )
+    case hostCapabilities(
+        hostOs: String,
+        audioSupported: Bool,
+        p2pEndpointId: String,
+        fileTransferSupported: Bool
+    )
+    case displayChanged(
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation,
+        colorPrimaries: String?,
+        colorTransfer: String?
+    )
+    case pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32)
+    case clipboardPush(text: String)
+    case clipboardImage(mime: String, dataBase64: String, contentHash: String)
+    case focusRequiredNotice(reason: String, xNorm: Double, yNorm: Double)
+    case screenLockState(locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)
+    case disconnect
 }

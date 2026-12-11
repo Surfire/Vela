@@ -46,9 +46,9 @@ pub use usb_bridge::{
 pub const REF_FRAME_STALL_MS: u64 = 200;
 /// Max time a disposable non-reference video frame may remain queued before being reset.
 pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
-/// Max out-of-order video frames buffered within a GOP to heal minor Wi-Fi/120fps stream
+/// Max out-of-order video frames buffered within a GOP to heal Wi-Fi/Tailscale 120fps stream
 /// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
-pub const MAX_VIDEO_REORDER_FRAMES: usize = 16;
+pub const MAX_VIDEO_REORDER_FRAMES: usize = 32;
 /// Minimum & maximum reorder gap timeout for unconfirmed/reference video frames.
 /// Confirmed disposable drops skip in 0ms via `disposable_skip_rx`; reference frames are
 /// allowed `3 * RTT` clamped to `[80ms, 200ms]` so normal 1-RTT QUIC retransmissions on

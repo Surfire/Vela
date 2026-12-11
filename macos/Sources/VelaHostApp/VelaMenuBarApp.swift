@@ -397,7 +397,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     func openDesktopViewer() {
-        VelaDesktopViewerWindowController.shared.show()
+        VelaDesktopViewerWindowController.shared.show(localHostFingerprint: fingerprint)
     }
 
     func openScreenRecordingSettings() {

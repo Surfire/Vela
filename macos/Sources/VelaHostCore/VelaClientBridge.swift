@@ -93,6 +93,62 @@ public struct VelaDecodedStillFrame: Sendable, Equatable {
     }
 }
 
+/// Decoded remote cursor update from `VELA_CLIENT_EVENT_CURSOR_UPDATE`
+/// (`30-byte big-endian CursorUpdateHeader + optional PNG bytes`).
+public struct VelaDecodedCursorUpdate: Sendable, Equatable {
+    public static let headerLength: Int = 30
+
+    public let visible: Bool
+    public let hasImage: Bool
+    public let hotX: UInt16
+    public let hotY: UInt16
+    public let width: UInt16
+    public let height: UInt16
+    public let xNorm: Float
+    public let yNorm: Float
+    public let shapeHash: UInt64
+    public let pngData: Data
+
+    public static func decode(_ data: Data) -> VelaDecodedCursorUpdate? {
+        guard data.count >= headerLength else { return nil }
+        return data.withUnsafeBytes { raw -> VelaDecodedCursorUpdate? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let visible = base[0] != 0
+            let hasImage = base[1] != 0
+            let hotX = (UInt16(base[2]) << 8) | UInt16(base[3])
+            let hotY = (UInt16(base[4]) << 8) | UInt16(base[5])
+            let width = (UInt16(base[6]) << 8) | UInt16(base[7])
+            let height = (UInt16(base[8]) << 8) | UInt16(base[9])
+            let xBits = (UInt32(base[10]) << 24) | (UInt32(base[11]) << 16) | (UInt32(base[12]) << 8) | UInt32(base[13])
+            let yBits = (UInt32(base[14]) << 24) | (UInt32(base[15]) << 16) | (UInt32(base[16]) << 8) | UInt32(base[17])
+            var shapeHash: UInt64 = 0
+            for i in 18..<26 {
+                shapeHash = (shapeHash << 8) | UInt64(base[i])
+            }
+            let imgLen = (UInt32(base[26]) << 24) | (UInt32(base[27]) << 16) | (UInt32(base[28]) << 8) | UInt32(base[29])
+            let available = data.count - headerLength
+            let pngBytes: Data
+            if hasImage && imgLen > 0 && Int(imgLen) <= available {
+                pngBytes = Data(bytes: base.advanced(by: headerLength), count: Int(imgLen))
+            } else {
+                pngBytes = Data()
+            }
+            return VelaDecodedCursorUpdate(
+                visible: visible,
+                hasImage: hasImage && !pngBytes.isEmpty,
+                hotX: hotX,
+                hotY: hotY,
+                width: width,
+                height: height,
+                xNorm: Float(bitPattern: xBits),
+                yNorm: Float(bitPattern: yBits),
+                shapeHash: shapeHash,
+                pngData: pngBytes
+            )
+        }
+    }
+}
+
 /// High-level typed events emitted by `VelaClientBridge`.
 public enum VelaClientEvent: Sendable {
     case connected(remote: String, fingerprint: String)

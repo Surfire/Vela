@@ -42,7 +42,9 @@ use crate::display::DisplayModeStatus;
 use crate::display::vdd::{DisplayPlacement, VirtualDisplayResult, VirtualDisplaySpec};
 use crate::lock_screen::LockStateSnapshot;
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
-use crate::windows_mgr::{select_auto_follow_window_ids, should_auto_follow_hwnd};
+use crate::windows_mgr::{
+    select_activated_follow_window_id, select_auto_follow_window_ids, should_auto_follow_hwnd,
+};
 use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
@@ -66,7 +68,7 @@ pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Target frame cadence for the Winlogon GDI lock-screen still fallback (~6 FPS).
 pub const LOCK_GDI_FALLBACK_INTERVAL: Duration = Duration::from_millis(166);
 /// Debounce delay after a remote click/key/shortcut before checking for newly opened windows.
-pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(300);
+pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(220);
 
 /// Shared handle allowing the desktop UI/tray to disconnect the active session cleanly.
 #[derive(Clone, Default)]
@@ -169,6 +171,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn switch_space(&self, direction: i8);
     fn pinch_zoom(&self, scale_delta: f32, x_norm: f32, y_norm: f32);
     fn list_windows(&self) -> Vec<WindowInfo>;
+    fn foreground_window_id(&self) -> Option<u32> {
+        None
+    }
     fn pull_window(&self, window_id: u32);
     fn should_auto_follow_window(&self, window_id: u32) -> bool {
         should_auto_follow_hwnd(window_id)
@@ -726,6 +731,7 @@ pub async fn handle_session(
     let is_locked_flag = Arc::new(AtomicBool::new(false));
     let last_remote_input_ms = Arc::new(AtomicU64::new(0));
     let known_window_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
+    let suppressed_return_ids = Arc::new(Mutex::new(HashSet::<u32>::new()));
     let has_vdd_flag = Arc::new(AtomicBool::new(false));
     let profile_store = platform.workspace_profile_store();
     let telemetry = platform.telemetry();
@@ -773,6 +779,7 @@ pub async fn handle_session(
         let plat_af = Arc::clone(&platform);
         let sent_icons_af = Arc::clone(&sent_icon_bundles);
         let known_af = Arc::clone(&known_window_ids);
+        let suppressed_af = Arc::clone(&suppressed_return_ids);
         let last_remote_af = Arc::clone(&last_remote_input_ms);
         let locked_af = Arc::clone(&is_locked_flag);
         let vdd_af = Arc::clone(&has_vdd_flag);
@@ -808,9 +815,11 @@ pub async fn handle_session(
 
                 let plat_scan = Arc::clone(&plat_af);
                 let known_scan = Arc::clone(&known_af);
+                let suppressed_scan = Arc::clone(&suppressed_af);
                 let pulled_any = tokio::task::spawn_blocking(move || {
                     let windows = plat_scan.list_windows();
-                    let candidates = {
+                    let fg_wid = plat_scan.foreground_window_id();
+                    let mut candidates = {
                         let Ok(mut known) = known_scan.lock() else {
                             return false;
                         };
@@ -826,6 +835,22 @@ pub async fn handle_session(
                         }
                         ids
                     };
+                    if let Ok(mut suppressed) = suppressed_scan.lock() {
+                        // Keep explicit return suppression only while that window stays foreground;
+                        // once focus moves away and the user clicks it in the taskbar later, pull it.
+                        suppressed.retain(|&id| fg_wid == Some(id));
+                        if let Some(activated) = select_activated_follow_window_id(
+                            &windows,
+                            fg_wid,
+                            &suppressed,
+                            remote_active,
+                            local_hid_idle,
+                            has_vdd,
+                        ) && !candidates.contains(&activated)
+                        {
+                            candidates.push(activated);
+                        }
+                    }
                     let mut pulled = false;
                     for wid in candidates {
                         if plat_scan.should_auto_follow_window(wid) {
@@ -1666,6 +1691,9 @@ pub async fn handle_session(
                     });
                 }
                 ControlMessage::PullWindow { window_id } => {
+                    if let Ok(mut suppressed) = suppressed_return_ids.lock() {
+                        suppressed.remove(&window_id);
+                    }
                     let plat_w = Arc::clone(&platform);
                     let _ = tokio::task::spawn_blocking(move || plat_w.pull_window(window_id)).await;
                     push_window_list_and_icons(
@@ -1678,6 +1706,9 @@ pub async fn handle_session(
                     .await?;
                 }
                 ControlMessage::ReturnWindow { window_id } => {
+                    if let Ok(mut suppressed) = suppressed_return_ids.lock() {
+                        suppressed.insert(window_id);
+                    }
                     let plat_w = Arc::clone(&platform);
                     let _ =
                         tokio::task::spawn_blocking(move || plat_w.return_window(window_id)).await;
@@ -1691,6 +1722,13 @@ pub async fn handle_session(
                     .await?;
                 }
                 ControlMessage::ReturnAllWindows => {
+                    if let Ok(known) = known_window_ids.lock()
+                        && let Ok(mut suppressed) = suppressed_return_ids.lock()
+                    {
+                        for &wid in known.iter() {
+                            suppressed.insert(wid);
+                        }
+                    }
                     let plat_w = Arc::clone(&platform);
                     let _ = tokio::task::spawn_blocking(move || plat_w.return_all_windows()).await;
                     push_window_list_and_icons(
@@ -2063,6 +2101,7 @@ mod tests {
         audio_on: AtomicBool,
         cursor_on: AtomicBool,
         windows_list: Mutex<Vec<WindowInfo>>,
+        foreground_wid: Mutex<Option<u32>>,
         blocked_auto_follow_ids: Mutex<HashSet<u32>>,
         pulled: Mutex<Vec<u32>>,
         returned_all_count: AtomicUsize,
@@ -2113,6 +2152,7 @@ mod tests {
                     display_index: 0,
                     is_on_virtual_display: true,
                 }]),
+                foreground_wid: Mutex::new(None),
                 blocked_auto_follow_ids: Mutex::new(HashSet::new()),
                 pulled: Mutex::new(Vec::new()),
                 returned_all_count: AtomicUsize::new(0),
@@ -2195,6 +2235,9 @@ mod tests {
         fn list_windows(&self) -> Vec<WindowInfo> {
             self.windows_list.lock().unwrap().clone()
         }
+        fn foreground_window_id(&self) -> Option<u32> {
+            *self.foreground_wid.lock().unwrap()
+        }
         fn pull_window(&self, window_id: u32) {
             self.pulled.lock().unwrap().push(window_id);
             for w in self.windows_list.lock().unwrap().iter_mut() {
@@ -2212,7 +2255,14 @@ mod tests {
                     .unwrap()
                     .contains(&window_id)
         }
-        fn return_window(&self, _window_id: u32) {}
+        fn return_window(&self, window_id: u32) {
+            for w in self.windows_list.lock().unwrap().iter_mut() {
+                if w.window_id == window_id {
+                    w.is_on_virtual_display = false;
+                    w.display_index = 1;
+                }
+            }
+        }
         fn return_all_windows(&self) {
             self.returned_all_count.fetch_add(1, Ordering::SeqCst);
         }
@@ -3514,6 +3564,204 @@ mod tests {
             .await
             .unwrap();
         srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn taskbar_click_pulls_existing_primary_window_and_disconnect_restores_all() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let platform = Arc::new(MockPlatform::new());
+        // Pre-existing window already open on the physical primary monitor BEFORE session starts.
+        platform.windows_list.lock().unwrap().push(WindowInfo {
+            window_id: 401,
+            pid: 7001,
+            app_name: "Chrome".into(),
+            bundle_id: "chrome.exe".into(),
+            title: "Main Monitor Browser".into(),
+            display_index: 1,
+            is_on_virtual_display: false,
+        });
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "MacBook Pro".into(),
+                width: 3840,
+                height: 2160,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        let _ = client.recv_control().await.unwrap(); // HelloAck
+        let _ = client.recv_control().await.unwrap(); // HostCapabilities
+        let _ = client.recv_control().await.unwrap(); // ScreenLockState
+
+        // Existing window 401 was seeded into `known_window_ids` on Hello, so it is NOT pulled yet.
+        assert!(platform.pulled.lock().unwrap().is_empty());
+
+        // Simulate user clicking Chrome's taskbar icon on the virtual display:
+        // Windows activates existing primary-monitor window 401 as the foreground window.
+        *platform.foreground_wid.lock().unwrap() = Some(401);
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.35,
+                y_norm: 0.98,
+                button: MouseButton::Left,
+                down: true,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.35,
+                y_norm: 0.98,
+                button: MouseButton::Left,
+                down: false,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+
+        let pushed_list = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let msg = client.recv_control().await.unwrap();
+                if matches!(msg, ControlMessage::WindowListResponse { .. }) {
+                    break msg;
+                }
+            }
+        })
+        .await
+        .expect("activated window pull WindowListResponse timeout");
+        assert!(matches!(
+            pushed_list,
+            ControlMessage::WindowListResponse { ref windows }
+                if windows.iter().any(|w| w.window_id == 401 && w.is_on_virtual_display)
+        ));
+        assert_eq!(*platform.pulled.lock().unwrap(), vec![401]);
+
+        // Explicitly returning window 401 suppresses pulling it back while it stays foreground.
+        client
+            .send_control(&ControlMessage::ReturnWindow { window_id: 401 })
+            .await
+            .unwrap();
+        let returned_list = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let msg = client.recv_control().await.unwrap();
+                if matches!(msg, ControlMessage::WindowListResponse { .. }) {
+                    break msg;
+                }
+            }
+        })
+        .await
+        .expect("return window WindowListResponse timeout");
+        assert!(matches!(
+            returned_list,
+            ControlMessage::WindowListResponse { ref windows }
+                if windows.iter().any(|w| w.window_id == 401 && !w.is_on_virtual_display)
+        ));
+
+        // A click while 401 is still foreground must respect suppression and NOT re-pull 401.
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.5,
+                y_norm: 0.5,
+                button: MouseButton::Left,
+                down: true,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.5,
+                y_norm: 0.5,
+                button: MouseButton::Left,
+                down: false,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!(*platform.pulled.lock().unwrap(), vec![401]);
+
+        // Once foreground moves away and user clicks another primary window (402) via drag (>8px),
+        // drag release must NOT trigger auto-follow pull-back.
+        platform.windows_list.lock().unwrap().push(WindowInfo {
+            window_id: 402,
+            pid: 7002,
+            app_name: "Code".into(),
+            bundle_id: "code.exe".into(),
+            title: "Drag Target".into(),
+            display_index: 1,
+            is_on_virtual_display: false,
+        });
+        // First click with no foreground window clears suppression for 401 and seeds 402 into known.
+        *platform.foreground_wid.lock().unwrap() = None;
+        client
+            .send_control(&ControlMessage::WindowListRequest)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let msg = client.recv_control().await.unwrap();
+                if matches!(msg, ControlMessage::WindowListResponse { .. }) {
+                    break msg;
+                }
+            }
+        })
+        .await
+        .expect("window list seed timeout");
+        *platform.foreground_wid.lock().unwrap() = Some(402);
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.2,
+                y_norm: 0.2,
+                button: MouseButton::Left,
+                down: true,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Input(InputEvent::PointerButton {
+                x_norm: 0.7,
+                y_norm: 0.2,
+                button: MouseButton::Left,
+                down: false,
+                use_current_pos: false,
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!(*platform.pulled.lock().unwrap(), vec![401]);
+
+        // Disconnect must automatically restore all pulled windows back to the physical monitor.
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        assert_eq!(platform.returned_all_count.load(Ordering::SeqCst), 1);
         server.close();
     }
 

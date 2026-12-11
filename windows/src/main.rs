@@ -434,6 +434,10 @@ impl HostPlatform for LiveWindowsPlatform {
         self.windows_mgr.list_windows(bounds)
     }
 
+    fn foreground_window_id(&self) -> Option<u32> {
+        vela_win::windows_mgr::foreground_window_id()
+    }
+
     fn pull_window(&self, window_id: u32) {
         let bounds = self.resolved_monitor_bounds();
         self.windows_mgr.pull_window(window_id, bounds);
