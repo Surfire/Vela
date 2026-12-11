@@ -316,6 +316,52 @@ class CollapsedHandleGestureTest {
         assertEquals(0, activeQuickSwitcherIndex(itemsV05))
     }
 
+    @Test
+    fun expandedDockSupportsSwipeUpQuickSwitcherHorizontalSpaceSwipeAndUnblockedButtonTaps() {
+        val sm = ExpandedDockGestureStateMachine(thresholds)
+        val portraitStep = thresholds.scrubStepPx(isLandscape = false)
+
+        // 1. Tap with small jitter MUST stay unlatched so child dock buttons click normally
+        sm.onPointerDown(195f, 780f)
+        assertEquals(
+            CollapsedHandleGestureEvent.None,
+            sm.onPointerMove(201f, 774f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
+        )
+        assertFalse(sm.isGestureLatched)
+        assertEquals(CollapsedHandleGestureEvent.None, sm.onPointerUp())
+
+        // 2. Horizontal swipe >= 48dp latches SPACE_SWIPED and emits SwitchSpace
+        sm.onPointerDown(195f, 780f)
+        val spaceEv = sm.onPointerMove(140f, 775f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
+        assertEquals(CollapsedHandleGestureEvent.SwitchSpace(+1), spaceEv)
+        assertTrue(sm.isGestureLatched)
+        assertEquals(CollapsedHandleGestureEvent.None, sm.onPointerUp())
+
+        // 3. Upward swipe >= 28dp latches SCRUBBING_SWITCHER anchored at active index 1, scrubs to index 3, and commits
+        sm.onPointerDown(195f, 780f)
+        val openEv = sm.onPointerMove(195f, 745f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertTrue(sm.isGestureLatched)
+        assertEquals(1.0f, openEv.continuousIndex, 0.001f)
+        assertEquals(1, openEv.selectedIndex)
+        assertFalse(openEv.inCancelZone)
+
+        val rightEv = sm.onPointerMove(195f + portraitStep * 2f, 730f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(3.0f, rightEv.continuousIndex, 0.001f)
+        assertEquals(3, rightEv.selectedIndex)
+        assertEquals(CollapsedHandleGestureEvent.SwitcherCommitted(3), sm.onPointerUp())
+
+        // 4. Dragging back down into cancel zone (< 16dp above start) cancels cleanly on release
+        sm.onPointerDown(195f, 780f)
+        sm.onPointerMove(195f, 745f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
+        val cancelEv = sm.onPointerMove(240f, 772f, initialIndex = 1, stepPx = portraitStep, itemCount = 4, containerWidth = 390f)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertTrue(cancelEv.inCancelZone)
+        assertNull(cancelEv.selectedIndex)
+        assertEquals(CollapsedHandleGestureEvent.SwitcherCancelled, sm.onPointerUp())
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
         override fun getAll(): MutableMap<String, *> = HashMap(data)

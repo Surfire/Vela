@@ -67,10 +67,12 @@ public final class MacOSSpaceSwitcher: @unchecked Sendable {
 
     /// Smallest non-zero 16.16 fixed-point progress avoids visual bounce while preserving direction.
     public static let minimalSwipeProgress: Double = 0.000016
-    /// High fling velocity commits the transition cleanly with minimal bitrate-burning slide blur.
-    public static let modernFlingVelocity: Double = 2000.0
-    public static let legacyFlingVelocity: Double = 2000.0
-    public static let predictionTtlSec: TimeInterval = 0.75
+    /// Natural animated slide fling velocity: reliably commits Space switches on high-DPI Retina
+    /// displays while preserving macOS's native smooth sliding Space transition (unlike `2000+`
+    /// instant-jump flings that skip animation).
+    public static let modernFlingVelocity: Double = 85.0
+    public static let legacyFlingVelocity: Double = 60.0
+    public static let predictionTtlSec: TimeInterval = 0.90
 
     private let lock = NSLock()
     private var predictions: [String: SpacePrediction] = [:]

@@ -3795,11 +3795,16 @@ final class VelaHostCoreTests: XCTestCase {
             MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: 2, predictedAgeSec: 0.2, direction: 1),
             .blockedAtBoundary
         )
-        // Once prediction expires (>= 0.75s), revert to authoritative currentIndex.
+        // Once prediction expires (>= 0.90s), revert to authoritative currentIndex.
         XCTAssertEqual(
-            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: 2, predictedAgeSec: 0.9, direction: 1),
+            MacOSSpaceSwitcher.planSpaceSwitchStep(spaceCount: 3, currentIndex: 0, predictedIndex: 2, predictedAgeSec: 1.0, direction: 1),
             .proceed(targetIndex: 1)
         )
+        // Animated slide velocities stay strictly below the 2000+ instant-jump threshold so macOS preserves its native slide animation.
+        XCTAssertLessThan(MacOSSpaceSwitcher.modernFlingVelocity, 200.0)
+        XCTAssertGreaterThanOrEqual(MacOSSpaceSwitcher.modernFlingVelocity, 60.0)
+        XCTAssertLessThan(MacOSSpaceSwitcher.legacyFlingVelocity, 200.0)
+        XCTAssertGreaterThanOrEqual(MacOSSpaceSwitcher.legacyFlingVelocity, 40.0)
     }
 
     func testLiveMacOSSpaceSwitchRoundTripWhenOptedIn() throws {
@@ -3819,7 +3824,7 @@ final class VelaHostCoreTests: XCTestCase {
         let dir: Int8 = (before.currentIndex < before.spaceIds.count - 1) ? 1 : -1
         let hidBefore = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
         XCTAssertTrue(engine.switchSpace(direction: dir, displayBounds: mainBounds, displayID: mainID))
-        Thread.sleep(forTimeInterval: 0.55)
+        Thread.sleep(forTimeInterval: 0.65)
 
         let mid = try XCTUnwrap(MacOSSpaceSwitcher.queryDisplaySpaces(for: mainID))
         let hidAfter = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
@@ -3830,7 +3835,7 @@ final class VelaHostCoreTests: XCTestCase {
 
         // Switch immediately back (within prediction TTL!) to also verify burst-safe reversal.
         XCTAssertTrue(engine.switchSpace(direction: -dir, displayBounds: mainBounds, displayID: mainID))
-        Thread.sleep(forTimeInterval: 0.65)
+        Thread.sleep(forTimeInterval: 0.75)
         let restored = try XCTUnwrap(MacOSSpaceSwitcher.queryDisplaySpaces(for: mainID))
         XCTAssertEqual(restored.spaceIds[restored.currentIndex], before.spaceIds[before.currentIndex], "Active Space should return to original")
     }

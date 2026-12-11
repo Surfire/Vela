@@ -9,7 +9,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,14 +31,24 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -49,7 +60,6 @@ import app.vela.android.MacWindowItem
 import app.vela.android.input.AppAwareShortcutPresets
 import app.vela.android.input.VelaShortcut
 import app.vela.android.session.SessionUiState
-import kotlin.math.abs
 
 /**
  * Whisper-quiet auto-fading ambient link/sharpness pill (e.g. `120Hz · 直连` / `4:4:4 锐化`).
@@ -125,6 +135,7 @@ fun BoxScope.SessionBottomDockBar(
     onSwitchSpace: (direction: Int) -> Unit
 ) {
     val composeView = LocalView.current
+    val density = LocalDensity.current
     val imeVisible = uiState.imeVisible
     val quickSwitcherItems = remember(
         uiState.activeHostId,
@@ -139,13 +150,49 @@ fun BoxScope.SessionBottomDockBar(
         buildQuickSwitcherItems(uiState)
     }
 
+    val latestItems by rememberUpdatedState(quickSwitcherItems)
+    val latestOnQuickSwitcherOpened by rememberUpdatedState(onQuickSwitcherOpened)
+    val latestOnSwitchSpace by rememberUpdatedState(onSwitchSpace)
+    val latestOnSelectSwitcherItem by rememberUpdatedState<(QuickSwitcherItem) -> Unit> { picked ->
+        when (picked) {
+            is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
+            is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.displayId)
+        }
+    }
+
+    var showExpandedSwitcher by remember { mutableStateOf(false) }
+    var expandedScrubState by remember { mutableStateOf(QuickSwitcherScrubUiState(0f, null, false)) }
+    var rootOriginX by remember { mutableFloatStateOf(0f) }
+    var rootOriginY by remember { mutableFloatStateOf(0f) }
+    var expandedRowOriginX by remember { mutableFloatStateOf(0f) }
+    var expandedRowOriginY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(uiState.dockExpanded, imeVisible) {
+        if (!uiState.dockExpanded || imeVisible) {
+            showExpandedSwitcher = false
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .fillMaxWidth()
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                val pos = coords.positionInRoot()
+                rootOriginX = pos.x
+                rootOriginY = pos.y
+            }
     ) {
+        val containerW = with(density) { maxWidth.toPx() }
+        val isLandscape = maxWidth > maxHeight
         val isNarrowCover = maxWidth < 380.dp
         val isWideTablet = maxWidth >= 600.dp
+        val expandedThresholds = remember(density.density) {
+            CollapsedHandleGestureThresholds.forDensity(density.density)
+        }
+        val expandedGestureSm = remember(expandedThresholds) {
+            ExpandedDockGestureStateMachine(expandedThresholds)
+        }
+        val expandedScrubStepPx = expandedThresholds.scrubStepPx(isLandscape)
         val dockButtonSize = when {
             isNarrowCover -> 36.dp
             isWideTablet -> 42.dp
@@ -266,6 +313,7 @@ fun BoxScope.SessionBottomDockBar(
             }
 
             // Main Liquid Glass Pill + Detached Collapse Circle
+            // Supports tap (buttons), horizontal swipe (Spaces), AND upward swipe (Mission Control CoverFlow Switcher)
             AnimatedVisibility(
                 visible = uiState.dockExpanded && !imeVisible,
                 enter = fadeIn() + slideInVertically { it / 2 },
@@ -273,41 +321,106 @@ fun BoxScope.SessionBottomDockBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (isNarrowCover) 6.dp else 10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (isNarrowCover) 6.dp else 10.dp),
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            val pos = coords.positionInRoot()
+                            expandedRowOriginX = pos.x - rootOriginX
+                            expandedRowOriginY = pos.y - rootOriginY
+                        }
+                        .pointerInput(containerW, expandedThresholds, expandedScrubStepPx) {
+                            awaitEachGesture {
+                                // Observe in Initial pass WITHOUT consuming DOWN/small moves so child
+                                // clickable buttons still get instant native taps & ripples.
+                                val down = awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial
+                                )
+                                val downContainerX = expandedRowOriginX + down.position.x
+                                val downContainerY = expandedRowOriginY + down.position.y
+                                expandedGestureSm.onPointerDown(downContainerX, downContainerY)
+
+                                var switcherOpened = false
+                                var lastScrubIdx: Int? = null
+                                var pointerUpHandled = false
+
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                        ?: event.changes.firstOrNull()
+                                    if (change == null) break
+
+                                    val containerX = expandedRowOriginX + change.position.x
+                                    val containerY = expandedRowOriginY + change.position.y
+
+                                    if (!change.pressed) {
+                                        val wasLatched = expandedGestureSm.isGestureLatched
+                                        if (wasLatched) {
+                                            change.consume()
+                                        }
+                                        val upEvent = expandedGestureSm.onPointerUp()
+                                        if (upEvent is CollapsedHandleGestureEvent.SwitcherCommitted) {
+                                            val picked = latestItems.getOrNull(upEvent.selectedIndex)
+                                            if (picked != null) {
+                                                VelaHaptics.confirm(composeView)
+                                                latestOnSelectSwitcherItem(picked)
+                                            }
+                                        }
+                                        pointerUpHandled = true
+                                        break
+                                    }
+
+                                    val currentItems = latestItems
+                                    val moveEvent = expandedGestureSm.onPointerMove(
+                                        x = containerX,
+                                        y = containerY,
+                                        initialIndex = activeQuickSwitcherIndex(currentItems),
+                                        stepPx = expandedScrubStepPx,
+                                        itemCount = currentItems.size,
+                                        containerWidth = containerW
+                                    )
+                                    if (expandedGestureSm.isGestureLatched) {
+                                        change.consume()
+                                    }
+
+                                    when (moveEvent) {
+                                        is CollapsedHandleGestureEvent.SwitchSpace -> {
+                                            VelaHaptics.gestureEnd(composeView)
+                                            latestOnSwitchSpace(moveEvent.direction)
+                                        }
+                                        is CollapsedHandleGestureEvent.SwitcherScrubUpdated -> {
+                                            if (!switcherOpened) {
+                                                switcherOpened = true
+                                                latestOnQuickSwitcherOpened()
+                                            }
+                                            showExpandedSwitcher = true
+                                            expandedScrubState = QuickSwitcherScrubUiState(
+                                                continuousIndex = moveEvent.continuousIndex,
+                                                selectedIndex = moveEvent.selectedIndex,
+                                                inCancelZone = moveEvent.inCancelZone
+                                            )
+                                            if (moveEvent.selectedIndex != lastScrubIdx) {
+                                                lastScrubIdx = moveEvent.selectedIndex
+                                                if (moveEvent.selectedIndex != null) {
+                                                    VelaHaptics.tick(composeView)
+                                                }
+                                            }
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+
+                                if (!pointerUpHandled) {
+                                    expandedGestureSm.onPointerCancel()
+                                }
+                                showExpandedSwitcher = false
+                            }
+                        }
                 ) {
                     Surface(
                         color = VelaColors.GlassPill,
                         shape = RoundedCornerShape(26.dp),
-                        border = BorderStroke(1.dp, VelaColors.Hairline),
-                        modifier = Modifier.pointerInput(Unit) {
-                            val thresholdPx = 56.dp.toPx()
-                            var totalDragX = 0f
-                            var triggered = false
-                            detectHorizontalDragGestures(
-                                onDragStart = {
-                                    totalDragX = 0f
-                                    triggered = false
-                                },
-                                onDragEnd = {
-                                    totalDragX = 0f
-                                    triggered = false
-                                },
-                                onDragCancel = {
-                                    totalDragX = 0f
-                                    triggered = false
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    totalDragX += dragAmount
-                                    if (!triggered && abs(totalDragX) >= thresholdPx) {
-                                        triggered = true
-                                        change.consume()
-                                        val direction = if (totalDragX < 0f) +1 else -1
-                                        onSwitchSpace(direction)
-                                        VelaHaptics.gestureEnd(composeView)
-                                    }
-                                }
-                            )
-                        }
+                        border = BorderStroke(1.dp, VelaColors.Hairline)
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -445,6 +558,22 @@ fun BoxScope.SessionBottomDockBar(
                     }
                 }
             }
+        }
+        // Full-Screen Mission Control CoverFlow Preview Carousel triggered from the expanded dock
+        AnimatedVisibility(
+            visible = showExpandedSwitcher && quickSwitcherItems.isNotEmpty(),
+            enter = fadeIn(tween(130)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            QuickSwitcherOverlay(
+                items = quickSwitcherItems,
+                continuousIndex = expandedScrubState.continuousIndex,
+                selectedIndex = expandedScrubState.selectedIndex,
+                inCancelZone = expandedScrubState.inCancelZone,
+                previewThumbnails = previewThumbnails,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 
