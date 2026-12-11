@@ -15,6 +15,7 @@ interface HostSessionTransport<S : Any> {
     fun detachVideoSurface()
     fun sendVideoStreamControl(paused: Boolean): Boolean
     fun sendDisplayTarget(target: String): Boolean
+    fun requestDisplayThumbnails(maxWidth: Int = 384, maxHeight: Int = 240): Boolean = false
     fun sendAudioControl(enabled: Boolean): Boolean
     fun sendAudioMicControl(micEnabled: Boolean): Boolean
     fun requestKeyframe(): Boolean
@@ -33,6 +34,8 @@ class VelaNativeClientTransport(
     override fun detachVideoSurface() = client.detachVideoSurface()
     override fun sendVideoStreamControl(paused: Boolean): Boolean = client.sendVideoStreamControl(paused)
     override fun sendDisplayTarget(target: String): Boolean = client.sendDisplayTarget(target)
+    override fun requestDisplayThumbnails(maxWidth: Int, maxHeight: Int): Boolean =
+        client.requestDisplayThumbnails(maxWidth, maxHeight)
     override fun sendAudioControl(enabled: Boolean): Boolean = client.sendAudioControl(enabled)
     override fun sendAudioMicControl(micEnabled: Boolean): Boolean = client.sendAudioMicControl(micEnabled)
     override fun requestKeyframe(): Boolean = client.requestKeyframe()
@@ -134,6 +137,7 @@ class HostSessionSlot<S : Any>(
     var intentionalDisconnect: Boolean = false
     var surfaceAttached: Boolean = false
     var videoPausedByStandby: Boolean = false
+    var lastDisplayThumbnailRequestMs: Long = -1L
 
     val isConnected: Boolean
         get() = status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY
@@ -196,6 +200,7 @@ class MultiHostSessionHub<S : Any>(
 ) {
     companion object {
         const val MAX_CONCURRENT_HOSTS = 4
+        const val DISPLAY_THUMBNAIL_REQUEST_MIN_INTERVAL_MS = 2_500L
 
         fun createAndroid(): MultiHostSessionHub<Surface> = MultiHostSessionHub(
             isSurfaceValid = { it.isValid },
@@ -420,11 +425,64 @@ class MultiHostSessionHub<S : Any>(
     }
 
     /**
+     * Requests on-demand display preview thumbnails from a single connected v0.6 slot,
+     * throttled to at most once every [minIntervalMs] ms.
+     */
+    fun requestDisplayThumbnailsForSlot(
+        hostId: String,
+        maxWidth: Int = 384,
+        maxHeight: Int = 240,
+        nowMs: Long = System.currentTimeMillis(),
+        minIntervalMs: Long = DISPLAY_THUMBNAIL_REQUEST_MIN_INTERVAL_MS
+    ): Boolean {
+        val slot = slots[hostId] ?: return false
+        if (!slot.isConnected || !slot.supportsV06Controls) return false
+        if (slot.lastDisplayThumbnailRequestMs >= 0L &&
+            nowMs - slot.lastDisplayThumbnailRequestMs < minIntervalMs
+        ) {
+            return false
+        }
+        val sent = slot.transport.requestDisplayThumbnails(maxWidth, maxHeight)
+        if (sent) {
+            slot.lastDisplayThumbnailRequestMs = nowMs
+        }
+        return sent
+    }
+
+    /**
+     * Requests on-demand display preview thumbnails from all connected v0.6 slots
+     * (`supportsV06Controls == true`), throttled per slot to once every [minIntervalMs] ms.
+     */
+    fun requestDisplayThumbnailsFromAllV06Slots(
+        maxWidth: Int = 384,
+        maxHeight: Int = 240,
+        nowMs: Long = System.currentTimeMillis(),
+        minIntervalMs: Long = DISPLAY_THUMBNAIL_REQUEST_MIN_INTERVAL_MS
+    ): Int {
+        var sent = 0
+        for (slot in slots.values) {
+            if (requestDisplayThumbnailsForSlot(
+                    hostId = slot.hostId,
+                    maxWidth = maxWidth,
+                    maxHeight = maxHeight,
+                    nowMs = nowMs,
+                    minIntervalMs = minIntervalMs
+                )
+            ) {
+                sent += 1
+            }
+        }
+        return sent
+    }
+
+    /**
      * Instant warm-standby switch to [targetHostId]:
      * 1. Detaches surface & pauses outgoing active slot (gating `VideoStreamControl` on v0.6).
      * 2. Binds [activeHostId] to [targetHostId].
-     * 3. If incoming slot is connected, attaches [currentSurface], unpauses video (if v0.6),
-     *    requests a fresh IDR keyframe, and restores `AudioControl`.
+     * 3. If incoming slot is connected, attaches [currentSurface] FIRST so the very first IDR
+     *    frame lands directly into the bound `AMediaCodec`, then resumes video (if v0.6).
+     *    Only sends `RequestKeyframe` for legacy v0.5 hosts (or unpaused slots), since v0.6 hosts
+     *    immediately emit a fresh IDR upon `VideoStreamControl(paused = false)`.
      */
     fun switchToHost(
         targetHostId: String,
@@ -455,11 +513,18 @@ class MultiHostSessionHub<S : Any>(
                 attached = target.transport.attachVideoSurface(currentSurface)
                 target.surfaceAttached = attached
             }
-            if (target.supportsV06Controls && target.videoPausedByStandby) {
+            val resumedFromStandby = if (target.supportsV06Controls && target.videoPausedByStandby) {
                 target.transport.sendVideoStreamControl(paused = false)
                 target.videoPausedByStandby = false
+                true
+            } else {
+                false
             }
-            target.transport.requestKeyframe()
+            if (!target.supportsV06Controls) {
+                target.transport.requestKeyframe()
+            } else if (!resumedFromStandby) {
+                target.transport.requestKeyframe()
+            }
             if (target.hostAudioSupported) {
                 target.transport.sendAudioControl(target.audioEnabled)
             }

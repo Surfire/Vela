@@ -741,6 +741,16 @@ class VelaNativeClient internal constructor(
             ).toString()
         )
 
+    fun requestDisplayThumbnails(maxWidth: Int = 384, maxHeight: Int = 240): Boolean =
+        sendControlJson(
+            JSONObject().put(
+                "DisplayThumbnailsRequest",
+                JSONObject()
+                    .put("max_width", maxWidth.coerceIn(64, 1920))
+                    .put("max_height", maxHeight.coerceIn(64, 1080))
+            ).toString()
+        )
+
     fun sendPing(tsUs: Long): Boolean =
         sendControlJson(
             JSONObject().put(

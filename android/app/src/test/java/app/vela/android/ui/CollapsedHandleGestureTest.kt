@@ -42,7 +42,7 @@ class CollapsedHandleGestureTest {
         assertEquals(CollapsedHandleGestureMode.DRAGGING_REPOSITION, sm.mode)
 
         // Drag near far-left top corner -> snaps to LEFT with ratio clamped >= 0.20
-        val moveEv = sm.onPointerMove(12f, 50f, barStartPx = 0f, barSpanPx = 300f, itemCount = 3)
+        val moveEv = sm.onPointerMove(12f, 50f, initialIndex = 0, stepPx = 104f, itemCount = 3)
         assertEquals(CollapsedHandleGestureEvent.DragMoved(12f, 50f), moveEv)
         val commitLeft = sm.onPointerUp(12f, 50f, timeMs = 1700L, containerWidth = 1000f, containerHeight = 1000f)
         assertTrue(commitLeft is CollapsedHandleGestureEvent.RepositionCommitted)
@@ -82,12 +82,12 @@ class CollapsedHandleGestureTest {
 
         // Bottom edge: swipe left (>36dp) -> +1
         sm.onPointerDown(500f, 980f, timeMs = 1000L, edge = DockHandleEdge.BOTTOM)
-        val leftSwipe = sm.onPointerMove(460f, 976f, barStartPx = 200f, barSpanPx = 600f, itemCount = 3)
+        val leftSwipe = sm.onPointerMove(460f, 976f, initialIndex = 1, stepPx = 104f, itemCount = 3)
         assertEquals(CollapsedHandleGestureEvent.SwitchSpace(+1), leftSwipe)
         // Further movement during same gesture does not double-fire
         assertEquals(
             CollapsedHandleGestureEvent.None,
-            sm.onPointerMove(400f, 975f, barStartPx = 200f, barSpanPx = 600f, itemCount = 3)
+            sm.onPointerMove(400f, 975f, initialIndex = 1, stepPx = 104f, itemCount = 3)
         )
         assertEquals(
             CollapsedHandleGestureEvent.None,
@@ -96,101 +96,132 @@ class CollapsedHandleGestureTest {
 
         // Left edge: swipe down (>36dp) -> -1
         sm.onPointerDown(16f, 500f, timeMs = 2000L, edge = DockHandleEdge.LEFT)
-        val downSwipe = sm.onPointerMove(22f, 545f, barStartPx = 200f, barSpanPx = 400f, itemCount = 3)
+        val downSwipe = sm.onPointerMove(22f, 545f, initialIndex = 1, stepPx = 104f, itemCount = 3)
         assertEquals(CollapsedHandleGestureEvent.SwitchSpace(-1), downSwipe)
         sm.onPointerUp(22f, 545f, timeMs = 2120L, containerWidth = 1000f, containerHeight = 1000f)
     }
 
     @Test
-    fun inwardScrubSelectsAndCommitsOrCancelsCleanlyOnReturnToEdge() {
+    fun relativeScrubAnchorsAtCurrentActiveIndexAndFollowsThumbContinuously() {
+        val portraitStep = thresholds.scrubStepPx(isLandscape = false)
+        val landscapeStep = thresholds.scrubStepPx(isLandscape = true)
+        assertEquals(CollapsedHandleGestureThresholds.SCRUB_STEP_PORTRAIT_DP, portraitStep, 0.001f)
+        assertEquals(CollapsedHandleGestureThresholds.SCRUB_STEP_LANDSCAPE_DP, landscapeStep, 0.001f)
+
         val sm = CollapsedHandleGestureStateMachine(thresholds)
 
-        // Bottom edge: swipe UP (>28dp) -> enters SCRUBBING_SWITCHER
-        sm.onPointerDown(500f, 980f, timeMs = 1000L, edge = DockHandleEdge.BOTTOM)
-        val openEv = sm.onPointerMove(500f, 945f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
+        // Start near far-left bottom edge with active item = 2 of 5: MUST anchor at 2.0f (never jump to 0!)
+        sm.onPointerDown(180f, 980f, timeMs = 1000L, edge = DockHandleEdge.BOTTOM)
+        val openEv = sm.onPointerMove(180f, 945f, initialIndex = 2, stepPx = portraitStep, itemCount = 5)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
         assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 1, inCancelZone = false),
-            openEv
-        )
+        assertEquals(2.0f, openEv.continuousIndex, 0.001f)
+        assertEquals(2, openEv.selectedIndex)
+        assertFalse(openEv.inCancelZone)
 
-        // Scrub left to index 0, then right to index 2, then release -> commits index 2
-        val scrubLeft = sm.onPointerMove(370f, 930f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
+        // Continuous half-step right (+52px) -> 2.5f, rounds to 3
+        val halfRight = sm.onPointerMove(180f + portraitStep * 0.5f, 940f, initialIndex = 2, stepPx = portraitStep, itemCount = 5)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(2.5f, halfRight.continuousIndex, 0.001f)
+        assertEquals(3, halfRight.selectedIndex)
+        assertFalse(halfRight.inCancelZone)
+
+        // Scrub far right beyond end -> clamps cleanly at 4.0f (index 4)
+        val clampRight = sm.onPointerMove(180f + portraitStep * 5f, 935f, initialIndex = 2, stepPx = portraitStep, itemCount = 5)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(4.0f, clampRight.continuousIndex, 0.001f)
+        assertEquals(4, clampRight.selectedIndex)
+
+        // Scrub left past start -> clamps cleanly at 0.0f (index 0) and commits 0 on release
+        val clampLeft = sm.onPointerMove(180f - portraitStep * 4f, 935f, initialIndex = 2, stepPx = portraitStep, itemCount = 5)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(0.0f, clampLeft.continuousIndex, 0.001f)
+        assertEquals(0, clampLeft.selectedIndex)
         assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 0, inCancelZone = false),
-            scrubLeft
+            CollapsedHandleGestureEvent.SwitcherCommitted(0),
+            sm.onPointerUp(180f - portraitStep * 4f, 935f, timeMs = 1350L, containerWidth = 1000f, containerHeight = 1000f)
         )
-        val scrubRight = sm.onPointerMove(620f, 930f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 2, inCancelZone = false),
-            scrubRight
-        )
-        val committed = sm.onPointerUp(620f, 930f, timeMs = 1400L, containerWidth = 1000f, containerHeight = 1000f)
-        assertEquals(CollapsedHandleGestureEvent.SwitcherCommitted(2), committed)
 
         // Dragging back toward bottom edge (<16dp inward) enters cancel zone and cancels cleanly on release
         sm.onPointerDown(500f, 980f, timeMs = 2000L, edge = DockHandleEdge.BOTTOM)
-        sm.onPointerMove(500f, 940f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        val cancelZone = sm.onPointerMove(500f, 970f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
+        sm.onPointerMove(500f, 940f, initialIndex = 2, stepPx = portraitStep, itemCount = 5)
+        val cancelZone = sm.onPointerMove(500f + portraitStep, 970f, initialIndex = 2, stepPx = portraitStep, itemCount = 5)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(3.0f, cancelZone.continuousIndex, 0.001f)
+        assertNull(cancelZone.selectedIndex)
+        assertTrue(cancelZone.inCancelZone)
         assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = null, inCancelZone = true),
-            cancelZone
-        )
-        val cancelled = sm.onPointerUp(500f, 970f, timeMs = 2250L, containerWidth = 1000f, containerHeight = 1000f)
-        assertEquals(CollapsedHandleGestureEvent.SwitcherCancelled, cancelled)
-
-        // Right edge: swipe LEFT (>28dp inward) opens vertical Quick Switcher, then scrub Y to index 0
-        sm.onPointerDown(984f, 500f, timeMs = 3000L, edge = DockHandleEdge.RIGHT)
-        val rightOpen = sm.onPointerMove(950f, 500f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 1, inCancelZone = false),
-            rightOpen
-        )
-        val rightScrubUp = sm.onPointerMove(950f, 410f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 0, inCancelZone = false),
-            rightScrubUp
-        )
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherCommitted(0),
-            sm.onPointerUp(950f, 410f, timeMs = 3200L, containerWidth = 1000f, containerHeight = 1000f)
-        )
-
-        // Top edge: swipe DOWN (>28dp inward) opens horizontal Quick Switcher
-        sm.onPointerDown(500f, 16f, timeMs = 4000L, edge = DockHandleEdge.TOP)
-        val topOpen = sm.onPointerMove(500f, 50f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 1, inCancelZone = false),
-            topOpen
-        )
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherCommitted(1),
-            sm.onPointerUp(500f, 50f, timeMs = 4150L, containerWidth = 1000f, containerHeight = 1000f)
-        )
-
-        // Left edge: swipe RIGHT (>28dp inward) opens vertical Quick Switcher
-        sm.onPointerDown(16f, 500f, timeMs = 5000L, edge = DockHandleEdge.LEFT)
-        val leftOpen = sm.onPointerMove(52f, 500f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 1, inCancelZone = false),
-            leftOpen
-        )
-        val leftScrubDown = sm.onPointerMove(52f, 620f, barStartPx = 350f, barSpanPx = 300f, itemCount = 3)
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherScrubUpdated(selectedIndex = 2, inCancelZone = false),
-            leftScrubDown
-        )
-        assertEquals(
-            CollapsedHandleGestureEvent.SwitcherCommitted(2),
-            sm.onPointerUp(52f, 620f, timeMs = 5200L, containerWidth = 1000f, containerHeight = 1000f)
+            CollapsedHandleGestureEvent.SwitcherCancelled,
+            sm.onPointerUp(500f + portraitStep, 970f, timeMs = 2250L, containerWidth = 1000f, containerHeight = 1000f)
         )
     }
 
     @Test
-    fun quickSwitcherGroupsHostsAndDisplaysAndHidesDisplaysForV05Hosts() {
+    fun landscapeStepAndSideDockedHorizontalScrubWorkSmoothly() {
+        val sm = CollapsedHandleGestureStateMachine(thresholds)
+        val landscapeStep = thresholds.scrubStepPx(isLandscape = true)
+
+        // Top edge in landscape: swipe DOWN (>28dp inward), then glide right by 1 landscape step (128px)
+        sm.onPointerDown(600f, 16f, timeMs = 1000L, edge = DockHandleEdge.TOP)
+        val topOpen = sm.onPointerMove(600f, 52f, initialIndex = 1, stepPx = landscapeStep, itemCount = 4)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(1.0f, topOpen.continuousIndex, 0.001f)
+        assertEquals(1, topOpen.selectedIndex)
+        val topRight = sm.onPointerMove(600f + landscapeStep, 60f, initialIndex = 1, stepPx = landscapeStep, itemCount = 4)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(2.0f, topRight.continuousIndex, 0.001f)
+        assertEquals(2, topRight.selectedIndex)
+        assertEquals(
+            CollapsedHandleGestureEvent.SwitcherCommitted(2),
+            sm.onPointerUp(600f + landscapeStep, 60f, timeMs = 1200L, containerWidth = 1600f, containerHeight = 800f)
+        )
+
+        // RIGHT edge: swipe LEFT (>28dp inward) opens full-screen horizontal stage anchored at active index 2;
+        // continuing horizontally left moves continuousIndex -> 1.0f (ignores vertical Y jitter!)
+        sm.onPointerDown(1584f, 400f, timeMs = 2000L, edge = DockHandleEdge.RIGHT)
+        val rightOpen = sm.onPointerMove(1550f, 400f, initialIndex = 2, stepPx = landscapeStep, itemCount = 4)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
+        assertEquals(2.0f, rightOpen.continuousIndex, 0.001f)
+        assertEquals(2, rightOpen.selectedIndex)
+
+        val rightScrubLeft = sm.onPointerMove(1550f - landscapeStep, 310f, initialIndex = 2, stepPx = landscapeStep, itemCount = 4)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(1.0f, rightScrubLeft.continuousIndex, 0.001f)
+        assertEquals(1, rightScrubLeft.selectedIndex)
+        assertEquals(
+            CollapsedHandleGestureEvent.SwitcherCommitted(1),
+            sm.onPointerUp(1550f - landscapeStep, 310f, timeMs = 2250L, containerWidth = 1600f, containerHeight = 800f)
+        )
+
+        // LEFT edge: swipe RIGHT (>28dp inward) opens full-screen horizontal stage anchored at index 0;
+        // continuing horizontally right moves continuousIndex -> 1.0f -> 2.0f
+        sm.onPointerDown(16f, 400f, timeMs = 3000L, edge = DockHandleEdge.LEFT)
+        val leftOpen = sm.onPointerMove(52f, 400f, initialIndex = 0, stepPx = landscapeStep, itemCount = 4)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(0.0f, leftOpen.continuousIndex, 0.001f)
+        assertEquals(0, leftOpen.selectedIndex)
+        val leftScrubRight = sm.onPointerMove(52f + landscapeStep * 2f, 440f, initialIndex = 0, stepPx = landscapeStep, itemCount = 4)
+            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(2.0f, leftScrubRight.continuousIndex, 0.001f)
+        assertEquals(2, leftScrubRight.selectedIndex)
+        assertEquals(
+            CollapsedHandleGestureEvent.SwitcherCommitted(2),
+            sm.onPointerUp(52f + landscapeStep * 2f, 440f, timeMs = 3250L, containerWidth = 1600f, containerHeight = 800f)
+        )
+
+        // Direct computeRelativeScrubState edge cases (empty list & cancel zone)
+        val emptyState = computeRelativeScrubState(100f, 100f, 0, 104f, 40f, 16f, itemCount = 0)
+        assertNull(emptyState.selectedIndex)
+        assertTrue(emptyState.inCancelZone)
+        val cancelState = computeRelativeScrubState(200f, 100f, 1, 100f, 10f, 16f, itemCount = 4)
+        assertEquals(2.0f, cancelState.continuousIndex, 0.001f)
+        assertNull(cancelState.selectedIndex)
+        assertTrue(cancelState.inCancelZone)
+    }
+
+    @Test
+    fun quickSwitcherDeduplicatesActiveHostDisplaysAndKeepsOtherHostsAndV05Fallback() {
         val stateV06 = SessionUiState(
             activeHostId = "mac-1",
             hostName = "MacBook Pro",
@@ -198,31 +229,46 @@ class CollapsedHandleGestureTest {
             isConnected = true,
             connectedHosts = listOf(
                 SessionHostSummary("mac-1", "MacBook Pro", "macos", HostSlotStatus.ACTIVE, isActive = true),
-                SessionHostSummary("win-1", "Windows PC", "windows", HostSlotStatus.WARM_STANDBY, isActive = false)
+                SessionHostSummary("win-1", "Windows PC", "windows", HostSlotStatus.WARM_STANDBY, isActive = false),
+                SessionHostSummary("mac-2", "Mac Studio", "macos", HostSlotStatus.SAVED, isActive = false)
             ),
             hostSupportsDisplaySwitch = true,
-            activeDisplayId = "virtual",
+            activeDisplayId = "primary",
             hostDisplays = listOf(
                 HostDisplayOption("virtual", "虚拟副屏", 2560, 1440, 2, isPrimary = false, isVirtual = true),
                 HostDisplayOption("primary", "主屏", 3024, 1964, 2, isPrimary = true, isVirtual = false)
             )
         )
         val itemsV06 = buildQuickSwitcherItems(stateV06)
+        // Active host's 2 displays + 2 OTHER hosts = 4 distinct screens (NO duplicate "mac-1" HostItem!)
         assertEquals(4, itemsV06.size)
-        assertTrue(itemsV06[0] is QuickSwitcherItem.HostItem)
-        assertTrue(itemsV06[1] is QuickSwitcherItem.HostItem)
-        assertTrue(itemsV06[2] is QuickSwitcherItem.DisplayItem)
-        assertTrue(itemsV06[3] is QuickSwitcherItem.DisplayItem)
+        val d0 = itemsV06[0] as QuickSwitcherItem.DisplayItem
+        val d1 = itemsV06[1] as QuickSwitcherItem.DisplayItem
+        val h0 = itemsV06[2] as QuickSwitcherItem.HostItem
+        val h1 = itemsV06[3] as QuickSwitcherItem.HostItem
 
-        // Legacy v0.5 host: displays not included
+        assertEquals("display:mac-1:virtual", d0.previewKey)
+        assertFalse(d0.isActive)
+        assertEquals("虚拟副屏", d0.displayKindTag)
+
+        assertEquals("display:mac-1:primary", d1.previewKey)
+        assertTrue(d1.isActive)
+        assertEquals("实体主屏", d1.displayKindTag)
+        assertEquals(3024, d1.width)
+        assertEquals(1964, d1.height)
+
+        assertEquals("host:win-1", h0.previewKey)
+        assertEquals("host:mac-2", h1.previewKey)
+        assertFalse(itemsV06.any { it is QuickSwitcherItem.HostItem && it.hostId == "mac-1" })
+        assertEquals(1, activeQuickSwitcherIndex(itemsV06))
+
+        // Legacy v0.5 host: displays not included, active host IS shown as HostItem and anchored cleanly
         val stateV05 = stateV06.copy(hostSupportsDisplaySwitch = false)
         val itemsV05 = buildQuickSwitcherItems(stateV05)
-        assertEquals(2, itemsV05.size)
+        assertEquals(3, itemsV05.size)
         assertFalse(itemsV05.any { it is QuickSwitcherItem.DisplayItem })
-
-        // resolveScrubIndex returns null in cancel zone or empty list
-        assertNull(resolveScrubIndex(100f, 0f, 300f, inwardDepthPx = 10f, cancelThresholdPx = 16f, itemCount = 3))
-        assertNull(resolveScrubIndex(100f, 0f, 300f, inwardDepthPx = 40f, cancelThresholdPx = 16f, itemCount = 0))
+        assertTrue(itemsV05[0] is QuickSwitcherItem.HostItem && itemsV05[0].isActive)
+        assertEquals(0, activeQuickSwitcherIndex(itemsV05))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

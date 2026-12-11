@@ -39,6 +39,11 @@ class MultiHostSessionHubTest {
             return true
         }
 
+        override fun requestDisplayThumbnails(maxWidth: Int, maxHeight: Int): Boolean {
+            events.add("display_thumbnails:${maxWidth}x$maxHeight")
+            return true
+        }
+
         override fun sendAudioControl(enabled: Boolean): Boolean {
             events.add("audio:$enabled")
             return true
@@ -167,13 +172,15 @@ class MultiHostSessionHubTest {
             transports["mac-1"]!!.events
         )
 
-        // Incoming win-1: attached surface -> unpaused video -> keyframe -> audio restored -> ACTIVE
+        // Incoming win-1 (v0.6): attached surface FIRST -> unpaused video (host emits IDR directly,
+        // NO redundant RequestKeyframe!) -> audio restored -> ACTIVE
         assertEquals(surface, transports["win-1"]!!.attachedSurface)
         assertEquals(HostSlotStatus.ACTIVE, hub.getSlot("win-1")!!.status)
         assertEquals(
-            listOf("attach:$surface", "video_paused:false", "keyframe", "audio:true"),
+            listOf("attach:$surface", "video_paused:false", "audio:true"),
             transports["win-1"]!!.events
         )
+        assertFalse("v0.6 resume must not send redundant RequestKeyframe", transports["win-1"]!!.events.contains("keyframe"))
 
         // Keepalive pings target ONLY warm-standby slots (mac-1), never active slot (win-1)
         transports["mac-1"]!!.events.clear()
@@ -212,6 +219,43 @@ class MultiHostSessionHubTest {
         assertFalse(transports["legacy-mac"]!!.events.any { it.startsWith("video_paused:") })
         assertTrue(transports["legacy-mac"]!!.events.contains("attach:$surface"))
         assertTrue(transports["legacy-mac"]!!.events.contains("keyframe"))
+    }
+
+    @Test
+    fun displayThumbnailsRequestTargetsOnlyConnectedV06SlotsWithThrottle() {
+        val (hub, transports) = createHub()
+        val surface = "surface-main"
+
+        // Connected v0.6 active slot
+        hub.openOrGetSlot(HostSessionSpec("mac-v06", "MacBook Pro", "macos"), makeActive = true)
+        hub.onSlotConnected("mac-v06", "10.0.0.1:47890", "已连接", currentSurface = surface)
+        hub.onHostDisplaysUpdate("mac-v06", v06Displays(activeId = "virtual"))
+
+        // Connected v0.6 standby slot
+        hub.openOrGetSlot(HostSessionSpec("win-v06", "Windows PC", "windows"), makeActive = false)
+        hub.onSlotConnected("win-v06", "10.0.0.2:47890", "已连接", currentSurface = surface)
+        hub.onHostDisplaysUpdate("win-v06", v06Displays(activeId = "primary"))
+
+        // Connected legacy v0.5 slot (must NOT receive DisplayThumbnailsRequest)
+        hub.openOrGetSlot(HostSessionSpec("old-mac", "Legacy Mac", "macos"), makeActive = false)
+        hub.onSlotConnected("old-mac", "10.0.0.3:47890", "已连接", currentSurface = surface)
+
+        transports.values.forEach { it.events.clear() }
+
+        // First call at t=10_000ms queries both v0.6 slots only
+        val firstSent = hub.requestDisplayThumbnailsFromAllV06Slots(384, 240, nowMs = 10_000L)
+        assertEquals(2, firstSent)
+        assertEquals(listOf("display_thumbnails:384x240"), transports["mac-v06"]!!.events)
+        assertEquals(listOf("display_thumbnails:384x240"), transports["win-v06"]!!.events)
+        assertTrue(transports["old-mac"]!!.events.isEmpty())
+
+        // Second call within 2.5s throttle window sends 0
+        val throttledSent = hub.requestDisplayThumbnailsFromAllV06Slots(384, 240, nowMs = 11_500L)
+        assertEquals(0, throttledSent)
+
+        // Third call after 2.5s window succeeds again
+        val afterThrottle = hub.requestDisplayThumbnailsFromAllV06Slots(384, 240, nowMs = 12_600L)
+        assertEquals(2, afterThrottle)
     }
 
     @Test

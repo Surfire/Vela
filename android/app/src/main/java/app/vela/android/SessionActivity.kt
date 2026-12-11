@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
@@ -39,6 +40,7 @@ import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -52,7 +54,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -71,6 +78,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -183,6 +191,8 @@ class SessionActivity : FragmentActivity() {
         internal const val WINDOWS_UNLOCK_FALLBACK_RETURN_DELAY_MS = 180L
         internal const val MAX_INCOMING_FILE_BYTES: Long = 512L * 1024L * 1024L
         internal const val STANDBY_KEEPALIVE_INTERVAL_MS = 15_000L
+        internal const val SWITCH_TRANSITION_TIMEOUT_MS = 1_200L
+        internal const val DISPLAY_THUMBNAIL_WARMUP_DELAY_MS = 1_200L
 
         /**
          * Serial teardown coordinator preventing unawaited `onDestroy()` socket/handle teardown
@@ -323,6 +333,24 @@ class SessionActivity : FragmentActivity() {
     private var toastHideRunnable: Runnable? = null
     private var ambientBadgeHideRunnable: Runnable? = null
     private var launchPreviewBitmap by mutableStateOf<ImageBitmap?>(null)
+    private var previewThumbnails by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
+    private var switchTransitionPreview by mutableStateOf<ImageBitmap?>(null)
+    private var switchTransitionTimeoutRunnable: Runnable? = null
+    @Volatile
+    private var switchTransitionActive: Boolean = false
+    @Volatile
+    private var switchTransitionArmedAtMs: Long = 0L
+    @Volatile
+    private var switchTransitionStartGopId: Int = -1
+    @Volatile
+    private var switchTransitionStartFrameId: Int = -1
+    @Volatile
+    private var switchTransitionStartW: Int = 0
+    @Volatile
+    private var switchTransitionStartH: Int = 0
+    private var quickPreviewCopyThread: HandlerThread? = null
+    private var quickPreviewCopyHandler: Handler? = null
+    private val quickPreviewCopyInFlight = AtomicBoolean(false)
 
     private val reconnectBackoff = ReconnectBackoff(
         jitterFraction = ReconnectBackoff.DEFAULT_JITTER_FRACTION
@@ -568,6 +596,7 @@ class SessionActivity : FragmentActivity() {
         )
 
         loadLaunchPreviewSnapshotAsync(connectHostId)
+        preloadSavedHostPreviewsAsync()
         refreshBiometricVaultState()
         registerNetworkRoamingCallback()
         registerThermalStatusListener()
@@ -1002,8 +1031,25 @@ class SessionActivity : FragmentActivity() {
 
     private fun switchToExistingHost(targetHostId: String) {
         if (sessionHub.isActive(targetHostId)) return
+        val outgoingHostId = sessionHub.activeHostId
+        val outgoingDisplayId = sessionHub.activeSlot?.activeDisplayId.orEmpty()
+        captureActiveSurfacePreviewAsync(outgoingHostId, outgoingDisplayId)
+
+        val targetSlot = sessionHub.getSlot(targetHostId)
+        val targetDisplayKey = targetSlot?.activeDisplayId?.takeIf { it.isNotBlank() }?.let {
+            "display:$targetHostId:$it"
+        }
+        armSwitchTransitionPreview(
+            primaryKey = targetDisplayKey ?: "host:$targetHostId",
+            fallbackKey = "host:$targetHostId"
+        )
+
+        val liveSurface = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
         prepareOutgoingActiveHostForSwitch()
-        val result = sessionHub.switchToHost(targetHostId = targetHostId, currentSurface = null) ?: return
+        val result = sessionHub.switchToHost(targetHostId = targetHostId, currentSurface = liveSurface) ?: run {
+            clearSwitchTransitionPreview()
+            return
+        }
         val incoming = result.activeSlot
         syncActiveHostFieldsFromSlot(incoming)
         projectSlotToSessionStore(incoming)
@@ -1012,8 +1058,12 @@ class SessionActivity : FragmentActivity() {
             if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
                 clipboardBridge?.start()
             }
-            videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                attachActiveVideoSurface(surface, allowKeyframeRequest = true)
+            if (liveSurface != null) {
+                finalizeSwitchedActiveVideoSurface(
+                    surface = liveSurface,
+                    alreadyAttachedNdk = result.attachedNdkSurface,
+                    allowKotlinKeyframeRequest = !incoming.supportsV06Controls
+                )
             }
             syncNdkVideoConfig(
                 colorPrimaries = incoming.negotiatedColorPrimaries,
@@ -1041,6 +1091,8 @@ class SessionActivity : FragmentActivity() {
             showToast("最多同时连接 ${MultiHostSessionHub.MAX_CONCURRENT_HOSTS} 台主机", 2000L)
             return
         }
+        captureActiveSurfacePreviewAsync(sessionHub.activeHostId, sessionHub.activeSlot?.activeDisplayId.orEmpty())
+        armSwitchTransitionPreview(primaryKey = "host:${savedHost.id}")
         prepareOutgoingActiveHostForSwitch()
         clipboardBridge?.stop()
         val newSlot = sessionHub.openOrGetSlot(
@@ -1084,13 +1136,14 @@ class SessionActivity : FragmentActivity() {
         slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
         closingSlot.reconnectBackoff.cancel()
         val wasActive = sessionHub.isActive(hostId)
+        val liveSurface = if (wasActive) videoDecodeRoute.activeSurface?.takeIf { it.isValid } else null
         if (wasActive) {
             prepareOutgoingActiveHostForSwitch()
         }
         val transportToClose = closingSlot.transport
         val result = sessionHub.closeSlot(
             hostId = hostId,
-            currentSurface = null,
+            currentSurface = liveSurface,
             disconnectTransport = false
         ) ?: return
         sessionTeardownExecutor.execute {
@@ -1109,8 +1162,12 @@ class SessionActivity : FragmentActivity() {
                 if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
                     clipboardBridge?.start()
                 }
-                videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->
-                    attachActiveVideoSurface(surface, allowKeyframeRequest = true)
+                if (liveSurface != null) {
+                    finalizeSwitchedActiveVideoSurface(
+                        surface = liveSurface,
+                        alreadyAttachedNdk = nextActive.surfaceAttached,
+                        allowKotlinKeyframeRequest = !nextActive.supportsV06Controls
+                    )
                 }
                 startTelemetryPingLoopIfNeeded()
                 nextActive.nativeClient?.requestWindows()
@@ -1128,6 +1185,8 @@ class SessionActivity : FragmentActivity() {
         val active = sessionHub.activeSlot ?: return
         if (!active.supportsV06Controls) return
         if (targetId == active.activeDisplayId) return
+        captureActiveSurfacePreviewAsync(active.hostId, active.activeDisplayId)
+        armSwitchTransitionPreview(primaryKey = "display:${active.hostId}:$targetId")
         if (sessionHub.requestDisplayTarget(active.hostId, targetId)) {
             lifecycleScope.launch(Dispatchers.IO) {
                 VelaHostStore.updateHostMetadata(
@@ -1144,6 +1203,8 @@ class SessionActivity : FragmentActivity() {
             refreshHostSummaries()
             val label = active.displays.firstOrNull { it.id == targetId }?.displayLabel ?: targetId
             showAmbientBadge("显示目标 · $label", 1400L)
+        } else {
+            clearSwitchTransitionPreview()
         }
     }
 
@@ -1186,6 +1247,173 @@ class SessionActivity : FragmentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun preloadSavedHostPreviewsAsync() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val loaded = HashMap<String, ImageBitmap>()
+            val hosts = try {
+                VelaHostStore.load(this@SessionActivity).hosts
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            for (host in hosts) {
+                try {
+                    val file = VelaHostStore.previewFileForHost(filesDir, host.id)
+                    if (file.exists() && file.length() > 0L) {
+                        val bmp = BitmapFactory.decodeFile(file.absolutePath)
+                        if (bmp != null) {
+                            loaded["host:${host.id}"] = bmp.asImageBitmap()
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            if (loaded.isNotEmpty() && !isDestroyed && !isFinishing) {
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed && !isFinishing) {
+                        // Never overwrite newer live previews already captured in memory
+                        previewThumbnails = loaded + previewThumbnails
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureQuickPreviewCopyHandler(): Handler {
+        val existing = quickPreviewCopyHandler
+        if (existing != null) return existing
+        val thread = HandlerThread("vela-quick-preview-copy", android.os.Process.THREAD_PRIORITY_BACKGROUND).apply {
+            start()
+        }
+        val handler = Handler(thread.looper)
+        quickPreviewCopyThread = thread
+        quickPreviewCopyHandler = handler
+        return handler
+    }
+
+    /**
+     * 0ms-perceived-latency async PixelCopy capture of the live active `SurfaceView` into
+     * `previewThumbnails` for both `"host:<hostId>"` and `"display:<hostId>:<displayId>"`.
+     */
+    private fun captureActiveSurfacePreviewAsync(
+        targetHostId: String? = sessionHub.activeHostId,
+        targetDisplayId: String = sessionHub.activeSlot?.activeDisplayId.orEmpty()
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (isDestroyed || isFinishing || intentionalDisconnect) return
+        val hostId = targetHostId?.trim().orEmpty()
+        if (hostId.isEmpty()) return
+        val sv = videoSurfaceView ?: return
+        val surface = sv.holder?.surface ?: return
+        if (!surface.isValid || sv.width <= 0 || sv.height <= 0) return
+        if (!quickPreviewCopyInFlight.compareAndSet(false, true)) return
+
+        val srcW = sv.width.coerceAtLeast(1)
+        val srcH = sv.height.coerceAtLeast(1)
+        val maxW = if (srcW >= srcH) 480f else 270f
+        val maxH = if (srcW >= srcH) 270f else 480f
+        val scale = minOf(maxW / srcW, maxH / srcH, 1f)
+        val outW = (srcW * scale).toInt().coerceAtLeast(64)
+        val outH = (srcH * scale).toInt().coerceAtLeast(64)
+
+        var bitmap: Bitmap? = null
+        try {
+            bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val targetBitmap = bitmap
+            PixelCopy.request(
+                sv,
+                targetBitmap,
+                { copyResult ->
+                    quickPreviewCopyInFlight.set(false)
+                    if (copyResult == PixelCopy.SUCCESS && !isDestroyed && !isFinishing) {
+                        val img = targetBitmap.asImageBitmap()
+                        mainHandler.post {
+                            if (!isDestroyed && !isFinishing) {
+                                val updated = LinkedHashMap<String, ImageBitmap>(previewThumbnails.size + 2)
+                                updated.putAll(previewThumbnails)
+                                updated["host:$hostId"] = img
+                                if (targetDisplayId.isNotBlank()) {
+                                    updated["display:$hostId:$targetDisplayId"] = img
+                                }
+                                previewThumbnails = updated
+                            }
+                        }
+                    } else {
+                        try {
+                            if (!targetBitmap.isRecycled) targetBitmap.recycle()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                },
+                ensureQuickPreviewCopyHandler()
+            )
+        } catch (_: Throwable) {
+            quickPreviewCopyInFlight.set(false)
+            try {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun armSwitchTransitionPreview(primaryKey: String, fallbackKey: String? = null) {
+        switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchTransitionTimeoutRunnable = null
+        val preview = previewThumbnails[primaryKey] ?: fallbackKey?.let { previewThumbnails[it] }
+        if (preview == null) {
+            switchTransitionActive = false
+            switchTransitionPreview = null
+            return
+        }
+        switchTransitionArmedAtMs = SystemClock.uptimeMillis()
+        switchTransitionStartGopId = lastNdkGopId
+        switchTransitionStartFrameId = lastNdkFrameId
+        switchTransitionStartW = remoteVideoWidth
+        switchTransitionStartH = remoteVideoHeight
+        switchTransitionPreview = preview
+        switchTransitionActive = true
+
+        val timeout = Runnable {
+            clearSwitchTransitionPreview()
+        }
+        switchTransitionTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, SWITCH_TRANSITION_TIMEOUT_MS)
+    }
+
+    private fun clearSwitchTransitionPreview() {
+        switchTransitionActive = false
+        switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchTransitionTimeoutRunnable = null
+        if (switchTransitionPreview != null) {
+            switchTransitionPreview = null
+        }
+    }
+
+    private fun maybeClearSwitchTransitionOnFrame(
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        isKeyframe: Boolean = false
+    ) {
+        if (!switchTransitionActive) return
+        val elapsedMs = SystemClock.uptimeMillis() - switchTransitionArmedAtMs
+        val gopOrSizeChanged = (gopId != switchTransitionStartGopId && gopId > 0) ||
+            (width > 0 && height > 0 && (width != switchTransitionStartW || height != switchTransitionStartH))
+        val progressedFrame = frameId != switchTransitionStartFrameId && elapsedMs >= 80L
+        if (isKeyframe || gopOrSizeChanged || progressedFrame) {
+            switchTransitionActive = false
+            mainHandler.post { clearSwitchTransitionPreview() }
+        }
+    }
+
+    private fun handleQuickSwitcherOpened() {
+        val activeSlot = sessionHub.activeSlot
+        captureActiveSurfacePreviewAsync(activeSlot?.hostId, activeSlot?.activeDisplayId.orEmpty())
+        lifecycleScope.launch(Dispatchers.IO) {
+            sessionHub.requestDisplayThumbnailsFromAllV06Slots(maxWidth = 384, maxHeight = 240)
         }
     }
 
@@ -1579,6 +1807,36 @@ class SessionActivity : FragmentActivity() {
         presenter?.attachSurface(surface, requestKeyframe = allowKeyframeRequest)
     }
 
+    /**
+     * Completes surface-route synchronization after `sessionHub.switchToHost` / `closeSlot`
+     * ALREADY attached `surface` to the incoming NDK slot BEFORE sending `VideoStreamControl(false)`.
+     * Never re-attaches NDK or sends duplicate `RequestKeyframe` bursts for v0.6 hosts.
+     */
+    private fun finalizeSwitchedActiveVideoSurface(
+        surface: Surface,
+        alreadyAttachedNdk: Boolean,
+        allowKotlinKeyframeRequest: Boolean
+    ) {
+        if (!surface.isValid) return
+        applySurfaceFrameRate(surface, effectiveTargetRefreshHz().toFloat())
+        val attachedNdk = videoDecodeRoute.onSurfaceAvailable(
+            surface = surface,
+            tryAttachNdk = sessionStore.current.isConnected,
+            attachNdk = { alreadyAttachedNdk }
+        )
+        if (attachedNdk) {
+            syncNdkVideoConfig()
+            presenter?.bindExternalSurfaceForTelemetry(surface)
+            startNdkTelemetryPolling()
+            mainHandler.post {
+                videoStillOverlay?.visibility = View.GONE
+            }
+            return
+        }
+        stopNdkTelemetryPolling()
+        presenter?.attachSurface(surface, requestKeyframe = allowKotlinKeyframeRequest)
+    }
+
     private fun detachActiveVideoSurface() {
         stopNdkTelemetryPolling()
         if (videoDecodeRoute.onSurfaceDestroyed()) {
@@ -1612,6 +1870,9 @@ class SessionActivity : FragmentActivity() {
                         lastNdkDecodedFrames = totalDecoded
                         lastNdkGopId = gopId
                         lastNdkFrameId = frameId
+                        if (deltaFrames > 0 || firstRendered) {
+                            maybeClearSwitchTransitionOnFrame(gopId = gopId, frameId = frameId, width = w, height = h)
+                        }
                         presenter?.onExternalVideoFrameMeta(
                             gopId = gopId,
                             frameId = frameId,
@@ -1961,18 +2222,40 @@ class SessionActivity : FragmentActivity() {
 
     private fun savePreviewThumbnailAsync(src: Bitmap) {
         try {
+            val activeSlot = sessionHub.activeSlot
+            val hostId = activeSlot?.hostId ?: connectHostId
+            val displayId = activeSlot?.activeDisplayId.orEmpty()
             val maxSide = 540
             val scale = minOf(1f, maxSide.toFloat() / maxOf(src.width, src.height).coerceAtLeast(1))
             val outW = (src.width * scale).toInt().coerceAtLeast(1)
             val outH = (src.height * scale).toInt().coerceAtLeast(1)
             val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(src, outW, outH, true) else src
-            val dst = VelaHostStore.previewFileForHost(filesDir, connectHostId)
+            val dst = VelaHostStore.previewFileForHost(filesDir, hostId)
             val tmp = File(filesDir, "${dst.name}.tmp")
             FileOutputStream(tmp).use { fos ->
                 scaled.compress(Bitmap.CompressFormat.JPEG, 82, fos)
             }
+            val inMemCopy = try {
+                scaled.copy(Bitmap.Config.ARGB_8888, false)
+            } catch (_: Throwable) {
+                null
+            }
             if (scaled !== src) scaled.recycle()
             tmp.renameTo(dst)
+            if (inMemCopy != null && hostId.isNotBlank() && !isDestroyed && !isFinishing) {
+                val img = inMemCopy.asImageBitmap()
+                mainHandler.post {
+                    if (!isDestroyed && !isFinishing) {
+                        val updated = LinkedHashMap<String, ImageBitmap>(previewThumbnails.size + 2)
+                        updated.putAll(previewThumbnails)
+                        updated["host:$hostId"] = img
+                        if (displayId.isNotBlank()) {
+                            updated["display:$hostId:$displayId"] = img
+                        }
+                        previewThumbnails = updated
+                    }
+                }
+            }
         } catch (_: Throwable) {
         }
     }
@@ -2042,6 +2325,34 @@ class SessionActivity : FragmentActivity() {
         val uiState by sessionStore.state.collectAsState()
         val composeView = LocalView.current
 
+        // Zero-black-flash instant switch transition preview over SurfaceView
+        var lastRenderedTransitionPreview by remember { mutableStateOf<ImageBitmap?>(null) }
+        if (switchTransitionPreview != null) {
+            lastRenderedTransitionPreview = switchTransitionPreview
+        }
+        AnimatedVisibility(
+            visible = switchTransitionPreview != null,
+            enter = fadeIn(tween(durationMillis = 0)),
+            exit = fadeOut(tween(durationMillis = 140)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            lastRenderedTransitionPreview?.let { bmp ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VelaColors.OledBlack),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+
         SessionLaunchContinuityOverlay(
             uiState = uiState,
             launchPreviewBitmap = launchPreviewBitmap,
@@ -2109,6 +2420,8 @@ class SessionActivity : FragmentActivity() {
             appIcons = appIcons,
             customShortcuts = customShortcuts,
             collapsedHandleAnchor = activeHandleAnchor,
+            previewThumbnails = previewThumbnails,
+            onQuickSwitcherOpened = { handleQuickSwitcherOpened() },
             onCollapsedHandleAnchorCommitted = { snapped ->
                 val clamped = snapped.clamped()
                 if (uiState.isPortrait) {
@@ -3679,6 +3992,52 @@ class SessionActivity : FragmentActivity() {
                             )
                         }
                         refreshHostSummaries()
+                        // Softly warm up screen preview thumbnails 1.2s after HostDisplaysUpdate (throttled in hub)
+                        mainHandler.postDelayed({
+                            if (!intentionalDisconnect && !isDestroyed && !isFinishing) {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    sessionHub.requestDisplayThumbnailsForSlot(
+                                        hostId = hostId,
+                                        maxWidth = 384,
+                                        maxHeight = 240
+                                    )
+                                }
+                            }
+                        }, DISPLAY_THUMBNAIL_WARMUP_DELAY_MS)
+                    }
+                    root.has("DisplayThumbnailsResponse") -> {
+                        val o = root.getJSONObject("DisplayThumbnailsResponse")
+                        val entries = SessionControlParser.parseDisplayThumbnails(o)
+                        if (entries.isNotEmpty()) {
+                            val activeDisplayForSlot = slot.activeDisplayId
+                            lifecycleScope.launch(Dispatchers.Default) {
+                                val decoded = LinkedHashMap<String, ImageBitmap>(entries.size + 1)
+                                for (entry in entries) {
+                                    try {
+                                        val bytes = Base64.decode(entry.jpegBase64, Base64.DEFAULT)
+                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                        if (bmp != null) {
+                                            val img = bmp.asImageBitmap()
+                                            decoded["display:$hostId:${entry.displayId}"] = img
+                                            if (entry.displayId == activeDisplayForSlot) {
+                                                decoded["host:$hostId"] = img
+                                            }
+                                        }
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                                if (!decoded.containsKey("host:$hostId") && decoded.isNotEmpty()) {
+                                    decoded["host:$hostId"] = decoded.values.first()
+                                }
+                                if (decoded.isNotEmpty() && !isDestroyed && !isFinishing) {
+                                    withContext(Dispatchers.Main) {
+                                        if (!isDestroyed && !isFinishing) {
+                                            previewThumbnails = previewThumbnails + decoded
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     root.has("Pong") -> {
                         val o = root.getJSONObject("Pong")
@@ -4825,12 +5184,16 @@ class SessionActivity : FragmentActivity() {
             }
             slot?.hasFirstFrame = true
             sessionStore.onFirstFrameRendered()
+            clearSwitchTransitionPreview()
         }
     }
 
     private fun onSlotNdkVideoStats(hostId: String, fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
         if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         ndkTelemetryActive.set(true)
+        if (fps > 0) {
+            maybeClearSwitchTransitionOnFrame(gopId = gopId, frameId = frameId, width = width, height = height)
+        }
         if (!sessionStore.current.hasFirstFrame && fps > 0) {
             mainHandler.post {
                 if (sessionHub.isActive(hostId)) {
@@ -4845,6 +5208,7 @@ class SessionActivity : FragmentActivity() {
     private fun onSlotNdkVideoFrameMeta(hostId: String, gopId: Int, frameId: Int, width: Int, height: Int) {
         if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
         ndkTelemetryActive.set(true)
+        maybeClearSwitchTransitionOnFrame(gopId = gopId, frameId = frameId, width = width, height = height)
         if (!sessionStore.current.hasFirstFrame) {
             mainHandler.post {
                 if (sessionHub.isActive(hostId)) {
@@ -4868,6 +5232,13 @@ class SessionActivity : FragmentActivity() {
         payload: ByteArray
     ) {
         if (intentionalDisconnect || !sessionHub.isActive(hostId)) return
+        maybeClearSwitchTransitionOnFrame(
+            gopId = gopId,
+            frameId = frameId,
+            width = width,
+            height = height,
+            isKeyframe = (flags and 0x01) != 0
+        )
         val fallback = videoDecodeRoute.onKotlinVideoFrame { it.isValid }
         if (fallback.shouldDetachNdk) {
             android.util.Log.w("Vela", "NDK video decoder fell back to Kotlin MediaCodec; re-attaching surface")
@@ -5195,6 +5566,10 @@ class SessionActivity : FragmentActivity() {
         autoBiometricRunnable = null
         ambientBadgeHideRunnable?.let { mainHandler.removeCallbacks(it) }
         ambientBadgeHideRunnable = null
+        clearSwitchTransitionPreview()
+        quickPreviewCopyThread?.quitSafely()
+        quickPreviewCopyThread = null
+        quickPreviewCopyHandler = null
         clearPooledRfbBitmaps()
         clipboardBridge?.release()
         clipboardBridge = null

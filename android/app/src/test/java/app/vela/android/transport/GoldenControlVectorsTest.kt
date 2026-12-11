@@ -76,11 +76,11 @@ class GoldenControlVectorsTest {
     }
 
     @Test
-    fun all37GoldenVectorsParseAndMatchKotlinClientAndHostSchemas() {
+    fun all39GoldenVectorsParseAndMatchKotlinClientAndHostSchemas() {
         val doc = loadGoldenJson()
         assertEquals("0.5.0", doc.getString("schema_version"))
         val vectors = doc.getJSONArray("vectors")
-        assertEquals(37, vectors.length())
+        assertEquals(39, vectors.length())
 
         val bridge = CapturingBridge()
         val client = VelaNativeClient(bridge)
@@ -404,6 +404,30 @@ class GoldenControlVectorsTest {
                     )
                     checkedClientVectors++
                 }
+                "display_thumbnails_request" -> {
+                    val exp = JSONObject(canonicalRaw).getJSONObject("DisplayThumbnailsRequest")
+                    assertTrue(
+                        client.requestDisplayThumbnails(
+                            maxWidth = exp.getInt("max_width"),
+                            maxHeight = exp.getInt("max_height")
+                        )
+                    )
+                    val act = JSONObject(bridge.lastJson).getJSONObject("DisplayThumbnailsRequest")
+                    assertEquals(exp.getInt("max_width"), act.getInt("max_width"))
+                    assertEquals(exp.getInt("max_height"), act.getInt("max_height"))
+                    checkedClientVectors++
+                }
+                "display_thumbnails_response" -> {
+                    val parsed = SessionControlParser.parseDisplayThumbnails(
+                        JSONObject(canonicalRaw).getJSONObject("DisplayThumbnailsResponse")
+                    )
+                    assertEquals(1, parsed.size)
+                    assertEquals("primary", parsed[0].displayId)
+                    assertEquals(384, parsed[0].width)
+                    assertEquals(216, parsed[0].height)
+                    assertEquals("/9j/4AAQ", parsed[0].jpegBase64)
+                    checkedHostVectors++
+                }
                 else -> {
                     assertNotNull("Unexpected golden vector $name must still parse cleanly", canonicalRaw)
                 }
@@ -411,6 +435,6 @@ class GoldenControlVectorsTest {
         }
 
         client.disconnect()
-        assertEquals(37, checkedClientVectors + checkedHostVectors)
+        assertEquals(39, checkedClientVectors + checkedHostVectors)
     }
 }

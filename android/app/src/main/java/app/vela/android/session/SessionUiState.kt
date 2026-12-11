@@ -113,6 +113,16 @@ data class HostDisplaysUpdatePayload(
 )
 
 /**
+ * Parsed entry of `ControlMessage::DisplayThumbnailsResponse`.
+ */
+data class DisplayThumbnailPayload(
+    val displayId: String,
+    val width: Int,
+    val height: Int,
+    val jpegBase64: String
+)
+
+/**
  * Connection lifecycle status of one host slot inside a multi-host session.
  */
 enum class HostSlotStatus {
@@ -306,6 +316,29 @@ object SessionControlParser {
             activeDisplayId = activeId,
             virtualSupported = virtualSupported
         )
+    }
+
+    fun parseDisplayThumbnails(obj: JSONObject): List<DisplayThumbnailPayload> {
+        val arr = obj.optJSONArray("thumbnails") ?: return emptyList()
+        if (arr.length() == 0) return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val displayId = item.optString("display_id", "").trim()
+                val jpegBase64 = item.optString("jpeg_base64", "").trim()
+                if (displayId.isEmpty() || jpegBase64.isEmpty()) continue
+                val width = item.optInt("width", 0).coerceAtLeast(0)
+                val height = item.optInt("height", 0).coerceAtLeast(0)
+                add(
+                    DisplayThumbnailPayload(
+                        displayId = displayId,
+                        width = width,
+                        height = height,
+                        jpegBase64 = jpegBase64
+                    )
+                )
+            }
+        }
     }
 }
 

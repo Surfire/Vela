@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -51,7 +52,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Redesigned Collapsed Dock Handle implementing A2 choreography:
+ * Redesigned Collapsed Dock Handle implementing A2 choreography + Mission Control CoverFlow:
  * 1. Auto-Dim (Ghost Mode): dims to `0.26f` alpha & slim `3.dp` indicator after 3s untouched;
  *    any touch immediately wakes it to full opacity.
  * 2. Draggable Edge Snap: long-press (`450ms`, `<12dp`) enters reposition drag with haptic tick
@@ -59,14 +60,17 @@ import kotlin.math.roundToInt
  *    persisted separately for Portrait & Landscape. Applies `systemGestureExclusion()` on side edges.
  * 3. Tap (`<12dp`, `<400ms`): expands the Liquid Glass bottom dock.
  * 4. Along-edge swipe (`>36dp`): switches desktop Space (`onSwitchSpace`).
- * 5. Inward swipe + scrub + release: reveals [QuickSwitcherOverlay] for instant host & display
- *    switching without lifting the finger; sliding back toward the edge cancels cleanly.
+ * 5. Inward swipe + 1:1 relative horizontal thumb scrub + release: reveals the full-screen
+ *    [QuickSwitcherOverlay] anchored at the active screen, gliding 1:1 with finger displacement
+ *    in both Portrait and Landscape; sliding back toward the edge cancels cleanly.
  */
 @Composable
 fun CollapsedDockHandleLayer(
     visible: Boolean,
     anchor: DockHandleAnchor,
     switcherItems: List<QuickSwitcherItem>,
+    previewThumbnails: Map<String, ImageBitmap> = emptyMap(),
+    onQuickSwitcherOpened: () -> Unit = {},
     onAnchorCommitted: (DockHandleAnchor) -> Unit,
     onExpandDock: () -> Unit,
     onSwitchSpace: (direction: Int) -> Unit,
@@ -81,6 +85,7 @@ fun CollapsedDockHandleLayer(
 
     val latestAnchor by rememberUpdatedState(anchor)
     val latestItems by rememberUpdatedState(switcherItems)
+    val latestOnQuickSwitcherOpened by rememberUpdatedState(onQuickSwitcherOpened)
     val latestOnAnchorCommitted by rememberUpdatedState(onAnchorCommitted)
     val latestOnExpandDock by rememberUpdatedState(onExpandDock)
     val latestOnSwitchSpace by rememberUpdatedState(onSwitchSpace)
@@ -93,6 +98,7 @@ fun CollapsedDockHandleLayer(
     var dragCenterXPx by remember { mutableFloatStateOf(0f) }
     var dragCenterYPx by remember { mutableFloatStateOf(0f) }
     var showQuickSwitcher by remember { mutableStateOf(false) }
+    var scrubContinuousIndex by remember { mutableFloatStateOf(0f) }
     var scrubSelectedIndex by remember { mutableStateOf<Int?>(null) }
     var scrubInCancelZone by remember { mutableStateOf(false) }
 
@@ -132,6 +138,7 @@ fun CollapsedDockHandleLayer(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val containerW = with(density) { maxWidth.toPx() }
         val containerH = with(density) { maxHeight.toPx() }
+        val isLandscape = maxWidth > maxHeight
 
         val isHorizontal = latestAnchor.edge.isHorizontalEdge
         val hitW = if (isHorizontal) 96.dp else 48.dp
@@ -156,81 +163,20 @@ fun CollapsedDockHandleLayer(
         val activeCenterX = if (isDraggingReposition) dragCenterXPx else dockedCenterX
         val activeCenterY = if (isDraggingReposition) dragCenterYPx else dockedCenterY
 
-        val estimatedCardSpanPx = with(density) { (if (isHorizontal) 96.dp else 64.dp).toPx() }
-        val overlayMarginPx = with(density) { 12.dp.toPx() }
-        val maxOverlayHorizontalDp = (maxWidth - 24.dp).coerceAtLeast(180.dp)
-        val estimatedOverlayAxisSpanPx = (latestItems.size.coerceAtLeast(1) * estimatedCardSpanPx)
-            .coerceAtMost(
-                if (isHorizontal) (containerW - overlayMarginPx * 2f).coerceAtLeast(estimatedCardSpanPx)
-                else (containerH - overlayMarginPx * 2f).coerceAtLeast(estimatedCardSpanPx)
-            )
-        val estimatedOverlayAxisStartPx = if (isHorizontal) {
-            (dockedCenterX - estimatedOverlayAxisSpanPx * 0.5f)
-                .coerceIn(overlayMarginPx, (containerW - estimatedOverlayAxisSpanPx - overlayMarginPx).coerceAtLeast(overlayMarginPx))
-        } else {
-            (dockedCenterY - estimatedOverlayAxisSpanPx * 0.5f)
-                .coerceIn(overlayMarginPx, (containerH - estimatedOverlayAxisSpanPx - overlayMarginPx).coerceAtLeast(overlayMarginPx))
-        }
-
-        var measuredOverlayStartPx by remember { mutableFloatStateOf(0f) }
-        var measuredOverlaySpanPx by remember { mutableFloatStateOf(0f) }
-        val effectiveOverlayStartPx = if (measuredOverlaySpanPx > 1f) measuredOverlayStartPx else estimatedOverlayAxisStartPx
-        val effectiveOverlaySpanPx = if (measuredOverlaySpanPx > 1f) measuredOverlaySpanPx else estimatedOverlayAxisSpanPx
-
-        // Quick Switcher Preview Bar positioned inward from the handle's docked edge
+        // Full-Screen Mission Control CoverFlow Preview Carousel
         AnimatedVisibility(
             visible = showQuickSwitcher && latestItems.isNotEmpty(),
-            enter = fadeIn(tween(120)),
-            exit = fadeOut(tween(140)),
-            modifier = Modifier
-                .offset {
-                    val clearancePx = with(density) { 58.dp.toPx() }
-                    when (latestAnchor.edge) {
-                        DockHandleEdge.BOTTOM -> {
-                            val x = estimatedOverlayAxisStartPx.roundToInt()
-                            val y = (dockedCenterY - clearancePx - with(density) { 78.dp.toPx() })
-                                .coerceAtLeast(overlayMarginPx)
-                                .roundToInt()
-                            IntOffset(x, y)
-                        }
-                        DockHandleEdge.TOP -> {
-                            val x = estimatedOverlayAxisStartPx.roundToInt()
-                            val y = (dockedCenterY + clearancePx)
-                                .coerceAtMost((containerH - with(density) { 96.dp.toPx() }).coerceAtLeast(overlayMarginPx))
-                                .roundToInt()
-                            IntOffset(x, y)
-                        }
-                        DockHandleEdge.LEFT -> {
-                            val x = (dockedCenterX + clearancePx).roundToInt()
-                            val y = estimatedOverlayAxisStartPx.roundToInt()
-                            IntOffset(x, y)
-                        }
-                        DockHandleEdge.RIGHT -> {
-                            val x = (dockedCenterX - clearancePx - with(density) { 150.dp.toPx() })
-                                .coerceAtLeast(overlayMarginPx)
-                                .roundToInt()
-                            val y = estimatedOverlayAxisStartPx.roundToInt()
-                            IntOffset(x, y)
-                        }
-                    }
-                }
-                .onGloballyPositioned { coords ->
-                    val pos = coords.positionInParent()
-                    if (isHorizontal) {
-                        measuredOverlayStartPx = pos.x
-                        measuredOverlaySpanPx = coords.size.width.toFloat()
-                    } else {
-                        measuredOverlayStartPx = pos.y
-                        measuredOverlaySpanPx = coords.size.height.toFloat()
-                    }
-                }
+            enter = fadeIn(tween(130)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.fillMaxSize()
         ) {
             QuickSwitcherOverlay(
                 items = latestItems,
+                continuousIndex = scrubContinuousIndex,
                 selectedIndex = scrubSelectedIndex,
                 inCancelZone = scrubInCancelZone,
-                verticalLayout = !isHorizontal,
-                maxHorizontalWidth = maxOverlayHorizontalDp
+                previewThumbnails = previewThumbnails,
+                modifier = Modifier.fillMaxSize()
             )
         }
 
@@ -243,6 +189,7 @@ fun CollapsedDockHandleLayer(
         val gestureStateMachine = remember(thresholds) {
             CollapsedHandleGestureStateMachine(thresholds)
         }
+        val scrubStepPx = thresholds.scrubStepPx(isLandscape)
 
         val sideExclusionModifier = if (latestAnchor.edge.isVerticalEdge) {
             Modifier.systemGestureExclusion()
@@ -268,7 +215,7 @@ fun CollapsedDockHandleLayer(
                 .alpha(handleAlpha)
                 .scale(handleScale)
                 .semantics { contentDescription = "展开工具栏或快速切换" }
-                .pointerInput(containerW, containerH, thresholds) {
+                .pointerInput(containerW, containerH, thresholds, scrubStepPx) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
@@ -284,6 +231,7 @@ fun CollapsedDockHandleLayer(
                         dragCenterXPx = dockedCenterX
                         dragCenterYPx = dockedCenterY
                         var lastScrubIdx: Int? = null
+                        var switcherOpenedThisGesture = false
 
                         gestureStateMachine.onPointerDown(
                             x = downContainerX,
@@ -343,12 +291,13 @@ fun CollapsedDockHandleLayer(
                                 break
                             }
 
+                            val currentItems = latestItems
                             val moveEvent = gestureStateMachine.onPointerMove(
                                 x = containerX,
                                 y = containerY,
-                                barStartPx = effectiveOverlayStartPx,
-                                barSpanPx = effectiveOverlaySpanPx,
-                                itemCount = latestItems.size
+                                initialIndex = activeQuickSwitcherIndex(currentItems),
+                                stepPx = scrubStepPx,
+                                itemCount = currentItems.size
                             )
                             change.consume()
 
@@ -366,7 +315,12 @@ fun CollapsedDockHandleLayer(
                                 }
                                 is CollapsedHandleGestureEvent.SwitcherScrubUpdated -> {
                                     longPressJob?.cancel()
+                                    if (!switcherOpenedThisGesture) {
+                                        switcherOpenedThisGesture = true
+                                        latestOnQuickSwitcherOpened()
+                                    }
                                     showQuickSwitcher = true
+                                    scrubContinuousIndex = moveEvent.continuousIndex
                                     scrubSelectedIndex = moveEvent.selectedIndex
                                     scrubInCancelZone = moveEvent.inCancelZone
                                     if (moveEvent.selectedIndex != lastScrubIdx) {

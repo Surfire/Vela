@@ -7,6 +7,7 @@ import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.SessionUiState
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Edge to which the collapsed dock handle can snap.
@@ -121,10 +122,14 @@ fun snapAnchorToEdge(
 }
 
 /**
- * Selectable target inside the Quick Switcher scrub overlay (grouped into Hosts and Displays).
+ * Selectable target inside the full-screen Mission Control Quick Switcher carousel.
+ *
+ * Every card represents one distinct selectable screen (either one of the active host's displays
+ * or another connected / warm-standby / saved host).
  */
 sealed class QuickSwitcherItem {
     abstract val id: String
+    abstract val previewKey: String
     abstract val title: String
     abstract val subtitle: String
     abstract val isActive: Boolean
@@ -137,13 +142,14 @@ sealed class QuickSwitcherItem {
         override val isActive: Boolean
     ) : QuickSwitcherItem() {
         override val id: String = "host:$hostId"
+        override val previewKey: String = "host:$hostId"
         override val title: String = hostName
         override val subtitle: String = when {
-            isActive -> "当前"
-            status == HostSlotStatus.WARM_STANDBY -> "待机"
-            status == HostSlotStatus.CONNECTING || status == HostSlotStatus.RECONNECTING -> "连接中"
-            status == HostSlotStatus.DISCONNECTED -> "已断开"
-            else -> "点击连接"
+            isActive -> "$osShortTag · 当前"
+            status == HostSlotStatus.WARM_STANDBY -> "$osShortTag · 待机秒切"
+            status == HostSlotStatus.CONNECTING || status == HostSlotStatus.RECONNECTING -> "$osShortTag · 连接中"
+            status == HostSlotStatus.DISCONNECTED -> "$osShortTag · 已断开"
+            else -> "$osShortTag · 松手连接"
         }
 
         val osShortTag: String
@@ -155,28 +161,88 @@ sealed class QuickSwitcherItem {
     }
 
     data class DisplayItem(
+        val hostId: String,
         val displayId: String,
         val displayName: String,
         override val isActive: Boolean,
-        val isVirtual: Boolean
+        val isVirtual: Boolean,
+        val isPrimary: Boolean = false,
+        val width: Int = 0,
+        val height: Int = 0
     ) : QuickSwitcherItem() {
-        override val id: String = "display:$displayId"
+        override val id: String = "display:$hostId:$displayId"
+        override val previewKey: String = "display:$hostId:$displayId"
         override val title: String = displayName
-        override val subtitle: String = when {
-            isActive -> "当前"
-            isVirtual -> "自适应"
-            else -> "物理屏"
-        }
+
+        val displayKindTag: String
+            get() = when {
+                isVirtual || displayId == "virtual" -> "虚拟副屏"
+                isPrimary || displayId == "primary" -> "实体主屏"
+                else -> "副屏"
+            }
+
+        override val subtitle: String
+            get() {
+                val res = if (width > 0 && height > 0) "${width}×${height}" else ""
+                return when {
+                    isActive && res.isNotEmpty() -> "当前 · $res"
+                    res.isNotEmpty() -> "$displayKindTag · $res"
+                    isActive -> "当前 · $displayKindTag"
+                    else -> displayKindTag
+                }
+            }
     }
 }
 
 /**
- * Builds the ordered list of Quick Switcher scrub items:
- * 1. Connected / warm-standby / saved hosts
- * 2. Active host displays (only when host advertised v0.6 `HostDisplaysUpdate`)
+ * Builds the deduplicated list of Quick Switcher carousel cards:
+ * - When the active host advertises v0.6 displays (`hostSupportsDisplaySwitch && hostDisplays.isNotEmpty()`):
+ *   lists all displays of the active host (marking the currently active display `isActive = true`)
+ *   followed by all OTHER connected/warm-standby/saved hosts (`HostItem`), eliminating duplicate
+ *   "active host + active display" cards.
+ * - For legacy v0.5 hosts without `hostDisplays`: lists all connected/saved hosts with the active
+ *   host marked `isActive = true`.
  */
 fun buildQuickSwitcherItems(uiState: SessionUiState): List<QuickSwitcherItem> = buildList {
-    if (uiState.connectedHosts.isNotEmpty()) {
+    val activeHostId = uiState.activeHostId.ifBlank {
+        uiState.connectedHosts.firstOrNull { it.isActive }?.hostId ?: "active"
+    }
+    val hasActiveHostDisplays = uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()
+
+    if (hasActiveHostDisplays) {
+        val activeDisplayMatchesAny = uiState.hostDisplays.any { it.id == uiState.activeDisplayId }
+        uiState.hostDisplays.forEachIndexed { idx, display ->
+            val isCurrentDisplay = if (activeDisplayMatchesAny) {
+                display.id == uiState.activeDisplayId
+            } else {
+                idx == 0
+            }
+            add(
+                QuickSwitcherItem.DisplayItem(
+                    hostId = activeHostId,
+                    displayId = display.id,
+                    displayName = display.displayLabel,
+                    isActive = isCurrentDisplay,
+                    isVirtual = display.isVirtual,
+                    isPrimary = display.isPrimary,
+                    width = display.width,
+                    height = display.height
+                )
+            )
+        }
+        for (host in uiState.connectedHosts) {
+            if (host.isActive || host.hostId == activeHostId) continue
+            add(
+                QuickSwitcherItem.HostItem(
+                    hostId = host.hostId,
+                    hostName = host.hostName,
+                    hostOs = host.hostOs,
+                    status = host.status,
+                    isActive = false
+                )
+            )
+        }
+    } else if (uiState.connectedHosts.isNotEmpty()) {
         for (host in uiState.connectedHosts) {
             add(
                 QuickSwitcherItem.HostItem(
@@ -191,7 +257,7 @@ fun buildQuickSwitcherItems(uiState: SessionUiState): List<QuickSwitcherItem> = 
     } else if (uiState.activeHostId.isNotBlank() || uiState.hostName.isNotBlank()) {
         add(
             QuickSwitcherItem.HostItem(
-                hostId = uiState.activeHostId.ifBlank { "active" },
+                hostId = activeHostId,
                 hostName = uiState.hostName,
                 hostOs = uiState.hostOs,
                 status = if (uiState.isConnected) HostSlotStatus.ACTIVE else HostSlotStatus.CONNECTING,
@@ -199,44 +265,65 @@ fun buildQuickSwitcherItems(uiState: SessionUiState): List<QuickSwitcherItem> = 
             )
         )
     }
-
-    if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
-        for (display in uiState.hostDisplays) {
-            add(
-                QuickSwitcherItem.DisplayItem(
-                    displayId = display.id,
-                    displayName = display.displayLabel,
-                    isActive = display.id == uiState.activeDisplayId,
-                    isVirtual = display.isVirtual
-                )
-            )
-        }
-    }
 }
 
 /**
- * Pure scrub hit-index mapper for the Quick Switcher bar.
- *
- * Returns `null` when the finger has returned to the edge cancel zone (`inwardDepthPx < cancelThresholdPx`)
- * or when [itemCount] <= 0. Otherwise maps [pointerAxisPx] across `[barStartPx, barStartPx + barSpanPx]`
- * to `[0, itemCount - 1]`.
+ * Returns the carousel index of the currently active screen so relative scrubbing always anchors
+ * at the active card (never snapping unexpectedly to index 0 or `lastIndex`).
  */
-fun resolveScrubIndex(
+fun activeQuickSwitcherIndex(items: List<QuickSwitcherItem>): Int =
+    items.indexOfFirst { it.isActive }.takeIf { it >= 0 } ?: 0
+
+/**
+ * Continuous 1:1 relative finger-tracked carousel scrub state.
+ */
+data class RelativeScrubState(
+    val continuousIndex: Float,
+    val selectedIndex: Int?,
+    val inCancelZone: Boolean
+)
+
+/**
+ * Pure 1:1 relative thumb-tracked carousel mapper anchored at [initialIndex] when scrubbing begins.
+ *
+ * - `continuousIndex = (initialIndex + (pointerAxisPx - anchorAxisPx) / stepPx).coerceIn(0f, (itemCount - 1).toFloat())`
+ * - `selectedIndex = null` when the pointer returns into the edge cancel zone (`inwardDepthPx < cancelThresholdPx`),
+ *   otherwise `continuousIndex.roundToInt().coerceIn(0, itemCount - 1)`.
+ */
+fun computeRelativeScrubState(
     pointerAxisPx: Float,
-    barStartPx: Float,
-    barSpanPx: Float,
+    anchorAxisPx: Float,
+    initialIndex: Int,
+    stepPx: Float,
     inwardDepthPx: Float,
     cancelThresholdPx: Float,
     itemCount: Int
-): Int? {
-    if (itemCount <= 0 || barSpanPx <= 0f || !pointerAxisPx.isFinite() || !inwardDepthPx.isFinite()) {
-        return null
+): RelativeScrubState {
+    if (
+        itemCount <= 0 ||
+        stepPx <= 0f ||
+        !pointerAxisPx.isFinite() ||
+        !anchorAxisPx.isFinite() ||
+        !inwardDepthPx.isFinite() ||
+        !stepPx.isFinite()
+    ) {
+        return RelativeScrubState(
+            continuousIndex = 0f,
+            selectedIndex = null,
+            inCancelZone = true
+        )
     }
-    if (inwardDepthPx < cancelThresholdPx) {
-        return null
-    }
-    val fraction = ((pointerAxisPx - barStartPx) / barSpanPx).coerceIn(0f, 0.9999f)
-    return (fraction * itemCount).toInt().coerceIn(0, itemCount - 1)
+    val maxIdx = itemCount - 1
+    val clampedInitial = initialIndex.coerceIn(0, maxIdx)
+    val dx = pointerAxisPx - anchorAxisPx
+    val continuous = (clampedInitial.toFloat() + dx / stepPx).coerceIn(0f, maxIdx.toFloat())
+    val inCancelZone = inwardDepthPx < cancelThresholdPx
+    val selected = if (inCancelZone) null else continuous.roundToInt().coerceIn(0, maxIdx)
+    return RelativeScrubState(
+        continuousIndex = continuous,
+        selectedIndex = selected,
+        inCancelZone = inCancelZone
+    )
 }
 
 /**
@@ -259,8 +346,13 @@ data class CollapsedHandleGestureThresholds(
     val longPressDelayMs: Long = LONG_PRESS_DELAY_MS,
     val alongEdgeSwipePx: Float,
     val inwardOpenPx: Float,
-    val inwardCancelPx: Float
+    val inwardCancelPx: Float,
+    val scrubStepPortraitPx: Float = SCRUB_STEP_PORTRAIT_DP,
+    val scrubStepLandscapePx: Float = SCRUB_STEP_LANDSCAPE_DP
 ) {
+    fun scrubStepPx(isLandscape: Boolean): Float =
+        if (isLandscape) scrubStepLandscapePx else scrubStepPortraitPx
+
     companion object {
         const val TAP_SLOP_DP = 12f
         const val TAP_MAX_DURATION_MS = 400L
@@ -268,6 +360,8 @@ data class CollapsedHandleGestureThresholds(
         const val ALONG_EDGE_SWIPE_DP = 36f
         const val INWARD_OPEN_DP = 28f
         const val INWARD_CANCEL_DP = 16f
+        const val SCRUB_STEP_PORTRAIT_DP = 104f
+        const val SCRUB_STEP_LANDSCAPE_DP = 128f
         const val AUTO_DIM_DELAY_MS = 3_000L
         const val DIMMED_ALPHA = 0.26f
         const val ACTIVE_ALPHA = 1.0f
@@ -280,7 +374,9 @@ data class CollapsedHandleGestureThresholds(
                 longPressDelayMs = LONG_PRESS_DELAY_MS,
                 alongEdgeSwipePx = ALONG_EDGE_SWIPE_DP * d,
                 inwardOpenPx = INWARD_OPEN_DP * d,
-                inwardCancelPx = INWARD_CANCEL_DP * d
+                inwardCancelPx = INWARD_CANCEL_DP * d,
+                scrubStepPortraitPx = SCRUB_STEP_PORTRAIT_DP * d,
+                scrubStepLandscapePx = SCRUB_STEP_LANDSCAPE_DP * d
             )
         }
     }
@@ -294,6 +390,7 @@ sealed class CollapsedHandleGestureEvent {
     data object TapExpandDock : CollapsedHandleGestureEvent()
     data class SwitchSpace(val direction: Int) : CollapsedHandleGestureEvent()
     data class SwitcherScrubUpdated(
+        val continuousIndex: Float,
         val selectedIndex: Int?,
         val inCancelZone: Boolean
     ) : CollapsedHandleGestureEvent()
@@ -307,8 +404,9 @@ sealed class CollapsedHandleGestureEvent {
  * 1. Tap (`< 12dp`, `< 400ms`) -> expand dock
  * 2. Long-press (`450ms`, `< 12dp`) -> drag reposition & nearest edge snap
  * 3. Along-edge swipe (`> 36dp` & dominant axis) -> switch macOS/Windows Space
- * 4. Inward swipe (`> 28dp` & dominant inward axis) -> scrub Quick Switcher & release to switch
- *    (or drag back to edge cancel zone `< 16dp` to cancel cleanly)
+ * 4. Inward swipe (`> 28dp` & dominant inward axis) -> open full-screen Mission Control carousel
+ *    anchored at `initialIndex` (active screen), scrub 1:1 horizontally with thumb delta, and
+ *    release to switch (or drag back to edge cancel zone `< 16dp` to cancel cleanly).
  */
 class CollapsedHandleGestureStateMachine(
     private val thresholds: CollapsedHandleGestureThresholds
@@ -319,12 +417,17 @@ class CollapsedHandleGestureStateMachine(
     var selectedScrubIndex: Int? = null
         private set
 
+    var continuousScrubIndex: Float = 0f
+        private set
+
     private var activeEdge: DockHandleEdge = DockHandleEdge.BOTTOM
     private var downX: Float = 0f
     private var downY: Float = 0f
     private var lastX: Float = 0f
     private var lastY: Float = 0f
     private var downTimeMs: Long = 0L
+    private var scrubOriginX: Float = 0f
+    private var scrubInitialIndex: Int = 0
 
     fun onPointerDown(x: Float, y: Float, timeMs: Long, edge: DockHandleEdge) {
         mode = CollapsedHandleGestureMode.PRESSING
@@ -334,6 +437,9 @@ class CollapsedHandleGestureStateMachine(
         lastX = x
         lastY = y
         downTimeMs = timeMs
+        scrubOriginX = x
+        scrubInitialIndex = 0
+        continuousScrubIndex = 0f
         selectedScrubIndex = null
     }
 
@@ -349,8 +455,8 @@ class CollapsedHandleGestureStateMachine(
     fun onPointerMove(
         x: Float,
         y: Float,
-        barStartPx: Float,
-        barSpanPx: Float,
+        initialIndex: Int,
+        stepPx: Float,
         itemCount: Int
     ): CollapsedHandleGestureEvent {
         lastX = x
@@ -358,7 +464,6 @@ class CollapsedHandleGestureStateMachine(
         val dx = x - downX
         val dy = y - downY
         val (inwardPx, alongPx) = decomposeAxisDeltas(activeEdge, dx, dy)
-        val pointerAxisPx = if (activeEdge.isHorizontalEdge) x else y
 
         return when (mode) {
             CollapsedHandleGestureMode.IDLE,
@@ -371,18 +476,23 @@ class CollapsedHandleGestureStateMachine(
             CollapsedHandleGestureMode.PRESSING -> {
                 if (itemCount > 0 && inwardPx >= thresholds.inwardOpenPx && inwardPx > abs(alongPx)) {
                     mode = CollapsedHandleGestureMode.SCRUBBING_SWITCHER
-                    val idx = resolveScrubIndex(
-                        pointerAxisPx = pointerAxisPx,
-                        barStartPx = barStartPx,
-                        barSpanPx = barSpanPx,
+                    scrubOriginX = x
+                    scrubInitialIndex = initialIndex.coerceIn(0, itemCount - 1)
+                    val state = computeRelativeScrubState(
+                        pointerAxisPx = x,
+                        anchorAxisPx = scrubOriginX,
+                        initialIndex = scrubInitialIndex,
+                        stepPx = stepPx,
                         inwardDepthPx = inwardPx,
                         cancelThresholdPx = thresholds.inwardCancelPx,
                         itemCount = itemCount
                     )
-                    selectedScrubIndex = idx
+                    continuousScrubIndex = state.continuousIndex
+                    selectedScrubIndex = state.selectedIndex
                     CollapsedHandleGestureEvent.SwitcherScrubUpdated(
-                        selectedIndex = idx,
-                        inCancelZone = idx == null
+                        continuousIndex = state.continuousIndex,
+                        selectedIndex = state.selectedIndex,
+                        inCancelZone = state.inCancelZone
                     )
                 } else if (abs(alongPx) >= thresholds.alongEdgeSwipePx && abs(alongPx) > abs(inwardPx)) {
                     mode = CollapsedHandleGestureMode.SPACE_SWIPED
@@ -394,18 +504,21 @@ class CollapsedHandleGestureStateMachine(
             }
 
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
-                val idx = resolveScrubIndex(
-                    pointerAxisPx = pointerAxisPx,
-                    barStartPx = barStartPx,
-                    barSpanPx = barSpanPx,
+                val state = computeRelativeScrubState(
+                    pointerAxisPx = x,
+                    anchorAxisPx = scrubOriginX,
+                    initialIndex = scrubInitialIndex,
+                    stepPx = stepPx,
                     inwardDepthPx = inwardPx,
                     cancelThresholdPx = thresholds.inwardCancelPx,
                     itemCount = itemCount
                 )
-                selectedScrubIndex = idx
+                continuousScrubIndex = state.continuousIndex
+                selectedScrubIndex = state.selectedIndex
                 CollapsedHandleGestureEvent.SwitcherScrubUpdated(
-                    selectedIndex = idx,
-                    inCancelZone = idx == null
+                    continuousIndex = state.continuousIndex,
+                    selectedIndex = state.selectedIndex,
+                    inCancelZone = state.inCancelZone
                 )
             }
         }
@@ -470,6 +583,7 @@ class CollapsedHandleGestureStateMachine(
     private fun reset() {
         mode = CollapsedHandleGestureMode.IDLE
         selectedScrubIndex = null
+        continuousScrubIndex = 0f
     }
 
     companion object {

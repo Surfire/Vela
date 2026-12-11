@@ -107,6 +107,8 @@ fun BoxScope.SessionBottomDockBar(
     appIcons: Map<String, ImageBitmap>,
     customShortcuts: List<VelaShortcut>,
     collapsedHandleAnchor: DockHandleAnchor = DockHandleAnchor(),
+    previewThumbnails: Map<String, ImageBitmap> = emptyMap(),
+    onQuickSwitcherOpened: () -> Unit = {},
     onCollapsedHandleAnchorCommitted: (DockHandleAnchor) -> Unit = {},
     onQuickSwitchHost: (hostId: String) -> Unit = {},
     onQuickSwitchDisplay: (displayId: String) -> Unit = {},
@@ -446,11 +448,13 @@ fun BoxScope.SessionBottomDockBar(
         }
     }
 
-    // Redesigned Collapsed Handle: Auto-Dim + Draggable Edge Snap + Swipe-Space + Inward Scrub Quick Switcher
+    // Redesigned Collapsed Handle: Auto-Dim + Draggable Edge Snap + Swipe-Space + Mission Control CoverFlow Switcher
     CollapsedDockHandleLayer(
         visible = !uiState.dockExpanded && !imeVisible,
         anchor = collapsedHandleAnchor,
         switcherItems = quickSwitcherItems,
+        previewThumbnails = previewThumbnails,
+        onQuickSwitcherOpened = onQuickSwitcherOpened,
         onAnchorCommitted = onCollapsedHandleAnchorCommitted,
         onExpandDock = onExpandDock,
         onSwitchSpace = onSwitchSpace,
