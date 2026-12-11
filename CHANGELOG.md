@@ -5,6 +5,23 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1-rc.1] - 2026-12-11
+
+> **macOS 桌面客户端全面升级 & Windows 虚拟屏任务栏自动拉窗（预发布候选版）**——重构 macOS 桌面互控视频解码与 HiDPI 显示规划管线，补齐原生全屏、已保存主机、Bonjour 发现、低延迟音频与硬件光标；Windows 虚拟屏新增点击底部任务栏自动拉取主屏窗口并在断开时精准还原。
+
+### Added & Changed
+
+#### macOS Desktop Viewer（Mac ↔ Windows / Mac 互控全面升级）
+- **零拷贝 `VTDecompressionSession` + `IOSurface` 硬件解码管线**：新增 `VelaAnnexBParser`、`VelaHardwareVideoDecoder` 与 `VelaViewerMediaPipeline`，以直接 `VTDecompressionSession` 硬解替代压缩层缓冲，加入严格 `(gopId, frameId)` 连续性保护、同步解码错误自动关键帧恢复与 `32BGRA`/`P010` 零拷贝 `IOSurface` 上屏，彻底消除跨 Tailscale/广域网高延迟链路下的 `-12909` 掉帧卡顿；同时在 `core/vela-transport` 将视频重排窗口提升至 `32` 帧。
+- **Mac 匹配 Retina HiDPI 规划 & 刷新率自适应**：新增 `VelaViewerDisplayPlanner`，自动按本机屏幕逻辑点数与 Retina 缩放请求匹配分辨率（如 Windows 虚拟屏 `3840×2160 @ 200%`），内置 `1x ↔ 2x` 陈旧工作区缩放档案自纠与 WAN 60Hz / LAN 120Hz 刷新率推荐。
+- **原生全屏、已保存主机、音频与桌面级交互**：新增原生 macOS 全屏与悬浮控制栏、`.regular`/`.accessory` 激活策略生命周期、`VelaSavedHostsStore`（`0600` 持久化保存常用主机）、`VelaBonjourBrowser` 局域网 `_vela._udp.` 自动发现、`VelaViewerAudioPlayer`（AudioToolbox Opus/PCM16 低延迟播放）、双向剪贴板同步、硬件平面远程 `NSCursor` 以及 8ms 指针合并与 Command 快捷键转发。
+
+#### Windows Host（虚拟屏多窗体验升级）
+- **点击任务栏自动拉取主屏窗口**：在虚拟屏模式下点击底部任务栏（或 `Alt+Tab` 切换）激活物理主屏上原本打开的应用窗口时，自动拉取至当前虚拟屏（基于 `GetForegroundWindow` + `GA_ROOTOWNER`，仅在远程输入活跃且物理键鼠空闲时生效，自动排除托盘/开始菜单/Vela 自身窗口）；支持超过 `8px` 拖拽防误拉回与手动「送回主屏」抑制。
+- **断开自动精准还原（修复最大化与跨 DPI 缩水）**：断开会话时自动将所有拉取窗口还原回原物理显示器、原始位置与最大化状态；修复 Win32 最大化窗口未先 `SW_RESTORE` 无法跨屏移动的问题，并通过两次 `SetWindowPos` 解决跨 DPI（如 `200% → 100%/125%`）`WM_DPICHANGED` 导致的窗口尺寸缩小。
+
+---
+
 ## [0.5.0] - 2026-12-10
 
 > **全栈安全、性能与体验大跃升（macOS 15+ Apple Silicon · Windows 11/10 x64 · Android 10+ arm64）**——落地真正双向 Ed25519 mTLS 1.3 认证、三端 Ed25519 签名国内加速更新源（直连 GitHub → jsDelivr CDN → 镜像代理三层回退）、macOS 本地持久签名与免重授 TCC 权限、QUIC 数据报 + ABR 2.0 + BBR3、Windows NVENC Studio-Range 零闪烁与 10-bit HDR PQ 230+ fps 零拷贝编码、Android 原生 AAudio 低延迟无卡顿音频 + `baseline.prof` + 丝滑双指滚屏/键盘智能上推、macOS 桌面互控 Viewer 与 Vela Design Language 2.0 四端视觉统一。
