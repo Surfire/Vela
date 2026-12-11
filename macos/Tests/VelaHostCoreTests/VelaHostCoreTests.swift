@@ -2649,7 +2649,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.5.1")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.0")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))

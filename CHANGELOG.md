@@ -5,6 +5,29 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0-rc.1] - 2026-12-11
+
+> **多主机同时在线热切换、全端显示模式自由切换（虚拟副屏 ↔ 实体主屏/多物理屏）与手机端隐形微胶囊手势中枢（预发布候选版）**——全面打通 PC/Mac 与手机/平板的多设备工作流：同时保持 Mac 与 Windows 在线并毫秒级热切换，全端支持虚拟副屏与实体显示器热切换且不篡改物理屏分辨率，手机端收起工具栏升级为自动隐身、任意边缘可拖动、支持按住上滑预览松手秒切的微胶囊中枢。
+
+### Added & Changed
+
+#### Core Protocol（向后兼容 v0.5 的 v0.6 扩展）
+- **新增 3 个尾部控制消息（Discriminants `38` / `39` / `40`）**：`HostDisplaysUpdate`（宿主机上报可用虚拟屏与实体显示器列表）、`DisplayTargetControl`（`"virtual"` / `"primary"` / `"physical:<id>"` 实时切换）、`VideoStreamControl { paused }`（多主机后台热待机零功耗暂停/恢复），并补齐跨 Rust / Swift / Kotlin / Windows 37 条黄金测试向量。
+
+#### 全端显示模式自由切换（虚拟副屏 ↔ 实体主屏 / 多物理屏）
+- **智能默认 + 按主机记忆**：PC/Mac 桌面端首次连接默认「直控主屏」、手机/平板默认「虚拟副屏」，任意端切过后按主机永久记忆（`WorkspaceProfileStore` / `VelaSavedHostsStore` / `VelaHostStore`），重连零闪屏直入目标显示器。
+- **macOS & Windows 宿主机热切换安全边界**：支持会话内不断线切换虚拟副屏、物理主屏或副屏 2；离开虚拟副屏时先停止采集、自动还窗再销毁虚拟屏（零幽灵副屏残留），切换至实体显示器时绝不篡改物理屏分辨率或 DPI。
+
+#### 多主机同时在线 + 热待机毫秒级切换（Mac 桌面端 & Android 手机/平板）
+- **热待机零功耗架构**：macOS 桌面端新增 `VelaViewerSessionPool`、Android 端新增 `MultiHostSessionHub`（最多同时在线 4 台主机，单活跃渲染面/单音频播放独占隔离）。后台主机保持 mTLS 1.3 QUIC 连接与心跳并自动暂停编码（`0` GPU / `0` 带宽 / `0` 音频冲突），切换时即时绑定渲染面并触发新鲜 IDR 关键帧（兼容 `v0.5` 旧宿主机不发新消息）。
+- **双端快捷切机入口**：macOS 桌面端新增顶部已连主机标签栏、`+` 并行连新主机面板与 `⌘1..⌘4` / `⌃Tab` 快捷键；Android 端新增「更多」抽屉多机管理、`+ 连接其他主机` 以及微胶囊上滑速切预览条，前台通知实时显示当前主机与待机台数。
+
+#### Android 手机端工具栏微胶囊重构
+- **自动隐身休眠 & 任意边缘拖动停靠**：收起后 3 秒自动淡化为 `26%` 透明度极细条；长按 `450ms` 进入拖动模式并自动吸附至底/顶/左/右安全区（侧边自动启用 `systemGestureExclusion` 避免与 Android 10+ 侧滑返回冲突，横竖屏分别记忆停靠位置），与 `VelaVideoSurfaceSlot` 严格隔离零视频层重组。
+- **纯正四态无冲突手势**：轻点展开工具栏；沿边左右轻扫保持切换远端虚拟桌面（Spaces）；**按住微胶囊向屏幕内侧上滑弹出「主机 + 屏幕」悬浮预览条，不松手左右滑选并伴随触觉反馈，松手瞬间完成切换**（滑回边缘松手取消）。
+
+---
+
 ## [0.5.1-rc.1] - 2026-12-11
 
 > **macOS 桌面客户端全面升级 & Windows 虚拟屏任务栏自动拉窗（预发布候选版）**——重构 macOS 桌面互控视频解码与 HiDPI 显示规划管线，补齐原生全屏、已保存主机、Bonjour 发现、低延迟音频与硬件光标；Windows 虚拟屏新增点击底部任务栏自动拉取主屏窗口并在断开时精准还原。
