@@ -126,6 +126,7 @@ import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionStateStore
+import app.vela.android.session.VirtualDisplayOrientationSpec
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.ReconnectBackoff
@@ -1070,6 +1071,7 @@ class SessionActivity : FragmentActivity() {
                 colorTransfer = incoming.negotiatedColorTransfer
             )
             startTelemetryPingLoopIfNeeded()
+            syncVirtualOrientationForSlotIfNeeded(incoming.hostId)
             incoming.nativeClient?.requestWindows()
         } else {
             clipboardBridge?.stop()
@@ -1170,6 +1172,7 @@ class SessionActivity : FragmentActivity() {
                     )
                 }
                 startTelemetryPingLoopIfNeeded()
+                syncVirtualOrientationForSlotIfNeeded(nextActive.hostId)
                 nextActive.nativeClient?.requestWindows()
             }
             showAmbientBadge("已切换 · ${nextActive.spec.hostName}", 1200L)
@@ -1181,13 +1184,54 @@ class SessionActivity : FragmentActivity() {
         ensureStandbyKeepaliveLoop()
     }
 
+    private fun currentVirtualOrientationSpec(): VirtualDisplayOrientationSpec {
+        val spec = currentTargetDisplaySpec()
+        return VirtualDisplayOrientationSpec(
+            isPortrait = spec.isPortrait,
+            pixelWidth = spec.pixelWidth,
+            pixelHeight = spec.pixelHeight,
+            scale = spec.scale
+        )
+    }
+
+    private fun syncVirtualOrientationForSlotIfNeeded(hostId: String, targetDisplayId: String? = null): Boolean {
+        val desired = currentVirtualOrientationSpec()
+        val synced = sessionHub.syncVirtualOrientationIfNeeded(
+            hostId = hostId,
+            desiredSpec = desired,
+            targetDisplayId = targetDisplayId,
+            orientationLocked = sessionStore.current.orientationLocked
+        )
+        if (synced && sessionHub.isActive(hostId)) {
+            lastSentDisplayW = desired.pixelWidth
+            lastSentDisplayH = desired.pixelHeight
+            lastSentPortrait = desired.isPortrait
+            sessionStore.setPortrait(desired.isPortrait)
+        }
+        return synced
+    }
+
     private fun selectDisplayTarget(targetId: String) {
         val active = sessionHub.activeSlot ?: return
         if (!active.supportsV06Controls) return
         if (targetId == active.activeDisplayId) return
         captureActiveSurfacePreviewAsync(active.hostId, active.activeDisplayId)
         armSwitchTransitionPreview(primaryKey = "display:${active.hostId}:$targetId")
-        if (sessionHub.requestDisplayTarget(active.hostId, targetId)) {
+        val desiredVirtual = currentVirtualOrientationSpec()
+        val locked = sessionStore.current.orientationLocked
+        if (sessionHub.requestDisplayTarget(
+                hostId = active.hostId,
+                targetId = targetId,
+                desiredVirtualSpec = desiredVirtual,
+                orientationLocked = locked
+            )
+        ) {
+            if (targetId == "virtual" && !locked) {
+                lastSentDisplayW = desiredVirtual.pixelWidth
+                lastSentDisplayH = desiredVirtual.pixelHeight
+                lastSentPortrait = desiredVirtual.isPortrait
+                sessionStore.setPortrait(desiredVirtual.isPortrait)
+            }
             lifecycleScope.launch(Dispatchers.IO) {
                 VelaHostStore.updateHostMetadata(
                     context = this@SessionActivity,
@@ -1681,10 +1725,27 @@ class SessionActivity : FragmentActivity() {
             sessionStore.setPortrait(spec.isPortrait)
             // When streaming a physical monitor, never request host display rotation/resize or
             // show a misleading host-orientation toast; Android's viewport scales cleanly instead.
+            // Crucially, do NOT update `slot.lastSyncedVirtualSpec` so switching back to `"virtual"`
+            // immediately sends the new orientation before creating the virtual display.
             if (latest.hostSupportsDisplaySwitch && latest.activeDisplayId != "virtual") {
                 return@Runnable
             }
-            client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
+            val virtSpec = VirtualDisplayOrientationSpec(
+                isPortrait = spec.isPortrait,
+                pixelWidth = spec.pixelWidth,
+                pixelHeight = spec.pixelHeight,
+                scale = spec.scale
+            )
+            val activeId = sessionHub.activeHostId
+            if (activeId != null) {
+                sessionHub.syncVirtualOrientationIfNeeded(
+                    hostId = activeId,
+                    desiredSpec = virtSpec,
+                    orientationLocked = false
+                )
+            } else {
+                client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
+            }
             val toastMsg = if (orientationChanged) {
                 if (spec.isPortrait) "已切换竖屏" else "已切换横屏"
             } else {
@@ -2581,6 +2642,11 @@ class SessionActivity : FragmentActivity() {
                 onToggleOrientationLock = {
                     val locked = sessionStore.toggleOrientationLocked()
                     sessionStore.setShowMoreSheet(false)
+                    if (!locked) {
+                        sessionHub.activeHostId?.let { activeId ->
+                            syncVirtualOrientationForSlotIfNeeded(activeId)
+                        }
+                    }
                     showToast(if (locked) "已锁定屏幕方向" else "已取消方向锁定", 1500L)
                 },
                 onReturnAllWindows = {
@@ -3739,6 +3805,17 @@ class SessionActivity : FragmentActivity() {
                 pairingToken = slot.spec.pairingToken.ifBlank { null },
                 clientId = clientId
             )
+            if (sent) {
+                sessionHub.recordSyncedVirtualSpec(
+                    hostId = hostId,
+                    spec = VirtualDisplayOrientationSpec(
+                        isPortrait = spec.isPortrait,
+                        pixelWidth = spec.pixelWidth,
+                        pixelHeight = spec.pixelHeight,
+                        scale = spec.scale
+                    )
+                )
+            }
             android.util.Log.i(
                 "Vela",
                 "sendHello host=$hostId ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${slot.spec.pairingToken.isNotBlank()} ok=$sent"

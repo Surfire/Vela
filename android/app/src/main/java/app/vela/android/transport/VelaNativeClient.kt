@@ -453,14 +453,14 @@ class VelaNativeClient internal constructor(
         return sendControlJson(JSONObject().put("Hello", body).toString())
     }
 
-    fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int) {
+    fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int): Boolean {
         val body = JSONObject().apply {
             put("orientation", if (portrait) "Portrait" else "Landscape")
             put("width", width)
             put("height", height)
             put("scale", scale)
         }
-        sendControlJson(JSONObject().put("SetOrientation", body).toString())
+        return sendControlJson(JSONObject().put("SetOrientation", body).toString())
     }
 
     fun sendPointerMove(xNorm: Float, yNorm: Float) {

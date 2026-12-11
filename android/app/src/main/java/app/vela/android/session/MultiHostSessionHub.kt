@@ -7,6 +7,18 @@ import app.vela.android.transport.ReconnectBackoff
 import app.vela.android.transport.VelaNativeClient
 
 /**
+ * Immutable snapshot of the client's desired virtual-display orientation and pixel dimensions.
+ * Tracked per host slot so switching back to `"virtual"` (after rotating on a physical monitor
+ * or on another host) sends `SetOrientation` strictly before `DisplayTargetControl("virtual")`.
+ */
+data class VirtualDisplayOrientationSpec(
+    val isPortrait: Boolean,
+    val pixelWidth: Int,
+    val pixelHeight: Int,
+    val scale: Int
+)
+
+/**
  * Pure-JVM testable transport boundary for one host slot inside [MultiHostSessionHub].
  * Production code wraps a dedicated [VelaNativeClient] per host via [VelaNativeClientTransport].
  */
@@ -15,6 +27,7 @@ interface HostSessionTransport<S : Any> {
     fun detachVideoSurface()
     fun sendVideoStreamControl(paused: Boolean): Boolean
     fun sendDisplayTarget(target: String): Boolean
+    fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int): Boolean = false
     fun requestDisplayThumbnails(maxWidth: Int = 960, maxHeight: Int = 960): Boolean = false
     fun sendAudioControl(enabled: Boolean): Boolean
     fun sendAudioMicControl(micEnabled: Boolean): Boolean
@@ -34,6 +47,8 @@ class VelaNativeClientTransport(
     override fun detachVideoSurface() = client.detachVideoSurface()
     override fun sendVideoStreamControl(paused: Boolean): Boolean = client.sendVideoStreamControl(paused)
     override fun sendDisplayTarget(target: String): Boolean = client.sendDisplayTarget(target)
+    override fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int): Boolean =
+        client.sendOrientation(portrait, width, height, scale)
     override fun requestDisplayThumbnails(maxWidth: Int, maxHeight: Int): Boolean =
         client.requestDisplayThumbnails(maxWidth, maxHeight)
     override fun sendAudioControl(enabled: Boolean): Boolean = client.sendAudioControl(enabled)
@@ -138,6 +153,7 @@ class HostSessionSlot<S : Any>(
     var surfaceAttached: Boolean = false
     var videoPausedByStandby: Boolean = false
     var lastDisplayThumbnailRequestMs: Long = -1L
+    var lastSyncedVirtualSpec: VirtualDisplayOrientationSpec? = null
 
     val isConnected: Boolean
         get() = status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY
@@ -405,15 +421,70 @@ class MultiHostSessionHub<S : Any>(
     }
 
     /**
+     * Records the virtual-display orientation/size most recently communicated to [hostId]
+     * (via `Hello` or `SetOrientation`).
+     */
+    fun recordSyncedVirtualSpec(hostId: String, spec: VirtualDisplayOrientationSpec) {
+        slots[hostId]?.lastSyncedVirtualSpec = spec
+    }
+
+    /**
+     * Sends `SetOrientation` to [hostId] when it is connected, orientation is unlocked,
+     * the effective display target is virtual (or legacy v0.5), and the host's last synced
+     * virtual spec differs from [desiredSpec].
+     */
+    fun syncVirtualOrientationIfNeeded(
+        hostId: String,
+        desiredSpec: VirtualDisplayOrientationSpec,
+        targetDisplayId: String? = null,
+        orientationLocked: Boolean = false
+    ): Boolean {
+        val slot = slots[hostId] ?: return false
+        if (!slot.isConnected || orientationLocked) return false
+        val effectiveTarget = (targetDisplayId ?: slot.activeDisplayId).trim()
+        val isVirtualTarget = !slot.supportsV06Controls || effectiveTarget.isEmpty() || effectiveTarget == "virtual"
+        if (!isVirtualTarget) return false
+        if (slot.lastSyncedVirtualSpec == desiredSpec) return false
+        val sent = slot.transport.sendOrientation(
+            portrait = desiredSpec.isPortrait,
+            width = desiredSpec.pixelWidth,
+            height = desiredSpec.pixelHeight,
+            scale = desiredSpec.scale
+        )
+        if (sent) {
+            slot.lastSyncedVirtualSpec = desiredSpec
+        }
+        return sent
+    }
+
+    /**
      * Requests a display target switch on [hostId]. Strictly gated on v0.6 capability so
      * `DisplayTargetControl` is NEVER sent to an older v0.5 host that did not emit
      * `HostDisplaysUpdate`.
+     *
+     * When switching to `"virtual"` with a non-null [desiredVirtualSpec] and unlocked orientation,
+     * sends `SetOrientation` strictly BEFORE `DisplayTargetControl("virtual")` on FIFO Stream 0
+     * whenever the host's last synced virtual spec is stale (e.g. phone rotated while on a physical
+     * monitor), so the host spawns the virtual display directly in the current orientation on frame 0.
      */
-    fun requestDisplayTarget(hostId: String, targetId: String): Boolean {
+    fun requestDisplayTarget(
+        hostId: String,
+        targetId: String,
+        desiredVirtualSpec: VirtualDisplayOrientationSpec? = null,
+        orientationLocked: Boolean = false
+    ): Boolean {
         val slot = slots[hostId] ?: return false
         val cleanTarget = targetId.trim()
         if (cleanTarget.isEmpty() || !slot.supportsV06Controls || !slot.isConnected) {
             return false
+        }
+        if (cleanTarget == "virtual" && desiredVirtualSpec != null && !orientationLocked) {
+            syncVirtualOrientationIfNeeded(
+                hostId = hostId,
+                desiredSpec = desiredVirtualSpec,
+                targetDisplayId = "virtual",
+                orientationLocked = false
+            )
         }
         slot.spec = slot.spec.copy(preferredDisplayTarget = cleanTarget)
         slot.preferredDisplayTargetApplied = true

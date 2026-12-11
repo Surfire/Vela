@@ -39,6 +39,12 @@ class MultiHostSessionHubTest {
             return true
         }
 
+        override fun sendOrientation(portrait: Boolean, width: Int, height: Int, scale: Int): Boolean {
+            val ori = if (portrait) "portrait" else "landscape"
+            events.add("orientation:$ori:${width}x${height}@${scale}x")
+            return true
+        }
+
         override fun requestDisplayThumbnails(maxWidth: Int, maxHeight: Int): Boolean {
             events.add("display_thumbnails:${maxWidth}x$maxHeight")
             return true
@@ -376,6 +382,96 @@ class MultiHostSessionHubTest {
             hostOs = "windows"
         )
         assertEquals("primary", reloadedSnap.hosts.single().preferredDisplayTarget)
+    }
+
+    @Test
+    fun switchingBackToVirtualAfterRotatingOnPhysicalMonitorSyncsOrientationBeforeDisplayTarget() {
+        val (hub, transports) = createHub()
+        val portrait = VirtualDisplayOrientationSpec(isPortrait = true, pixelWidth = 1260, pixelHeight = 2800, scale = 3)
+        val landscape = VirtualDisplayOrientationSpec(isPortrait = false, pixelWidth = 2800, pixelHeight = 1260, scale = 3)
+
+        hub.openOrGetSlot(
+            spec = HostSessionSpec("mac-1", "MacBook Pro", "macos", lanIp = "192.168.1.10"),
+            makeActive = true
+        )
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = "surface-main")
+        hub.recordSyncedVirtualSpec("mac-1", portrait)
+        hub.onHostDisplaysUpdate(
+            "mac-1",
+            HostDisplaysUpdatePayload(
+                displays = listOf(
+                    HostDisplayOption("virtual", "虚拟副屏", 1260, 2800, 3, isPrimary = false, isVirtual = true),
+                    HostDisplayOption("primary", "Built-in Display", 3456, 2234, 2, isPrimary = true, isVirtual = false)
+                ),
+                activeDisplayId = "virtual",
+                virtualSupported = true
+            )
+        )
+
+        // 1. Switch to physical primary -> no orientation sent
+        val tr = transports["mac-1"]!!
+        tr.events.clear()
+        assertTrue(hub.requestDisplayTarget("mac-1", "primary", desiredVirtualSpec = portrait))
+        assertEquals(listOf("display_target:primary"), tr.events)
+
+        // 2. While on physical primary, phone rotates to Landscape -> syncVirtualOrientationIfNeeded is a no-op
+        tr.events.clear()
+        assertFalse(hub.syncVirtualOrientationIfNeeded("mac-1", landscape))
+        assertTrue(tr.events.isEmpty())
+
+        // 3. Switch back to virtual while still Landscape -> MUST send SetOrientation(landscape) BEFORE DisplayTargetControl(virtual)!
+        assertTrue(hub.requestDisplayTarget("mac-1", "virtual", desiredVirtualSpec = landscape, orientationLocked = false))
+        assertEquals(
+            listOf("orientation:landscape:2800x1260@3x", "display_target:virtual"),
+            tr.events
+        )
+
+        // 4. Switching to primary and back to virtual WITHOUT rotating sends zero redundant SetOrientation
+        tr.events.clear()
+        assertTrue(hub.requestDisplayTarget("mac-1", "primary", desiredVirtualSpec = landscape))
+        assertTrue(hub.requestDisplayTarget("mac-1", "virtual", desiredVirtualSpec = landscape))
+        assertEquals(listOf("display_target:primary", "display_target:virtual"), tr.events)
+
+        // 5. Orientation lock prevents sending SetOrientation when switching back to virtual
+        tr.events.clear()
+        assertTrue(hub.requestDisplayTarget("mac-1", "primary", desiredVirtualSpec = portrait, orientationLocked = true))
+        assertTrue(hub.requestDisplayTarget("mac-1", "virtual", desiredVirtualSpec = portrait, orientationLocked = true))
+        assertEquals(listOf("display_target:primary", "display_target:virtual"), tr.events)
+
+        // 6. Unlocking orientation immediately syncs the pending portrait spec
+        tr.events.clear()
+        assertTrue(hub.syncVirtualOrientationIfNeeded("mac-1", portrait, orientationLocked = false))
+        assertEquals(listOf("orientation:portrait:1260x2800@3x"), tr.events)
+    }
+
+    @Test
+    fun switchingBackToStandbyHostVirtualDisplayAfterPhoneRotationSyncsOrientation() {
+        val (hub, transports) = createHub()
+        val portrait = VirtualDisplayOrientationSpec(isPortrait = true, pixelWidth = 1260, pixelHeight = 2800, scale = 3)
+        val landscape = VirtualDisplayOrientationSpec(isPortrait = false, pixelWidth = 2800, pixelHeight = 1260, scale = 3)
+
+        hub.openOrGetSlot(HostSessionSpec("mac-1", "Mac", "macos", lanIp = "192.168.1.10"), makeActive = true)
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = "surface-main")
+        hub.recordSyncedVirtualSpec("mac-1", portrait)
+        hub.onHostDisplaysUpdate(
+            "mac-1",
+            HostDisplaysUpdatePayload(
+                displays = listOf(HostDisplayOption("virtual", "虚拟副屏", 1260, 2800, 3, false, true)),
+                activeDisplayId = "virtual",
+                virtualSupported = true
+            )
+        )
+
+        // Switch to Windows host, rotate phone to Landscape, then switch back to Mac
+        hub.openOrGetSlot(HostSessionSpec("win-1", "Win", "windows", lanIp = "192.168.1.20"), makeActive = true)
+        hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = "surface-main")
+        hub.recordSyncedVirtualSpec("win-1", landscape)
+
+        val macTr = transports["mac-1"]!!
+        macTr.events.clear()
+        hub.switchToHost("mac-1", currentSurface = "surface-main")
+        assertTrue(hub.syncVirtualOrientationIfNeeded("mac-1", landscape, orientationLocked = false))
+        assertTrue(macTr.events.contains("orientation:landscape:2800x1260@3x"))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {
