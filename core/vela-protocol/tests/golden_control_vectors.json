@@ -175,6 +175,21 @@
       "name": "audio_mic_control_enabled",
       "canonical_json": "{\"AudioMicControl\":{\"mic_enabled\":true}}",
       "expected_discriminant": 37
+    },
+    {
+      "name": "host_displays_update",
+      "canonical_json": "{\"HostDisplaysUpdate\":{\"displays\":[{\"id\":\"virtual\",\"name\":\"虚拟副屏\",\"width\":3840,\"height\":2160,\"scale\":2,\"is_primary\":false,\"is_virtual\":true},{\"id\":\"primary\",\"name\":\"Display 1\",\"width\":2560,\"height\":1440,\"scale\":1,\"is_primary\":true,\"is_virtual\":false}],\"active_display_id\":\"primary\",\"virtual_supported\":true}}",
+      "expected_discriminant": 38
+    },
+    {
+      "name": "display_target_control",
+      "canonical_json": "{\"DisplayTargetControl\":{\"target\":\"primary\"}}",
+      "expected_discriminant": 39
+    },
+    {
+      "name": "video_stream_control_paused",
+      "canonical_json": "{\"VideoStreamControl\":{\"paused\":true}}",
+      "expected_discriminant": 40
     }
   ]
 }

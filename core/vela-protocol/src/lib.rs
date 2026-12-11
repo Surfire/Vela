@@ -755,6 +755,23 @@ pub struct WindowThumbnailEntry {
     pub jpeg_base64: String,
 }
 
+/// Descriptor of one selectable display target on the host (virtual display or physical monitor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDisplayInfo {
+    /// Stable target identifier used in `ControlMessage::DisplayTargetControl`:
+    /// - `"virtual"` for the adaptive virtual display
+    /// - `"primary"` for the host's physical primary display
+    /// - `"physical:<id>"` for secondary physical displays
+    pub id: String,
+    /// Human-readable display label (e.g. "虚拟副屏", "Built-in Retina Display", "Display 1").
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub scale: u8,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -965,6 +982,28 @@ pub enum ControlMessage {
     AudioMicControl {
         #[serde(default)]
         mic_enabled: bool,
+    },
+    // --- v0.6 trailing variants (MUST stay appended at tail for v0.1..v0.5 postcard compatibility) ---
+    /// Host -> Client: advertises selectable display targets (adaptive virtual display + physical
+    /// monitors) and the currently active target ID. Receiving this also signals v0.6 capability
+    /// support for `DisplayTargetControl` and `VideoStreamControl`.
+    HostDisplaysUpdate {
+        displays: Vec<HostDisplayInfo>,
+        active_display_id: String,
+        #[serde(default)]
+        virtual_supported: bool,
+    },
+    /// Client -> Host: switch active capture/input target between adaptive virtual display
+    /// (`"virtual"`), physical primary display (`"primary"`), or a specific physical monitor
+    /// (`"physical:<id>"`).
+    DisplayTargetControl {
+        target: String,
+    },
+    /// Client -> Host: pause or resume live video capture/encoding while keeping the encrypted
+    /// QUIC session, keepalive, and display state alive for instant multi-host warm standby.
+    VideoStreamControl {
+        #[serde(default)]
+        paused: bool,
     },
 }
 
@@ -1405,6 +1444,40 @@ mod tests {
                 },
             ),
             (37u8, ControlMessage::AudioMicControl { mic_enabled: true }),
+            (
+                38u8,
+                ControlMessage::HostDisplaysUpdate {
+                    displays: vec![
+                        HostDisplayInfo {
+                            id: "virtual".into(),
+                            name: "虚拟副屏".into(),
+                            width: 3840,
+                            height: 2160,
+                            scale: 2,
+                            is_primary: false,
+                            is_virtual: true,
+                        },
+                        HostDisplayInfo {
+                            id: "primary".into(),
+                            name: "Display 1".into(),
+                            width: 2560,
+                            height: 1440,
+                            scale: 1,
+                            is_primary: true,
+                            is_virtual: false,
+                        },
+                    ],
+                    active_display_id: "primary".into(),
+                    virtual_supported: true,
+                },
+            ),
+            (
+                39u8,
+                ControlMessage::DisplayTargetControl {
+                    target: "primary".into(),
+                },
+            ),
+            (40u8, ControlMessage::VideoStreamControl { paused: true }),
         ];
         for (expected_discriminant, m) in msgs {
             let wire = encode_control(&m).unwrap();
