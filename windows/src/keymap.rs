@@ -67,6 +67,20 @@ pub mod vk {
     pub const OEM_7: u16 = 0xDE; // '"
 }
 
+/// Keyboard chord translation policy applied by Windows Host when receiving `InputEvent::Key`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyTranslationMode {
+    /// Mac & Android clients: intelligently remaps `⌘C -> Ctrl+C`, `⌘Q -> Alt+F4`, `⌘Tab -> Alt+Tab`,
+    /// `⌘Space -> Win+S`, `⌘←/→ -> Home/End`, while keeping explicit `⌃` as `Ctrl`.
+    #[default]
+    MacAdaptive,
+    /// Windows Desktop Viewer (`form_factor == "desktop-windows"`): preserves 1:1 Windows modifier
+    /// semantics (`CONTROL -> Ctrl`, `OPTION -> Alt`, `COMMAND -> Win`, `SHIFT -> Shift`) so
+    /// `Win+D`, `Win+E`, `Win+R`, `Win+Shift+S`, `Ctrl+C`, `Alt+Tab`, `Alt+F4` work identically
+    /// to a local Windows keyboard.
+    WindowsNative,
+}
+
 /// Translated Windows Virtual-Key chord ready for `SendInput`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranslatedKeyChord {
@@ -200,9 +214,16 @@ pub fn mac_keycode_to_vk(mac_keycode: u16) -> Option<u16> {
     Some(code)
 }
 
-/// Translates a Vela `InputEvent::Key` (`mac_keycode`, `modifiers`) into a Windows chord.
+/// Translates a Vela `InputEvent::Key` (`mac_keycode`, `modifiers`) into a Windows chord using
+/// default `KeyTranslationMode::MacAdaptive` (backward-compatible with Mac & Android clients).
+pub fn translate_key_chord(mac_keycode: u16, modifiers: u32) -> Option<TranslatedKeyChord> {
+    translate_key_chord_with_mode(mac_keycode, modifiers, KeyTranslationMode::MacAdaptive)
+}
+
+/// Translates a Vela `InputEvent::Key` (`mac_keycode`, `modifiers`) into a Windows chord under
+/// the requested [`KeyTranslationMode`].
 ///
-/// Intelligent macOS `⌘` -> Windows shortcut remapping:
+/// In `MacAdaptive` mode (Mac/Android clients):
 /// - `⌘Q` -> `Alt+F4`
 /// - `⌘Tab` -> `Alt+Tab`
 /// - `⌘Space` -> `Win+S` (Windows Search)
@@ -211,8 +232,42 @@ pub fn mac_keycode_to_vk(mac_keycode: u16) -> Option<u16> {
 /// - Other `⌘+<key>` (e.g. `⌘C`, `⌘V`, `⌘S`, `⌘Z`, `⌘⇧P`, `⌘/`) -> `Ctrl+<key>` (plus Shift/Alt)
 /// - Explicit `⌃` (`CONTROL`) maps directly to `VK_LCONTROL` (preserving terminal `⌃C`/`⌃D`/`⌃L`/`⌃R`)
 /// - `⌥` (`OPTION`) maps to `VK_LMENU` (`Alt`)
-pub fn translate_key_chord(mac_keycode: u16, modifiers: u32) -> Option<TranslatedKeyChord> {
+///
+/// In `WindowsNative` mode (Windows Desktop Viewer -> Windows Host):
+/// - `CONTROL` -> `VK_LCONTROL`, `COMMAND` -> `VK_LWIN`, `OPTION` -> `VK_LMENU`, `SHIFT` -> `VK_LSHIFT`
+///   without macOS `⌘ -> Ctrl` remapping.
+///
+/// Standalone modifier keys (`LWin`/`RWin`/`LShift`/etc.) always pass through without synthesizing
+/// extra modifiers.
+pub fn translate_key_chord_with_mode(
+    mac_keycode: u16,
+    modifiers: u32,
+    mode: KeyTranslationMode,
+) -> Option<TranslatedKeyChord> {
     let base_vk = mac_keycode_to_vk(mac_keycode)?;
+
+    // Standalone modifier keys never synthesize additional chord modifiers (fixes pressing bare
+    // LWin/RWin with `COMMAND` bit set accidentally injecting `Ctrl+LWin`).
+    if matches!(
+        base_vk,
+        vk::SHIFT
+            | vk::LSHIFT
+            | vk::RSHIFT
+            | vk::CONTROL
+            | vk::LCONTROL
+            | vk::RCONTROL
+            | vk::MENU
+            | vk::LMENU
+            | vk::RMENU
+            | vk::LWIN
+            | vk::RWIN
+    ) {
+        return Some(TranslatedKeyChord {
+            is_extended: is_extended_vk(base_vk),
+            modifiers: Vec::new(),
+            key: base_vk,
+        });
+    }
 
     let has_shift = (modifiers & mac_modifiers::SHIFT) != 0;
     let has_ctrl = (modifiers & mac_modifiers::CONTROL) != 0;
@@ -222,7 +277,7 @@ pub fn translate_key_chord(mac_keycode: u16, modifiers: u32) -> Option<Translate
     let mut win_mods: Vec<u16> = Vec::with_capacity(4);
     let mut final_key = base_vk;
 
-    if has_cmd && !has_ctrl {
+    if mode == KeyTranslationMode::MacAdaptive && has_cmd && !has_ctrl {
         match base_vk {
             // ⌘Q -> Alt+F4
             x if x == b'Q' as u16 && !has_shift && !has_opt => {
@@ -457,6 +512,70 @@ mod tests {
             Some(TranslatedKeyChord {
                 modifiers: vec![vk::LCONTROL],
                 key: b'C' as u16,
+                is_extended: false,
+            })
+        );
+        // Standalone LWin key with COMMAND bit must NOT inject VK_LCONTROL
+        assert_eq!(
+            translate_key_chord(55, mac_modifiers::COMMAND),
+            Some(TranslatedKeyChord {
+                modifiers: vec![],
+                key: vk::LWIN,
+                is_extended: true,
+            })
+        );
+    }
+
+    #[test]
+    fn windows_native_mode_preserves_win_chords_verbatim() {
+        // Win+D -> LWin+D (Show Desktop), NOT Ctrl+D
+        assert_eq!(
+            translate_key_chord_with_mode(
+                2,
+                mac_modifiers::COMMAND,
+                KeyTranslationMode::WindowsNative
+            ),
+            Some(TranslatedKeyChord {
+                modifiers: vec![vk::LWIN],
+                key: b'D' as u16,
+                is_extended: false,
+            })
+        );
+        // Win+Shift+S -> LWin+LShift+S (Snipping Tool)
+        assert_eq!(
+            translate_key_chord_with_mode(
+                1,
+                mac_modifiers::COMMAND | mac_modifiers::SHIFT,
+                KeyTranslationMode::WindowsNative
+            ),
+            Some(TranslatedKeyChord {
+                modifiers: vec![vk::LWIN, vk::LSHIFT],
+                key: b'S' as u16,
+                is_extended: false,
+            })
+        );
+        // Ctrl+C -> LCtrl+C, Alt+F4 -> LAlt+F4
+        assert_eq!(
+            translate_key_chord_with_mode(
+                8,
+                mac_modifiers::CONTROL,
+                KeyTranslationMode::WindowsNative
+            ),
+            Some(TranslatedKeyChord {
+                modifiers: vec![vk::LCONTROL],
+                key: b'C' as u16,
+                is_extended: false,
+            })
+        );
+        assert_eq!(
+            translate_key_chord_with_mode(
+                118,
+                mac_modifiers::OPTION,
+                KeyTranslationMode::WindowsNative
+            ),
+            Some(TranslatedKeyChord {
+                modifiers: vec![vk::LMENU],
+                key: vk::F4,
                 is_extended: false,
             })
         );

@@ -119,6 +119,8 @@ struct VelaHostMain {
         }
 
         // CLI headless mode: also publish Bonjour `_vela._udp.` on the main RunLoop
+        print("  Pairing Token (single-use): \(controller.pairingToken)")
+        fflush(stdout)
         let cliBonjour: VelaBonjourAdvertiser = MainActor.assumeIsolated {
             let advertiser = VelaBonjourAdvertiser()
             let net = VelaPairingInfo.detectLocalIPv4s()

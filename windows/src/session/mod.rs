@@ -178,6 +178,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
     fn release_all_keys(&self) {}
+    /// Switches between Mac/Android adaptive chord translation (`false`) and native Windows
+    /// keyboard passthrough (`true`, used when a Windows Desktop Viewer connects).
+    fn set_windows_native_keys(&self, _enabled: bool) {}
     fn switch_space(&self, direction: i8);
     fn pinch_zoom(&self, scale_delta: f32, x_norm: f32, y_norm: f32);
     fn list_windows(&self) -> Vec<WindowInfo>;
@@ -914,6 +917,7 @@ async fn handle_session_with_grace(
         .client_mic_receiver()
         .unwrap_or_else(|| Arc::new(ClientMicReceiver::new()));
     client_mic.on_session_ended();
+    platform.set_windows_native_keys(false);
 
     // Enforce transport-level file-transfer authorization BEFORE any `0x04` stream touches disk.
     {
@@ -1603,11 +1607,15 @@ async fn handle_session_with_grace(
                 }
                 ControlMessage::ClientCapabilities {
                     max_refresh_hz,
+                    form_factor,
                     display_placement,
                     supports_hevc_10bit,
                     supports_client_cursor,
                     ..
                 } => {
+                    platform.set_windows_native_keys(
+                        form_factor.eq_ignore_ascii_case("desktop-windows"),
+                    );
                     let prev_effective_color =
                         effective_video_color_mode(current_color_mode, client_supports_hevc_10bit);
                     client_supports_hevc_10bit = Some(supports_hevc_10bit);
@@ -2772,6 +2780,7 @@ async fn handle_session_with_grace(
     video_handles.stop().await;
 
     platform.release_all_keys();
+    platform.set_windows_native_keys(false);
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
     let _ = tokio::task::spawn_blocking(move || {

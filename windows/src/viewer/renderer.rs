@@ -1,0 +1,873 @@
+//! Zero-copy D3D11 SwapChain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) + `ID3D11VideoProcessor`
+//! NV12/P010 -> BGRA GPU presenter, WIC PNG/WebP StillFrame decoder (for Winlogon lock-screen),
+//! and native Win32 hardware `HCURSOR` LRU cache for Windows Desktop Viewer.
+
+#[cfg(windows)]
+pub(crate) mod win32 {
+    use crate::viewer::input_map::VideoDestRect;
+    use anyhow::{Context, Result, anyhow};
+    use std::collections::HashMap;
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+        ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+        ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+        ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+        DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGIFactory5,
+        IDXGISwapChain1,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject, HGDIOBJ,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_SET};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, LoadCursorW,
+    };
+    use windows::core::Interface;
+
+    /// Decodes PNG / WebP / JPEG image bytes into top-down premultiplied/straight `BGRA8` pixels
+    /// using native Windows Imaging Component (`IWICImagingFactory`, zero external image crates).
+    pub fn decode_image_to_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        if bytes.is_empty() {
+            anyhow::bail!("empty image payload");
+        }
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .context("CoCreateInstance(CLSID_WICImagingFactory) failed")?;
+        let stream = unsafe { SHCreateMemStream(Some(bytes)) }
+            .ok_or_else(|| anyhow!("SHCreateMemStream returned null"))?;
+        unsafe {
+            let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+        }
+        let decoder = unsafe {
+            factory.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )
+        }
+        .context("WIC CreateDecoderFromStream failed")?;
+        let frame = unsafe { decoder.GetFrame(0) }.context("WIC GetFrame(0) failed")?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe { frame.GetSize(&mut w, &mut h) }?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            anyhow::bail!("invalid decoded image dimensions {w}x{h}");
+        }
+
+        let converter = unsafe { factory.CreateFormatConverter() }?;
+        unsafe {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+        }
+        let stride = w.checked_mul(4).ok_or_else(|| anyhow!("stride overflow"))?;
+        let total = (stride as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| anyhow!("buffer overflow"))?;
+        let mut bgra = vec![0u8; total];
+        unsafe {
+            converter.CopyPixels(std::ptr::null(), stride, &mut bgra)?;
+        }
+        Ok((w, h, bgra))
+    }
+
+    /// Creates a D3D11 device with BGRA + Video support and multithread protection enabled.
+    pub fn create_viewer_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        let levels = [D3D_FEATURE_LEVEL_11_0];
+        let mut dev_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+
+        let res = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+        };
+        if res.is_err() {
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    flags,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev_opt),
+                    None,
+                    Some(&mut ctx_opt),
+                )
+            }
+            .context("D3D11CreateDevice failed on both hardware and WARP")?;
+        }
+
+        let dev = dev_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
+        let ctx = ctx_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        Ok((dev, ctx))
+    }
+
+    struct VideoProcState {
+        video_dev: ID3D11VideoDevice,
+        video_ctx: ID3D11VideoContext,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    }
+
+    /// Zero-copy D3D11 SwapChain + `ID3D11VideoProcessor` renderer for the Windows Desktop Viewer.
+    pub struct D3d11ViewerRenderer {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        swap_chain: Option<IDXGISwapChain1>,
+        allow_tearing: bool,
+        offscreen_rt: Option<ID3D11Texture2D>,
+        canvas_w: u32,
+        canvas_h: u32,
+        vp: Option<VideoProcState>,
+    }
+
+    impl D3d11ViewerRenderer {
+        /// Creates a windowed D3D11 SwapChain renderer targeting `hwnd`.
+        pub fn new_for_hwnd(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+            let (device, context) = create_viewer_d3d11_device()?;
+            let cw = width.max(2);
+            let ch = height.max(2);
+
+            let dxgi_dev: IDXGIDevice = device.cast()?;
+            let adapter = unsafe { dxgi_dev.GetAdapter() }?;
+            let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }?;
+
+            let allow_tearing = factory
+                .cast::<IDXGIFactory5>()
+                .ok()
+                .map(|f5| {
+                    let mut tearing: i32 = 0;
+                    unsafe {
+                        f5.CheckFeatureSupport(
+                            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                            (&raw mut tearing).cast(),
+                            std::mem::size_of::<i32>() as u32,
+                        )
+                        .is_ok()
+                            && tearing != 0
+                    }
+                })
+                .unwrap_or(false);
+
+            let flags = if allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+            } else {
+                0
+            };
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: cw,
+                Height: ch,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: flags,
+            };
+
+            let swap_chain =
+                unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) }
+                    .context("CreateSwapChainForHwnd failed")?;
+            unsafe {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+
+            Ok(Self {
+                device,
+                context,
+                swap_chain: Some(swap_chain),
+                allow_tearing,
+                offscreen_rt: None,
+                canvas_w: cw,
+                canvas_h: ch,
+                vp: None,
+            })
+        }
+
+        /// Creates an offscreen D3D11 renderer (used by `--probe-viewer` real E2E GPU benchmark).
+        pub fn new_offscreen(width: u32, height: u32) -> Result<Self> {
+            let (device, context) = create_viewer_d3d11_device()?;
+            let cw = width.max(2);
+            let ch = height.max(2);
+            let rt = Self::create_bgra_rt(&device, cw, ch)?;
+            Ok(Self {
+                device,
+                context,
+                swap_chain: None,
+                allow_tearing: false,
+                offscreen_rt: Some(rt),
+                canvas_w: cw,
+                canvas_h: ch,
+                vp: None,
+            })
+        }
+
+        pub fn device(&self) -> ID3D11Device {
+            self.device.clone()
+        }
+
+        pub fn context(&self) -> ID3D11DeviceContext {
+            self.context.clone()
+        }
+
+        pub fn resize(&mut self, width: u32, height: u32) {
+            let cw = width.max(2);
+            let ch = height.max(2);
+            if cw == self.canvas_w && ch == self.canvas_h {
+                return;
+            }
+            self.canvas_w = cw;
+            self.canvas_h = ch;
+            self.vp = None;
+            if let Some(ref sc) = self.swap_chain {
+                let flags = if self.allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                } else {
+                    DXGI_SWAP_CHAIN_FLAG(0)
+                };
+                if let Err(err) =
+                    unsafe { sc.ResizeBuffers(2, cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, flags) }
+                {
+                    tracing::warn!("DXGI ResizeBuffers({cw}x{ch}) failed: {err}");
+                }
+            } else if let Ok(rt) = Self::create_bgra_rt(&self.device, cw, ch) {
+                self.offscreen_rt = Some(rt);
+            }
+        }
+
+        /// Clears the swapchain to pure black (used on disconnect / host switch).
+        pub fn clear_black(&mut self) {
+            let Ok(backbuf) = self.target_texture() else {
+                return;
+            };
+            let mut rtv_opt = None;
+            if unsafe {
+                self.device
+                    .CreateRenderTargetView(&backbuf, None, Some(&mut rtv_opt))
+            }
+            .is_ok()
+                && let Some(rtv) = rtv_opt
+            {
+                let black = [0.0f32, 0.0, 0.0, 1.0];
+                unsafe {
+                    self.context.ClearRenderTargetView(&rtv, &black);
+                }
+                self.present_swapchain();
+            }
+        }
+
+        /// Converts GPU NV12 / P010 `src_tex` directly into the SwapChain backbuffer via
+        /// `ID3D11VideoProcessor` with aspect-fitted letterboxing and presents immediately.
+        pub fn present_video_texture(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            subresource: u32,
+            src_w: u32,
+            src_h: u32,
+            is_p010: bool,
+            is_hdr_pq: bool,
+        ) -> Result<()> {
+            let backbuf = self.target_texture()?;
+            self.ensure_video_processor(src_w, src_h)?;
+            let vp = self
+                .vp
+                .as_ref()
+                .ok_or_else(|| anyhow!("video processor missing"))?;
+
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource,
+                    },
+                },
+            };
+            let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                vp.video_dev.CreateVideoProcessorInputView(
+                    src_tex,
+                    &vp.enumerator,
+                    &in_desc,
+                    Some(&mut in_view_opt),
+                )?;
+            }
+            let in_view = in_view_opt.ok_or_else(|| anyhow!("null VPIV"))?;
+
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                vp.video_dev.CreateVideoProcessorOutputView(
+                    &backbuf,
+                    &vp.enumerator,
+                    &out_desc,
+                    Some(&mut out_view_opt),
+                )?;
+            }
+            let out_view = out_view_opt.ok_or_else(|| anyhow!("null VPOV"))?;
+
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: src_w as i32,
+                bottom: src_h as i32,
+            };
+            let fit =
+                VideoDestRect::aspect_fit(self.canvas_w as i32, self.canvas_h as i32, src_w, src_h);
+            let dst_rect = RECT {
+                left: fit.left,
+                top: fit.top,
+                right: fit.left + fit.width,
+                bottom: fit.top + fit.height,
+            };
+            let target_rect = RECT {
+                left: 0,
+                top: 0,
+                right: self.canvas_w as i32,
+                bottom: self.canvas_h as i32,
+            };
+
+            unsafe {
+                vp.video_ctx.VideoProcessorSetStreamSourceRect(
+                    &vp.processor,
+                    0,
+                    true,
+                    Some(&src_rect),
+                );
+                vp.video_ctx.VideoProcessorSetStreamDestRect(
+                    &vp.processor,
+                    0,
+                    true,
+                    Some(&dst_rect),
+                );
+                vp.video_ctx.VideoProcessorSetOutputTargetRect(
+                    &vp.processor,
+                    true,
+                    Some(&target_rect),
+                );
+
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA {
+                            R: 0.0,
+                            G: 0.0,
+                            B: 0.0,
+                            A: 1.0,
+                        },
+                    },
+                };
+                vp.video_ctx
+                    .VideoProcessorSetOutputBackgroundColor(&vp.processor, false, &black);
+
+                if let Ok(vc1) = vp.video_ctx.cast::<ID3D11VideoContext1>() {
+                    let in_cs = if is_p010 && is_hdr_pq {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                    } else {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    };
+                    vc1.VideoProcessorSetStreamColorSpace1(&vp.processor, 0, in_cs);
+                    vc1.VideoProcessorSetOutputColorSpace1(
+                        &vp.processor,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                } else {
+                    let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                        _bitfield: 1 << 2, // BT.709 YCbCr studio range
+                    };
+                    vp.video_ctx
+                        .VideoProcessorSetStreamColorSpace(&vp.processor, 0, &in_cs);
+                }
+
+                let stream = [D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    OutputIndex: 0,
+                    InputFrameOrField: 0,
+                    PastFrames: 0,
+                    FutureFrames: 0,
+                    ppPastSurfaces: std::ptr::null_mut(),
+                    pInputSurface: ManuallyDrop::new(Some(in_view)),
+                    ppFutureSurfaces: std::ptr::null_mut(),
+                    ppPastSurfacesRight: std::ptr::null_mut(),
+                    pInputSurfaceRight: ManuallyDrop::new(None),
+                    ppFutureSurfacesRight: std::ptr::null_mut(),
+                }];
+                let blt_res = vp
+                    .video_ctx
+                    .VideoProcessorBlt(&vp.processor, &out_view, 0, &stream);
+                // Explicitly drop pInputSurface wrapper inside stream array.
+                let mut stream = stream;
+                ManuallyDrop::drop(&mut stream[0].pInputSurface);
+                blt_res.context("VideoProcessorBlt failed")?;
+            }
+
+            self.present_swapchain();
+            Ok(())
+        }
+
+        /// Presents a decoded BGRA8 still image (e.g. Winlogon lock-screen PNG) aspect-fitted.
+        pub fn present_still_bgra(&mut self, w: u32, h: u32, bgra: &[u8]) -> Result<()> {
+            if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
+                anyhow::bail!("invalid still BGRA buffer");
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr().cast(),
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, Some(&init), Some(&mut tex_opt))?;
+            }
+            let src_tex = tex_opt.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
+
+            let backbuf = self.target_texture()?;
+            self.ensure_video_processor(w, h)?;
+            let vp = self
+                .vp
+                .as_ref()
+                .ok_or_else(|| anyhow!("video processor missing"))?;
+
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut in_view_opt = None;
+            unsafe {
+                vp.video_dev.CreateVideoProcessorInputView(
+                    &src_tex,
+                    &vp.enumerator,
+                    &in_desc,
+                    Some(&mut in_view_opt),
+                )?;
+            }
+            let in_view = in_view_opt.ok_or_else(|| anyhow!("null VPIV"))?;
+
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut out_view_opt = None;
+            unsafe {
+                vp.video_dev.CreateVideoProcessorOutputView(
+                    &backbuf,
+                    &vp.enumerator,
+                    &out_desc,
+                    Some(&mut out_view_opt),
+                )?;
+            }
+            let out_view = out_view_opt.ok_or_else(|| anyhow!("null VPOV"))?;
+
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            let fit = VideoDestRect::aspect_fit(self.canvas_w as i32, self.canvas_h as i32, w, h);
+            let dst_rect = RECT {
+                left: fit.left,
+                top: fit.top,
+                right: fit.left + fit.width,
+                bottom: fit.top + fit.height,
+            };
+            let target_rect = RECT {
+                left: 0,
+                top: 0,
+                right: self.canvas_w as i32,
+                bottom: self.canvas_h as i32,
+            };
+
+            unsafe {
+                vp.video_ctx.VideoProcessorSetStreamSourceRect(
+                    &vp.processor,
+                    0,
+                    true,
+                    Some(&src_rect),
+                );
+                vp.video_ctx.VideoProcessorSetStreamDestRect(
+                    &vp.processor,
+                    0,
+                    true,
+                    Some(&dst_rect),
+                );
+                vp.video_ctx.VideoProcessorSetOutputTargetRect(
+                    &vp.processor,
+                    true,
+                    Some(&target_rect),
+                );
+                if let Ok(vc1) = vp.video_ctx.cast::<ID3D11VideoContext1>() {
+                    vc1.VideoProcessorSetStreamColorSpace1(
+                        &vp.processor,
+                        0,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                    vc1.VideoProcessorSetOutputColorSpace1(
+                        &vp.processor,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                }
+                let mut stream = [D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    OutputIndex: 0,
+                    InputFrameOrField: 0,
+                    PastFrames: 0,
+                    FutureFrames: 0,
+                    ppPastSurfaces: std::ptr::null_mut(),
+                    pInputSurface: ManuallyDrop::new(Some(in_view)),
+                    ppFutureSurfaces: std::ptr::null_mut(),
+                    ppPastSurfacesRight: std::ptr::null_mut(),
+                    pInputSurfaceRight: ManuallyDrop::new(None),
+                    ppFutureSurfacesRight: std::ptr::null_mut(),
+                }];
+                let res = vp
+                    .video_ctx
+                    .VideoProcessorBlt(&vp.processor, &out_view, 0, &stream);
+                ManuallyDrop::drop(&mut stream[0].pInputSurface);
+                res?;
+            }
+
+            self.present_swapchain();
+            Ok(())
+        }
+
+        fn target_texture(&self) -> Result<ID3D11Texture2D> {
+            if let Some(ref sc) = self.swap_chain {
+                unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) }
+                    .context("SwapChain GetBuffer(0) failed")
+            } else {
+                self.offscreen_rt
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing offscreen render target"))
+            }
+        }
+
+        fn present_swapchain(&self) {
+            if let Some(ref sc) = self.swap_chain {
+                let flags = if self.allow_tearing {
+                    DXGI_PRESENT_ALLOW_TEARING
+                } else {
+                    DXGI_PRESENT(0)
+                };
+                let _ = unsafe { sc.Present(0, flags) };
+            }
+        }
+
+        fn ensure_video_processor(&mut self, src_w: u32, src_h: u32) -> Result<()> {
+            if let Some(ref vp) = self.vp
+                && vp.src_w == src_w
+                && vp.src_h == src_h
+                && vp.dst_w == self.canvas_w
+                && vp.dst_h == self.canvas_h
+            {
+                return Ok(());
+            }
+            let video_dev: ID3D11VideoDevice = self.device.cast()?;
+            let video_ctx: ID3D11VideoContext = self.context.cast()?;
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputWidth: src_w.max(2),
+                InputHeight: src_h.max(2),
+                OutputWidth: self.canvas_w.max(2),
+                OutputHeight: self.canvas_h.max(2),
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                ..Default::default()
+            };
+            let enumerator = unsafe { video_dev.CreateVideoProcessorEnumerator(&content_desc) }
+                .context("CreateVideoProcessorEnumerator failed")?;
+            let processor = unsafe { video_dev.CreateVideoProcessor(&enumerator, 0) }
+                .context("CreateVideoProcessor failed")?;
+            self.vp = Some(VideoProcState {
+                video_dev,
+                video_ctx,
+                enumerator,
+                processor,
+                src_w,
+                src_h,
+                dst_w: self.canvas_w,
+                dst_h: self.canvas_h,
+            });
+            Ok(())
+        }
+
+        fn create_bgra_rt(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }?;
+            tex_opt.ok_or_else(|| anyhow!("CreateTexture2D returned null"))
+        }
+    }
+
+    /// 64-entry LRU cache of native Win32 hardware `HCURSOR` handles built from remote
+    /// `CursorUpdate` PNG bitmaps + hotspot coordinates.
+    pub struct RemoteCursorCache {
+        entries: HashMap<u64, HCURSOR>,
+        order: Vec<u64>,
+        current_hash: u64,
+        current_cursor: HCURSOR,
+        visible: bool,
+        fallback_arrow: HCURSOR,
+    }
+
+    impl RemoteCursorCache {
+        const MAX_ENTRIES: usize = 64;
+
+        pub fn new() -> Self {
+            let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+            Self {
+                entries: HashMap::new(),
+                order: Vec::new(),
+                current_hash: 0,
+                current_cursor: arrow,
+                visible: true,
+                fallback_arrow: arrow,
+            }
+        }
+
+        pub fn reset(&mut self) {
+            for (_, hcur) in self.entries.drain() {
+                if !hcur.is_invalid() && hcur != self.fallback_arrow {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(hcur.0));
+                    }
+                }
+            }
+            self.order.clear();
+            self.current_hash = 0;
+            self.current_cursor = self.fallback_arrow;
+            self.visible = true;
+        }
+
+        pub fn current_cursor(&self) -> Option<HCURSOR> {
+            self.visible.then_some(self.current_cursor)
+        }
+
+        /// Applies a decoded remote cursor shape (PNG bytes + hotspot) and returns the active cursor.
+        pub fn apply(
+            &mut self,
+            shape_hash: u64,
+            visible: bool,
+            hot_x: u16,
+            hot_y: u16,
+            png: &[u8],
+        ) -> Option<HCURSOR> {
+            self.visible = visible;
+            if !visible {
+                return None;
+            }
+            if shape_hash == 0 {
+                self.current_hash = 0;
+                self.current_cursor = self.fallback_arrow;
+                return Some(self.current_cursor);
+            }
+            if let Some(&cached) = self.entries.get(&shape_hash) {
+                self.current_hash = shape_hash;
+                self.current_cursor = cached;
+                return Some(cached);
+            }
+            if !png.is_empty()
+                && let Ok((w, h, bgra)) = decode_image_to_bgra(png)
+                && let Ok(hcur) = create_hcursor_from_bgra(w, h, hot_x, hot_y, &bgra)
+            {
+                self.insert(shape_hash, hcur);
+                self.current_hash = shape_hash;
+                self.current_cursor = hcur;
+                return Some(hcur);
+            }
+            Some(self.current_cursor)
+        }
+
+        fn insert(&mut self, hash: u64, hcur: HCURSOR) {
+            if self.entries.len() >= Self::MAX_ENTRIES
+                && let Some(evict) = self.order.first().copied()
+            {
+                self.order.remove(0);
+                if let Some(old) = self.entries.remove(&evict)
+                    && !old.is_invalid()
+                    && old != self.fallback_arrow
+                {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(old.0));
+                    }
+                }
+            }
+            self.entries.insert(hash, hcur);
+            self.order.push(hash);
+        }
+    }
+
+    impl Drop for RemoteCursorCache {
+        fn drop(&mut self) {
+            self.reset();
+        }
+    }
+
+    fn create_hcursor_from_bgra(
+        w: u32,
+        h: u32,
+        hot_x: u16,
+        hot_y: u16,
+        bgra: &[u8],
+    ) -> Result<HCURSOR> {
+        let w_clamped = w.clamp(1, 128);
+        let h_clamped = h.clamp(1, 128);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w_clamped as i32,
+                biHeight: -(h_clamped as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm_color =
+            unsafe { CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+                .context("CreateDIBSection failed for remote cursor")?;
+        if bits_ptr.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            }
+            anyhow::bail!("CreateDIBSection returned null bits");
+        }
+        let copy_row = (w_clamped * 4) as usize;
+        let src_row = (w * 4) as usize;
+        for row in 0..(h_clamped as usize) {
+            let src_off = row * src_row;
+            if src_off + copy_row > bgra.len() {
+                break;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bgra.as_ptr().add(src_off),
+                    bits_ptr.cast::<u8>().add(row * copy_row),
+                    copy_row,
+                );
+            }
+        }
+        let hbm_mask = unsafe { CreateBitmap(w_clamped as i32, h_clamped as i32, 1, 1, None) };
+        let ii = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: u32::from(hot_x).min(w_clamped.saturating_sub(1)),
+            yHotspot: u32::from(hot_y).min(h_clamped.saturating_sub(1)),
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon_res = unsafe { CreateIconIndirect(&ii) };
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        }
+        let _ = COLORREF(0);
+        let hicon = icon_res.context("CreateIconIndirect failed")?;
+        Ok(HCURSOR(hicon.0))
+    }
+}

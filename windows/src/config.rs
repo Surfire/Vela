@@ -51,6 +51,32 @@ pub fn service_state_sddl(interactive_user_sid: Option<&str>) -> String {
     }
 }
 
+/// Builds a protected Windows SDDL (`D:P`) for `--session-agent` security command events
+/// (`RotateToken` / `RevokeAllPeers`): grants `SYSTEM` + `Administrators` full control and
+/// grants strictly `SYNCHRONIZE | EVENT_MODIFY_STATE` (`0x00100002`) solely to the active
+/// interactive user SID (never `BU` Built-in Users).
+pub fn service_command_event_sddl(interactive_user_sid: Option<&str>) -> String {
+    match interactive_user_sid.map(str::trim) {
+        Some(sid) if is_valid_windows_sid(sid) => {
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{sid})")
+        }
+        _ => "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string(),
+    }
+}
+
+/// Returns the active interactive Windows user's SID string (e.g. `"S-1-5-21-..."`) when running
+/// on Windows, or `None` on non-Windows platforms.
+pub fn active_interactive_user_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_security::active_interactive_user_sid()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 static ATOMIC_TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Release channel for automatic/manual update checks.
@@ -478,6 +504,8 @@ pub struct ServiceRuntimeState {
     pub p2p_endpoint_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_token: Option<String>,
+    #[serde(default)]
+    pub authorized_peer_count: usize,
     pub vdd_driver: String,
     pub connected: bool,
     pub client_name: String,
@@ -501,6 +529,7 @@ impl ServiceRuntimeState {
             && self.fingerprint == other.fingerprint
             && self.p2p_endpoint_id == other.p2p_endpoint_id
             && self.pairing_token == other.pairing_token
+            && self.authorized_peer_count == other.authorized_peer_count
             && self.vdd_driver == other.vdd_driver
             && self.connected == other.connected
             && self.client_name == other.client_name
@@ -1042,6 +1071,7 @@ mod tests {
             fingerprint: "ab".repeat(32),
             p2p_endpoint_id: "node1234567890".to_string(),
             pairing_token: Some("pair-tok-42".to_string()),
+            authorized_peer_count: 1,
             vdd_driver: "SudoVDA".to_string(),
             connected: true,
             client_name: "Pixel Tablet".to_string(),

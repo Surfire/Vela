@@ -755,6 +755,24 @@ impl VelaServer {
         self.auth.rotate_pairing_token()
     }
 
+    pub fn authorized_peer_count(&self) -> usize {
+        self.auth.authorized_peer_count()
+    }
+
+    pub fn authorized_peers(&self) -> Vec<AuthorizedClientRecord> {
+        self.auth.authorized_peers()
+    }
+
+    pub fn revoke_authorized_peer(&self, peer_id: &str) -> Result<bool, TransportError> {
+        self.auth.revoke_peer(peer_id)
+    }
+
+    pub fn revoke_all_authorized_peers_and_rotate(
+        &self,
+    ) -> Result<(usize, String), TransportError> {
+        self.auth.revoke_all_peers_and_rotate()
+    }
+
     pub fn is_auth_enforced(&self) -> bool {
         self.auth.is_enforced()
     }
@@ -3688,6 +3706,13 @@ mod tests {
                 .as_deref(),
             Some(expected_a_peer.as_str())
         );
+        // Single-use pairing token must auto-rotate immediately upon first peer enrollment!
+        let auto_rotated_token = server.pairing_token();
+        assert_ne!(
+            auto_rotated_token, initial_token,
+            "pairing token must auto-rotate immediately after enrolling a new device"
+        );
+        assert_eq!(server.authorized_peer_count(), 1);
 
         // 3. Unauthorized client B tries to connect while A is active -> rejected & CANNOT displace A
         let (bad_b2, _, _) =
@@ -3770,7 +3795,30 @@ mod tests {
         ));
         reconn_a.close();
 
-        assert!(rejected_count.load(Ordering::SeqCst) >= 3);
+        // 5. Emergency revoke-all removes enrolled client A and rotates pairing token again
+        let (revoked_count, post_revoke_token) =
+            server.revoke_all_authorized_peers_and_rotate().unwrap();
+        assert_eq!(revoked_count, 1);
+        assert_eq!(server.authorized_peer_count(), 0);
+        assert_ne!(post_revoke_token, new_token);
+
+        let (revoked_a, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &client_a_id, Duration::from_secs(2))
+                .await
+                .unwrap();
+        revoked_a
+            .send_control(&ControlMessage::Ping { ts_us: 99 })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), revoked_a.recv_control())
+                .await
+                .unwrap()
+                .is_err(),
+            "revoked peer MUST be rejected on reconnect"
+        );
+
+        assert!(rejected_count.load(Ordering::SeqCst) >= 4);
         server.close();
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&cert_dir);

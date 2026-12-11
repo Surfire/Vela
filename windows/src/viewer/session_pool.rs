@@ -1,0 +1,622 @@
+//! Thread-safe, pure-state multi-host session pool (up to 4 concurrent connected hosts) for
+//! Windows Desktop Viewer (parity with macOS `VelaViewerSessionPool`).
+//!
+//! Enforces:
+//! 1. Strict single active slot media isolation (`is_slot_active` safe on hot-path worker threads).
+//! 2. Capability-gated warm standby (`VideoStreamControl` is sent ONLY if host advertised
+//!    `HostDisplaysUpdate`).
+//! 3. PC-to-PC `"primary"` default display target + per-host `preferred_display_target` preservation.
+
+use crate::viewer::display_planner::{ViewerDisplayMode, ViewerDisplayTarget};
+use crate::viewer::saved_hosts::SavedHost;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use vela_protocol::HostDisplayInfo;
+
+pub const MAX_CONCURRENT_HOSTS: usize = 4;
+
+/// Per-host session state inside [`ViewerSessionPool`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewerHostSlotState {
+    pub id: String,
+    pub saved_host: SavedHost,
+    pub host_name: String,
+    pub host_os: String,
+    pub is_connecting: bool,
+    pub is_connected: bool,
+    pub is_standby: bool,
+    pub status_text: String,
+
+    // Display target & v0.6 capability gating
+    pub supports_display_target_and_pause: bool,
+    pub displays: Vec<HostDisplayInfo>,
+    pub active_display_id: String,
+    pub virtual_supported: bool,
+    pub did_apply_initial_display_target: bool,
+
+    // Media & control preferences / telemetry
+    pub host_audio_supported: bool,
+    pub audio_enabled: bool,
+    pub display_mode: ViewerDisplayMode,
+    pub preferred_refresh_hz: u16,
+    pub remote_resolution_text: String,
+    pub remote_video_size: (u32, u32),
+    pub live_fps: u32,
+    pub live_rtt_ms: Option<u32>,
+    pub remote_bitrate_kbps: u32,
+    pub remote_resolved_scale: u8,
+    pub did_auto_correct_dpi: bool,
+    pub is_likely_wan_route: bool,
+    pub last_applied_refresh_hz: u16,
+    pub last_requested_target: Option<ViewerDisplayTarget>,
+    pub focus_notice_text: Option<String>,
+    pub pending_focus_notice_point: (f64, f64),
+    pub remote_screen_locked: bool,
+}
+
+impl ViewerHostSlotState {
+    pub fn new(saved_host: SavedHost) -> Self {
+        let active_display_id = saved_host.resolved_display_target().to_string();
+        Self {
+            id: saved_host.id.clone(),
+            host_name: saved_host.name.clone(),
+            host_os: saved_host.host_os.clone(),
+            audio_enabled: saved_host.audio_enabled,
+            display_mode: saved_host.display_mode,
+            preferred_refresh_hz: saved_host.preferred_refresh_hz,
+            saved_host,
+            is_connecting: true,
+            is_connected: false,
+            is_standby: false,
+            status_text: "正在建立 mTLS 1.3 QUIC 连接…".to_string(),
+            supports_display_target_and_pause: false,
+            displays: Vec::new(),
+            active_display_id,
+            virtual_supported: false,
+            did_apply_initial_display_target: false,
+            host_audio_supported: false,
+            remote_resolution_text: String::new(),
+            remote_video_size: (0, 0),
+            live_fps: 0,
+            live_rtt_ms: None,
+            remote_bitrate_kbps: 0,
+            remote_resolved_scale: 1,
+            did_auto_correct_dpi: false,
+            is_likely_wan_route: false,
+            last_applied_refresh_hz: 0,
+            last_requested_target: None,
+            focus_notice_text: None,
+            pending_focus_notice_point: (0.5, 0.5),
+            remote_screen_locked: false,
+        }
+    }
+}
+
+/// Control command emitted by [`ViewerSessionPool`] transitions for wire dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewerSlotCommandKind {
+    VideoStreamPaused(bool),
+    AudioEnabled(bool),
+    RequestKeyframe,
+    DisplayTarget(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewerSlotCommand {
+    pub slot_id: String,
+    pub kind: ViewerSlotCommandKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenSlotResult {
+    pub slot_id: String,
+    pub did_switch_existing: bool,
+    pub at_capacity: bool,
+    pub commands: Vec<ViewerSlotCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchSlotResult {
+    pub switched: bool,
+    pub commands: Vec<ViewerSlotCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveSlotResult {
+    pub next_active_slot_id: Option<String>,
+    pub commands: Vec<ViewerSlotCommand>,
+}
+
+#[derive(Default)]
+struct PoolInner {
+    slots: HashMap<String, ViewerHostSlotState>,
+    order: Vec<String>,
+    active_id: Option<String>,
+}
+
+/// Thread-safe multi-host session pool (up to 4 concurrent hosts with warm standby).
+#[derive(Default)]
+pub struct ViewerSessionPool {
+    inner: Mutex<PoolInner>,
+}
+
+impl ViewerSessionPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_slot_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_id
+            .clone()
+    }
+
+    pub fn slot_order(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .order
+            .clone()
+    }
+
+    pub fn ordered_slots(&self) -> Vec<ViewerHostSlotState> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.order
+            .iter()
+            .filter_map(|id| g.slots.get(id).cloned())
+            .collect()
+    }
+
+    pub fn active_slot(&self) -> Option<ViewerHostSlotState> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_id
+            .as_deref()
+            .and_then(|id| g.slots.get(id).cloned())
+    }
+
+    pub fn slot(&self, id: &str) -> Option<ViewerHostSlotState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slots
+            .get(id)
+            .cloned()
+    }
+
+    /// Hot-path gate checked by background media/audio/cursor tasks so standby slots NEVER touch
+    /// the shared hardware decoder, swapchain, or audio renderer.
+    pub fn is_slot_active(&self, slot_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_id
+            .as_deref()
+            == Some(slot_id)
+    }
+
+    pub fn update_slot<F: FnOnce(&mut ViewerHostSlotState)>(&self, slot_id: &str, f: F) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.slots.get_mut(slot_id) {
+            f(entry);
+        }
+    }
+
+    pub fn open_slot(&self, host: SavedHost) -> OpenSlotResult {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_id) = find_existing_slot_id(&g, &host) {
+            let sw = switch_to_slot_locked(&mut g, &existing_id);
+            return OpenSlotResult {
+                slot_id: existing_id,
+                did_switch_existing: true,
+                at_capacity: false,
+                commands: sw.commands,
+            };
+        }
+
+        if g.order.len() >= MAX_CONCURRENT_HOSTS {
+            return OpenSlotResult {
+                slot_id: g.active_id.clone().unwrap_or_default(),
+                did_switch_existing: false,
+                at_capacity: true,
+                commands: Vec::new(),
+            };
+        }
+
+        let mut cmds = Vec::new();
+        if let Some(prev_id) = g.active_id.clone()
+            && let Some(prev) = g.slots.get_mut(&prev_id)
+        {
+            prev.is_standby = true;
+            if prev.is_connected {
+                if prev.supports_display_target_and_pause {
+                    cmds.push(ViewerSlotCommand {
+                        slot_id: prev_id.clone(),
+                        kind: ViewerSlotCommandKind::VideoStreamPaused(true),
+                    });
+                }
+                cmds.push(ViewerSlotCommand {
+                    slot_id: prev_id,
+                    kind: ViewerSlotCommandKind::AudioEnabled(false),
+                });
+            }
+        }
+
+        let created = ViewerHostSlotState::new(host);
+        let id = created.id.clone();
+        g.slots.insert(id.clone(), created);
+        g.order.push(id.clone());
+        g.active_id = Some(id.clone());
+
+        OpenSlotResult {
+            slot_id: id,
+            did_switch_existing: false,
+            at_capacity: false,
+            commands: cmds,
+        }
+    }
+
+    pub fn switch_to_slot(&self, target_slot_id: &str) -> SwitchSlotResult {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        switch_to_slot_locked(&mut g, target_slot_id)
+    }
+
+    pub fn cycle_slot(&self, forward: bool) -> SwitchSlotResult {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.order.len() <= 1 {
+            return SwitchSlotResult {
+                switched: false,
+                commands: Vec::new(),
+            };
+        }
+        let Some(cur) = g.active_id.as_deref() else {
+            return SwitchSlotResult {
+                switched: false,
+                commands: Vec::new(),
+            };
+        };
+        let Some(idx) = g.order.iter().position(|id| id == cur) else {
+            return SwitchSlotResult {
+                switched: false,
+                commands: Vec::new(),
+            };
+        };
+        let count = g.order.len();
+        let next_idx = if forward {
+            (idx + 1) % count
+        } else {
+            (idx + count - 1) % count
+        };
+        let target = g.order[next_idx].clone();
+        switch_to_slot_locked(&mut g, &target)
+    }
+
+    pub fn slot_id_at_shortcut(&self, number_1_based: usize) -> Option<String> {
+        if number_1_based == 0 {
+            return None;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.order.get(number_1_based - 1).cloned()
+    }
+
+    pub fn handle_host_displays_update(
+        &self,
+        slot_id: &str,
+        displays: Vec<HostDisplayInfo>,
+        active_display_id: String,
+        virtual_supported: bool,
+    ) -> Vec<ViewerSlotCommand> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_active = g.active_id.as_deref() == Some(slot_id);
+        let Some(entry) = g.slots.get_mut(slot_id) else {
+            return Vec::new();
+        };
+
+        entry.supports_display_target_and_pause = true;
+        entry.displays = displays;
+        entry.active_display_id = active_display_id.clone();
+        entry.virtual_supported = virtual_supported;
+
+        let mut cmds = Vec::new();
+        if !is_active {
+            entry.is_standby = true;
+            if entry.is_connected {
+                cmds.push(ViewerSlotCommand {
+                    slot_id: slot_id.to_string(),
+                    kind: ViewerSlotCommandKind::VideoStreamPaused(true),
+                });
+            }
+        } else if !entry.did_apply_initial_display_target {
+            entry.did_apply_initial_display_target = true;
+            let desired = entry.saved_host.resolved_display_target().to_string();
+            let available = entry.displays.iter().any(|d| d.id == desired);
+            if desired != active_display_id && available {
+                cmds.push(ViewerSlotCommand {
+                    slot_id: slot_id.to_string(),
+                    kind: ViewerSlotCommandKind::DisplayTarget(desired),
+                });
+            }
+        }
+        cmds
+    }
+
+    pub fn reconcile_persisted_host(
+        &self,
+        slot_id: &str,
+        saved_host: SavedHost,
+    ) -> (String, Option<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.slots.contains_key(slot_id) {
+            return (slot_id.to_string(), None);
+        }
+        if saved_host.id == slot_id {
+            if let Some(entry) = g.slots.get_mut(slot_id) {
+                entry.saved_host = saved_host.clone();
+                if entry.host_name.is_empty() {
+                    entry.host_name = saved_host.name;
+                }
+            }
+            return (slot_id.to_string(), None);
+        }
+        if g.slots.contains_key(&saved_host.id) {
+            if let Some(entry) = g.slots.get_mut(slot_id) {
+                entry.saved_host = saved_host.clone();
+            }
+            return (slot_id.to_string(), Some(saved_host.id));
+        }
+
+        if let Some(mut entry) = g.slots.remove(slot_id) {
+            let new_id = saved_host.id.clone();
+            entry.id = new_id.clone();
+            if entry.host_name.is_empty() {
+                entry.host_name = saved_host.name.clone();
+            }
+            entry.saved_host = saved_host;
+            g.slots.insert(new_id.clone(), entry);
+            if let Some(pos) = g.order.iter().position(|id| id == slot_id) {
+                g.order[pos] = new_id.clone();
+            }
+            if g.active_id.as_deref() == Some(slot_id) {
+                g.active_id = Some(new_id.clone());
+            }
+            return (new_id, None);
+        }
+        (slot_id.to_string(), None)
+    }
+
+    pub fn remove_slot(&self, slot_id: &str) -> RemoveSlotResult {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.slots.remove(slot_id);
+        g.order.retain(|id| id != slot_id);
+
+        if g.active_id.as_deref() != Some(slot_id) {
+            return RemoveSlotResult {
+                next_active_slot_id: g.active_id.clone(),
+                commands: Vec::new(),
+            };
+        }
+
+        let Some(next_id) = g.order.first().cloned() else {
+            g.active_id = None;
+            return RemoveSlotResult {
+                next_active_slot_id: None,
+                commands: Vec::new(),
+            };
+        };
+
+        g.active_id = Some(next_id.clone());
+        let mut cmds = Vec::new();
+        if let Some(next) = g.slots.get_mut(&next_id) {
+            next.is_standby = false;
+            if next.is_connected {
+                if next.supports_display_target_and_pause {
+                    cmds.push(ViewerSlotCommand {
+                        slot_id: next_id.clone(),
+                        kind: ViewerSlotCommandKind::VideoStreamPaused(false),
+                    });
+                }
+                cmds.push(ViewerSlotCommand {
+                    slot_id: next_id.clone(),
+                    kind: ViewerSlotCommandKind::RequestKeyframe,
+                });
+                cmds.push(ViewerSlotCommand {
+                    slot_id: next_id.clone(),
+                    kind: ViewerSlotCommandKind::AudioEnabled(next.audio_enabled),
+                });
+            }
+        }
+        RemoveSlotResult {
+            next_active_slot_id: Some(next_id),
+            commands: cmds,
+        }
+    }
+
+    pub fn clear_all(&self) -> Vec<String> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = std::mem::take(&mut g.order);
+        g.slots.clear();
+        g.active_id = None;
+        ids
+    }
+}
+
+fn find_existing_slot_id(g: &PoolInner, host: &SavedHost) -> Option<String> {
+    if g.slots.contains_key(&host.id) {
+        return Some(host.id.clone());
+    }
+    let fp = host.fingerprint.trim().to_ascii_lowercase();
+    let p2p = host.p2p_endpoint_id.trim();
+    for id in &g.order {
+        if let Some(existing) = g.slots.get(id) {
+            if !fp.is_empty() && existing.saved_host.fingerprint == fp {
+                return Some(id.clone());
+            }
+            if !p2p.is_empty() && existing.saved_host.p2p_endpoint_id == p2p {
+                return Some(id.clone());
+            }
+        }
+    }
+    None
+}
+
+fn switch_to_slot_locked(g: &mut PoolInner, target_slot_id: &str) -> SwitchSlotResult {
+    if !g.slots.contains_key(target_slot_id) || g.active_id.as_deref() == Some(target_slot_id) {
+        return SwitchSlotResult {
+            switched: false,
+            commands: Vec::new(),
+        };
+    }
+
+    let mut cmds = Vec::new();
+    if let Some(prev_id) = g.active_id.clone()
+        && let Some(prev) = g.slots.get_mut(&prev_id)
+    {
+        prev.is_standby = true;
+        if prev.is_connected {
+            if prev.supports_display_target_and_pause {
+                cmds.push(ViewerSlotCommand {
+                    slot_id: prev_id.clone(),
+                    kind: ViewerSlotCommandKind::VideoStreamPaused(true),
+                });
+            }
+            cmds.push(ViewerSlotCommand {
+                slot_id: prev_id,
+                kind: ViewerSlotCommandKind::AudioEnabled(false),
+            });
+        }
+    }
+
+    g.active_id = Some(target_slot_id.to_string());
+    if let Some(incoming) = g.slots.get_mut(target_slot_id) {
+        incoming.is_standby = false;
+        if incoming.is_connected {
+            if incoming.supports_display_target_and_pause {
+                cmds.push(ViewerSlotCommand {
+                    slot_id: target_slot_id.to_string(),
+                    kind: ViewerSlotCommandKind::VideoStreamPaused(false),
+                });
+            }
+            cmds.push(ViewerSlotCommand {
+                slot_id: target_slot_id.to_string(),
+                kind: ViewerSlotCommandKind::RequestKeyframe,
+            });
+            cmds.push(ViewerSlotCommand {
+                slot_id: target_slot_id.to_string(),
+                kind: ViewerSlotCommandKind::AudioEnabled(incoming.audio_enabled),
+            });
+        }
+    }
+
+    SwitchSlotResult {
+        switched: true,
+        commands: cmds,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer::display_planner::ViewerDisplayMode;
+
+    fn sample_host(id: &str, fp: &str) -> SavedHost {
+        SavedHost {
+            id: id.into(),
+            name: id.into(),
+            host_os: "windows".into(),
+            lan_ip: "192.168.1.62".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: fp.into(),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 0,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 1,
+        }
+    }
+
+    #[test]
+    fn multi_host_warm_standby_and_primary_default_work() {
+        let pool = ViewerSessionPool::new();
+        let h1 = sample_host("win-a", &"aa".repeat(32));
+        let h2 = sample_host("mac-b", &"bb".repeat(32));
+
+        let o1 = pool.open_slot(h1);
+        assert_eq!(o1.slot_id, "win-a");
+        assert!(pool.is_slot_active("win-a"));
+        pool.update_slot("win-a", |s| s.is_connected = true);
+
+        // Host reports virtual active initially -> PC-to-PC viewer requests "primary" automatically
+        let cmds = pool.handle_host_displays_update(
+            "win-a",
+            vec![
+                HostDisplayInfo {
+                    id: "virtual".into(),
+                    name: "Virtual".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale: 1,
+                    is_primary: false,
+                    is_virtual: true,
+                },
+                HostDisplayInfo {
+                    id: "primary".into(),
+                    name: "Display 1".into(),
+                    width: 3840,
+                    height: 2160,
+                    scale: 2,
+                    is_primary: true,
+                    is_virtual: false,
+                },
+            ],
+            "virtual".into(),
+            true,
+        );
+        assert_eq!(
+            cmds,
+            vec![ViewerSlotCommand {
+                slot_id: "win-a".into(),
+                kind: ViewerSlotCommandKind::DisplayTarget("primary".into()),
+            }]
+        );
+
+        // Opening 2nd host pauses 1st host and mutes its audio
+        let o2 = pool.open_slot(h2);
+        assert_eq!(o2.slot_id, "mac-b");
+        assert!(!pool.is_slot_active("win-a"));
+        assert!(pool.is_slot_active("mac-b"));
+        assert_eq!(
+            o2.commands,
+            vec![
+                ViewerSlotCommand {
+                    slot_id: "win-a".into(),
+                    kind: ViewerSlotCommandKind::VideoStreamPaused(true),
+                },
+                ViewerSlotCommand {
+                    slot_id: "win-a".into(),
+                    kind: ViewerSlotCommandKind::AudioEnabled(false),
+                },
+            ]
+        );
+
+        // Switching back to slot 1 resumes video + requests IDR + restores audio
+        pool.update_slot("mac-b", |s| {
+            s.is_connected = true;
+            s.supports_display_target_and_pause = true;
+        });
+        let sw = pool.switch_to_slot("win-a");
+        assert!(sw.switched);
+        assert!(pool.is_slot_active("win-a"));
+        assert!(sw.commands.contains(&ViewerSlotCommand {
+            slot_id: "win-a".into(),
+            kind: ViewerSlotCommandKind::VideoStreamPaused(false),
+        }));
+        assert!(sw.commands.contains(&ViewerSlotCommand {
+            slot_id: "win-a".into(),
+            kind: ViewerSlotCommandKind::RequestKeyframe,
+        }));
+    }
+}

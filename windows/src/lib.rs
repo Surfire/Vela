@@ -21,4 +21,5 @@ pub mod tray;
 pub mod ui_window;
 pub mod updater;
 pub mod usb_bridge;
+pub mod viewer;
 pub mod windows_mgr;

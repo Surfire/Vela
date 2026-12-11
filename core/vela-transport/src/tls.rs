@@ -387,6 +387,23 @@ impl AuthorizedClientsStore {
         Ok(removed)
     }
 
+    pub fn revoke_all(&mut self) -> Result<usize, TransportError> {
+        let count = self.records.len();
+        if count > 0 {
+            self.records.clear();
+            self.persist()?;
+        }
+        Ok(count)
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
     pub fn list(&self) -> Vec<AuthorizedClientRecord> {
         self.records.values().cloned().collect()
     }
@@ -498,6 +515,12 @@ impl HostAuthManager {
         guard
             .store
             .enroll(peer_id.to_string(), client_id, client_name)?;
+        // Single-use pairing token defense: immediately rotate the pairing token after enrolling
+        // a new peer so an accidentally shared QR screenshot can never enroll additional devices.
+        // Already-enrolled peers authenticate via their mTLS client certificates and are unaffected.
+        if let Ok(next_token) = generate_pairing_token() {
+            guard.pairing_token = next_token;
+        }
         Ok(true)
     }
 
@@ -507,6 +530,32 @@ impl HostAuthManager {
             .unwrap_or_else(|e| e.into_inner())
             .store
             .list()
+    }
+
+    pub fn authorized_peer_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .len()
+    }
+
+    pub fn revoke_peer(&self, peer_id: &str) -> Result<bool, TransportError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .revoke(peer_id)
+    }
+
+    /// Emergency credential reset: removes every enrolled client certificate AND rotates the
+    /// active pairing token atomically so leaked QR codes and previously paired peers are locked out.
+    pub fn revoke_all_peers_and_rotate(&self) -> Result<(usize, String), TransportError> {
+        let next = generate_pairing_token()?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.store.revoke_all()?;
+        guard.pairing_token = next.clone();
+        Ok((removed, next))
     }
 }
 

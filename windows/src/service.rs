@@ -111,6 +111,16 @@ pub fn session_agent_stop_event_name(session_id: u32) -> String {
     format!(r"Global\VelaSessionAgentStop_{session_id}")
 }
 
+/// Returns the named Win32 event signaled by Service Companion UI to rotate the pairing token.
+pub fn session_agent_rotate_token_event_name(session_id: u32) -> String {
+    format!(r"Global\VelaSessionAgentRotateToken_{session_id}")
+}
+
+/// Returns the named Win32 event signaled by Service Companion UI to revoke all paired clients.
+pub fn session_agent_revoke_peers_event_name(session_id: u32) -> String {
+    format!(r"Global\VelaSessionAgentRevokePeers_{session_id}")
+}
+
 /// Returns the current process's Windows Terminal Services session ID (`None` on non-Windows).
 pub fn current_windows_session_id() -> Option<u32> {
     #[cfg(windows)]
@@ -128,6 +138,42 @@ pub fn current_windows_session_id() -> Option<u32> {
 #[cfg(windows)]
 pub fn open_current_session_stop_event() -> Option<(u32, windows::Win32::Foundation::HANDLE)> {
     windows_impl::open_current_session_stop_event_win32()
+}
+
+/// Creates ACL-hardened auto-reset security command events (`rotate_token`, `revoke_peers`)
+/// for `--session-agent` restricted to `SYSTEM`, `Administrators`, and the active interactive user.
+#[cfg(windows)]
+pub fn create_current_session_security_events() -> Option<(
+    windows::Win32::Foundation::HANDLE,
+    windows::Win32::Foundation::HANDLE,
+)> {
+    windows_impl::create_current_session_security_events_win32()
+}
+
+/// Signals the running `VelaHostService` `--session-agent` in the current Windows session to
+/// immediately rotate its pairing token (returns `true` if signaled).
+pub fn signal_service_rotate_token() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::signal_session_security_event_win32(session_agent_rotate_token_event_name)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Signals the running `VelaHostService` `--session-agent` in the current Windows session to
+/// immediately revoke all authorized peers, disconnect any active session, and rotate its token.
+pub fn signal_service_revoke_all_peers() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::signal_session_security_event_win32(session_agent_revoke_peers_event_name)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Builds the SCM binary command line (`"<exe_path>" --service`) for `CreateServiceW` / `ChangeServiceConfigW`.
@@ -470,6 +516,76 @@ mod windows_impl {
         let handle =
             unsafe { CreateEventW(None, true, false, PCWSTR::from_raw(name_w.as_ptr())) }.ok()?;
         Some((sid, handle))
+    }
+
+    fn create_acl_auto_reset_event(name: &str, sddl: &str) -> Option<HANDLE> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+        let sddl_w = to_wide_null(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let name_w = to_wide_null(name);
+        let res =
+            unsafe { CreateEventW(Some(&sa), false, false, PCWSTR::from_raw(name_w.as_ptr())) };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        res.ok()
+    }
+
+    pub fn create_current_session_security_events_win32() -> Option<(HANDLE, HANDLE)> {
+        let sid = current_session_id_win32()?;
+        let user_sid = config::active_interactive_user_sid();
+        let sddl = config::service_command_event_sddl(user_sid.as_deref());
+        let rot_name = super::session_agent_rotate_token_event_name(sid);
+        let rev_name = super::session_agent_revoke_peers_event_name(sid);
+        let rot = create_acl_auto_reset_event(&rot_name, &sddl)?;
+        let Some(rev) = create_acl_auto_reset_event(&rev_name, &sddl) else {
+            unsafe {
+                let _ = CloseHandle(rot);
+            }
+            return None;
+        };
+        Some((rot, rev))
+    }
+
+    pub fn signal_session_security_event_win32(name_fn: fn(u32) -> String) -> bool {
+        use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+        let Some(sid) = current_session_id_win32() else {
+            return false;
+        };
+        let name = name_fn(sid);
+        let name_w = to_wide_null(&name);
+        let Ok(h) =
+            (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR::from_raw(name_w.as_ptr())) })
+        else {
+            return false;
+        };
+        let ok = unsafe { SetEvent(h) }.is_ok();
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        ok
     }
 
     pub fn is_running_as_system_win32() -> bool {

@@ -8,6 +8,10 @@ use crate::display::DisplayModeStatus;
 use crate::display::vdd::VddDriverKind;
 use crate::session::SessionStatusSnapshot;
 use crate::updater::UpdateCheckOutcome;
+use crate::viewer::discovery::DiscoveredHost;
+use crate::viewer::display_planner::ViewerDisplayMode;
+use crate::viewer::saved_hosts::SavedHost;
+use crate::viewer::window::ViewerActiveSlotSummary;
 use serde::{Deserialize, Serialize};
 
 /// Virtual HTTPS origin serving the embedded Vela Windows Host UI bundle.
@@ -44,6 +48,7 @@ pub enum HostToUi {
         fingerprint: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         pairing_token: Option<String>,
+        authorized_peer_count: usize,
         pairing_json: String,
         qr_svg: String,
         config: HostConfig,
@@ -55,6 +60,13 @@ pub enum HostToUi {
         update_available_version: Option<String>,
         session_controls_available: bool,
         can_rotate_pairing_token: bool,
+        can_revoke_authorized_peers: bool,
+        saved_hosts: Vec<SavedHost>,
+        discovered_hosts: Vec<DiscoveredHost>,
+        active_viewer_slots: Vec<ViewerActiveSlotSummary>,
+    },
+    SwitchTab {
+        tab: String,
     },
     UpdateResult {
         outcome: UpdateCheckOutcome,
@@ -70,15 +82,60 @@ pub enum HostToUi {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiToHost {
     RequestState,
-    SaveConfig { config: HostConfig },
+    SaveConfig {
+        config: HostConfig,
+    },
     CopyPairingJson,
     RotatePairingToken,
+    RevokeAllAuthorizedPeers,
     RefreshDisplays,
     CheckUpdates,
     InstallUpdate,
     ReturnAllWindows,
     DisconnectSession,
-    OpenExternalUrl { url: String },
+    OpenExternalUrl {
+        url: String,
+    },
+    ViewerConnectSaved {
+        id: String,
+    },
+    ViewerConnectDiscovered {
+        name: String,
+        host_os: String,
+        lan_ip: String,
+        tailscale_ip: String,
+        port: u16,
+        fingerprint: String,
+    },
+    ViewerPastePairingAndConnect,
+    ViewerSaveManual {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        address: String,
+        #[serde(default)]
+        pairing_token: String,
+        #[serde(default)]
+        p2p_endpoint_id: String,
+        #[serde(default)]
+        display_mode: ViewerDisplayMode,
+        #[serde(default)]
+        connect_now: bool,
+    },
+    ViewerRenameSaved {
+        id: String,
+        new_name: String,
+    },
+    ViewerDeleteSaved {
+        id: String,
+    },
+    ViewerSwitchSlot {
+        slot_id: String,
+    },
+    ViewerDisconnectSlot {
+        slot_id: String,
+    },
+    ViewerOpenWindow,
 }
 
 /// Queries the current Windows user's Dark Mode preference from
@@ -1093,6 +1150,7 @@ mod tests {
             tailscale_ip: String::new(),
             fingerprint: "abc".into(),
             pairing_token: Some("tok-win-123".into()),
+            authorized_peer_count: 2,
             pairing_json: "{}".into(),
             qr_svg: String::new(),
             config: HostConfig::default(),
@@ -1104,6 +1162,10 @@ mod tests {
             update_available_version: Some("0.5.0".into()),
             session_controls_available: true,
             can_rotate_pairing_token: true,
+            can_revoke_authorized_peers: true,
+            saved_hosts: Vec::new(),
+            discovered_hosts: Vec::new(),
+            active_viewer_slots: Vec::new(),
         };
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
@@ -1120,6 +1182,7 @@ mod tests {
             tailscale_ip: String::new(),
             fingerprint: "abc".into(),
             pairing_token: None,
+            authorized_peer_count: 0,
             pairing_json: "{}".into(),
             qr_svg: String::new(),
             config: HostConfig::default(),
@@ -1131,6 +1194,10 @@ mod tests {
             update_available_version: None,
             session_controls_available: false,
             can_rotate_pairing_token: false,
+            can_revoke_authorized_peers: false,
+            saved_hosts: Vec::new(),
+            discovered_hosts: Vec::new(),
+            active_viewer_slots: Vec::new(),
         };
         let json_no_tok = serde_json::to_string(&snap_without_token).unwrap();
         assert!(!json_no_tok.contains("\"pairing_token\""));

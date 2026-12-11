@@ -2649,7 +2649,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.0")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.1")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -3557,6 +3557,7 @@ final class VelaHostCoreTests: XCTestCase {
         let rotatedToken = String(decoding: rotBuf.prefix(rotLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         XCTAssertFalse(rotatedToken.isEmpty)
         XCTAssertNotEqual(rotatedToken, initialToken)
+        XCTAssertEqual(vela_server_authorized_peer_count(serverHandle), 0)
 
         let clientConnectedExp = XCTestExpectation(description: "client connected")
         let clientAckExp = XCTestExpectation(description: "client received HelloAck")
@@ -3610,6 +3611,22 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(micSnap.lastSeq, 7)
         XCTAssertEqual(micSnap.lastPtsUs, 123_456)
         XCTAssertEqual(micSnap.receivedBytes, 4)
+
+        // Single-use pairing token must auto-rotate immediately after enrollment!
+        XCTAssertEqual(vela_server_authorized_peer_count(serverHandle), 1)
+        var afterPairBuf = [CChar](repeating: 0, count: 128)
+        let afterPairLen = vela_server_pairing_token(serverHandle, &afterPairBuf, afterPairBuf.count)
+        let afterPairToken = String(decoding: afterPairBuf.prefix(afterPairLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertFalse(afterPairToken.isEmpty)
+        XCTAssertNotEqual(afterPairToken, rotatedToken)
+
+        // Emergency revoke-all clears enrolled peers, disconnects active session, and rotates token again
+        var revokedBuf = [CChar](repeating: 0, count: 128)
+        let revokedLen = vela_server_revoke_all_peers(serverHandle, &revokedBuf, revokedBuf.count)
+        let revokedToken = String(decoding: revokedBuf.prefix(revokedLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertFalse(revokedToken.isEmpty)
+        XCTAssertNotEqual(revokedToken, afterPairToken)
+        XCTAssertEqual(vela_server_authorized_peer_count(serverHandle), 0)
 
         // Reset client identity dir back to ephemeral so subsequent tests stay isolated
         _ = VelaClientBridge.setIdentityDirectory(nil)
@@ -3838,5 +3855,252 @@ final class VelaHostCoreTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.75)
         let restored = try XCTUnwrap(MacOSSpaceSwitcher.queryDisplaySpaces(for: mainID))
         XCTAssertEqual(restored.spaceIds[restored.currentIndex], before.spaceIds[before.currentIndex], "Active Space should return to original")
+    }
+
+    func testLiveMacViewerToRemoteHostWhenOptedIn() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let addr = env["VELA_LIVE_PROBE_ADDR"], !addr.isEmpty else {
+            return
+        }
+        let fp = env["VELA_LIVE_PROBE_FP"]
+        let validToken = env["VELA_LIVE_PROBE_TOKEN"]
+        let rejectToken = env["VELA_LIVE_PROBE_REJECT_TOKEN"]
+        let targetDisplay = env["VELA_LIVE_PROBE_DISPLAY"] ?? "primary"
+        let durationSec = Double(env["VELA_LIVE_PROBE_SECONDS"] ?? "6") ?? 6.0
+
+        // 1. Optional security verification: fresh ephemeral identity MUST be rejected with a stale/replayed token.
+        if let rejectToken, !rejectToken.isEmpty {
+            let tmpRejectDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vela-live-reject-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpRejectDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpRejectDir) }
+            _ = VelaClientBridge.setIdentityDirectory(tmpRejectDir.path)
+
+            final class RejectBox: @unchecked Sendable {
+                let lock = NSLock()
+                var gotAck = false
+                var gotDisconnectReason: String?
+            }
+            let rejectBox = RejectBox()
+            let rejectBridge = VelaClientBridge { event in
+                switch event {
+                case .controlJSON(let data):
+                    if case .helloAck = ProtocolCodec.decodeHostControl(data) {
+                        rejectBox.lock.withLock { rejectBox.gotAck = true }
+                    }
+                case .disconnected(let reason):
+                    rejectBox.lock.withLock { rejectBox.gotDisconnectReason = reason }
+                default:
+                    break
+                }
+            }
+            if rejectBridge.connect(candidatesCSV: addr, pinnedFingerprintHex: fp) {
+                if let hello = ProtocolCodec.hello(
+                    clientName: "MacProbeReject",
+                    width: 1920,
+                    height: 1080,
+                    scale: 2,
+                    orientation: .landscape,
+                    preferCodec: .hevc,
+                    pairingToken: rejectToken,
+                    clientId: "mac-probe-reject-\(UUID().uuidString.prefix(8))"
+                ) {
+                    _ = rejectBridge.sendControlJSON(hello)
+                }
+                let deadline = Date().addingTimeInterval(3.0)
+                while Date() < deadline {
+                    let done = rejectBox.lock.withLock { rejectBox.gotAck || rejectBox.gotDisconnectReason != nil }
+                    if done { break }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                rejectBridge.disconnect()
+            }
+            let (ack, reason) = rejectBox.lock.withLock { (rejectBox.gotAck, rejectBox.gotDisconnectReason) }
+            print("[mac-live-probe] stale_token_check: helloAck=\(ack) disconnect=\(reason ?? "none")")
+            XCTAssertFalse(ack, "Stale/replayed single-use pairing token MUST be rejected by Host")
+        }
+
+        // 2. Full real hardware macOS Viewer -> Remote Host verification (QUIC + VideoToolbox + Audio).
+        let tmpIdDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-live-probe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpIdDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpIdDir) }
+        _ = VelaClientBridge.setIdentityDirectory(tmpIdDir.path)
+
+        final class LiveMetrics: @unchecked Sendable {
+            let lock = NSLock()
+            let decoder = VelaHardwareVideoDecoder()
+            var hostName = ""
+            var hostOs = ""
+            var gotHelloAck = false
+            var requestedDisplaySwitch = false
+            var rxVideo = 0
+            var decodedVideo = 0
+            var decodeErrors = 0
+            var totalDecodeUs: UInt64 = 0
+            var lastWidth = 0
+            var lastHeight = 0
+            var rxAudio = 0
+            var rxCursor = 0
+            var pongCount = 0
+            var minRttMs: Double = .infinity
+            var disconnectReason: String?
+            var displays: [String] = []
+        }
+
+        final class BridgeBox: @unchecked Sendable {
+            weak var bridge: VelaClientBridge?
+        }
+
+        let metrics = LiveMetrics()
+        let bridgeBox = BridgeBox()
+        let videoQueue = DispatchQueue(label: "app.vela.live-probe.video", qos: .userInteractive)
+
+        let bridge = VelaClientBridge { event in
+            switch event {
+            case .connected(let remote, let peerFp):
+                print("[mac-live-probe] connected remote=\(remote) fp=\(peerFp.prefix(16))...")
+            case .disconnected(let reason):
+                metrics.lock.withLock { metrics.disconnectReason = reason }
+            case .controlJSON(let data):
+                guard let msg = ProtocolCodec.decodeHostControl(data) else { return }
+                switch msg {
+                case .helloAck(let hostName, let w, let h, let scale, _, let codec):
+                    metrics.lock.withLock {
+                        metrics.gotHelloAck = true
+                        metrics.hostName = hostName
+                        metrics.lastWidth = Int(w)
+                        metrics.lastHeight = Int(h)
+                    }
+                    print("[mac-live-probe] hello_ack host='\(hostName)' \(w)x\(h)@\(scale)x codec=\(codec.rawValue)")
+                    if let caps = ProtocolCodec.clientCapabilities(
+                        maxRefreshHz: 120,
+                        formFactor: "desktop-macos",
+                        displayPlacement: "right",
+                        supportsHevc10Bit: true,
+                        supportsHevc444: true,
+                        supportsClientCursor: true,
+                        supportsStylus: false
+                    ) {
+                        _ = bridgeBox.bridge?.sendControlJSON(caps)
+                    }
+                    if let audio = ProtocolCodec.audioControl(enabled: true) {
+                        _ = bridgeBox.bridge?.sendControlJSON(audio)
+                    }
+                case .hostCapabilities(let os, let audioSupported, _, _):
+                    metrics.lock.withLock { metrics.hostOs = os }
+                    print("[mac-live-probe] host_caps os=\(os) audio=\(audioSupported)")
+                case .hostDisplaysUpdate(let displays, let activeId, let virtualSupported):
+                    let desc = displays.map { "\($0.id)(\($0.width)x\($0.height))" }
+                    let shouldSwitch = metrics.lock.withLock { () -> Bool in
+                        metrics.displays = desc
+                        if !metrics.requestedDisplaySwitch && activeId != targetDisplay {
+                            metrics.requestedDisplaySwitch = true
+                            return true
+                        }
+                        return false
+                    }
+                    print("[mac-live-probe] displays active=\(activeId) virtual=\(virtualSupported) list=\(desc)")
+                    if shouldSwitch, let cmd = ProtocolCodec.displayTargetControlJSON(target: targetDisplay) {
+                        print("[mac-live-probe] requesting DisplayTargetControl(\(targetDisplay))")
+                        _ = bridgeBox.bridge?.sendControlJSON(cmd)
+                    }
+                case .displayChanged(let w, let h, let scale, _, _, _):
+                    metrics.lock.withLock {
+                        metrics.lastWidth = Int(w)
+                        metrics.lastHeight = Int(h)
+                    }
+                    print("[mac-live-probe] display_changed \(w)x\(h)@\(scale)x")
+                case .pong(let clientTsUs, _, _, _):
+                    let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000.0)
+                    let rttMs = Double(nowUs >= clientTsUs ? nowUs - clientTsUs : 0) / 1000.0
+                    metrics.lock.withLock {
+                        metrics.pongCount += 1
+                        if rttMs < metrics.minRttMs { metrics.minRttMs = rttMs }
+                    }
+                default:
+                    break
+                }
+            case .videoFrame(let frame):
+                videoQueue.async {
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    let outcome = metrics.decoder.decode(frame)
+                    let dtUs = (DispatchTime.now().uptimeNanoseconds &- t0) / 1000
+                    metrics.lock.withLock {
+                        metrics.rxVideo += 1
+                        switch outcome {
+                        case .decoded(let pb, _):
+                            metrics.decodedVideo += 1
+                            metrics.totalDecodeUs += dtUs
+                            metrics.lastWidth = CVPixelBufferGetWidth(pb)
+                            metrics.lastHeight = CVPixelBufferGetHeight(pb)
+                        case .needsKeyframe:
+                            if let kf = ProtocolCodec.requestKeyframeJSON() {
+                                _ = bridgeBox.bridge?.sendControlJSON(kf)
+                            }
+                        case .decodeError:
+                            metrics.decodeErrors += 1
+                            if let kf = ProtocolCodec.requestKeyframeJSON() {
+                                _ = bridgeBox.bridge?.sendControlJSON(kf)
+                            }
+                        case .ignored:
+                            break
+                        }
+                    }
+                }
+            case .audioFrame:
+                metrics.lock.withLock { metrics.rxAudio += 1 }
+            case .cursorUpdate:
+                metrics.lock.withLock { metrics.rxCursor += 1 }
+            default:
+                break
+            }
+        }
+        bridgeBox.bridge = bridge
+
+        let connected = bridge.connect(candidatesCSV: addr, pinnedFingerprintHex: fp)
+        XCTAssertTrue(connected, "Mac Viewer failed to connect to \(addr)")
+        defer { bridge.disconnect() }
+
+        let hello = try XCTUnwrap(ProtocolCodec.hello(
+            clientName: "MacLiveProbe",
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: .landscape,
+            preferCodec: .hevc,
+            pairingToken: validToken,
+            clientId: "mac-live-probe-\(UUID().uuidString.prefix(8))"
+        ))
+        XCTAssertTrue(bridge.sendControlJSON(hello))
+
+        let start = Date()
+        var lastPing = Date.distantPast
+        while Date().timeIntervalSince(start) < durationSec {
+            if Date().timeIntervalSince(lastPing) >= 1.5 {
+                lastPing = Date()
+                let tsUs = UInt64(Date().timeIntervalSince1970 * 1_000_000.0)
+                if let ping = ProtocolCodec.ping(tsUs: tsUs) {
+                    _ = bridge.sendControlJSON(ping)
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        videoQueue.sync {}
+
+        let elapsed = max(0.01, Date().timeIntervalSince(start))
+        let summary = metrics.lock.withLock { () -> (Bool, Int, Int, Int, Double, Double, Int, Int, Double, Int, Int, String) in
+            let avgMs = metrics.decodedVideo > 0 ? (Double(metrics.totalDecodeUs) / Double(metrics.decodedVideo) / 1000.0) : 0.0
+            let fps = Double(metrics.decodedVideo) / elapsed
+            let rtt = metrics.minRttMs.isFinite ? metrics.minRttMs : -1.0
+            return (metrics.gotHelloAck, metrics.rxVideo, metrics.decodedVideo, metrics.decodeErrors, avgMs, fps, metrics.lastWidth, metrics.lastHeight, rtt, metrics.rxAudio, metrics.rxCursor, metrics.hostOs)
+        }
+        print(String(
+            format: "[mac-live-probe] summary: ack=%@ os=%@ rx_video=%d decoded=%d decode_err=%d res=%dx%d avg_decode_ms=%.2f fps=%.1f min_rtt_ms=%.2f rx_audio=%d rx_cursor=%d",
+            summary.0 ? "true" : "false", summary.11, summary.1, summary.2, summary.3, summary.6, summary.7, summary.4, summary.5, summary.8, summary.9, summary.10
+        ))
+        XCTAssertTrue(summary.0, "Expected HelloAck from remote host")
+        XCTAssertGreaterThan(summary.2, 0, "Expected >0 Apple Silicon VideoToolbox decoded frames")
+        XCTAssertEqual(summary.3, 0, "Expected 0 VideoToolbox decode errors")
     }
 }

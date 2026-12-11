@@ -110,9 +110,23 @@ public final class HostSessionController: @unchecked Sendable {
     private var _clipboardSyncEnabled: Bool = true
     private var _pairingToken: String = ""
 
-    /// Active pairing token required for first-time mutual Ed25519 peer enrollment.
+    /// Active single-use pairing token required for first-time mutual Ed25519 peer enrollment.
+    /// Reads live from `vela-transport` so automatic post-enrollment rotation is immediately reflected.
     public var pairingToken: String {
-        statusLock.withLock { _pairingToken }
+        if let handle = currentServerHandle() {
+            let live = Self.readPairingToken(handle: handle)
+            if !live.isEmpty {
+                statusLock.withLock { _pairingToken = live }
+                return live
+            }
+        }
+        return statusLock.withLock { _pairingToken }
+    }
+
+    /// Number of persistently enrolled client certificates in `authorized_clients.json`.
+    public var authorizedPeerCount: Int {
+        guard let handle = currentServerHandle() else { return 0 }
+        return Int(vela_server_authorized_peer_count(handle))
     }
 
     /// Live P2P endpoint ID advertised via `VelaP2PBridge` (empty when unavailable/disabled).
@@ -326,6 +340,19 @@ public final class HostSessionController: @unchecked Sendable {
         guard let handle = currentServerHandle() else { return nil }
         var buf = [CChar](repeating: 0, count: 128)
         let n = vela_server_rotate_pairing_token(handle, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let rotated = String(decoding: buf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        statusLock.withLock { _pairingToken = rotated }
+        return rotated
+    }
+
+    /// Emergency credential reset: revokes ALL persistently enrolled peers in `authorized_clients.json`,
+    /// disconnects any active session immediately, and rotates the host pairing token.
+    @discardableResult
+    public func revokeAllAuthorizedPeers() -> String? {
+        guard let handle = currentServerHandle() else { return nil }
+        var buf = [CChar](repeating: 0, count: 128)
+        let n = vela_server_revoke_all_peers(handle, &buf, buf.count)
         guard n > 0 else { return nil }
         let rotated = String(decoding: buf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         statusLock.withLock { _pairingToken = rotated }

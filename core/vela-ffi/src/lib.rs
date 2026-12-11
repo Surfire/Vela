@@ -802,6 +802,54 @@ pub unsafe extern "C" fn vela_server_rotate_pairing_token(
     })
 }
 
+/// Returns the number of persistently authorized client certificates stored on this host.
+///
+/// # Safety
+/// `handle` must be null or a handle returned by `vela_server_start*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_authorized_peer_count(
+    handle: *const VelaServerHandle,
+) -> usize {
+    ffi_guard(0, || {
+        let Some(h) = lookup_server_handle(handle) else {
+            return 0;
+        };
+        h.server.authorized_peer_count()
+    })
+}
+
+/// Emergency security reset: revokes ALL persistently authorized clients, closes any active
+/// session immediately, and rotates the host pairing token. Copies the new NUL-terminated token
+/// into `out_buf` when non-null.
+///
+/// # Safety
+/// `handle` must be null or a handle returned by `vela_server_start*`; when `out_buf` is non-null,
+/// it must be writable for `out_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_revoke_all_peers(
+    handle: *const VelaServerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> usize {
+    ffi_guard(0, || {
+        let Some(h) = lookup_server_handle(handle) else {
+            return 0;
+        };
+        let Ok((_, token)) = h.server.revoke_all_authorized_peers_and_rotate() else {
+            return 0;
+        };
+        if let Some(slot) = h
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            slot.session.close();
+        }
+        copy_c_string(&token, out_buf, out_len)
+    })
+}
+
 /// Enables or disables mutual peer authentication enforcement on `handle`.
 ///
 /// # Safety

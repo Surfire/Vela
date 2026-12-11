@@ -1,0 +1,2887 @@
+//! Native Win32 Desktop Viewer Window (`VelaDesktopViewerWindow`) running on a dedicated GUI
+//! thread with a crisp DPI-aware native owner-drawn toolbar, borderless full-screen mode with
+//! top-edge auto-hide HUD, child D3D11 SwapChain canvas, hardware remote `HCURSOR`, and
+//! bidirectional Win32 clipboard sync.
+
+use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
+use std::sync::{Arc, Mutex};
+
+/// Summary of an active Viewer session slot surfaced back to the main WebView2 hub UI.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ViewerActiveSlotSummary {
+    pub id: String,
+    pub name: String,
+    pub host_os: String,
+    pub is_active: bool,
+    pub is_connected: bool,
+    pub is_connecting: bool,
+    pub live_fps: u32,
+    pub live_rtt_ms: Option<u32>,
+}
+
+/// Commands dispatched from the main Host UI / Tray into the dedicated Viewer GUI thread.
+#[derive(Debug)]
+pub enum ViewerControlMsg {
+    ConnectHost(Box<SavedHost>),
+    SwitchSlot(String),
+    DisconnectSlot(String),
+    DisconnectAll,
+    BringToFront,
+    Shutdown,
+}
+
+/// Thread-safe handle owned by `ShellState` (works identically in Desktop & Service Companion mode).
+#[derive(Clone)]
+pub struct ViewerWindowController {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    inner: Arc<Mutex<ViewerControllerInner>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ViewerControllerInner {
+    rt_handle: tokio::runtime::Handle,
+    saved_store: Arc<SavedHostsStore>,
+    custom_relay_url: Arc<std::sync::RwLock<String>>,
+    is_zh: Arc<std::sync::atomic::AtomicBool>,
+    on_request_add_host: Arc<dyn Fn() + Send + Sync>,
+    on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
+    #[cfg(windows)]
+    tx: Option<std::sync::mpsc::Sender<ViewerControlMsg>>,
+    #[cfg(windows)]
+    viewer_hwnd: isize,
+    #[cfg(windows)]
+    gui_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ViewerWindowController {
+    pub fn new(
+        rt_handle: tokio::runtime::Handle,
+        saved_store: Arc<SavedHostsStore>,
+        custom_relay_url: Arc<std::sync::RwLock<String>>,
+        is_zh: Arc<std::sync::atomic::AtomicBool>,
+        on_request_add_host: Arc<dyn Fn() + Send + Sync>,
+        on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ViewerControllerInner {
+                rt_handle,
+                saved_store,
+                custom_relay_url,
+                is_zh,
+                on_request_add_host,
+                on_slots_changed,
+                #[cfg(windows)]
+                tx: None,
+                #[cfg(windows)]
+                viewer_hwnd: 0,
+                #[cfg(windows)]
+                gui_thread: None,
+            })),
+        }
+    }
+
+    pub fn connect_host(&self, host: SavedHost) {
+        self.send_or_spawn(ViewerControlMsg::ConnectHost(Box::new(host)));
+    }
+
+    pub fn switch_slot(&self, slot_id: String) {
+        self.send_if_running(ViewerControlMsg::SwitchSlot(slot_id));
+    }
+
+    pub fn disconnect_slot(&self, slot_id: String) {
+        self.send_if_running(ViewerControlMsg::DisconnectSlot(slot_id));
+    }
+
+    pub fn bring_to_front(&self) {
+        self.send_if_running(ViewerControlMsg::BringToFront);
+    }
+
+    pub fn shutdown(&self) {
+        #[cfg(windows)]
+        {
+            let handle = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref tx) = g.tx {
+                    let _ = tx.send(ViewerControlMsg::Shutdown);
+                }
+                if g.viewer_hwnd != 0 {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(windows::Win32::Foundation::HWND(
+                                g.viewer_hwnd as *mut core::ffi::c_void,
+                            )),
+                            win32::WM_VIEWER_CMD,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+                g.tx = None;
+                g.viewer_hwnd = 0;
+                g.gui_thread.take()
+            };
+            if let Some(h) = handle {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn send_if_running(&self, msg: ViewerControlMsg) {
+        #[cfg(windows)]
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref tx) = g.tx {
+                let _ = tx.send(msg);
+                if g.viewer_hwnd != 0 {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(windows::Win32::Foundation::HWND(
+                                g.viewer_hwnd as *mut core::ffi::c_void,
+                            )),
+                            win32::WM_VIEWER_CMD,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = msg;
+        }
+    }
+
+    fn send_or_spawn(&self, msg: ViewerControlMsg) {
+        #[cfg(windows)]
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.tx.is_none() || g.viewer_hwnd == 0 {
+                let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ViewerControlMsg>();
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(1);
+                let rt_handle = g.rt_handle.clone();
+                let saved_store = Arc::clone(&g.saved_store);
+                let relay = Arc::clone(&g.custom_relay_url);
+                let is_zh = Arc::clone(&g.is_zh);
+                let on_add = Arc::clone(&g.on_request_add_host);
+                let on_slots = Arc::clone(&g.on_slots_changed);
+                let inner_weak = Arc::downgrade(&self.inner);
+
+                let thread = std::thread::Builder::new()
+                    .name("vela-viewer-gui".to_string())
+                    .spawn(move || {
+                        win32::run_viewer_gui_thread(
+                            rt_handle,
+                            saved_store,
+                            relay,
+                            is_zh,
+                            on_add,
+                            on_slots,
+                            cmd_rx,
+                            ready_tx,
+                        );
+                        if let Some(strong) = inner_weak.upgrade()
+                            && let Ok(mut guard) = strong.lock()
+                        {
+                            guard.tx = None;
+                            guard.viewer_hwnd = 0;
+                        }
+                    })
+                    .ok();
+                g.gui_thread = thread;
+                let hwnd_raw = ready_rx
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap_or(0);
+                if hwnd_raw != 0 {
+                    g.viewer_hwnd = hwnd_raw;
+                    g.tx = Some(cmd_tx);
+                }
+            }
+
+            if let Some(ref tx) = g.tx {
+                let _ = tx.send(msg);
+                if g.viewer_hwnd != 0 {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(windows::Win32::Foundation::HWND(
+                                g.viewer_hwnd as *mut core::ffi::c_void,
+                            )),
+                            win32::WM_VIEWER_CMD,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = msg;
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win32 {
+    use super::{ViewerActiveSlotSummary, ViewerControlMsg};
+    use crate::clipboard;
+    use crate::viewer::audio_player::ViewerAudioPlayer;
+    use crate::viewer::client_conn::{
+        ClientSlotEvent, ViewerSlotHandle, is_likely_wan_remote, spawn_viewer_slot,
+    };
+    use crate::viewer::display_planner::{
+        ViewerDisplayMode, ViewerDisplayTarget, corrective_fallback_target, plan_display_target,
+        recommended_auto_refresh_hz,
+    };
+    use crate::viewer::input_map::{
+        PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
+        match_viewer_shortcut, normalize_wheel_delta, vk_to_mac_keycode,
+    };
+    use crate::viewer::renderer::win32::{
+        D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
+    };
+    use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore, now_unix_secs};
+    use crate::viewer::session_pool::{
+        MAX_CONCURRENT_HOSTS, ViewerSessionPool, ViewerSlotCommand, ViewerSlotCommandKind,
+    };
+    use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
+    use bytes::Bytes;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError},
+    };
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use vela_domain::ClipboardDedupRing;
+    use vela_protocol::{
+        ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket, InputEvent, MouseButton,
+        StillFrameHeader, VideoFrameHeader,
+    };
+    use windows::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER,
+        DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint,
+        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_MEDIUM, FW_SEMIBOLD, FillRect,
+        GetMonitorInfoW, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromWindow, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
+    };
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+        VK_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetMessageW,
+        GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HCURSOR, HMENU, IDC_ARROW, IsIconic,
+        KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    pub const WM_VIEWER_CMD: u32 = WM_APP + 201;
+    const WM_VIEWER_NET_EVENT: u32 = WM_APP + 202;
+    const WM_VIEWER_MEDIA_STATS: u32 = WM_APP + 203;
+    const WM_VIEWER_CURSOR_READY: u32 = WM_APP + 204;
+    const TIMER_POINTER_FLUSH: usize = 1;
+    const TIMER_HUD_AUTOHIDE: usize = 2;
+    const TIMER_RESIZE_DEBOUNCE: usize = 3;
+    const TIMER_FOCUS_NOTICE_CLEAR: usize = 4;
+
+    const TOOLBAR_BASE_H: i32 = 42;
+    const ID_MENU_DISPLAY_BASE: u32 = 4000;
+    const ID_MENU_MODE_BASE: u32 = 4100;
+    const ID_MENU_REFRESH_AUTO: u32 = 4200;
+    const ID_MENU_REFRESH_60: u32 = 4201;
+    const ID_MENU_REFRESH_120: u32 = 4202;
+
+    fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+        COLORREF((u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r))
+    }
+
+    fn scale_px(base: i32, dpi: u32) -> i32 {
+        ((base as i64 * i64::from(dpi.max(96)) + 48) / 96) as i32
+    }
+
+    fn now_unix_us() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0)
+    }
+
+    fn key_down(vk: u16) -> bool {
+        (unsafe { GetKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+    }
+
+    fn current_modifiers() -> (bool, bool, bool, bool) {
+        (
+            key_down(VK_SHIFT.0),
+            key_down(VK_CONTROL.0),
+            key_down(VK_MENU.0),
+            key_down(VK_LWIN.0) || key_down(VK_RWIN.0),
+        )
+    }
+
+    fn is_in_rect(r: RECT, x: i32, y: i32) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    #[derive(Clone)]
+    enum ToolbarHitAction {
+        SwitchSlot(String),
+        CloseSlot(String),
+        AddHost,
+        DisplayTargetMenu(RECT),
+        DisplayModeMenu(RECT),
+        RefreshMenu(RECT),
+        ToggleAudio,
+        ToggleClipboard,
+        ToggleFullScreen,
+        DisconnectActive,
+        ConfirmFocusBorrow,
+    }
+
+    struct ToolbarHitBox {
+        rect: RECT,
+        action: ToolbarHitAction,
+    }
+
+    enum MediaWorkerCmd {
+        VideoFrame {
+            header: VideoFrameHeader,
+            payload: Bytes,
+        },
+        StillFrame {
+            header: StillFrameHeader,
+            payload: Bytes,
+        },
+        Resize(u32, u32),
+        Reset,
+        Shutdown,
+    }
+
+    #[derive(Clone, Debug)]
+    struct MediaStatsMsg {
+        fps: u32,
+        width: u32,
+        height: u32,
+        codec_label: &'static str,
+        hw_accel: bool,
+    }
+
+    struct PendingCursorMsg {
+        slot_id: String,
+        header: CursorUpdateHeader,
+        png: Bytes,
+    }
+
+    enum NetUiMsg {
+        Connected {
+            slot_id: String,
+            remote_label: String,
+            fingerprint: String,
+        },
+        Disconnected {
+            slot_id: String,
+            reason: String,
+        },
+        Control {
+            slot_id: String,
+            msg: ControlMessage,
+        },
+    }
+
+    /// Dedicated D3D11 + Media Foundation video decode/present worker thread.
+    struct MediaWorkerHandle {
+        tx: SyncSender<MediaWorkerCmd>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MediaWorkerHandle {
+        fn spawn(
+            canvas_hwnd: HWND,
+            root_hwnd: HWND,
+            stats_out: Arc<Mutex<Option<MediaStatsMsg>>>,
+            on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<MediaWorkerCmd>(32);
+            let canvas_raw = canvas_hwnd.0 as isize;
+            let root_raw = root_hwnd.0 as isize;
+            let thread = std::thread::Builder::new()
+                .name("vela-viewer-media".to_string())
+                .spawn(move || {
+                    let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+                    let hwnd_c = HWND(canvas_raw as *mut core::ffi::c_void);
+                    let mut rect = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd_c, &mut rect);
+                    }
+                    let cw = (rect.right - rect.left).max(2) as u32;
+                    let ch = (rect.bottom - rect.top).max(2) as u32;
+
+                    let mut renderer = match D3d11ViewerRenderer::new_for_hwnd(hwnd_c, cw, ch) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            tracing::error!("D3d11ViewerRenderer init failed: {err:#}");
+                            if co_ok {
+                                unsafe { CoUninitialize() };
+                            }
+                            return;
+                        }
+                    };
+                    let mut decoder =
+                        match MfVideoDecoder::new(renderer.device(), renderer.context()) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                tracing::error!("MfVideoDecoder init failed: {err:#}");
+                                if co_ok {
+                                    unsafe { CoUninitialize() };
+                                }
+                                return;
+                            }
+                        };
+
+                    renderer.clear_black();
+                    let mut frame_count = 0u32;
+                    let mut last_stats = Instant::now();
+                    let mut last_kf_req = Instant::now() - Duration::from_secs(5);
+                    let mut latest_anchor = (0u32, 0u32);
+
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            MediaWorkerCmd::Shutdown => break,
+                            MediaWorkerCmd::Resize(w, h) => {
+                                renderer.resize(w, h);
+                            }
+                            MediaWorkerCmd::Reset => {
+                                decoder.reset();
+                                latest_anchor = (0, 0);
+                                frame_count = 0;
+                                renderer.clear_black();
+                            }
+                            MediaWorkerCmd::StillFrame { header, payload } => {
+                                if latest_anchor.0 > header.gop_id
+                                    || (latest_anchor.0 == header.gop_id
+                                        && latest_anchor.1 > header.frame_id)
+                                {
+                                    continue;
+                                }
+                                if let Ok((w, h, bgra)) = decode_image_to_bgra(&payload) {
+                                    let _ = renderer.present_still_bgra(w, h, &bgra);
+                                }
+                            }
+                            MediaWorkerCmd::VideoFrame { header, payload } => {
+                                match decoder.decode(&header, &payload) {
+                                    DecodeOutcome::Decoded(frame) => {
+                                        let _ = renderer.present_video_texture(
+                                            &frame.texture,
+                                            frame.subresource,
+                                            frame.width,
+                                            frame.height,
+                                            frame.is_p010,
+                                            false,
+                                        );
+                                        latest_anchor = (header.gop_id, header.frame_id);
+                                        frame_count += 1;
+                                        let elapsed = last_stats.elapsed();
+                                        if elapsed >= Duration::from_millis(500) {
+                                            let fps = ((f64::from(frame_count)
+                                                / elapsed.as_secs_f64())
+                                            .round()
+                                                as u32)
+                                                .min(240);
+                                            frame_count = 0;
+                                            last_stats = Instant::now();
+                                            let codec_label = match header.codec {
+                                                vela_protocol::VideoCodec::Hevc => "HEVC",
+                                                vela_protocol::VideoCodec::H264 => "H.264",
+                                            };
+                                            if let Ok(mut slot) = stats_out.lock() {
+                                                *slot = Some(MediaStatsMsg {
+                                                    fps,
+                                                    width: frame.width,
+                                                    height: frame.height,
+                                                    codec_label,
+                                                    hw_accel: frame.is_hw_gpu,
+                                                });
+                                            }
+                                            let target = HWND(root_raw as *mut core::ffi::c_void);
+                                            unsafe {
+                                                let _ = PostMessageW(
+                                                    Some(target),
+                                                    WM_VIEWER_MEDIA_STATS,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    DecodeOutcome::NeedsKeyframe => {
+                                        if last_kf_req.elapsed() >= Duration::from_millis(280) {
+                                            last_kf_req = Instant::now();
+                                            on_request_keyframe();
+                                        }
+                                    }
+                                    DecodeOutcome::Error(err) => {
+                                        tracing::warn!("Viewer video decode error: {err}");
+                                        if last_kf_req.elapsed() >= Duration::from_millis(280) {
+                                            last_kf_req = Instant::now();
+                                            on_request_keyframe();
+                                        }
+                                    }
+                                    DecodeOutcome::IgnoredStale | DecodeOutcome::NoOutputYet => {}
+                                }
+                            }
+                        }
+                    }
+
+                    drop(decoder);
+                    drop(renderer);
+                    if co_ok {
+                        unsafe { CoUninitialize() };
+                    }
+                })
+                .ok();
+            Self { tx, thread }
+        }
+
+        fn resize(&self, w: u32, h: u32) {
+            let _ = self.tx.try_send(MediaWorkerCmd::Resize(w, h));
+        }
+
+        fn reset(&self) {
+            let _ = self.tx.send(MediaWorkerCmd::Reset);
+        }
+
+        fn shutdown(&mut self) {
+            let _ = self.tx.send(MediaWorkerCmd::Shutdown);
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for MediaWorkerHandle {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    struct ViewerState {
+        root_hwnd: HWND,
+        canvas_hwnd: HWND,
+        rt_handle: tokio::runtime::Handle,
+        saved_store: Arc<SavedHostsStore>,
+        custom_relay_url: Arc<std::sync::RwLock<String>>,
+        is_zh: Arc<AtomicBool>,
+        on_request_add_host: Arc<dyn Fn() + Send + Sync>,
+        on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
+
+        cmd_rx: Receiver<ViewerControlMsg>,
+        net_rx: Receiver<NetUiMsg>,
+        net_tx: std::sync::mpsc::Sender<NetUiMsg>,
+        stats_slot: Arc<Mutex<Option<MediaStatsMsg>>>,
+        cursor_queue: Arc<Mutex<Vec<PendingCursorMsg>>>,
+
+        pool: Arc<ViewerSessionPool>,
+        slots: RefCell<HashMap<String, ViewerSlotHandle>>,
+        active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
+        media: RefCell<Option<MediaWorkerHandle>>,
+        audio: Arc<ViewerAudioPlayer>,
+        cursor_cache: RefCell<RemoteCursorCache>,
+        coalescer: RefCell<PointerCoalescer>,
+        held_remote_keys: RefCell<HashSet<u16>>,
+
+        clipboard_sync_enabled: RefCell<bool>,
+        clipboard_dedup: RefCell<ClipboardDedupRing>,
+
+        is_fullscreen: RefCell<bool>,
+        hud_visible: RefCell<bool>,
+        saved_window_style: RefCell<i32>,
+        saved_window_ex_style: RefCell<i32>,
+        saved_window_rect: RefCell<RECT>,
+        hit_boxes: RefCell<Vec<ToolbarHitBox>>,
+    }
+
+    impl ViewerState {
+        fn is_zh(&self) -> bool {
+            self.is_zh.load(Ordering::Relaxed)
+        }
+
+        fn dpi(&self) -> u32 {
+            let d = unsafe { GetDpiForWindow(self.root_hwnd) };
+            if d == 0 { 96 } else { d }
+        }
+
+        fn toolbar_height(&self) -> i32 {
+            if *self.is_fullscreen.borrow() {
+                if *self.hud_visible.borrow() {
+                    scale_px(TOOLBAR_BASE_H, self.dpi())
+                } else {
+                    0
+                }
+            } else {
+                scale_px(TOOLBAR_BASE_H, self.dpi())
+            }
+        }
+
+        fn active_handle(&self) -> Option<ViewerSlotHandle> {
+            let id = self.pool.active_slot_id()?;
+            self.slots.borrow().get(&id).cloned()
+        }
+
+        fn sync_active_kf_handle(&self) {
+            let handle = self.active_handle();
+            if let Ok(mut g) = self.active_kf_slot.lock() {
+                *g = handle;
+            }
+        }
+
+        fn notify_slots_changed(&self) {
+            let active_id = self.pool.active_slot_id();
+            let list: Vec<ViewerActiveSlotSummary> = self
+                .pool
+                .ordered_slots()
+                .into_iter()
+                .map(|s| ViewerActiveSlotSummary {
+                    is_active: active_id.as_deref() == Some(s.id.as_str()),
+                    id: s.id,
+                    name: s.host_name,
+                    host_os: s.host_os,
+                    is_connected: s.is_connected,
+                    is_connecting: s.is_connecting,
+                    live_fps: s.live_fps,
+                    live_rtt_ms: s.live_rtt_ms,
+                })
+                .collect();
+            (self.on_slots_changed)(list);
+        }
+
+        fn layout_children(&self) {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.root_hwnd, &mut rc);
+            }
+            let total_w = (rc.right - rc.left).max(2);
+            let total_h = (rc.bottom - rc.top).max(2);
+            let tb_h = self.toolbar_height();
+            let canvas_y = if *self.is_fullscreen.borrow() {
+                0
+            } else {
+                tb_h
+            };
+            let canvas_h = (total_h - canvas_y).max(2);
+
+            unsafe {
+                let _ = SetWindowPos(
+                    self.canvas_hwnd,
+                    None,
+                    0,
+                    canvas_y,
+                    total_w,
+                    canvas_h,
+                    SWP_NOZORDER,
+                );
+            }
+            if let Some(ref media) = *self.media.borrow() {
+                media.resize(total_w as u32, canvas_h as u32);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.root_hwnd), None, false);
+            }
+        }
+
+        fn repaint_toolbar(&self) {
+            let title = match self.pool.active_slot() {
+                Some(slot) if !slot.host_name.is_empty() => {
+                    format!("Vela 桌面控制 · {}", slot.host_name)
+                }
+                _ => "Vela 桌面控制".to_string(),
+            };
+            unsafe {
+                let _ = SetWindowTextW(self.root_hwnd, &HSTRING::from(title.as_str()));
+                let _ = InvalidateRect(Some(self.root_hwnd), None, false);
+            }
+        }
+
+        fn bring_to_front(&self) {
+            unsafe {
+                if IsIconic(self.root_hwnd).as_bool() {
+                    let _ = ShowWindow(self.root_hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.root_hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(self.root_hwnd);
+                let _ = SetFocus(Some(self.canvas_hwnd));
+            }
+        }
+
+        fn reset_shared_pipeline(&self) {
+            if let Some(ref media) = *self.media.borrow() {
+                media.reset();
+            }
+            self.cursor_cache.borrow_mut().reset();
+            self.coalescer.borrow_mut().clear();
+            self.release_locally_held_keys();
+        }
+
+        fn release_locally_held_keys(&self) {
+            let held: Vec<u16> = self.held_remote_keys.borrow_mut().drain().collect();
+            if held.is_empty() {
+                return;
+            }
+            if let Some(h) = self.active_handle() {
+                for mac_code in held {
+                    h.send_control(ControlMessage::Input(InputEvent::Key {
+                        mac_keycode: mac_code,
+                        modifiers: 0,
+                        down: false,
+                    }));
+                }
+            }
+        }
+
+        fn apply_local_audio_state(&self) {
+            match self.pool.active_slot() {
+                Some(slot) if slot.is_connected && slot.audio_enabled => {
+                    self.audio.set_muted(false);
+                    self.audio.start();
+                }
+                _ => {
+                    self.audio.set_muted(true);
+                    self.audio.stop();
+                }
+            }
+        }
+
+        fn execute_slot_commands(&self, cmds: &[ViewerSlotCommand]) {
+            let slots = self.slots.borrow();
+            for cmd in cmds {
+                let Some(handle) = slots.get(&cmd.slot_id) else {
+                    continue;
+                };
+                match &cmd.kind {
+                    ViewerSlotCommandKind::VideoStreamPaused(paused) => {
+                        handle.send_control(ControlMessage::VideoStreamControl { paused: *paused });
+                    }
+                    ViewerSlotCommandKind::AudioEnabled(enabled) => {
+                        handle.send_control(ControlMessage::AudioControl { enabled: *enabled });
+                    }
+                    ViewerSlotCommandKind::RequestKeyframe => {
+                        handle.send_control(ControlMessage::RequestKeyframe);
+                    }
+                    ViewerSlotCommandKind::DisplayTarget(target) => {
+                        handle.send_control(ControlMessage::DisplayTargetControl {
+                            target: target.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        fn current_monitor_info(&self) -> (f64, f64, f64, u16) {
+            let dpi = self.dpi();
+            let scale = (f64::from(dpi) / 96.0).clamp(1.0, 2.0);
+            let hmon = unsafe { MonitorFromWindow(self.root_hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (mw, mh) = if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                let pw = (mi.rcMonitor.right - mi.rcMonitor.left).max(640) as f64;
+                let ph = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480) as f64;
+                (pw / scale, ph / scale)
+            } else {
+                (1920.0, 1080.0)
+            };
+            (mw, mh, scale, 120)
+        }
+
+        fn plan_target_for(
+            &self,
+            mode: ViewerDisplayMode,
+            host_os: &str,
+            is_wan: bool,
+        ) -> ViewerDisplayTarget {
+            let (mw, mh, scale, _) = self.current_monitor_info();
+            let is_fs = *self.is_fullscreen.borrow();
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.canvas_hwnd, &mut rc);
+            }
+            let cw = ((rc.right - rc.left).max(640) as f64) / scale;
+            let ch = ((rc.bottom - rc.top).max(360) as f64) / scale;
+            plan_display_target(
+                mode,
+                if is_fs { mw } else { cw },
+                if is_fs { mh } else { ch },
+                scale,
+                is_fs,
+                host_os,
+                Some((mw, mh)),
+                is_wan,
+            )
+        }
+
+        fn effective_refresh_hz(&self, pref_hz: u16, rtt_ms: Option<u32>, is_wan: bool) -> u16 {
+            if pref_hz >= 30 {
+                return pref_hz.min(120);
+            }
+            let (_, _, _, screen_max) = self.current_monitor_info();
+            recommended_auto_refresh_hz(screen_max, rtt_ms, is_wan)
+        }
+
+        fn connect_host(&self, host: SavedHost) {
+            self.bring_to_front();
+            let open = self.pool.open_slot(host.clone());
+            if open.at_capacity {
+                self.repaint_toolbar();
+                return;
+            }
+            if open.did_switch_existing {
+                self.activate_switched_slot(&open.commands);
+                return;
+            }
+
+            self.execute_slot_commands(&open.commands);
+            self.reset_shared_pipeline();
+
+            let slot_id = open.slot_id.clone();
+            let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
+            let target_hz = self.effective_refresh_hz(host.preferred_refresh_hz, None, false);
+            self.pool.update_slot(&slot_id, |s| {
+                s.last_requested_target = Some(initial_target);
+                s.last_applied_refresh_hz = target_hz;
+                s.did_auto_correct_dpi = false;
+            });
+
+            let relay = self
+                .custom_relay_url
+                .read()
+                .ok()
+                .map(|r| r.clone())
+                .filter(|s| !s.trim().is_empty());
+
+            let pool_cb = Arc::clone(&self.pool);
+            let audio_cb = Arc::clone(&self.audio);
+            let media_tx_opt = self.media.borrow().as_ref().map(|m| m.tx.clone());
+            let cursor_q_cb = Arc::clone(&self.cursor_queue);
+            let net_tx_cb = self.net_tx.clone();
+            let root_raw = self.root_hwnd.0 as isize;
+
+            let handle = spawn_viewer_slot(
+                &self.rt_handle,
+                slot_id.clone(),
+                host,
+                initial_target,
+                target_hz,
+                relay,
+                move |event| match event {
+                    ClientSlotEvent::VideoFrame {
+                        slot_id,
+                        header,
+                        payload,
+                    } => {
+                        if !pool_cb.is_slot_active(&slot_id) {
+                            return;
+                        }
+                        if let Some(ref tx) = media_tx_opt
+                            && let Err(TrySendError::Full(MediaWorkerCmd::VideoFrame {
+                                header,
+                                payload,
+                            })) = tx.try_send(MediaWorkerCmd::VideoFrame { header, payload })
+                            && !(header.is_disposable() && !header.is_keyframe())
+                        {
+                            let _ = tx.send(MediaWorkerCmd::VideoFrame { header, payload });
+                        }
+                    }
+                    ClientSlotEvent::StillFrame {
+                        slot_id,
+                        header,
+                        payload,
+                    } => {
+                        if !pool_cb.is_slot_active(&slot_id) {
+                            return;
+                        }
+                        if let Some(ref tx) = media_tx_opt {
+                            let _ = tx.try_send(MediaWorkerCmd::StillFrame { header, payload });
+                        }
+                    }
+                    ClientSlotEvent::AudioFrame {
+                        slot_id,
+                        header,
+                        payload,
+                    } => {
+                        if !pool_cb.is_slot_active(&slot_id) {
+                            return;
+                        }
+                        audio_cb.enqueue(header, payload);
+                    }
+                    ClientSlotEvent::CursorUpdate {
+                        slot_id,
+                        header,
+                        png,
+                    } => {
+                        if !pool_cb.is_slot_active(&slot_id) {
+                            return;
+                        }
+                        if let Ok(mut q) = cursor_q_cb.lock()
+                            && q.len() < 16
+                        {
+                            q.push(PendingCursorMsg {
+                                slot_id,
+                                header,
+                                png,
+                            });
+                        }
+                        let target = HWND(root_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VIEWER_CURSOR_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    ClientSlotEvent::Connected {
+                        slot_id,
+                        remote_label,
+                        fingerprint,
+                    } => {
+                        let _ = net_tx_cb.send(NetUiMsg::Connected {
+                            slot_id,
+                            remote_label,
+                            fingerprint,
+                        });
+                        let target = HWND(root_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VIEWER_NET_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    ClientSlotEvent::Disconnected { slot_id, reason } => {
+                        let _ = net_tx_cb.send(NetUiMsg::Disconnected { slot_id, reason });
+                        let target = HWND(root_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VIEWER_NET_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    ClientSlotEvent::Control { slot_id, msg } => {
+                        let _ = net_tx_cb.send(NetUiMsg::Control { slot_id, msg });
+                        let target = HWND(root_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_VIEWER_NET_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                },
+            );
+
+            self.slots.borrow_mut().insert(slot_id, handle);
+            self.sync_active_kf_handle();
+            self.repaint_toolbar();
+            self.notify_slots_changed();
+        }
+
+        fn activate_switched_slot(&self, cmds: &[ViewerSlotCommand]) {
+            self.reset_shared_pipeline();
+            self.execute_slot_commands(cmds);
+            self.sync_active_kf_handle();
+            self.apply_local_audio_state();
+            self.repaint_toolbar();
+            self.notify_slots_changed();
+            unsafe {
+                let _ = SetFocus(Some(self.canvas_hwnd));
+            }
+        }
+
+        fn switch_slot(&self, target_id: &str) {
+            let sw = self.pool.switch_to_slot(target_id);
+            if sw.switched {
+                self.activate_switched_slot(&sw.commands);
+            }
+        }
+
+        fn disconnect_slot(&self, slot_id: &str) {
+            if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
+                h.disconnect();
+            }
+            let rem = self.pool.remove_slot(slot_id);
+            self.sync_active_kf_handle();
+            if rem.next_active_slot_id.is_none() {
+                self.reset_shared_pipeline();
+                self.audio.stop();
+                if *self.is_fullscreen.borrow() {
+                    self.set_fullscreen(false);
+                }
+                unsafe {
+                    let _ = ShowWindow(self.root_hwnd, SW_HIDE);
+                }
+            } else {
+                self.activate_switched_slot(&rem.commands);
+            }
+            self.repaint_toolbar();
+            self.notify_slots_changed();
+        }
+
+        fn disconnect_all(&self) {
+            let ids = self.pool.clear_all();
+            let mut slots = self.slots.borrow_mut();
+            for id in ids {
+                if let Some(h) = slots.remove(&id) {
+                    h.disconnect();
+                }
+            }
+            for (_, h) in slots.drain() {
+                h.disconnect();
+            }
+            drop(slots);
+            self.sync_active_kf_handle();
+            self.reset_shared_pipeline();
+            self.audio.stop();
+            if *self.is_fullscreen.borrow() {
+                self.set_fullscreen(false);
+            }
+            unsafe {
+                let _ = ShowWindow(self.root_hwnd, SW_HIDE);
+            }
+            self.notify_slots_changed();
+        }
+
+        fn handle_net_events(&self) {
+            while let Ok(ev) = self.net_rx.try_recv() {
+                match ev {
+                    NetUiMsg::Connected {
+                        slot_id,
+                        remote_label,
+                        fingerprint,
+                    } => {
+                        let is_wan = is_likely_wan_remote(&remote_label);
+                        let final_id =
+                            self.persist_connected_host(&slot_id, &remote_label, &fingerprint);
+                        self.pool.update_slot(&final_id, |s| {
+                            s.is_connecting = false;
+                            s.is_connected = true;
+                            s.is_likely_wan_route = is_wan;
+                            s.status_text = format!("已连接 · {remote_label}");
+                            s.is_standby = !self.pool.is_slot_active(&final_id);
+                        });
+                        if self.pool.is_slot_active(&final_id) {
+                            self.apply_local_audio_state();
+                            if let Some(slot) = self.pool.slot(&final_id)
+                                && let Some(h) = self.slots.borrow().get(&final_id)
+                            {
+                                h.send_control(ControlMessage::AudioControl {
+                                    enabled: slot.audio_enabled,
+                                });
+                            }
+                            unsafe {
+                                let _ = SetFocus(Some(self.canvas_hwnd));
+                            }
+                        } else if let Some(h) = self.slots.borrow().get(&final_id) {
+                            h.send_control(ControlMessage::AudioControl { enabled: false });
+                        }
+                        self.repaint_toolbar();
+                        self.notify_slots_changed();
+                    }
+                    NetUiMsg::Disconnected { slot_id, reason } => {
+                        if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
+                            h.disconnect();
+                        }
+                        let rem = self.pool.remove_slot(&slot_id);
+                        self.sync_active_kf_handle();
+                        if rem.next_active_slot_id.is_none() {
+                            self.reset_shared_pipeline();
+                            self.audio.stop();
+                            if !reason.is_empty() {
+                                tracing::info!("Viewer disconnected: {reason}");
+                            }
+                            if *self.is_fullscreen.borrow() {
+                                self.set_fullscreen(false);
+                            }
+                            unsafe {
+                                let _ = ShowWindow(self.root_hwnd, SW_HIDE);
+                            }
+                        } else {
+                            self.activate_switched_slot(&rem.commands);
+                        }
+                        self.repaint_toolbar();
+                        self.notify_slots_changed();
+                    }
+                    NetUiMsg::Control { slot_id, msg } => {
+                        self.handle_host_control(&slot_id, msg);
+                    }
+                }
+            }
+        }
+
+        fn persist_connected_host(
+            &self,
+            slot_id: &str,
+            remote_label: &str,
+            fingerprint: &str,
+        ) -> String {
+            let Some(mut draft) = self.pool.slot(slot_id).map(|s| s.saved_host) else {
+                return slot_id.to_string();
+            };
+            if !fingerprint.trim().is_empty() {
+                draft.fingerprint = fingerprint.trim().to_ascii_lowercase();
+            }
+            if draft.lan_ip.is_empty()
+                && !remote_label.is_empty()
+                && !remote_label.contains("p2p")
+                && let Ok(sock) = remote_label.parse::<std::net::SocketAddr>()
+            {
+                let ip = sock.ip().to_string();
+                if ip.starts_with("100.") {
+                    draft.tailscale_ip = ip;
+                } else {
+                    draft.lan_ip = ip;
+                }
+                draft.port = sock.port();
+            }
+            draft.last_connected_at = now_unix_secs();
+            let saved = self.saved_store.upsert(draft);
+            let (final_id, dup_id) = self.pool.reconcile_persisted_host(slot_id, saved);
+            if final_id != slot_id
+                && let Some(moved) = self.slots.borrow_mut().remove(slot_id)
+            {
+                self.slots.borrow_mut().insert(final_id.clone(), moved);
+            }
+            if let Some(dup) = dup_id
+                && dup != final_id
+            {
+                if let Some(h) = self.slots.borrow_mut().remove(&dup) {
+                    h.disconnect();
+                }
+                let _ = self.pool.remove_slot(&dup);
+            }
+            self.sync_active_kf_handle();
+            final_id
+        }
+
+        fn handle_host_control(&self, slot_id: &str, msg: ControlMessage) {
+            let is_active = self.pool.is_slot_active(slot_id);
+            match msg {
+                ControlMessage::HelloAck {
+                    host_name,
+                    display_width,
+                    display_height,
+                    scale,
+                    active_codec,
+                    ..
+                } => {
+                    let codec_s = match active_codec {
+                        vela_protocol::VideoCodec::Hevc => "HEVC",
+                        vela_protocol::VideoCodec::H264 => "H.264",
+                    };
+                    let mut saved_update = None;
+                    self.pool.update_slot(slot_id, |s| {
+                        if !host_name.trim().is_empty() {
+                            s.host_name = host_name.clone();
+                            s.saved_host.name = host_name.clone();
+                            saved_update = Some(s.saved_host.clone());
+                        }
+                        s.remote_resolved_scale = scale;
+                        if display_width > 0 && display_height > 0 {
+                            s.remote_video_size =
+                                (u32::from(display_width), u32::from(display_height));
+                            s.remote_resolution_text =
+                                format!("{display_width}x{display_height} · {codec_s}");
+                        }
+                    });
+                    if let Some(su) = saved_update {
+                        let _ = self.saved_store.upsert(su);
+                    }
+                    if let Some(slot) = self.pool.slot(slot_id) {
+                        let target_hz = self.effective_refresh_hz(
+                            slot.preferred_refresh_hz,
+                            slot.live_rtt_ms,
+                            slot.is_likely_wan_route,
+                        );
+                        self.pool.update_slot(slot_id, |s| {
+                            s.last_applied_refresh_hz = target_hz;
+                        });
+                        if let Some(h) = self.slots.borrow().get(slot_id) {
+                            h.send_control(ControlMessage::RefreshRateControl { target_hz });
+                        }
+                        self.maybe_auto_correct_dpi(slot_id, display_width, display_height, scale);
+                    }
+                    if is_active {
+                        self.repaint_toolbar();
+                    }
+                    self.notify_slots_changed();
+                }
+                ControlMessage::HostCapabilities {
+                    host_os,
+                    audio_supported,
+                    p2p_endpoint_id,
+                    ..
+                } => {
+                    let mut saved_update = None;
+                    let mut should_replan = false;
+                    self.pool.update_slot(slot_id, |s| {
+                        let prev_os = s.host_os.clone();
+                        s.host_os = host_os.to_ascii_lowercase();
+                        s.host_audio_supported = audio_supported;
+                        s.saved_host.host_os = s.host_os.clone();
+                        if !p2p_endpoint_id.trim().is_empty() {
+                            s.saved_host.p2p_endpoint_id = p2p_endpoint_id.clone();
+                        }
+                        saved_update = Some(s.saved_host.clone());
+                        should_replan = prev_os == "unknown"
+                            && s.host_os != "unknown"
+                            && s.display_mode == ViewerDisplayMode::Auto;
+                    });
+                    if let Some(su) = saved_update {
+                        let _ = self.saved_store.upsert(su);
+                    }
+                    if is_active {
+                        self.apply_local_audio_state();
+                        if should_replan {
+                            self.apply_display_target_to_remote(false);
+                        }
+                        self.repaint_toolbar();
+                    }
+                    self.notify_slots_changed();
+                }
+                ControlMessage::HostDisplaysUpdate {
+                    displays,
+                    active_display_id,
+                    virtual_supported,
+                } => {
+                    let cmds = self.pool.handle_host_displays_update(
+                        slot_id,
+                        displays,
+                        active_display_id,
+                        virtual_supported,
+                    );
+                    self.execute_slot_commands(&cmds);
+                    if is_active {
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::DisplayChanged {
+                    width,
+                    height,
+                    scale,
+                    ..
+                } => {
+                    self.pool.update_slot(slot_id, |s| {
+                        s.remote_resolved_scale = scale;
+                        if width > 0 && height > 0 {
+                            s.remote_video_size = (u32::from(width), u32::from(height));
+                            s.remote_resolution_text = format!("{width}x{height}");
+                        }
+                    });
+                    self.maybe_auto_correct_dpi(slot_id, width, height, scale);
+                    if is_active {
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::Pong {
+                    ts_us,
+                    rtt_us,
+                    bitrate_kbps,
+                    ..
+                } => {
+                    let now_us = now_unix_us();
+                    let rtt_ms = if ts_us > 0 && now_us >= ts_us && now_us - ts_us < 10_000_000 {
+                        Some(((now_us - ts_us) / 1000).max(1) as u32)
+                    } else if rtt_us > 0 {
+                        Some((rtt_us / 1000).max(1))
+                    } else {
+                        None
+                    };
+                    let mut hz_update = None;
+                    self.pool.update_slot(slot_id, |s| {
+                        if let Some(r) = rtt_ms {
+                            s.live_rtt_ms = Some(r);
+                        }
+                        s.remote_bitrate_kbps = bitrate_kbps;
+                        if s.preferred_refresh_hz == 0 {
+                            let desired =
+                                self.effective_refresh_hz(0, s.live_rtt_ms, s.is_likely_wan_route);
+                            if desired != s.last_applied_refresh_hz {
+                                s.last_applied_refresh_hz = desired;
+                                hz_update = Some(desired);
+                            }
+                        }
+                    });
+                    if let Some(hz) = hz_update
+                        && let Some(h) = self.slots.borrow().get(slot_id)
+                    {
+                        h.send_control(ControlMessage::RefreshRateControl { target_hz: hz });
+                    }
+                    if is_active {
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::ClipboardPush { text } => {
+                    if is_active
+                        && *self.clipboard_sync_enabled.borrow()
+                        && !text.is_empty()
+                        && self
+                            .clipboard_dedup
+                            .borrow_mut()
+                            .check_and_record(text.as_bytes())
+                    {
+                        let _ = clipboard::write_clipboard_text_transient(&text);
+                    }
+                }
+                ControlMessage::FocusRequiredNotice {
+                    reason,
+                    x_norm,
+                    y_norm,
+                } => {
+                    self.pool.update_slot(slot_id, |s| {
+                        s.focus_notice_text = Some(reason);
+                        s.pending_focus_notice_point = (f64::from(x_norm), f64::from(y_norm));
+                    });
+                    if is_active {
+                        unsafe {
+                            let _ = SetTimer(
+                                Some(self.root_hwnd),
+                                TIMER_FOCUS_NOTICE_CLEAR,
+                                4000,
+                                None,
+                            );
+                        }
+                        self.repaint_toolbar();
+                    }
+                }
+                ControlMessage::ScreenLockState { locked, .. } => {
+                    self.pool.update_slot(slot_id, |s| {
+                        s.remote_screen_locked = locked;
+                    });
+                    if is_active {
+                        self.repaint_toolbar();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn maybe_auto_correct_dpi(&self, slot_id: &str, width: u16, height: u16, scale: u8) {
+            let Some(slot) = self.pool.slot(slot_id) else {
+                return;
+            };
+            if slot.supports_display_target_and_pause && slot.active_display_id != "virtual" {
+                return;
+            }
+            if slot.did_auto_correct_dpi {
+                return;
+            }
+            let Some(fix) = corrective_fallback_target(
+                slot.display_mode,
+                slot.last_requested_target,
+                width,
+                height,
+                scale,
+            ) else {
+                return;
+            };
+            self.pool.update_slot(slot_id, |s| {
+                s.did_auto_correct_dpi = true;
+                s.last_requested_target = Some(fix);
+            });
+            if let Some(h) = self.slots.borrow().get(slot_id) {
+                h.send_control(ControlMessage::SetOrientation {
+                    orientation: fix.orientation,
+                    width: fix.width,
+                    height: fix.height,
+                    scale: fix.scale,
+                });
+            }
+        }
+
+        fn apply_display_target_to_remote(&self, force: bool) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if !slot.is_connected {
+                return;
+            }
+            if slot.supports_display_target_and_pause && slot.active_display_id != "virtual" {
+                return;
+            }
+            let target =
+                self.plan_target_for(slot.display_mode, &slot.host_os, slot.is_likely_wan_route);
+            if !force && slot.last_requested_target == Some(target) {
+                return;
+            }
+            self.pool.update_slot(&slot.id, |s| {
+                s.last_requested_target = Some(target);
+                s.did_auto_correct_dpi = false;
+            });
+            if let Some(h) = self.slots.borrow().get(&slot.id) {
+                h.send_control(ControlMessage::SetOrientation {
+                    orientation: target.orientation,
+                    width: target.width,
+                    height: target.height,
+                    scale: target.scale,
+                });
+            }
+        }
+
+        fn set_fullscreen(&self, enable: bool) {
+            let cur = *self.is_fullscreen.borrow();
+            if cur == enable {
+                return;
+            }
+            *self.is_fullscreen.borrow_mut() = enable;
+            if enable {
+                let style = unsafe { GetWindowLongW(self.root_hwnd, GWL_STYLE) };
+                let ex_style = unsafe { GetWindowLongW(self.root_hwnd, GWL_EXSTYLE) };
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.root_hwnd, &mut rc);
+                }
+                *self.saved_window_style.borrow_mut() = style;
+                *self.saved_window_ex_style.borrow_mut() = ex_style;
+                *self.saved_window_rect.borrow_mut() = rc;
+
+                let hmon = unsafe { MonitorFromWindow(self.root_hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = unsafe { GetMonitorInfoW(hmon, &mut mi) };
+                let mon = mi.rcMonitor;
+
+                unsafe {
+                    SetWindowLongW(
+                        self.root_hwnd,
+                        GWL_STYLE,
+                        (WS_POPUP.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0) as i32,
+                    );
+                    let _ = SetWindowPos(
+                        self.root_hwnd,
+                        None,
+                        mon.left,
+                        mon.top,
+                        mon.right - mon.left,
+                        mon.bottom - mon.top,
+                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+                *self.hud_visible.borrow_mut() = true;
+                unsafe {
+                    let _ = SetTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE, 2400, None);
+                }
+            } else {
+                let _ = unsafe { KillTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE) };
+                *self.hud_visible.borrow_mut() = false;
+                let style = *self.saved_window_style.borrow();
+                let ex_style = *self.saved_window_ex_style.borrow();
+                let rc = *self.saved_window_rect.borrow();
+                unsafe {
+                    SetWindowLongW(self.root_hwnd, GWL_STYLE, style);
+                    SetWindowLongW(self.root_hwnd, GWL_EXSTYLE, ex_style);
+                    let _ = SetWindowPos(
+                        self.root_hwnd,
+                        None,
+                        rc.left,
+                        rc.top,
+                        (rc.right - rc.left).max(960),
+                        (rc.bottom - rc.top).max(600),
+                        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+            self.layout_children();
+            unsafe {
+                let _ = SetTimer(Some(self.root_hwnd), TIMER_RESIZE_DEBOUNCE, 420, None);
+                let _ = SetFocus(Some(self.canvas_hwnd));
+            }
+        }
+
+        fn handle_fullscreen_top_hover(&self, y_in_root: i32) {
+            if !*self.is_fullscreen.borrow() {
+                return;
+            }
+            let tb_h = scale_px(TOOLBAR_BASE_H, self.dpi());
+            let currently_shown = *self.hud_visible.borrow();
+            if y_in_root <= 6 && !currently_shown {
+                *self.hud_visible.borrow_mut() = true;
+                let _ = unsafe { KillTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE) };
+                self.layout_children();
+            } else if y_in_root > tb_h + 16 && currently_shown {
+                unsafe {
+                    let _ = SetTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE, 900, None);
+                }
+            }
+        }
+
+        fn show_display_target_menu(&self, anchor: RECT) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            if slot.displays.is_empty() {
+                return;
+            }
+            let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+                return;
+            };
+            let zh = self.is_zh();
+            for (idx, d) in slot.displays.iter().enumerate() {
+                let base = if d.is_virtual {
+                    if zh {
+                        "虚拟副屏".to_string()
+                    } else {
+                        "Virtual Display".to_string()
+                    }
+                } else if d.is_primary {
+                    if zh {
+                        format!("实体主屏 · {}", d.name)
+                    } else {
+                        format!("Primary · {}", d.name)
+                    }
+                } else {
+                    d.name.clone()
+                };
+                let label = if d.width > 0 && d.height > 0 {
+                    format!("{base} ({}x{})", d.width, d.height)
+                } else {
+                    base
+                };
+                let mut flags = MF_STRING;
+                if d.id == slot.active_display_id {
+                    flags |= MF_CHECKED;
+                }
+                if d.is_virtual && !slot.virtual_supported {
+                    flags |= MF_GRAYED;
+                }
+                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = AppendMenuW(
+                        menu,
+                        flags,
+                        (ID_MENU_DISPLAY_BASE as usize) + idx,
+                        PCWSTR::from_raw(wide.as_ptr()),
+                    );
+                }
+            }
+            let selected = self.track_popup(menu, anchor);
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            if selected >= ID_MENU_DISPLAY_BASE {
+                let idx = (selected - ID_MENU_DISPLAY_BASE) as usize;
+                if let Some(d) = slot.displays.get(idx) {
+                    let target = d.id.clone();
+                    if let Some(h) = self.slots.borrow().get(&slot.id) {
+                        h.send_control(ControlMessage::DisplayTargetControl {
+                            target: target.clone(),
+                        });
+                    }
+                    self.pool.update_slot(&slot.id, |s| {
+                        s.active_display_id = target.clone();
+                        s.saved_host.preferred_display_target = Some(target.clone());
+                        s.did_apply_initial_display_target = true;
+                    });
+                    let _ = self.saved_store.update_preferences(
+                        &slot.id,
+                        None,
+                        None,
+                        None,
+                        Some(&target),
+                    );
+                    self.repaint_toolbar();
+                }
+            }
+        }
+
+        fn show_display_mode_menu(&self, anchor: RECT) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+                return;
+            };
+            let zh = self.is_zh();
+            for (idx, mode) in ViewerDisplayMode::ALL.iter().enumerate() {
+                let mut flags = MF_STRING;
+                if *mode == slot.display_mode {
+                    flags |= MF_CHECKED;
+                }
+                let wide: Vec<u16> = mode
+                    .label(zh)
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    let _ = AppendMenuW(
+                        menu,
+                        flags,
+                        (ID_MENU_MODE_BASE as usize) + idx,
+                        PCWSTR::from_raw(wide.as_ptr()),
+                    );
+                }
+            }
+            let selected = self.track_popup(menu, anchor);
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            if selected >= ID_MENU_MODE_BASE {
+                let idx = (selected - ID_MENU_MODE_BASE) as usize;
+                if let Some(&mode) = ViewerDisplayMode::ALL.get(idx) {
+                    self.pool.update_slot(&slot.id, |s| {
+                        s.display_mode = mode;
+                        s.saved_host.display_mode = mode;
+                        s.did_auto_correct_dpi = false;
+                    });
+                    let _ =
+                        self.saved_store
+                            .update_preferences(&slot.id, Some(mode), None, None, None);
+                    self.apply_display_target_to_remote(true);
+                    self.repaint_toolbar();
+                }
+            }
+        }
+
+        fn show_refresh_menu(&self, anchor: RECT) {
+            let Some(slot) = self.pool.active_slot() else {
+                return;
+            };
+            let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+                return;
+            };
+            let zh = self.is_zh();
+            let entries = [
+                (
+                    ID_MENU_REFRESH_AUTO,
+                    if zh {
+                        "自动（局域网高刷 / 远程 60Hz）"
+                    } else {
+                        "Auto (LAN High-Hz / WAN 60Hz)"
+                    },
+                    slot.preferred_refresh_hz == 0,
+                ),
+                (
+                    ID_MENU_REFRESH_60,
+                    if zh {
+                        "60 Hz（省电稳定）"
+                    } else {
+                        "60 Hz (Balanced)"
+                    },
+                    slot.preferred_refresh_hz == 60,
+                ),
+                (
+                    ID_MENU_REFRESH_120,
+                    if zh {
+                        "120 Hz（极速顺滑）"
+                    } else {
+                        "120 Hz (Ultra Smooth)"
+                    },
+                    slot.preferred_refresh_hz == 120,
+                ),
+            ];
+            for (id, label, checked) in entries {
+                let flags = if checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(wide.as_ptr()));
+                }
+            }
+            let selected = self.track_popup(menu, anchor);
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            let next_hz = match selected {
+                ID_MENU_REFRESH_AUTO => Some(0u16),
+                ID_MENU_REFRESH_60 => Some(60u16),
+                ID_MENU_REFRESH_120 => Some(120u16),
+                _ => None,
+            };
+            if let Some(hz) = next_hz {
+                let eff = self.effective_refresh_hz(hz, slot.live_rtt_ms, slot.is_likely_wan_route);
+                self.pool.update_slot(&slot.id, |s| {
+                    s.preferred_refresh_hz = hz;
+                    s.saved_host.preferred_refresh_hz = hz;
+                    s.last_applied_refresh_hz = eff;
+                });
+                let _ = self
+                    .saved_store
+                    .update_preferences(&slot.id, None, Some(hz), None, None);
+                if let Some(h) = self.slots.borrow().get(&slot.id) {
+                    h.send_control(ControlMessage::RefreshRateControl { target_hz: eff });
+                }
+                self.repaint_toolbar();
+            }
+        }
+
+        fn track_popup(&self, menu: HMENU, anchor: RECT) -> u32 {
+            let mut win_rc = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.root_hwnd, &mut win_rc);
+            }
+            let mut client_pt = POINT {
+                x: anchor.left,
+                y: anchor.bottom + 2,
+            };
+            unsafe {
+                let _ =
+                    windows::Win32::Graphics::Gdi::ClientToScreen(self.root_hwnd, &mut client_pt);
+                let _ = SetForegroundWindow(self.root_hwnd);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                    client_pt.x,
+                    client_pt.y,
+                    None,
+                    self.root_hwnd,
+                    None,
+                );
+                cmd.0 as u32
+            }
+        }
+
+        fn paint_toolbar(&self, hdc: HDC, client_rc: RECT) {
+            let dpi = self.dpi();
+            let tb_h = self.toolbar_height();
+            let mut hit_boxes = Vec::new();
+            let full_bg = unsafe { CreateSolidBrush(rgb(0x0B, 0x0C, 0x10)) };
+            unsafe {
+                FillRect(hdc, &client_rc, full_bg);
+                let _ = DeleteObject(HGDIOBJ(full_bg.0));
+            }
+            if tb_h <= 0 {
+                *self.hit_boxes.borrow_mut() = hit_boxes;
+                return;
+            }
+
+            let bar_rc = RECT {
+                left: 0,
+                top: 0,
+                right: client_rc.right,
+                bottom: tb_h,
+            };
+            let bar_bg = unsafe { CreateSolidBrush(rgb(0x16, 0x17, 0x1D)) };
+            let border_brush = unsafe { CreateSolidBrush(rgb(0x28, 0x2B, 0x35)) };
+            unsafe {
+                FillRect(hdc, &bar_rc, bar_bg);
+                let line_rc = RECT {
+                    left: 0,
+                    top: tb_h - 1,
+                    right: client_rc.right,
+                    bottom: tb_h,
+                };
+                FillRect(hdc, &line_rc, border_brush);
+                let _ = DeleteObject(HGDIOBJ(bar_bg.0));
+                let _ = DeleteObject(HGDIOBJ(border_brush.0));
+            }
+
+            let font_h = -scale_px(12, dpi);
+            let font = unsafe {
+                CreateFontW(
+                    font_h,
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    FONT_CHARSET(0),
+                    FONT_OUTPUT_PRECISION(0),
+                    FONT_CLIP_PRECISION(0),
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Segoe UI"),
+                )
+            };
+            let font_small = unsafe {
+                CreateFontW(
+                    -scale_px(11, dpi),
+                    0,
+                    0,
+                    0,
+                    FW_MEDIUM.0 as i32,
+                    0,
+                    0,
+                    0,
+                    FONT_CHARSET(0),
+                    FONT_OUTPUT_PRECISION(0),
+                    FONT_CLIP_PRECISION(0),
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Segoe UI"),
+                )
+            };
+            let old_font = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT);
+            }
+
+            let pad = scale_px(8, dpi);
+            let btn_h = scale_px(26, dpi);
+            let btn_y = (tb_h - btn_h) / 2;
+            let gap = scale_px(6, dpi);
+            let zh = self.is_zh();
+
+            // Left side: Connected Host Tabs + "+" Add Host + Telemetry
+            let mut x = pad;
+            let ordered = self.pool.ordered_slots();
+            let active_id = self.pool.active_slot_id();
+
+            for slot in &ordered {
+                let is_active = active_id.as_deref() == Some(slot.id.as_str());
+                let os_tag = match slot.host_os.as_str() {
+                    "macos" => "Mac",
+                    "windows" => "Win",
+                    _ => "PC",
+                };
+                let label = format!("{os_tag} · {}", slot.host_name);
+                let tab_w = (scale_px(38, dpi)
+                    + (label.chars().count().min(18) as i32) * scale_px(7, dpi))
+                .clamp(scale_px(96, dpi), scale_px(185, dpi));
+                let tab_rc = RECT {
+                    left: x,
+                    top: btn_y,
+                    right: x + tab_w,
+                    bottom: btn_y + btn_h,
+                };
+                let fill = if is_active {
+                    rgb(0x23, 0x29, 0x36)
+                } else {
+                    rgb(0x1D, 0x1F, 0x26)
+                };
+                let border = if is_active {
+                    rgb(0x17, 0xC2, 0xD6)
+                } else {
+                    rgb(0x2F, 0x33, 0x40)
+                };
+                draw_pill(hdc, tab_rc, fill, border, scale_px(7, dpi));
+
+                // Status dot
+                let dot_color = if slot.is_connecting {
+                    rgb(0xF5, 0x9E, 0x0B)
+                } else if is_active {
+                    rgb(0x22, 0xC5, 0x5E)
+                } else {
+                    rgb(0x3B, 0x82, 0xF6)
+                };
+                let dot_sz = scale_px(7, dpi);
+                let dot_rc = RECT {
+                    left: tab_rc.left + scale_px(8, dpi),
+                    top: tab_rc.top + (btn_h - dot_sz) / 2,
+                    right: tab_rc.left + scale_px(8, dpi) + dot_sz,
+                    bottom: tab_rc.top + (btn_h + dot_sz) / 2,
+                };
+                draw_pill(hdc, dot_rc, dot_color, dot_color, dot_sz);
+
+                let close_w = scale_px(20, dpi);
+                let text_rc = RECT {
+                    left: dot_rc.right + scale_px(6, dpi),
+                    top: tab_rc.top,
+                    right: tab_rc.right - close_w,
+                    bottom: tab_rc.bottom,
+                };
+                draw_text_aligned(
+                    hdc,
+                    &label,
+                    text_rc,
+                    if is_active {
+                        rgb(0xF5, 0xF7, 0xFA)
+                    } else {
+                        rgb(0x9E, 0xA5, 0xB5)
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                let close_rc = RECT {
+                    left: tab_rc.right - close_w,
+                    top: tab_rc.top,
+                    right: tab_rc.right,
+                    bottom: tab_rc.bottom,
+                };
+                draw_text_aligned(
+                    hdc,
+                    "×",
+                    close_rc,
+                    rgb(0x9E, 0xA5, 0xB5),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+
+                let switch_rc = RECT {
+                    left: tab_rc.left,
+                    top: tab_rc.top,
+                    right: close_rc.left,
+                    bottom: tab_rc.bottom,
+                };
+                hit_boxes.push(ToolbarHitBox {
+                    rect: switch_rc,
+                    action: ToolbarHitAction::SwitchSlot(slot.id.clone()),
+                });
+                hit_boxes.push(ToolbarHitBox {
+                    rect: close_rc,
+                    action: ToolbarHitAction::CloseSlot(slot.id.clone()),
+                });
+                x = tab_rc.right + gap;
+            }
+
+            if ordered.len() < MAX_CONCURRENT_HOSTS {
+                let add_rc = RECT {
+                    left: x,
+                    top: btn_y,
+                    right: x + btn_h,
+                    bottom: btn_y + btn_h,
+                };
+                draw_pill(
+                    hdc,
+                    add_rc,
+                    rgb(0x1E, 0x21, 0x2A),
+                    rgb(0x32, 0x37, 0x45),
+                    scale_px(7, dpi),
+                );
+                draw_text_aligned(
+                    hdc,
+                    "+",
+                    add_rc,
+                    rgb(0xD5, 0xDC, 0xE8),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                hit_boxes.push(ToolbarHitBox {
+                    rect: add_rc,
+                    action: ToolbarHitAction::AddHost,
+                });
+                x = add_rc.right + gap;
+            }
+
+            // Right side controls (drawn right-to-left so they never clip)
+            let mut rx = client_rc.right - pad;
+            let active_slot = self.pool.active_slot();
+
+            let mut add_right_btn = |label: &str,
+                                     fill: COLORREF,
+                                     border: COLORREF,
+                                     fg: COLORREF,
+                                     action: ToolbarHitAction| {
+                let w = (scale_px(20, dpi) + (label.chars().count() as i32) * scale_px(7, dpi))
+                    .clamp(scale_px(44, dpi), scale_px(138, dpi));
+                let rc = RECT {
+                    left: rx - w,
+                    top: btn_y,
+                    right: rx,
+                    bottom: btn_y + btn_h,
+                };
+                draw_pill(hdc, rc, fill, border, scale_px(7, dpi));
+                draw_text_aligned(hdc, label, rc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                let final_action = match action {
+                    ToolbarHitAction::DisplayTargetMenu(_) => {
+                        ToolbarHitAction::DisplayTargetMenu(rc)
+                    }
+                    ToolbarHitAction::DisplayModeMenu(_) => ToolbarHitAction::DisplayModeMenu(rc),
+                    ToolbarHitAction::RefreshMenu(_) => ToolbarHitAction::RefreshMenu(rc),
+                    other => other,
+                };
+                hit_boxes.push(ToolbarHitBox {
+                    rect: rc,
+                    action: final_action,
+                });
+                rx = rc.left - gap;
+            };
+
+            add_right_btn(
+                if zh { "断开" } else { "End" },
+                rgb(0x3E, 0x1E, 0x22),
+                rgb(0x7F, 0x2D, 0x34),
+                rgb(0xFF, 0x8A, 0x80),
+                ToolbarHitAction::DisconnectActive,
+            );
+
+            let is_fs = *self.is_fullscreen.borrow();
+            add_right_btn(
+                if is_fs {
+                    if zh { "退出全屏" } else { "Exit FS" }
+                } else if zh {
+                    "全屏 F11"
+                } else {
+                    "Full F11"
+                },
+                rgb(0x1E, 0x22, 0x2B),
+                rgb(0x32, 0x37, 0x45),
+                rgb(0xE2, 0xE8, 0xF0),
+                ToolbarHitAction::ToggleFullScreen,
+            );
+
+            let clip_on = *self.clipboard_sync_enabled.borrow();
+            add_right_btn(
+                if zh { "剪贴板" } else { "Clip" },
+                if clip_on {
+                    rgb(0x10, 0x2E, 0x38)
+                } else {
+                    rgb(0x1E, 0x22, 0x2B)
+                },
+                if clip_on {
+                    rgb(0x17, 0xC2, 0xD6)
+                } else {
+                    rgb(0x32, 0x37, 0x45)
+                },
+                if clip_on {
+                    rgb(0x7A, 0xF0, 0xFA)
+                } else {
+                    rgb(0x94, 0xA3, 0xB8)
+                },
+                ToolbarHitAction::ToggleClipboard,
+            );
+
+            let audio_on = active_slot.as_ref().is_some_and(|s| s.audio_enabled);
+            add_right_btn(
+                if audio_on {
+                    if zh { "声音开" } else { "Audio" }
+                } else if zh {
+                    "静音"
+                } else {
+                    "Muted"
+                },
+                if audio_on {
+                    rgb(0x10, 0x2E, 0x38)
+                } else {
+                    rgb(0x1E, 0x22, 0x2B)
+                },
+                if audio_on {
+                    rgb(0x17, 0xC2, 0xD6)
+                } else {
+                    rgb(0x32, 0x37, 0x45)
+                },
+                if audio_on {
+                    rgb(0x7A, 0xF0, 0xFA)
+                } else {
+                    rgb(0x94, 0xA3, 0xB8)
+                },
+                ToolbarHitAction::ToggleAudio,
+            );
+
+            if let Some(ref slot) = active_slot {
+                let hz_label = if slot.preferred_refresh_hz == 0 {
+                    let eff =
+                        self.effective_refresh_hz(0, slot.live_rtt_ms, slot.is_likely_wan_route);
+                    if zh {
+                        format!("自动 {eff}Hz")
+                    } else {
+                        format!("Auto {eff}Hz")
+                    }
+                } else {
+                    format!("{}Hz", slot.preferred_refresh_hz)
+                };
+                add_right_btn(
+                    &hz_label,
+                    rgb(0x1E, 0x22, 0x2B),
+                    rgb(0x32, 0x37, 0x45),
+                    rgb(0xD5, 0xDC, 0xE8),
+                    ToolbarHitAction::RefreshMenu(RECT::default()),
+                );
+
+                if !slot.supports_display_target_and_pause || slot.active_display_id == "virtual" {
+                    add_right_btn(
+                        slot.display_mode.short_badge(zh),
+                        rgb(0x1E, 0x22, 0x2B),
+                        rgb(0x32, 0x37, 0x45),
+                        rgb(0xD5, 0xDC, 0xE8),
+                        ToolbarHitAction::DisplayModeMenu(RECT::default()),
+                    );
+                }
+
+                if slot.supports_display_target_and_pause && !slot.displays.is_empty() {
+                    let badge = slot
+                        .displays
+                        .iter()
+                        .find(|d| d.id == slot.active_display_id)
+                        .map(|d| {
+                            if d.is_virtual {
+                                if zh { "虚拟副屏" } else { "Virtual" }
+                            } else if d.is_primary {
+                                if zh { "实体主屏" } else { "Primary" }
+                            } else {
+                                d.name.as_str()
+                            }
+                        })
+                        .unwrap_or(if zh { "实体主屏" } else { "Primary" });
+                    add_right_btn(
+                        badge,
+                        rgb(0x10, 0x2E, 0x38),
+                        rgb(0x17, 0xC2, 0xD6),
+                        rgb(0x7A, 0xF0, 0xFA),
+                        ToolbarHitAction::DisplayTargetMenu(RECT::default()),
+                    );
+                }
+
+                // Telemetry badge in remaining middle space
+                if rx - x > scale_px(100, dpi) {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font_small.0));
+                    }
+                    let mut parts: Vec<String> = Vec::new();
+                    if slot.focus_notice_text.is_some() {
+                        parts.push(if zh {
+                            "点击接管焦点".into()
+                        } else {
+                            "Click to borrow".into()
+                        });
+                    } else if slot.remote_screen_locked {
+                        parts.push(if zh {
+                            "远程已锁屏 · 可直接输密码".into()
+                        } else {
+                            "Locked · Type to unlock".into()
+                        });
+                    } else {
+                        if slot.live_fps > 0 {
+                            parts.push(format!("{} FPS", slot.live_fps));
+                        }
+                        if let Some(rtt) = slot.live_rtt_ms {
+                            parts.push(format!("{rtt} ms"));
+                        }
+                        if !slot.remote_resolution_text.is_empty() {
+                            parts.push(slot.remote_resolution_text.clone());
+                        }
+                    }
+                    if !parts.is_empty() {
+                        let summary = parts.join(" · ");
+                        let tel_rc = RECT {
+                            left: x + scale_px(4, dpi),
+                            top: btn_y,
+                            right: rx - scale_px(4, dpi),
+                            bottom: btn_y + btn_h,
+                        };
+                        let color = if slot.focus_notice_text.is_some() {
+                            rgb(0xFB, 0xBF, 0x24)
+                        } else {
+                            rgb(0x7A, 0xF0, 0xFA)
+                        };
+                        draw_text_aligned(
+                            hdc,
+                            &summary,
+                            tel_rc,
+                            color,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        if slot.focus_notice_text.is_some() {
+                            hit_boxes.push(ToolbarHitBox {
+                                rect: tel_rc,
+                                action: ToolbarHitAction::ConfirmFocusBorrow,
+                            });
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                SelectObject(hdc, old_font);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                let _ = DeleteObject(HGDIOBJ(font_small.0));
+            }
+            *self.hit_boxes.borrow_mut() = hit_boxes;
+        }
+
+        fn handle_toolbar_click(&self, x: i32, y: i32) {
+            let matched = self
+                .hit_boxes
+                .borrow()
+                .iter()
+                .find(|b| is_in_rect(b.rect, x, y))
+                .map(|b| b.action.clone());
+            let Some(action) = matched else {
+                return;
+            };
+            match action {
+                ToolbarHitAction::SwitchSlot(id) => self.switch_slot(&id),
+                ToolbarHitAction::CloseSlot(id) => self.disconnect_slot(&id),
+                ToolbarHitAction::AddHost => (self.on_request_add_host)(),
+                ToolbarHitAction::DisplayTargetMenu(rc) => self.show_display_target_menu(rc),
+                ToolbarHitAction::DisplayModeMenu(rc) => self.show_display_mode_menu(rc),
+                ToolbarHitAction::RefreshMenu(rc) => self.show_refresh_menu(rc),
+                ToolbarHitAction::ToggleAudio => {
+                    if let Some(slot) = self.pool.active_slot() {
+                        let next = !slot.audio_enabled;
+                        self.pool.update_slot(&slot.id, |s| {
+                            s.audio_enabled = next;
+                            s.saved_host.audio_enabled = next;
+                        });
+                        let _ = self.saved_store.update_preferences(
+                            &slot.id,
+                            None,
+                            None,
+                            Some(next),
+                            None,
+                        );
+                        self.apply_local_audio_state();
+                        if let Some(h) = self.slots.borrow().get(&slot.id) {
+                            h.send_control(ControlMessage::AudioControl { enabled: next });
+                        }
+                        self.repaint_toolbar();
+                    }
+                }
+                ToolbarHitAction::ToggleClipboard => {
+                    let mut c = self.clipboard_sync_enabled.borrow_mut();
+                    *c = !*c;
+                    drop(c);
+                    self.repaint_toolbar();
+                }
+                ToolbarHitAction::ToggleFullScreen => {
+                    let next = !*self.is_fullscreen.borrow();
+                    self.set_fullscreen(next);
+                }
+                ToolbarHitAction::DisconnectActive => {
+                    if let Some(id) = self.pool.active_slot_id() {
+                        self.disconnect_slot(&id);
+                    } else {
+                        self.disconnect_all();
+                    }
+                }
+                ToolbarHitAction::ConfirmFocusBorrow => {
+                    if let Some(slot) = self.pool.active_slot() {
+                        let (x_norm, y_norm) = slot.pending_focus_notice_point;
+                        if let Some(h) = self.slots.borrow().get(&slot.id) {
+                            h.send_control(ControlMessage::Input(InputEvent::ConfirmFocusBorrow {
+                                x_norm: x_norm as f32,
+                                y_norm: y_norm as f32,
+                                button: MouseButton::Left,
+                            }));
+                        }
+                        self.pool
+                            .update_slot(&slot.id, |s| s.focus_notice_text = None);
+                        self.repaint_toolbar();
+                    }
+                }
+            }
+        }
+
+        fn canvas_dest_rect(&self) -> VideoDestRect {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.canvas_hwnd, &mut rc);
+            }
+            let (vw, vh) = self
+                .pool
+                .active_slot()
+                .map(|s| s.remote_video_size)
+                .unwrap_or((0, 0));
+            VideoDestRect::aspect_fit(rc.right - rc.left, rc.bottom - rc.top, vw, vh)
+        }
+
+        fn flush_pending_pointer(&self) {
+            if let Some((x, y)) = self.coalescer.borrow_mut().flush(Instant::now())
+                && let Some(h) = self.active_handle()
+            {
+                h.send_fast_input(FastInputPacket {
+                    op: FastInputOp::PointerMove as u8,
+                    flags: 0,
+                    aux: 0,
+                    f0: x,
+                    f1: y,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                });
+            }
+        }
+    }
+
+    fn draw_pill(hdc: HDC, rc: RECT, fill: COLORREF, border: COLORREF, radius: i32) {
+        let brush = unsafe { CreateSolidBrush(fill) };
+        let pen = unsafe { CreatePen(PS_SOLID, 1, border) };
+        unsafe {
+            let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+            let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+
+    fn draw_text_aligned(
+        hdc: HDC,
+        text: &str,
+        mut rc: RECT,
+        color: COLORREF,
+        flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    ) {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            SetTextColor(hdc, color);
+            let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_viewer_gui_thread(
+        rt_handle: tokio::runtime::Handle,
+        saved_store: Arc<SavedHostsStore>,
+        custom_relay_url: Arc<std::sync::RwLock<String>>,
+        is_zh: Arc<AtomicBool>,
+        on_request_add_host: Arc<dyn Fn() + Send + Sync>,
+        on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
+        cmd_rx: Receiver<ViewerControlMsg>,
+        ready_tx: SyncSender<isize>,
+    ) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+
+        let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+            Ok(h) => h.into(),
+            Err(_) => {
+                let _ = ready_tx.send(0);
+                unsafe { CoUninitialize() };
+                return;
+            }
+        };
+
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let root_cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(root_wnd_proc),
+            hInstance: hinstance,
+            hCursor: arrow,
+            lpszClassName: w!("VelaDesktopViewerRoot"),
+            ..Default::default()
+        };
+        let canvas_cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(canvas_wnd_proc),
+            hInstance: hinstance,
+            hCursor: arrow,
+            lpszClassName: w!("VelaDesktopViewerCanvas"),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&root_cls);
+            let _ = RegisterClassExW(&canvas_cls);
+        }
+
+        let root_hwnd = match unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("VelaDesktopViewerRoot"),
+                w!("Vela 桌面控制"),
+                WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0),
+                120,
+                80,
+                1280,
+                780,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => {
+                let _ = ready_tx.send(0);
+                unsafe { CoUninitialize() };
+                return;
+            }
+        };
+
+        let dark_val: i32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                root_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark_val).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        let canvas_hwnd = match unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("VelaDesktopViewerCanvas"),
+                w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPSIBLINGS.0),
+                0,
+                TOOLBAR_BASE_H,
+                1280,
+                738,
+                Some(root_hwnd),
+                None,
+                Some(hinstance),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => {
+                unsafe {
+                    let _ = DestroyWindow(root_hwnd);
+                    CoUninitialize();
+                }
+                let _ = ready_tx.send(0);
+                return;
+            }
+        };
+
+        let (net_tx, net_rx) = std::sync::mpsc::channel::<NetUiMsg>();
+        let stats_slot = Arc::new(Mutex::new(None));
+        let cursor_queue = Arc::new(Mutex::new(Vec::new()));
+        let active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>> = Arc::new(Mutex::new(None));
+        let kf_ref = Arc::clone(&active_kf_slot);
+        let media = MediaWorkerHandle::spawn(
+            canvas_hwnd,
+            root_hwnd,
+            Arc::clone(&stats_slot),
+            Arc::new(move || {
+                if let Ok(g) = kf_ref.lock()
+                    && let Some(ref h) = *g
+                {
+                    h.send_control(ControlMessage::RequestKeyframe);
+                }
+            }),
+        );
+
+        let state = Rc::new(ViewerState {
+            root_hwnd,
+            canvas_hwnd,
+            rt_handle,
+            saved_store,
+            custom_relay_url,
+            is_zh,
+            on_request_add_host,
+            on_slots_changed,
+            cmd_rx,
+            net_rx,
+            net_tx,
+            stats_slot,
+            cursor_queue,
+            pool: Arc::new(ViewerSessionPool::new()),
+            slots: RefCell::new(HashMap::new()),
+            active_kf_slot,
+            media: RefCell::new(Some(media)),
+            audio: Arc::new(ViewerAudioPlayer::new()),
+            cursor_cache: RefCell::new(RemoteCursorCache::new()),
+            coalescer: RefCell::new(PointerCoalescer::new(Duration::from_millis(8))),
+            held_remote_keys: RefCell::new(HashSet::new()),
+            clipboard_sync_enabled: RefCell::new(true),
+            clipboard_dedup: RefCell::new(ClipboardDedupRing::new(16)),
+            is_fullscreen: RefCell::new(false),
+            hud_visible: RefCell::new(false),
+            saved_window_style: RefCell::new(0),
+            saved_window_ex_style: RefCell::new(0),
+            saved_window_rect: RefCell::new(RECT::default()),
+            hit_boxes: RefCell::new(Vec::new()),
+        });
+
+        let raw_ptr = Rc::as_ptr(&state) as isize;
+        unsafe {
+            SetWindowLongPtrW(root_hwnd, GWLP_USERDATA, raw_ptr);
+            SetWindowLongPtrW(canvas_hwnd, GWLP_USERDATA, raw_ptr);
+            let _ = clipboard::register_clipboard_listener(root_hwnd);
+            let _ = SetTimer(Some(root_hwnd), TIMER_POINTER_FLUSH, 8, None);
+        }
+        state.layout_children();
+        let _ = ready_tx.send(root_hwnd.0 as isize);
+
+        let mut msg = MSG::default();
+        while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        state.disconnect_all();
+        if let Some(mut m) = state.media.borrow_mut().take() {
+            m.shutdown();
+        }
+        unsafe {
+            clipboard::unregister_clipboard_listener(root_hwnd);
+            let _ = KillTimer(Some(root_hwnd), TIMER_POINTER_FLUSH);
+            SetWindowLongPtrW(canvas_hwnd, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(root_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(root_hwnd);
+            CoUninitialize();
+        }
+    }
+
+    unsafe extern "system" fn root_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ViewerState;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let state = unsafe { &*ptr };
+        match msg {
+            WM_VIEWER_CMD => {
+                while let Ok(cmd) = state.cmd_rx.try_recv() {
+                    match cmd {
+                        ViewerControlMsg::ConnectHost(h) => state.connect_host(*h),
+                        ViewerControlMsg::SwitchSlot(id) => state.switch_slot(&id),
+                        ViewerControlMsg::DisconnectSlot(id) => state.disconnect_slot(&id),
+                        ViewerControlMsg::DisconnectAll => state.disconnect_all(),
+                        ViewerControlMsg::BringToFront => state.bring_to_front(),
+                        ViewerControlMsg::Shutdown => {
+                            state.disconnect_all();
+                            unsafe { PostQuitMessage(0) };
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VIEWER_NET_EVENT => {
+                state.handle_net_events();
+                LRESULT(0)
+            }
+            WM_VIEWER_MEDIA_STATS => {
+                let stats = state.stats_slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(st) = stats
+                    && let Some(active_id) = state.pool.active_slot_id()
+                {
+                    state.pool.update_slot(&active_id, |s| {
+                        s.live_fps = st.fps;
+                        if st.width > 0 && st.height > 0 {
+                            s.remote_video_size = (st.width, st.height);
+                            let hw = if st.hw_accel { "HW" } else { "SW" };
+                            s.remote_resolution_text =
+                                format!("{}x{} · {} {}", st.width, st.height, st.codec_label, hw);
+                        }
+                    });
+                    state.repaint_toolbar();
+                }
+                LRESULT(0)
+            }
+            WM_VIEWER_CURSOR_READY => {
+                let batch: Vec<PendingCursorMsg> = state
+                    .cursor_queue
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut *q))
+                    .unwrap_or_default();
+                let active_id = state.pool.active_slot_id();
+                let mut updated = false;
+                for item in batch {
+                    if active_id.as_deref() != Some(item.slot_id.as_str()) {
+                        continue;
+                    }
+                    let _ = state.cursor_cache.borrow_mut().apply(
+                        item.header.shape_hash,
+                        item.header.visible,
+                        item.header.hot_x,
+                        item.header.hot_y,
+                        &item.png,
+                    );
+                    updated = true;
+                }
+                if updated {
+                    let cur = state.cursor_cache.borrow().current_cursor();
+                    unsafe {
+                        SetCursor(cur);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLIPBOARDUPDATE => {
+                if *state.clipboard_sync_enabled.borrow()
+                    && let Some(h) = state.active_handle()
+                    && let Some(text) = clipboard::read_clipboard_text_if_safe()
+                    && state
+                        .clipboard_dedup
+                        .borrow_mut()
+                        .check_and_record(text.as_bytes())
+                {
+                    h.send_control(ControlMessage::ClipboardPush { text });
+                }
+                LRESULT(0)
+            }
+            WM_SIZE | WM_DPICHANGED => {
+                state.layout_children();
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_RESIZE_DEBOUNCE, 420, None);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                match wparam.0 {
+                    TIMER_POINTER_FLUSH => {
+                        if let Some((x, y)) =
+                            state.coalescer.borrow_mut().flush_if_due(Instant::now())
+                            && let Some(h) = state.active_handle()
+                        {
+                            h.send_fast_input(FastInputPacket {
+                                op: FastInputOp::PointerMove as u8,
+                                flags: 0,
+                                aux: 0,
+                                f0: x,
+                                f1: y,
+                                f2: 0.0,
+                                f3: 0.0,
+                                f4: 0.0,
+                            });
+                        }
+                    }
+                    TIMER_HUD_AUTOHIDE => {
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HUD_AUTOHIDE) };
+                        if *state.is_fullscreen.borrow() {
+                            *state.hud_visible.borrow_mut() = false;
+                            state.layout_children();
+                        }
+                    }
+                    TIMER_RESIZE_DEBOUNCE => {
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_RESIZE_DEBOUNCE) };
+                        if let Some(slot) = state.pool.active_slot()
+                            && slot.display_mode.adapts_to_window_resize()
+                        {
+                            state.apply_display_target_to_remote(false);
+                        }
+                    }
+                    TIMER_FOCUS_NOTICE_CLEAR => {
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_FOCUS_NOTICE_CLEAR) };
+                        if let Some(id) = state.pool.active_slot_id() {
+                            state.pool.update_slot(&id, |s| s.focus_notice_text = None);
+                            state.repaint_toolbar();
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                state.handle_toolbar_click(x, y);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                state.handle_fullscreen_top_hover(y);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                state.paint_toolbar(hdc, rc);
+                unsafe {
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                state.disconnect_all();
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    unsafe extern "system" fn canvas_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ViewerState;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let state = unsafe { &*ptr };
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) as u32 == 1 {
+                    let cur: Option<HCURSOR> = state.cursor_cache.borrow().current_cursor();
+                    unsafe {
+                        SetCursor(cur);
+                    }
+                    return LRESULT(1);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_MOUSEMOVE => {
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if *state.is_fullscreen.borrow() {
+                    state.handle_fullscreen_top_hover(py);
+                }
+                let dest = state.canvas_dest_rect();
+                let (nx, ny) = dest.normalize_point(px, py);
+                if let Some((fx, fy)) =
+                    state
+                        .coalescer
+                        .borrow_mut()
+                        .push(nx as f32, ny as f32, Instant::now())
+                    && let Some(h) = state.active_handle()
+                {
+                    h.send_fast_input(FastInputPacket {
+                        op: FastInputOp::PointerMove as u8,
+                        flags: 0,
+                        aux: 0,
+                        f0: fx,
+                        f1: fy,
+                        f2: 0.0,
+                        f3: 0.0,
+                        f4: 0.0,
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+            | WM_MBUTTONUP => {
+                let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+                let button = match msg {
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
+                    _ => MouseButton::Middle,
+                };
+                if down {
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                        let _ = SetCapture(hwnd);
+                    }
+                } else {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                state.flush_pending_pointer();
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (x_norm, y_norm) = state.canvas_dest_rect().normalize_point(px, py);
+                if let Some(h) = state.active_handle() {
+                    h.send_control(ControlMessage::Input(InputEvent::PointerButton {
+                        x_norm: x_norm as f32,
+                        y_norm: y_norm as f32,
+                        button,
+                        down,
+                        use_current_pos: false,
+                    }));
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                state.flush_pending_pointer();
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                let horizontal = msg == WM_MOUSEHWHEEL;
+                let (dx, dy) = normalize_wheel_delta(delta, horizontal);
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                }
+                let (nx, ny) = state.canvas_dest_rect().normalize_point(pt.x, pt.y);
+                if let Some(h) = state.active_handle() {
+                    h.send_fast_input(FastInputPacket {
+                        op: FastInputOp::Scroll as u8,
+                        flags: 0,
+                        aux: 0,
+                        f0: nx as f32,
+                        f1: ny as f32,
+                        f2: dx,
+                        f3: dy,
+                        f4: 0.0,
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let vk_code = (wparam.0 & 0xFFFF) as u16;
+                let is_extended = ((lparam.0 >> 24) & 1) != 0;
+                let (shift, ctrl, alt, win) = current_modifiers();
+
+                if down {
+                    let slot_count = state.pool.slot_order().len();
+                    if let Some(shortcut) =
+                        match_viewer_shortcut(vk_code, ctrl, alt, shift, win, slot_count)
+                    {
+                        match shortcut {
+                            ViewerShortcut::ToggleFullScreen => {
+                                let next = !*state.is_fullscreen.borrow();
+                                state.set_fullscreen(next);
+                            }
+                            ViewerShortcut::SwitchHostTab(num) => {
+                                if let Some(target) = state.pool.slot_id_at_shortcut(num) {
+                                    state.switch_slot(&target);
+                                }
+                            }
+                            ViewerShortcut::CycleHostTab { forward } => {
+                                let sw = state.pool.cycle_slot(forward);
+                                if sw.switched {
+                                    state.activate_switched_slot(&sw.commands);
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
+
+                if let Some(mac_code) = vk_to_mac_keycode(vk_code, is_extended) {
+                    let mods = build_vela_modifiers(shift, ctrl, alt, win);
+                    if down {
+                        state.held_remote_keys.borrow_mut().insert(mac_code);
+                    } else {
+                        state.held_remote_keys.borrow_mut().remove(&mac_code);
+                    }
+                    if let Some(h) = state.active_handle() {
+                        h.send_control(ControlMessage::Input(InputEvent::Key {
+                            mac_keycode: mac_code,
+                            modifiers: mods,
+                            down,
+                        }));
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                state.release_locally_held_keys();
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+}

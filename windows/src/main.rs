@@ -32,6 +32,7 @@ use vela_win::display::vdd::{
 };
 use vela_win::display::{self, DisplayModeStatus, MonitorDescriptor};
 use vela_win::input;
+use vela_win::keymap::KeyTranslationMode;
 use vela_win::lock_screen::{self, LockStateMonitor, LockStateSnapshot};
 use vela_win::mdns::MdnsAdvertiser;
 use vela_win::pairing::{self, PairingPayload};
@@ -41,6 +42,7 @@ use vela_win::session::{
     VideoSessionRequest,
 };
 use vela_win::usb_bridge::{DEFAULT_USB_BRIDGE_PORT, UsbAdbBridgeWatcher};
+use vela_win::viewer::{ViewerProbeOptions, run_probe_viewer};
 use vela_win::windows_mgr::WindowManager;
 use vela_win::windows_mgr::interaction::{
     ActiveAppInfo, ActiveAppWatcher, EditableFocusProber, EditableFocusResult, FocusArbitrator,
@@ -52,11 +54,18 @@ const SESSION_AGENT_MUTEX_NAME: &str = r"Global\VelaWinSessionAgent";
 const DESKTOP_HOST_MUTEX_NAME: &str = r"Local\VelaWinHost";
 const SERVICE_STATE_MAX_AGE_MS: u64 = 15_000;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CliOptions {
     smoke: bool,
     probe_capture: bool,
     probe_encoder: bool,
+    probe_viewer_addr: Option<String>,
+    probe_viewer_token: Option<String>,
+    probe_viewer_fp: Option<String>,
+    probe_viewer_display: Option<String>,
+    probe_viewer_seconds: u64,
+    probe_viewer_no_audio: bool,
+    open_viewer: bool,
     headless: bool,
     start_hidden: bool,
     service: bool,
@@ -70,7 +79,10 @@ fn parse_cli_args<I>(args: I) -> Result<CliOptions>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut opts = CliOptions::default();
+    let mut opts = CliOptions {
+        probe_viewer_seconds: 8,
+        ..CliOptions::default()
+    };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         if arg == "--smoke" {
@@ -79,6 +91,38 @@ where
             opts.probe_capture = true;
         } else if arg == "--probe-encoder" {
             opts.probe_encoder = true;
+        } else if arg == "--probe-viewer" {
+            let val = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--probe-viewer requires host:port"))?;
+            opts.probe_viewer_addr = Some(val.to_string_lossy().into_owned());
+        } else if arg == "--token" {
+            let val = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--token requires a pairing token"))?;
+            opts.probe_viewer_token = Some(val.to_string_lossy().into_owned());
+        } else if arg == "--fp" {
+            let val = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--fp requires a fingerprint hex string"))?;
+            opts.probe_viewer_fp = Some(val.to_string_lossy().into_owned());
+        } else if arg == "--display" {
+            let val = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--display requires a display target id"))?;
+            opts.probe_viewer_display = Some(val.to_string_lossy().into_owned());
+        } else if arg == "--seconds" {
+            let val = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--seconds requires a positive integer"))?;
+            opts.probe_viewer_seconds = val
+                .to_string_lossy()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("invalid --seconds value"))?;
+        } else if arg == "--no-audio" {
+            opts.probe_viewer_no_audio = true;
+        } else if arg == "--viewer" {
+            opts.open_viewer = true;
         } else if arg == "--headless" {
             opts.headless = true;
         } else if arg == "--background" || arg == "--hidden" {
@@ -233,6 +277,7 @@ fn wait_for_initial_service_state(fallback_port: u16) -> config::ServiceRuntimeS
         fingerprint: String::new(),
         p2p_endpoint_id: String::new(),
         pairing_token: None,
+        authorized_peer_count: 0,
         vdd_driver,
         connected: false,
         client_name: String::new(),
@@ -247,6 +292,7 @@ fn run_service_companion_ui(
     cfg: HostConfig,
     initial_state: config::ServiceRuntimeState,
     start_hidden: bool,
+    open_viewer_tab: bool,
 ) -> Result<()> {
     #[cfg(windows)]
     {
@@ -263,12 +309,13 @@ fn run_service_companion_ui(
             host_clip_tx,
             status_rx,
             start_hidden,
+            open_viewer_tab,
         )?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (cfg, start_hidden);
+        let _ = (cfg, start_hidden, open_viewer_tab);
         info!(
             "Running Vela Service Companion Viewer (port={}, fp={}...); press Ctrl+C to exit.",
             initial_state.port,
@@ -533,6 +580,14 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn release_all_keys(&self) {
         self.input_worker.release_all_keys();
+    }
+
+    fn set_windows_native_keys(&self, enabled: bool) {
+        self.input_worker.set_key_translation_mode(if enabled {
+            KeyTranslationMode::WindowsNative
+        } else {
+            KeyTranslationMode::MacAdaptive
+        });
     }
 
     fn switch_space(&self, direction: i8) {
@@ -896,6 +951,9 @@ fn enable_per_monitor_v2_dpi_awareness() {
 fn wait_session_agent_with_clipboard(
     host_clip_tx: broadcast::Sender<String>,
     rt_handle: tokio::runtime::Handle,
+    server: Arc<VelaServer>,
+    session_control: SessionControlHandle,
+    state_refresh_notify: Arc<tokio::sync::Notify>,
 ) {
     use windows::Win32::Foundation::{
         CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
@@ -1002,6 +1060,10 @@ fn wait_session_agent_with_clipboard(
             "Session agent registered Host->Android clipboard listener & stop event for session {sid}"
         );
     }
+    let security_events = service::create_current_session_security_events();
+    if security_events.is_some() {
+        info!("Session agent registered ACL-hardened rotate/revoke security events.");
+    }
 
     let hwnd_raw = hwnd.0 as isize;
     let ctrl_c_task = rt_handle.spawn(async move {
@@ -1012,18 +1074,61 @@ fn wait_session_agent_with_clipboard(
         }
     });
 
+    let mut wait_handles: Vec<windows::Win32::Foundation::HANDLE> = Vec::with_capacity(3);
+    let stop_idx = stop_event.map(|(_, ev)| {
+        let idx = wait_handles.len();
+        wait_handles.push(ev);
+        idx
+    });
+    let (rotate_idx, revoke_idx) = match security_events {
+        Some((rot, rev)) => {
+            let r1 = wait_handles.len();
+            wait_handles.push(rot);
+            let r2 = wait_handles.len();
+            wait_handles.push(rev);
+            (Some(r1), Some(r2))
+        }
+        None => (None, None),
+    };
+
     let mut running = true;
     while running {
-        let wait_res = if let Some((_, ev)) = stop_event {
-            let handles = [ev];
-            unsafe { MsgWaitForMultipleObjects(Some(&handles), false, 1_000, QS_ALLINPUT) }
+        let wait_res = if !wait_handles.is_empty() {
+            unsafe { MsgWaitForMultipleObjects(Some(&wait_handles), false, 1_000, QS_ALLINPUT) }
         } else {
             unsafe { MsgWaitForMultipleObjects(None, false, 1_000, QS_ALLINPUT) }
         };
 
-        if stop_event.is_some() && wait_res == WAIT_OBJECT_0 {
+        if let Some(idx) = stop_idx
+            && wait_res.0 == WAIT_OBJECT_0.0 + (idx as u32)
+        {
             info!("Session agent received graceful stop event from VelaHostService.");
             break;
+        }
+        if let Some(idx) = rotate_idx
+            && wait_res.0 == WAIT_OBJECT_0.0 + (idx as u32)
+        {
+            match server.rotate_pairing_token() {
+                Ok(_) => {
+                    info!("Session agent rotated pairing token upon Service Companion request.");
+                    state_refresh_notify.notify_one();
+                }
+                Err(err) => warn!("Session agent rotate_pairing_token failed: {err}"),
+            }
+        }
+        if let Some(idx) = revoke_idx
+            && wait_res.0 == WAIT_OBJECT_0.0 + (idx as u32)
+        {
+            match server.revoke_all_authorized_peers_and_rotate() {
+                Ok((removed, _)) => {
+                    session_control.disconnect_active();
+                    info!(
+                        "Session agent revoked {removed} authorized peer(s) and rotated pairing token."
+                    );
+                    state_refresh_notify.notify_one();
+                }
+                Err(err) => warn!("Session agent revoke_all_authorized_peers failed: {err}"),
+            }
         }
 
         let mut msg = MSG::default();
@@ -1048,6 +1153,14 @@ fn wait_session_agent_with_clipboard(
             && !ev.is_invalid()
         {
             let _ = CloseHandle(ev);
+        }
+        if let Some((rot, rev)) = security_events {
+            if !rot.is_invalid() {
+                let _ = CloseHandle(rot);
+            }
+            if !rev.is_invalid() {
+                let _ = CloseHandle(rev);
+            }
         }
     }
     drop(clip_box);
@@ -1122,6 +1235,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(addr) = opts.probe_viewer_addr.clone() {
+        return run_probe_viewer(ViewerProbeOptions {
+            address: addr,
+            pairing_token: opts.probe_viewer_token,
+            fingerprint: opts.probe_viewer_fp,
+            display_target: opts.probe_viewer_display,
+            duration_secs: opts.probe_viewer_seconds,
+            enable_audio: !opts.probe_viewer_no_audio,
+        });
+    }
+
     let is_service_agent = opts.session_agent || service::is_running_as_system();
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
 
@@ -1161,7 +1285,7 @@ fn main() -> Result<()> {
             "Active VelaHostService session agent detected; opening Service Companion Viewer (port={}).",
             svc_state.port
         );
-        return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden);
+        return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden, opts.open_viewer);
     }
 
     let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
@@ -1219,7 +1343,13 @@ fn main() -> Result<()> {
                     "UDP :{} is already bound by VelaHostService; opening Service Companion Viewer.",
                     svc_state.port
                 );
-                return run_service_companion_ui(rt, cfg, svc_state, opts.start_hidden);
+                return run_service_companion_ui(
+                    rt,
+                    cfg,
+                    svc_state,
+                    opts.start_hidden,
+                    opts.open_viewer,
+                );
             }
             return Err(err.into());
         }
@@ -1265,6 +1395,7 @@ fn main() -> Result<()> {
     ));
 
     let _service_state_cleanup = ServiceStateCleanupGuard(is_service_agent);
+    let state_refresh_notify = Arc::new(tokio::sync::Notify::new());
     let service_state_task = if is_service_agent {
         let initial_vdd_driver = vela_win::ui_window::format_vdd_driver_label(
             vela_win::display::vdd::detect_installed_vdd_driver(),
@@ -1284,6 +1415,7 @@ fn main() -> Result<()> {
                     fingerprint: fp.clone(),
                     p2p_endpoint_id: p2p_endpoint_id.clone(),
                     pairing_token: Some(server_for_state.pairing_token()),
+                    authorized_peer_count: server_for_state.authorized_peer_count(),
                     vdd_driver: cur_vdd.to_string(),
                     connected: snap.connected,
                     client_name: snap.client_name.clone(),
@@ -1306,6 +1438,7 @@ fn main() -> Result<()> {
         let prefer_vdd_ref = Arc::clone(&prefer_virtual_flag);
         let mdns_host = host_name.clone();
         let mdns_fp = fp.clone();
+        let refresh_notify_bg = Arc::clone(&state_refresh_notify);
         Some(rt.spawn(async move {
             let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1320,6 +1453,13 @@ fn main() -> Result<()> {
                         let state = make_state(&snap, &cur_lan, &cur_ts, &cur_vdd);
                         if let Err(err) = config::write_service_state(&state) {
                             warn!("failed to update service-state.json: {err:#}");
+                        }
+                    }
+                    _ = refresh_notify_bg.notified() => {
+                        let snap = state_rx.borrow().clone();
+                        let state = make_state(&snap, &cur_lan, &cur_ts, &cur_vdd);
+                        if let Err(err) = config::write_service_state(&state) {
+                            warn!("failed to refresh service-state.json after security event: {err:#}");
                         }
                     }
                     _ = heartbeat.tick() => {
@@ -1410,7 +1550,13 @@ fn main() -> Result<()> {
         );
         #[cfg(windows)]
         if opts.session_agent {
-            wait_session_agent_with_clipboard(host_clip_tx.clone(), rt.handle().clone());
+            wait_session_agent_with_clipboard(
+                host_clip_tx.clone(),
+                rt.handle().clone(),
+                Arc::clone(&server),
+                session_control.clone(),
+                Arc::clone(&state_refresh_notify),
+            );
         } else {
             rt.block_on(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -1453,6 +1599,7 @@ fn main() -> Result<()> {
             session_control.clone(),
             Arc::clone(&platform),
             opts.start_hidden,
+            opts.open_viewer,
         )?;
         if let Some(task) = service_state_task {
             task.abort();
@@ -1514,14 +1661,19 @@ mod windows_shell {
     use vela_win::service;
     use vela_win::session::{HostPlatform, SessionControlHandle, SessionStatusSnapshot};
     use vela_win::tray::{
-        CMD_TRAY_CHECK_UPDATES, CMD_TRAY_COPY_PAIRING, CMD_TRAY_QUIT, CMD_TRAY_SHOW,
-        TrayController, TrayMenuState,
+        CMD_TRAY_CHECK_UPDATES, CMD_TRAY_COPY_PAIRING, CMD_TRAY_OPEN_VIEWER, CMD_TRAY_QUIT,
+        CMD_TRAY_SHOW, TrayController, TrayMenuState,
     };
     use vela_win::ui_window::{
         HostToUi, UiToHost, VelaUiWindow, format_vdd_driver_label, launch_local_installer,
         open_external_url, system_prefers_dark_mode,
     };
     use vela_win::updater::{self, UpdateCheckOutcome, WindowsReleaseManifest};
+    use vela_win::viewer::discovery::{DiscoveredHost, MdnsHostBrowser};
+    use vela_win::viewer::saved_hosts::{
+        SavedHost, SavedHostsStore, generate_host_id, now_unix_secs,
+    };
+    use vela_win::viewer::window::{ViewerActiveSlotSummary, ViewerWindowController};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1538,6 +1690,8 @@ mod windows_shell {
     const WM_VELA_STATUS_CHANGED: u32 = WM_APP + 3;
     const WM_VELA_UPDATE_RESULT: u32 = WM_APP + 4;
     const WM_VELA_UPDATE_INSTALL_RESULT: u32 = WM_APP + 5;
+    const WM_VELA_VIEWER_STATE_CHANGED: u32 = WM_APP + 6;
+    const WM_VELA_OPEN_VIEWER_TAB: u32 = WM_APP + 7;
 
     struct EffectiveHostIdentity {
         host_name: String,
@@ -1547,6 +1701,7 @@ mod windows_shell {
         fp: String,
         p2p_endpoint_id: String,
         pairing_token: Option<String>,
+        authorized_peer_count: usize,
         vdd_driver: String,
         session: SessionStatusSnapshot,
         service_mode_active: bool,
@@ -1578,6 +1733,13 @@ mod windows_shell {
         ui_window: VelaUiWindow,
         ui_rx: mpsc::Receiver<UiToHost>,
         ui_tx: mpsc::Sender<UiToHost>,
+        saved_hosts: Arc<SavedHostsStore>,
+        discovered_hosts: Arc<Mutex<Vec<DiscoveredHost>>>,
+        active_viewer_slots: Arc<Mutex<Vec<ViewerActiveSlotSummary>>>,
+        viewer_relay: Arc<RwLock<String>>,
+        viewer_is_zh: Arc<AtomicBool>,
+        viewer: ViewerWindowController,
+        _mdns_browser: Option<MdnsHostBrowser>,
     }
 
     impl ShellState {
@@ -1610,6 +1772,7 @@ mod windows_shell {
                     fp: svc.fingerprint,
                     p2p_endpoint_id: svc.p2p_endpoint_id,
                     pairing_token: svc.pairing_token,
+                    authorized_peer_count: svc.authorized_peer_count,
                     vdd_driver,
                     session: SessionStatusSnapshot {
                         connected: svc.connected,
@@ -1630,6 +1793,11 @@ mod windows_shell {
                     fp: self.fp.clone(),
                     p2p_endpoint_id: self.p2p_endpoint_id.clone(),
                     pairing_token: self.server.as_ref().map(|s| s.pairing_token()),
+                    authorized_peer_count: self
+                        .server
+                        .as_ref()
+                        .map(|s| s.authorized_peer_count())
+                        .unwrap_or(0),
                     vdd_driver: fallback_vdd,
                     session: self.status_rx.borrow().clone(),
                     service_mode_active: service::is_running_as_system(),
@@ -1664,6 +1832,17 @@ mod windows_shell {
                 .map(|p| p.display_status())
                 .unwrap_or_else(|| display::probe_displays(cfg.prefer_virtual_display));
             let vdd_kind = detect_installed_vdd_driver();
+            let discovered = self
+                .discovered_hosts
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let active_slots = self
+                .active_viewer_slots
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let can_manage_security = self.server.is_some() || self.companion_state.is_some();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
                 host_name: id.host_name,
@@ -1671,6 +1850,7 @@ mod windows_shell {
                 tailscale_ip: id.ts_ip,
                 fingerprint: id.fp,
                 pairing_token: id.pairing_token,
+                authorized_peer_count: id.authorized_peer_count,
                 pairing_json,
                 qr_svg,
                 config: cfg,
@@ -1681,7 +1861,11 @@ mod windows_shell {
                 service_mode_active: id.service_mode_active,
                 update_available_version: self.update_available_version.borrow().clone(),
                 session_controls_available: self.session_control.is_some(),
-                can_rotate_pairing_token: self.server.is_some(),
+                can_rotate_pairing_token: can_manage_security,
+                can_revoke_authorized_peers: can_manage_security,
+                saved_hosts: self.saved_hosts.list(),
+                discovered_hosts: discovered,
+                active_viewer_slots: active_slots,
             }
         }
 
@@ -1883,6 +2067,11 @@ mod windows_shell {
                     let save_res = config.save_default();
                     self.prefer_virtual_flag
                         .store(config.prefer_virtual_display, Ordering::Relaxed);
+                    self.viewer_is_zh
+                        .store(config.language != "en", Ordering::Relaxed);
+                    if let Ok(mut relay) = self.viewer_relay.write() {
+                        *relay = config.custom_relay_url.clone();
+                    }
                     if let Ok(mut guard) = self.config.write() {
                         *guard = config;
                     }
@@ -1930,22 +2119,72 @@ mod windows_shell {
                             Ok(_) => {
                                 self.ui_window.send_to_ui(&self.build_snapshot());
                                 self.ui_window.send_to_ui(&HostToUi::Toast {
-                                    message: "配对码已重置，二维码已刷新 / Pairing token rotated"
-                                        .to_string(),
+                                    message:
+                                        "配对码已刷新，旧二维码立即失效 / Pairing code refreshed"
+                                            .to_string(),
                                     is_error: false,
                                 });
                             }
                             Err(err) => {
                                 self.ui_window.send_to_ui(&HostToUi::Toast {
-                                    message: format!("重置配对码失败: {err}"),
+                                    message: format!("刷新配对码失败: {err}"),
                                     is_error: true,
                                 });
                             }
                         }
+                    } else if service::signal_service_rotate_token() {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        self.refresh_companion_state_now();
+                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "配对码已刷新，旧二维码立即失效 / Pairing code refreshed"
+                                .to_string(),
+                            is_error: false,
+                        });
                     } else {
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message:
-                                "后台服务伴侣模式下不支持直接重置 / Unavailable in companion mode"
+                                "无法通知后台服务刷新配对码，请重启 Vela 服务后重试 / Could not signal service"
+                                    .to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+                UiToHost::RevokeAllAuthorizedPeers => {
+                    if let Some(ref srv) = self.server {
+                        match srv.revoke_all_authorized_peers_and_rotate() {
+                            Ok((removed, _)) => {
+                                if let Some(ref ctrl) = self.session_control {
+                                    ctrl.disconnect_active();
+                                }
+                                self.ui_window.send_to_ui(&self.build_snapshot());
+                                self.ui_window.send_to_ui(&HostToUi::Toast {
+                                    message: format!(
+                                        "已撤销 {removed} 台授权设备并刷新配对码 / Revoked {removed} device(s) & rotated code"
+                                    ),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                self.ui_window.send_to_ui(&HostToUi::Toast {
+                                    message: format!("撤销授权失败: {err}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    } else if service::signal_service_revoke_all_peers() {
+                        std::thread::sleep(std::time::Duration::from_millis(160));
+                        self.refresh_companion_state_now();
+                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "已撤销所有授权设备、断开当前连接并刷新配对码 / All devices revoked & code rotated"
+                                .to_string(),
+                            is_error: false,
+                        });
+                    } else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message:
+                                "无法通知后台服务撤销授权 / Could not signal service to revoke peers"
                                     .to_string(),
                             is_error: true,
                         });
@@ -1992,6 +2231,157 @@ mod windows_shell {
                         });
                     }
                 }
+                UiToHost::ViewerConnectSaved { id } => {
+                    if let Some(host) = self.saved_hosts.get(&id) {
+                        self.viewer.connect_host(host);
+                    } else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "未找到该已保存主机 / Saved host not found".to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+                UiToHost::ViewerConnectDiscovered {
+                    name,
+                    host_os,
+                    lan_ip,
+                    tailscale_ip,
+                    port,
+                    fingerprint,
+                } => {
+                    let target = if let Some(mut existing) = self.saved_hosts.find(&fingerprint, "")
+                    {
+                        if !lan_ip.trim().is_empty() {
+                            existing.lan_ip = lan_ip;
+                        }
+                        if !tailscale_ip.trim().is_empty() {
+                            existing.tailscale_ip = tailscale_ip;
+                        }
+                        if port > 0 {
+                            existing.port = port;
+                        }
+                        if !host_os.trim().is_empty() && host_os != "unknown" {
+                            existing.host_os = host_os;
+                        }
+                        existing.last_connected_at = now_unix_secs();
+                        self.saved_hosts.upsert(existing)
+                    } else {
+                        let mut draft = SavedHost {
+                            id: generate_host_id(),
+                            name,
+                            host_os,
+                            lan_ip,
+                            tailscale_ip,
+                            port: if port == 0 { 47890 } else { port },
+                            fingerprint,
+                            p2p_endpoint_id: String::new(),
+                            pairing_token: String::new(),
+                            display_mode: Default::default(),
+                            preferred_refresh_hz: 0,
+                            audio_enabled: true,
+                            preferred_display_target: None,
+                            last_connected_at: now_unix_secs(),
+                        };
+                        draft.normalize();
+                        draft
+                    };
+                    self.viewer.connect_host(target);
+                    self.ui_window.send_to_ui(&self.build_snapshot());
+                }
+                UiToHost::ViewerPastePairingAndConnect => {
+                    let Some(raw) = clipboard::read_clipboard_text_if_safe() else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message:
+                                "剪贴板中没有文本，请先复制目标电脑的配对 JSON / Clipboard is empty"
+                                    .to_string(),
+                            is_error: true,
+                        });
+                        return;
+                    };
+                    match SavedHost::from_pairing_json(&raw) {
+                        Ok(parsed) => {
+                            let saved = self.saved_hosts.upsert(parsed);
+                            let label = saved.name.clone();
+                            self.viewer.connect_host(saved);
+                            self.ui_window.send_to_ui(&self.build_snapshot());
+                            self.ui_window.send_to_ui(&HostToUi::Toast {
+                                message: format!("已导入「{label}」并正在打开远程控制窗口…"),
+                                is_error: false,
+                            });
+                        }
+                        Err(_) => {
+                            self.ui_window.send_to_ui(&HostToUi::Toast {
+                                message: "剪贴板中未检测到有效的 Vela 配对 JSON / Invalid Vela pairing JSON"
+                                    .to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                UiToHost::ViewerSaveManual {
+                    id,
+                    name,
+                    address,
+                    pairing_token,
+                    p2p_endpoint_id,
+                    display_mode,
+                    connect_now,
+                } => {
+                    let host = SavedHost::from_manual_form(
+                        id,
+                        &name,
+                        &address,
+                        &pairing_token,
+                        &p2p_endpoint_id,
+                        "",
+                        display_mode,
+                        0,
+                        true,
+                    );
+                    if host.candidate_socket_addrs().is_empty() && host.p2p_endpoint_id.is_empty() {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "请填写有效的 IP:端口 或 P2P Endpoint ID / Invalid address"
+                                .to_string(),
+                            is_error: true,
+                        });
+                        return;
+                    }
+                    let saved = self.saved_hosts.upsert(host);
+                    let label = saved.name.clone();
+                    if connect_now {
+                        self.viewer.connect_host(saved);
+                    }
+                    self.ui_window.send_to_ui(&self.build_snapshot());
+                    self.ui_window.send_to_ui(&HostToUi::Toast {
+                        message: if connect_now {
+                            format!("已保存并正在连接「{label}」…")
+                        } else {
+                            format!("已保存「{label}」")
+                        },
+                        is_error: false,
+                    });
+                }
+                UiToHost::ViewerRenameSaved { id, new_name } => {
+                    if self.saved_hosts.rename(&id, &new_name) {
+                        self.ui_window.send_to_ui(&self.build_snapshot());
+                    }
+                }
+                UiToHost::ViewerDeleteSaved { id } => {
+                    self.viewer.disconnect_slot(id.clone());
+                    if self.saved_hosts.delete(&id) {
+                        self.ui_window.send_to_ui(&self.build_snapshot());
+                    }
+                }
+                UiToHost::ViewerSwitchSlot { slot_id } => {
+                    self.viewer.switch_slot(slot_id);
+                    self.viewer.bring_to_front();
+                }
+                UiToHost::ViewerDisconnectSlot { slot_id } => {
+                    self.viewer.disconnect_slot(slot_id);
+                }
+                UiToHost::ViewerOpenWindow => {
+                    self.viewer.bring_to_front();
+                }
             }
         }
     }
@@ -2013,6 +2403,7 @@ mod windows_shell {
         session_control: SessionControlHandle,
         platform: Arc<dyn HostPlatform>,
         start_hidden: bool,
+        open_viewer_tab: bool,
     ) -> Result<()> {
         run_shell_inner(
             rt_handle,
@@ -2031,9 +2422,11 @@ mod windows_shell {
             host_clip_tx,
             status_rx,
             start_hidden,
+            open_viewer_tab,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_service_companion_shell(
         rt_handle: tokio::runtime::Handle,
         companion_state: Arc<RwLock<ServiceRuntimeState>>,
@@ -2042,6 +2435,7 @@ mod windows_shell {
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         start_hidden: bool,
+        open_viewer_tab: bool,
     ) -> Result<()> {
         run_shell_inner(
             rt_handle,
@@ -2060,6 +2454,7 @@ mod windows_shell {
             host_clip_tx,
             status_rx,
             start_hidden,
+            open_viewer_tab,
         )
     }
 
@@ -2081,6 +2476,7 @@ mod windows_shell {
         host_clip_tx: broadcast::Sender<String>,
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         start_hidden: bool,
+        open_viewer_tab: bool,
     ) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -2116,6 +2512,69 @@ mod windows_shell {
 
         let is_companion = companion_state.is_some();
         let (ui_tx, ui_rx) = mpsc::channel();
+        let saved_hosts = Arc::new(SavedHostsStore::load_default());
+        let discovered_hosts: Arc<Mutex<Vec<DiscoveredHost>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_viewer_slots: Arc<Mutex<Vec<ViewerActiveSlotSummary>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let (init_relay, init_is_zh) = config
+            .read()
+            .map(|c| (c.custom_relay_url.clone(), c.language != "en"))
+            .unwrap_or_else(|_| (String::new(), true));
+        let viewer_relay = Arc::new(RwLock::new(init_relay));
+        let viewer_is_zh = Arc::new(AtomicBool::new(init_is_zh));
+        let self_fp_for_mdns = if !fp.is_empty() {
+            fp.clone()
+        } else {
+            companion_state
+                .as_ref()
+                .and_then(|c| c.read().ok().map(|s| s.fingerprint.clone()))
+                .unwrap_or_default()
+        };
+        let hwnd_raw_init = hwnd.0 as isize;
+        let disc_cb_store = Arc::clone(&discovered_hosts);
+        let mdns_browser = Some(MdnsHostBrowser::start(self_fp_for_mdns, move |list| {
+            if let Ok(mut g) = disc_cb_store.lock() {
+                *g = list;
+            }
+            let target = HWND(hwnd_raw_init as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(target),
+                    WM_VELA_VIEWER_STATE_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }));
+        let slots_cb_store = Arc::clone(&active_viewer_slots);
+        let viewer = ViewerWindowController::new(
+            rt_handle.clone(),
+            Arc::clone(&saved_hosts),
+            Arc::clone(&viewer_relay),
+            Arc::clone(&viewer_is_zh),
+            Arc::new(move || {
+                let target = HWND(hwnd_raw_init as *mut core::ffi::c_void);
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(target), WM_VELA_OPEN_VIEWER_TAB, WPARAM(0), LPARAM(0));
+                }
+            }),
+            Arc::new(move |slots| {
+                if let Ok(mut g) = slots_cb_store.lock() {
+                    *g = slots;
+                }
+                let target = HWND(hwnd_raw_init as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(target),
+                        WM_VELA_VIEWER_STATE_CHANGED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }),
+        );
+
         let state = Rc::new(ShellState {
             host_hwnd: Cell::new(hwnd.0 as isize),
             host_name,
@@ -2142,6 +2601,13 @@ mod windows_shell {
             ui_window: VelaUiWindow::new(),
             ui_rx,
             ui_tx,
+            saved_hosts,
+            discovered_hosts,
+            active_viewer_slots,
+            viewer_relay,
+            viewer_is_zh,
+            viewer,
+            _mdns_browser: mdns_browser,
         });
 
         let raw_ptr = Rc::as_ptr(&state) as isize;
@@ -2215,7 +2681,7 @@ mod windows_shell {
             })
         };
 
-        if !start_hidden {
+        if !start_hidden || open_viewer_tab {
             let _ = state.ui_window.show(
                 Some(hwnd),
                 &config::webview_user_data_dir(),
@@ -2224,6 +2690,11 @@ mod windows_shell {
                 system_prefers_dark_mode(),
             );
             state.ui_window.send_to_ui(&state.build_snapshot());
+            if open_viewer_tab {
+                state.ui_window.send_to_ui(&HostToUi::SwitchTab {
+                    tab: "viewer".to_string(),
+                });
+            }
         }
 
         // Kick off one silent background update check off the UI thread to populate tray + sidebar.
@@ -2238,6 +2709,7 @@ mod windows_shell {
         }
 
         status_pump.abort();
+        state.viewer.shutdown();
         if !is_companion {
             clipboard::unregister_clipboard_listener(hwnd);
         }
@@ -2302,6 +2774,24 @@ mod windows_shell {
                 state.handle_update_install_result();
                 LRESULT(0)
             }
+            WM_VELA_VIEWER_STATE_CHANGED => {
+                state.ui_window.send_to_ui(&state.build_snapshot());
+                LRESULT(0)
+            }
+            WM_VELA_OPEN_VIEWER_TAB => {
+                let _ = state.ui_window.show(
+                    Some(hwnd),
+                    &config::webview_user_data_dir(),
+                    state.ui_tx.clone(),
+                    WM_VELA_UI_MSG,
+                    system_prefers_dark_mode(),
+                );
+                state.ui_window.send_to_ui(&state.build_snapshot());
+                state.ui_window.send_to_ui(&HostToUi::SwitchTab {
+                    tab: "viewer".to_string(),
+                });
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE => {
                 state.ui_window.set_dark_mode(system_prefers_dark_mode());
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2318,6 +2808,19 @@ mod windows_shell {
                             system_prefers_dark_mode(),
                         );
                         state.ui_window.send_to_ui(&state.build_snapshot());
+                    }
+                    CMD_TRAY_OPEN_VIEWER => {
+                        let _ = state.ui_window.show(
+                            Some(hwnd),
+                            &config::webview_user_data_dir(),
+                            state.ui_tx.clone(),
+                            WM_VELA_UI_MSG,
+                            system_prefers_dark_mode(),
+                        );
+                        state.ui_window.send_to_ui(&state.build_snapshot());
+                        state.ui_window.send_to_ui(&HostToUi::SwitchTab {
+                            tab: "viewer".to_string(),
+                        });
                     }
                     CMD_TRAY_COPY_PAIRING => {
                         state.handle_ui_command(UiToHost::CopyPairingJson);
@@ -2355,61 +2858,89 @@ mod tests {
     #[test]
     fn parses_cli_flags_cleanly() {
         let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let default_opts = CliOptions {
+            probe_viewer_seconds: 8,
+            ..CliOptions::default()
+        };
         assert_eq!(
             parse_cli_args(args(&["--background", "--port", "47891"])).unwrap(),
             CliOptions {
                 start_hidden: true,
                 port_override: Some(47891),
-                ..CliOptions::default()
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--probe-capture"])).unwrap(),
             CliOptions {
                 probe_capture: true,
-                ..CliOptions::default()
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&[
+                "--probe-viewer",
+                "192.168.1.86:47890",
+                "--token",
+                "abc",
+                "--seconds",
+                "5"
+            ]))
+            .unwrap(),
+            CliOptions {
+                probe_viewer_addr: Some("192.168.1.86:47890".into()),
+                probe_viewer_token: Some("abc".into()),
+                probe_viewer_seconds: 5,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(args(&["--viewer"])).unwrap(),
+            CliOptions {
+                open_viewer: true,
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--headless"])).unwrap(),
             CliOptions {
                 headless: true,
-                ..CliOptions::default()
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
-                ..CliOptions::default()
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--service"])).unwrap(),
             CliOptions {
                 service: true,
-                ..CliOptions::default()
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--install-service"])).unwrap(),
             CliOptions {
                 install_service: true,
-                ..CliOptions::default()
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--uninstall-service"])).unwrap(),
             CliOptions {
                 uninstall_service: true,
-                ..CliOptions::default()
+                ..default_opts.clone()
             }
         );
         assert_eq!(
             parse_cli_args(args(&["--session-agent"])).unwrap(),
             CliOptions {
                 session_agent: true,
-                ..CliOptions::default()
+                ..default_opts
             }
         );
         assert!(parse_cli_args(args(&["--unknown"])).is_err());

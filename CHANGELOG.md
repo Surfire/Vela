@@ -5,6 +5,27 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1-rc.1] - 2026-12-11
+
+> **Windows 原生桌面客户端（支持 Windows ↔ Windows / Windows ↔ macOS 互控）与全端配对码防泄露安全体系升级（预发布候选版）**——补齐 Windows 端缺失的远程控制桌面客户端能力（硬件加速 Media Foundation HEVC/H.264 解码、D3D11 VideoProcessor 零拷贝渲染、系统自带 Opus/PCM16 低延迟音频与最多 4 台多主机热待机秒切），修复 Windows ↔ Windows 键位映射缺陷，并为 macOS / Windows 全端上线一次性配对码自动轮换、防截屏隐私遮罩、一键刷新配对码与紧急撤销全部授权能力。
+
+### Added & Changed
+
+#### Windows 原生桌面客户端（Windows → Windows & Windows → macOS 互控）
+- **原生 Win32 + Direct3D 11 硬件解码渲染管线（零 FFmpeg、零额外 WebView2 渲染进程）**：新增 `windows/src/viewer/` 完整桌面客户端模块，直连共享 Rust `vela-transport`（mTLS 1.3 QUIC Stream-per-Frame + `iroh` P2P 并发竞速）。采用 Media Foundation DXVA/D3D11 硬件解码（8/10-bit HEVC / H.264，建连前自动探测本机 HEVC 解码能力并无缝回退 H.264；修复 DXVA 宏块对齐表面尺寸导致的周期性关键帧重建解码器问题）+ `ID3D11VideoProcessor` 零拷贝色域转换上屏（`DXGI_SWAP_EFFECT_FLIP_DISCARD` + Tearing）、原生 WIC 静态清晰帧叠加与 64 槽 LRU 远程硬件 `HCURSOR`。
+- **跨平台低延迟 WASAPI 音频（兼容 Windows PCM16 与 macOS Opus）**：内置受控 `<=140ms` 延迟上限的 WASAPI 共享模式播放器；接入 Windows 10/11 系统自带 `MSOpusDecoder.dll`（遵循 `GetOutputStreamInfo().cbSize` 动态缓冲区要求），零外部 C 依赖原生解码 macOS AudioToolbox 48kHz Opus 音频与 Windows PCM16 音频。
+- **与 macOS 齐平的多主机与桌面交互体验**：支持最多 4 台主机同时在线热待机秒切（标签栏 + `Ctrl+Alt+1..4` / `Ctrl+Alt+Tab`）、无边框全屏（`F11` / `Ctrl+Alt+F` + 顶部自动隐藏悬浮控制条）、虚拟副屏 ↔ 实体主屏/多物理屏自由切换（桌面默认主屏）、`_vela._udp.` 局域网 mDNS 自动发现、已保存主机持久化、粘贴配对 JSON/扫描导入、8ms 指针合并与双向 Win32 剪贴板同步；主窗口新增「控制其他电脑」侧边栏视图、系统托盘「连接其他电脑…」快捷入口与 `--viewer` 启动参数。
+
+#### Windows Host 电脑互控键位修复
+- **修复 Windows → Windows 组合键与独立 Win 键映射**：`windows/src/keymap.rs` 修复独立按下 `LWin`/`RWin`（`mac_keycode 55/54`）被误映射为 `Ctrl` 的缺陷；新增 `KeyTranslationMode::WindowsNative`，当远端 `ClientCapabilities.form_factor == "desktop-windows"` 时启用 1:1 Windows 原生键位直通（`Win+D/E/R/Tab`、`Ctrl+C/V`、`Alt+F4` 原样生效），同时保留 macOS / Android 端 `⌘ → Ctrl` 智能映射。
+
+#### 全端配对二维码防泄露安全升级（Core · macOS · Windows）
+- **一次性配对码用后即焚（自动轮换）**：`core/vela-transport` 在每次新设备通过 `pairing_token` 完成 mTLS 证书签入后立即通过 CSPRNG 自动轮换配对码；已授权设备后续凭 mTLS 客户端证书重连不受影响，即便配对码截图外泄，只要已配过一次即刻失效（新设备重放旧码直接返回 `401: unauthorized`）。
+- **防误截图 QR 隐私遮罩 + 一键刷新配对码**：macOS（菜单栏扫码抽屉 & 设置窗口）与 Windows（主界面扫码页，含桌面模式与系统服务伴随模式）在已存在授权设备时默认对配对二维码启用模糊隐私遮罩（点击才临时显露，并在新设备入网或 3 分钟后自动重新遮蔽）；提供显眼「刷新配对码」按钮与防分享群聊安全提醒。
+- **紧急「撤销全部授权」熔断开关 & Windows Service 零 UAC 安全控制**：新增 `vela_server_revoke_all_peers` / `vela_server_authorized_peer_count` FFI 与跨端一键「撤销全部授权」二次确认操作（清空全部已授权客户端证书、立即断开活跃会话并轮换新配对码）；Windows 系统服务模式新增 DACL 严格隔离（仅允许 SYSTEM/Administrators/当前交互用户 SID，拒绝普通 Users）的具名安全事件，无需 UAC 即可在服务伴随界面实时刷新配对码或撤销全部授权。
+
+---
+
 ## [0.6.0] - 2026-12-11
 
 > **多主机热待机秒切、全端虚拟屏 ↔ 实体屏自由切换、全屏 960px 高清 CoverFlow 切屏预览、macOS 原生动画手势切桌面与桌面互控全面升级（正式版 GA）**——打通 Mac / Windows / Android 多设备无缝协同工作流：同时连接多台电脑并支持 20ms 级热待机秒切，全端自由切换虚拟副屏与物理显示器，手机端展开/收起态工具栏均可直接上滑呼出高清预览卡片松手秒切，并全面修复 macOS 14–27+ 原生平滑切桌面、实体屏转横屏切回虚拟屏自动适配以及精简控制中心风格「更多」菜单。

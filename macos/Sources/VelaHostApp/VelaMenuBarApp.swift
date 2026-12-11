@@ -21,6 +21,8 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var tailscaleIp: String = ""
     @Published var p2pEndpointId: String = ""
     @Published var pairingToken: String = ""
+    @Published var authorizedPeerCount: Int = 0
+    @Published var isSettingsQRRevealed: Bool = false
     @Published var magicDNSSuffix: String?
     @Published var isBonjourPublished: Bool = false
     @Published var bonjourServiceName: String?
@@ -281,6 +283,13 @@ final class VelaMenuBarViewModel: ObservableObject {
             if !liveToken.isEmpty {
                 pairingToken = liveToken
             }
+            let liveCount = controller.authorizedPeerCount
+            if liveCount > authorizedPeerCount {
+                // Auto-shield QR immediately once a new device finishes enrolling.
+                isQRExpanded = false
+                isSettingsQRRevealed = false
+            }
+            authorizedPeerCount = liveCount
         }
 
         bonjour?.updateTXT(
@@ -386,14 +395,36 @@ final class VelaMenuBarViewModel: ObservableObject {
 
     func rotatePairingToken() {
         guard let newToken = controller?.rotatePairingToken(), !newToken.isEmpty else {
-            showFeedback("重置配对码失败")
+            showFeedback("刷新配对码失败")
             return
         }
         pairingToken = newToken
         let payload = pairingInfo.toQRJSONString()
         lastQRPayload = payload
         qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
-        showFeedback("已重置配对码，已配对设备不受影响")
+        showFeedback("配对码已刷新，旧二维码立即失效（已配对设备不受影响）")
+    }
+
+    func revokeAllAuthorizedPeers() {
+        guard let newToken = controller?.revokeAllAuthorizedPeers(), !newToken.isEmpty else {
+            showFeedback("撤销全部授权失败")
+            return
+        }
+        pairingToken = newToken
+        authorizedPeerCount = controller?.authorizedPeerCount ?? 0
+        isSettingsQRRevealed = false
+        let payload = pairingInfo.toQRJSONString()
+        lastQRPayload = payload
+        qrImage = VelaPairingInfo.makeQRImage(from: payload, scale: 8)
+        showFeedback("已撤销所有授权设备、断开当前连接并刷新配对码")
+    }
+
+    func revealSettingsQRTemporarily() {
+        isSettingsQRRevealed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
+            guard let self, self.authorizedPeerCount > 0 else { return }
+            self.isSettingsQRRevealed = false
+        }
     }
 
     func openDesktopViewer() {
@@ -697,6 +728,26 @@ struct VelaMenuBarPopoverView: View {
                                     .foregroundStyle(palette.accent)
                             }
                         }
+
+                        Text("一次性配对凭证，配对后自动刷新；请勿截屏分享")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(palette.amber)
+
+                        Button {
+                            model.rotatePairingToken()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("刷新配对码（旧码立即失效）")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 2)

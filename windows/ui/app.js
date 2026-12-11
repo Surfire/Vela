@@ -4,6 +4,36 @@
   let currentState = null;
   let toastTimer = null;
   let hydrated = false;
+  let qrRevealed = false;
+  let qrAutoShieldTimer = null;
+  let lastAuthorizedPeerCount = 0;
+  let revokeArmTimer = null;
+  let revokeArmed = false;
+  let editingSavedHostId = null;
+
+  function armQrAutoShield() {
+    clearTimeout(qrAutoShieldTimer);
+    qrAutoShieldTimer = setTimeout(() => {
+      qrRevealed = false;
+      if (currentState) renderState(currentState);
+    }, 180000); // Re-shield QR after 3 minutes automatically
+  }
+
+  function formatHostOsBadge(os) {
+    const low = (os || "").toLowerCase();
+    if (low === "windows") return "Windows";
+    if (low === "macos") return "macOS";
+    return "PC";
+  }
+
+  function formatSavedSubtitle(h) {
+    const parts = [];
+    if (h.lan_ip) parts.push(`${h.lan_ip}:${h.port || 47890}`);
+    else if (h.tailscale_ip) parts.push(`${h.tailscale_ip}:${h.port || 47890}`);
+    if (h.p2p_endpoint_id) parts.push("P2P");
+    if (h.fingerprint) parts.push(h.fingerprint.slice(0, 8));
+    return parts.join(" · ") || "--";
+  }
 
   function markHydrated() {
     if (hydrated) return;
@@ -88,6 +118,40 @@
       qrBox.innerHTML = s.qr_svg;
     }
 
+    // QR Privacy Shield: once >= 1 device has paired, auto-shield the QR & plaintext pairing_token
+    // so casual screenshots shared to group chats never expose live credentials.
+    const peerCount = Number(s.authorized_peer_count || 0);
+    if (peerCount > lastAuthorizedPeerCount) {
+      qrRevealed = false;
+      clearTimeout(qrAutoShieldTimer);
+    }
+    lastAuthorizedPeerCount = peerCount;
+    const isShielded = peerCount > 0 && !qrRevealed;
+    if (qrBox) qrBox.classList.toggle("is-shielded", isShielded);
+    const shieldEl = document.getElementById("qr-privacy-shield");
+    if (shieldEl) shieldEl.hidden = !isShielded;
+    const shieldSub = document.getElementById("qr-shield-sub");
+    if (shieldSub) {
+      shieldSub.textContent = zh
+        ? `已授权 ${peerCount} 台设备 · 防止截屏意外泄露`
+        : `${peerCount} paired device(s) · Protected from screenshots`;
+    }
+    const btnHideQr = document.getElementById("btn-hide-qr");
+    if (btnHideQr) btnHideQr.hidden = !(peerCount > 0 && qrRevealed);
+
+    const kvPeerCount = document.getElementById("kv-peer-count");
+    if (kvPeerCount) {
+      kvPeerCount.textContent = zh ? `${peerCount} 台` : `${peerCount}`;
+      kvPeerCount.className = peerCount > 0 ? "badge green" : "badge subtle";
+    }
+    const btnRevokeAll = document.getElementById("btn-revoke-all");
+    if (btnRevokeAll) {
+      btnRevokeAll.hidden = !(s.can_revoke_authorized_peers && peerCount > 0);
+      if (!revokeArmed) {
+        btnRevokeAll.textContent = zh ? "撤销全部授权" : "Revoke All";
+      }
+    }
+
     const kvLan = document.getElementById("kv-lan");
     if (kvLan) kvLan.textContent = s.lan_ip || (zh ? "未检测到" : "Not detected");
     const kvTs = document.getElementById("kv-ts");
@@ -101,7 +165,7 @@
     if (kvTokenRow && kvToken) {
       if (s.pairing_token) {
         kvTokenRow.hidden = false;
-        kvToken.textContent = s.pairing_token;
+        kvToken.textContent = isShielded ? "••••••••••••••••" : s.pairing_token;
       } else {
         kvTokenRow.hidden = true;
       }
@@ -110,6 +174,8 @@
     if (btnRotateToken) {
       btnRotateToken.hidden = !s.can_rotate_pairing_token;
     }
+
+    renderViewerHub(s, zh);
 
     const pill = document.getElementById("status-pill");
     const pillText = document.getElementById("status-pill-text");
@@ -229,6 +295,207 @@
     }
   }
 
+  function renderViewerHub(s, zh) {
+    const slots = Array.isArray(s.active_viewer_slots) ? s.active_viewer_slots : [];
+    const saved = Array.isArray(s.saved_hosts) ? s.saved_hosts : [];
+    const discovered = Array.isArray(s.discovered_hosts) ? s.discovered_hosts : [];
+
+    const navBadge = document.getElementById("nav-viewer-badge");
+    if (navBadge) {
+      navBadge.hidden = slots.length === 0;
+      navBadge.textContent = String(slots.length);
+    }
+    const openWinBtn = document.getElementById("btn-viewer-open-win");
+    if (openWinBtn) openWinBtn.hidden = slots.length === 0;
+
+    // Active multi-host sessions
+    const activeCard = document.getElementById("viewer-active-card");
+    const activeCount = document.getElementById("viewer-active-count");
+    const activeList = document.getElementById("viewer-active-list");
+    if (activeCard && activeList) {
+      activeCard.hidden = slots.length === 0;
+      if (activeCount) {
+        activeCount.textContent = zh ? `${slots.length} 台活跃` : `${slots.length} Active`;
+      }
+      activeList.replaceChildren();
+      slots.forEach((slot) => {
+        const row = document.createElement("div");
+        row.className = "viewer-row";
+        const left = document.createElement("div");
+        left.className = "viewer-row-left";
+        const titleRow = document.createElement("div");
+        titleRow.className = "viewer-host-title-row";
+        const nameEl = document.createElement("span");
+        nameEl.className = "viewer-host-name";
+        nameEl.textContent = slot.name || "Remote PC";
+        const osBadge = document.createElement("span");
+        osBadge.className = "badge subtle";
+        osBadge.textContent = formatHostOsBadge(slot.host_os);
+        const stateBadge = document.createElement("span");
+        stateBadge.className = slot.is_active ? "badge green" : "badge";
+        stateBadge.textContent = slot.is_connecting
+          ? (zh ? "连接中" : "Connecting")
+          : (slot.is_active ? (zh ? "当前前台" : "Active") : (zh ? "后台温备" : "Standby"));
+        titleRow.append(nameEl, osBadge, stateBadge);
+
+        const sub = document.createElement("div");
+        sub.className = "viewer-host-sub";
+        const tel = [];
+        if (slot.live_fps > 0) tel.push(`${slot.live_fps} FPS`);
+        if (slot.live_rtt_ms) tel.push(`${slot.live_rtt_ms} ms`);
+        sub.textContent = tel.join(" · ") || (zh ? "已建立 mTLS 1.3 QUIC 加密隧道" : "Encrypted QUIC session");
+        left.append(titleRow, sub);
+
+        const right = document.createElement("div");
+        right.className = "inline-actions";
+        const btnSwitch = document.createElement("button");
+        btnSwitch.type = "button";
+        btnSwitch.className = "btn secondary btn-xs";
+        btnSwitch.textContent = slot.is_active ? (zh ? "切回窗口" : "Focus") : (zh ? "切换到此主机" : "Switch");
+        btnSwitch.addEventListener("click", () => {
+          postToHost({ type: "viewer_switch_slot", slot_id: slot.id });
+        });
+        const btnDisc = document.createElement("button");
+        btnDisc.type = "button";
+        btnDisc.className = "btn danger btn-xs";
+        btnDisc.textContent = zh ? "断开" : "End";
+        btnDisc.addEventListener("click", () => {
+          postToHost({ type: "viewer_disconnect_slot", slot_id: slot.id });
+        });
+        right.append(btnSwitch, btnDisc);
+        row.append(left, right);
+        activeList.appendChild(row);
+      });
+    }
+
+    // Saved hosts grid
+    const savedCount = document.getElementById("viewer-saved-count");
+    const savedEmpty = document.getElementById("viewer-saved-empty");
+    const savedGrid = document.getElementById("viewer-saved-grid");
+    if (savedCount) savedCount.textContent = zh ? `${saved.length} 台` : `${saved.length}`;
+    if (savedEmpty) savedEmpty.hidden = saved.length > 0;
+    if (savedGrid) {
+      savedGrid.hidden = saved.length === 0;
+      savedGrid.replaceChildren();
+      saved.forEach((host) => {
+        const card = document.createElement("div");
+        card.className = "viewer-host-card";
+
+        const top = document.createElement("div");
+        top.className = "viewer-host-top";
+        const info = document.createElement("div");
+        const titleRow = document.createElement("div");
+        titleRow.className = "viewer-host-title-row";
+        const nameEl = document.createElement("span");
+        nameEl.className = "viewer-host-name";
+        nameEl.textContent = host.name || "Remote PC";
+        const osEl = document.createElement("span");
+        osEl.className = "badge subtle";
+        osEl.textContent = formatHostOsBadge(host.host_os);
+        titleRow.append(nameEl, osEl);
+        const subEl = document.createElement("div");
+        subEl.className = "viewer-host-sub";
+        subEl.textContent = formatSavedSubtitle(host);
+        info.append(titleRow, subEl);
+        top.appendChild(info);
+
+        const bottom = document.createElement("div");
+        bottom.className = "viewer-host-bottom";
+        const leftActions = document.createElement("div");
+        leftActions.className = "inline-actions";
+        const btnEdit = document.createElement("button");
+        btnEdit.type = "button";
+        btnEdit.className = "btn ghost btn-xs";
+        btnEdit.textContent = zh ? "编辑" : "Edit";
+        btnEdit.addEventListener("click", () => {
+          editingSavedHostId = host.id;
+          document.getElementById("v-name").value = host.name || "";
+          const addrs = [];
+          if (host.lan_ip) addrs.push(`${host.lan_ip}:${host.port || 47890}`);
+          if (host.tailscale_ip) addrs.push(`${host.tailscale_ip}:${host.port || 47890}`);
+          document.getElementById("v-addr").value = addrs.join(", ");
+          document.getElementById("v-token").value = host.pairing_token || "";
+          document.getElementById("v-p2p").value = host.p2p_endpoint_id || "";
+          document.getElementById("v-mode").value = host.display_mode || "auto";
+          const manualCard = document.getElementById("viewer-manual-card");
+          if (manualCard) manualCard.hidden = false;
+        });
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "btn danger btn-xs";
+        btnDel.textContent = zh ? "删除" : "Delete";
+        btnDel.addEventListener("click", () => {
+          postToHost({ type: "viewer_delete_saved", id: host.id });
+        });
+        leftActions.append(btnEdit, btnDel);
+
+        const btnConn = document.createElement("button");
+        btnConn.type = "button";
+        btnConn.className = "btn primary btn-xs";
+        btnConn.textContent = zh ? "连接" : "Connect";
+        btnConn.addEventListener("click", () => {
+          postToHost({ type: "viewer_connect_saved", id: host.id });
+        });
+        bottom.append(leftActions, btnConn);
+        card.append(top, bottom);
+        savedGrid.appendChild(card);
+      });
+    }
+
+    // mDNS LAN discovery list
+    const mdnsBadge = document.getElementById("viewer-mdns-badge");
+    const mdnsEmpty = document.getElementById("viewer-mdns-empty");
+    const mdnsList = document.getElementById("viewer-mdns-list");
+    if (mdnsBadge) {
+      mdnsBadge.className = discovered.length > 0 ? "badge green" : "badge subtle";
+      mdnsBadge.textContent = discovered.length > 0
+        ? (zh ? `${discovered.length} 台在线` : `${discovered.length} Online`)
+        : (zh ? "扫描中" : "Scanning");
+    }
+    if (mdnsEmpty) mdnsEmpty.hidden = discovered.length > 0;
+    if (mdnsList) {
+      mdnsList.hidden = discovered.length === 0;
+      mdnsList.replaceChildren();
+      discovered.forEach((d) => {
+        const row = document.createElement("div");
+        row.className = "viewer-row";
+        const left = document.createElement("div");
+        left.className = "viewer-row-left";
+        const titleRow = document.createElement("div");
+        titleRow.className = "viewer-host-title-row";
+        const nameEl = document.createElement("span");
+        nameEl.className = "viewer-host-name";
+        nameEl.textContent = d.name || d.lan_ip;
+        const osEl = document.createElement("span");
+        osEl.className = "badge subtle";
+        osEl.textContent = formatHostOsBadge(d.host_os);
+        titleRow.append(nameEl, osEl);
+        const subEl = document.createElement("div");
+        subEl.className = "viewer-host-sub";
+        subEl.textContent = `${d.lan_ip || d.tailscale_ip}:${d.port || 47890}`;
+        left.append(titleRow, subEl);
+
+        const btnConn = document.createElement("button");
+        btnConn.type = "button";
+        btnConn.className = "btn secondary btn-xs";
+        btnConn.textContent = zh ? "连接" : "Connect";
+        btnConn.addEventListener("click", () => {
+          postToHost({
+            type: "viewer_connect_discovered",
+            name: d.name || d.lan_ip || "Remote PC",
+            host_os: d.host_os || "unknown",
+            lan_ip: d.lan_ip || "",
+            tailscale_ip: d.tailscale_ip || "",
+            port: d.port || 47890,
+            fingerprint: d.fingerprint || "",
+          });
+        });
+        row.append(left, btnConn);
+        mdnsList.appendChild(row);
+      });
+    }
+  }
+
   function renderUpdateOutcome(outcome) {
     const el = document.getElementById("update-status");
     const btnInstall = document.getElementById("btn-install-update");
@@ -291,6 +558,85 @@
       postToHost({ type: "rotate_pairing_token" });
     });
   }
+  const btnRevealQr = document.getElementById("btn-reveal-qr");
+  if (btnRevealQr) {
+    btnRevealQr.addEventListener("click", () => {
+      qrRevealed = true;
+      armQrAutoShield();
+      if (currentState) renderState(currentState);
+    });
+  }
+  const btnHideQr = document.getElementById("btn-hide-qr");
+  if (btnHideQr) {
+    btnHideQr.addEventListener("click", () => {
+      qrRevealed = false;
+      clearTimeout(qrAutoShieldTimer);
+      if (currentState) renderState(currentState);
+    });
+  }
+  const btnRevokeAll = document.getElementById("btn-revoke-all");
+  if (btnRevokeAll) {
+    btnRevokeAll.addEventListener("click", () => {
+      const zh = isZh();
+      if (!revokeArmed) {
+        revokeArmed = true;
+        btnRevokeAll.textContent = zh ? "再次点击确认撤销" : "Click again to confirm";
+        clearTimeout(revokeArmTimer);
+        revokeArmTimer = setTimeout(() => {
+          revokeArmed = false;
+          if (currentState) renderState(currentState);
+        }, 4000);
+        return;
+      }
+      revokeArmed = false;
+      clearTimeout(revokeArmTimer);
+      postToHost({ type: "revoke_all_authorized_peers" });
+    });
+  }
+  const btnViewerPaste = document.getElementById("btn-viewer-paste-connect");
+  if (btnViewerPaste) {
+    btnViewerPaste.addEventListener("click", () => {
+      postToHost({ type: "viewer_paste_pairing_and_connect" });
+    });
+  }
+  const btnViewerOpenWin = document.getElementById("btn-viewer-open-win");
+  if (btnViewerOpenWin) {
+    btnViewerOpenWin.addEventListener("click", () => {
+      postToHost({ type: "viewer_open_window" });
+    });
+  }
+  const btnViewerToggleManual = document.getElementById("btn-viewer-toggle-manual");
+  if (btnViewerToggleManual) {
+    btnViewerToggleManual.addEventListener("click", () => {
+      const card = document.getElementById("viewer-manual-card");
+      if (card) {
+        card.hidden = !card.hidden;
+        if (card.hidden) editingSavedHostId = null;
+      }
+    });
+  }
+  function submitManualViewerForm(connectNow) {
+    const payload = {
+      type: "viewer_save_manual",
+      id: editingSavedHostId,
+      name: document.getElementById("v-name").value.trim(),
+      address: document.getElementById("v-addr").value.trim(),
+      pairing_token: document.getElementById("v-token").value.trim(),
+      p2p_endpoint_id: document.getElementById("v-p2p").value.trim(),
+      display_mode: document.getElementById("v-mode").value || "auto",
+      connect_now: connectNow,
+    };
+    editingSavedHostId = null;
+    postToHost(payload);
+  }
+  const btnViewerSaveOnly = document.getElementById("btn-viewer-save-only");
+  if (btnViewerSaveOnly) {
+    btnViewerSaveOnly.addEventListener("click", () => submitManualViewerForm(false));
+  }
+  const btnViewerSaveConnect = document.getElementById("btn-viewer-save-connect");
+  if (btnViewerSaveConnect) {
+    btnViewerSaveConnect.addEventListener("click", () => submitManualViewerForm(true));
+  }
   const btnReturnWindows = document.getElementById("btn-return-windows");
   if (btnReturnWindows) {
     btnReturnWindows.addEventListener("click", () => {
@@ -331,6 +677,8 @@
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state_snapshot") {
         renderState(msg);
+      } else if (msg.type === "switch_tab" && msg.tab) {
+        switchTab(msg.tab);
       } else if (msg.type === "update_result") {
         renderUpdateOutcome(msg.outcome);
       } else if (msg.type === "toast") {

@@ -43,6 +43,13 @@
           <span class="nav-title" data-zh="配对与连接" data-en="Pairing & Status">配对与连接</span>
           <span class="nav-sub" data-zh="二维码、网络与显示器" data-en="QR, network & display">二维码、网络与显示器</span>
         </button>
+        <button class="nav-item" data-tab="viewer" type="button">
+          <span class="nav-title-row">
+            <span class="nav-title" data-zh="控制其他电脑" data-en="Remote Viewer">控制其他电脑</span>
+            <span id="nav-viewer-badge" class="nav-update-badge" hidden>0</span>
+          </span>
+          <span class="nav-sub" data-zh="直连 Windows / Mac 桌面" data-en="Control Windows & Mac">直连 Windows / Mac 桌面</span>
+        </button>
         <button class="nav-item" data-tab="settings" type="button">
           <span class="nav-title" data-zh="偏好设置" data-en="Settings">偏好设置</span>
           <span class="nav-sub" data-zh="自启动、剪贴板与中继" data-en="Startup, clipboard & relay">自启动、剪贴板与中继</span>
@@ -83,13 +90,22 @@
         <div class="pair-grid">
           <article class="card qr-card">
             <div class="card-head">
-              <span class="card-title" data-zh="配对二维码" data-en="PAIRING QR">配对二维码</span>
+              <span class="card-title" data-zh="一次性配对二维码" data-en="ONE-TIME PAIRING QR">一次性配对二维码</span>
               <span id="host-name-badge" class="badge">Windows PC</span>
             </div>
-            <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
+            <div class="qr-stage">
+              <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
+              <div id="qr-privacy-shield" class="qr-privacy-shield" hidden>
+                <div class="qr-shield-title" data-zh="配对二维码已自动保护" data-en="Pairing QR Shielded">配对二维码已自动保护</div>
+                <div id="qr-shield-sub" class="qr-shield-sub" data-zh="防止截屏意外泄露登录凭证" data-en="Protected against accidental screenshots">防止截屏意外泄露登录凭证</div>
+                <button id="btn-reveal-qr" class="btn primary" type="button" data-zh="显示一次性配对码" data-en="Reveal Pairing QR">显示一次性配对码</button>
+              </div>
+            </div>
+            <div class="qr-security-hint" data-zh="配对码仅一次有效，配对成功后自动刷新；请勿截屏分享" data-en="One-time pairing secret auto-rotates after pairing; do not share screenshots.">配对码仅一次有效，配对成功后自动刷新；请勿截屏分享</div>
             <div class="qr-actions">
               <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对 JSON" data-en="Copy Pairing JSON">复制配对 JSON</button>
-              <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="重置配对码" data-en="Rotate Token">重置配对码</button>
+              <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新配对码" data-en="Refresh Code">刷新配对码</button>
+              <button id="btn-hide-qr" class="btn ghost" type="button" hidden data-zh="隐藏二维码" data-en="Hide QR">隐藏二维码</button>
             </div>
           </article>
 
@@ -119,6 +135,13 @@
                 <div id="kv-token-row" class="kv-row" hidden>
                   <span class="kv-key" data-zh="配对码" data-en="Pairing Token">配对码</span>
                   <code id="kv-token" class="kv-val mono-truncate">--</code>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key" data-zh="已授权设备" data-en="Paired Devices">已授权设备</span>
+                  <div class="inline-kv-end">
+                    <span id="kv-peer-count" class="badge subtle">0 台</span>
+                    <button id="btn-revoke-all" class="btn danger btn-xs" type="button" hidden data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
+                  </div>
                 </div>
               </div>
               <div id="session-actions" class="session-actions" hidden>
@@ -150,6 +173,89 @@
             </article>
           </div>
         </div>
+      </section>
+
+      <!-- Panel 1.5: Remote Desktop Viewer (PC -> Windows / Mac) -->
+      <section id="panel-viewer" class="panel" hidden>
+        <header class="section-header viewer-header">
+          <div>
+            <div class="section-kicker" data-zh="WINDOWS → WINDOWS / MAC 桌面控制" data-en="WINDOWS → WINDOWS / MAC REMOTE DESKTOP">WINDOWS → WINDOWS / MAC 桌面控制</div>
+            <h1 data-zh="控制其他电脑" data-en="Control Remote Computers">控制其他电脑</h1>
+            <p data-zh="原生硬件低延迟解码 · 支持原生全屏 (F11) · 最多同时温备 4 台主机瞬切。" data-en="Native hardware video decode · Full screen (F11) · Up to 4 warm-standby hosts.">原生硬件低延迟解码 · 支持原生全屏 (F11) · 最多同时温备 4 台主机瞬切。</p>
+          </div>
+          <div class="viewer-header-actions">
+            <button id="btn-viewer-open-win" class="btn secondary" type="button" hidden data-zh="打开远程窗口" data-en="Open Viewer Window">打开远程窗口</button>
+            <button id="btn-viewer-paste-connect" class="btn primary" type="button" data-zh="粘贴配对码并连接" data-en="Paste Pairing &amp; Connect">粘贴配对码并连接</button>
+            <button id="btn-viewer-toggle-manual" class="btn ghost" type="button" data-zh="手动添加" data-en="Add Manually">手动添加</button>
+          </div>
+        </header>
+
+        <div id="viewer-active-card" class="card viewer-section" hidden>
+          <div class="card-head">
+            <span class="card-title" data-zh="正在连接的主机" data-en="ACTIVE SESSIONS">正在连接的主机</span>
+            <span id="viewer-active-count" class="badge green">0 台活跃</span>
+          </div>
+          <div id="viewer-active-list" class="viewer-list"></div>
+        </div>
+
+        <article class="card viewer-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="已保存的电脑" data-en="SAVED COMPUTERS">已保存的电脑</span>
+            <span id="viewer-saved-count" class="badge subtle">0 台</span>
+          </div>
+          <div id="viewer-saved-empty" class="viewer-empty" data-zh="在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。" data-en="Copy Pairing JSON on another Windows or Mac running Vela, then click Paste Pairing &amp; Connect above.">在另一台 Windows 或 Mac 的 Vela 中点击「复制配对 JSON」，再点右上角「粘贴配对码并连接」，连接后会自动保存。</div>
+          <div id="viewer-saved-grid" class="viewer-host-grid" hidden></div>
+        </article>
+
+        <article class="card viewer-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="局域网发现 (mDNS)" data-en="LAN DISCOVERY (mDNS)">局域网发现 (mDNS)</span>
+            <span id="viewer-mdns-badge" class="badge subtle" data-zh="扫描中" data-en="Scanning">扫描中</span>
+          </div>
+          <div id="viewer-mdns-empty" class="viewer-empty" data-zh="正在自动监听同一局域网内运行的 Vela Windows / macOS 主机…" data-en="Listening for Windows and macOS Vela hosts on your local network…">正在自动监听同一局域网内运行的 Vela Windows / macOS 主机…</div>
+          <div id="viewer-mdns-list" class="viewer-list" hidden></div>
+        </article>
+
+        <article id="viewer-manual-card" class="card viewer-section" hidden>
+          <div class="card-head">
+            <span class="card-title" data-zh="手动连接与保存" data-en="MANUAL CONNECTION">手动连接与保存</span>
+          </div>
+          <div class="viewer-form-grid">
+            <div class="field-row">
+              <label for="v-name" class="row-title" data-zh="备注名称" data-en="Display Name">备注名称</label>
+              <input id="v-name" type="text" class="text-input" placeholder="例如：办公室 Windows / MacBook Pro" />
+            </div>
+            <div class="field-row">
+              <label for="v-addr" class="row-title" data-zh="地址 (IP:端口)" data-en="Address (IP:Port)">地址 (IP:端口)</label>
+              <input id="v-addr" type="text" class="text-input mono-input" placeholder="192.168.1.86:47890" />
+            </div>
+            <div class="field-row">
+              <label for="v-token" class="row-title" data-zh="配对码（首次配对必填，已配对可留空）" data-en="Pairing Token (First-time only)">配对码（首次配对必填，已配对可留空）</label>
+              <input id="v-token" type="password" class="text-input mono-input" placeholder="粘贴目标电脑的一次性配对码" />
+            </div>
+            <div class="field-row">
+              <label for="v-p2p" class="row-title" data-zh="P2P Endpoint ID（可选）" data-en="P2P Endpoint ID (Optional)">P2P Endpoint ID（可选）</label>
+              <input id="v-p2p" type="text" class="text-input mono-input" placeholder="跨网直连 ID" />
+            </div>
+          </div>
+          <div class="viewer-form-footer">
+            <div class="field-row">
+              <label for="v-mode" class="row-title" data-zh="虚拟副屏分辨率策略" data-en="Display Scale Mode">虚拟副屏分辨率策略</label>
+              <select id="v-mode" class="text-input short">
+                <option value="auto">匹配本机比例（推荐）</option>
+                <option value="hd1080p">1080p · 100%</option>
+                <option value="uhd4k">4K 高清 · 200%</option>
+                <option value="qhd1440p">2K (1440p) · 100%</option>
+                <option value="native1x">自适应 · 100%</option>
+                <option value="retina2x">自适应高清 · 200%</option>
+              </select>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-viewer-save-only" class="btn ghost" type="button" data-zh="仅保存" data-en="Save Only">仅保存</button>
+              <button id="btn-viewer-save-connect" class="btn primary" type="button" data-zh="保存并连接" data-en="Save &amp; Connect">保存并连接</button>
+            </div>
+          </div>
+        </article>
       </section>
 
       <!-- Panel 2: Settings -->

@@ -1,0 +1,843 @@
+//! Hardware-accelerated Media Foundation HEVC & H.264 Video Decoder + GOP continuity gate
+//! for Windows Desktop Viewer.
+//!
+//! - Probes HEVC decoder availability (`probe_hevc_decoder_available()`) BEFORE sending `Hello`,
+//!   automatically negotiating `VideoCodec::H264` on Windows PCs lacking the Microsoft HEVC Video
+//!   Extension so users never experience a black screen.
+//! - Uses `IMFDXGIDeviceManager` bound to the viewer's D3D11 device so hardware DXVA2/D3D11
+//!   decoders output GPU-resident `ID3D11Texture2D` (NV12 / P010) directly into `ID3D11VideoProcessor`
+//!   with zero CPU pixel copies (and clean CPU-upload fallback if only a software MFT exists).
+
+use vela_protocol::{VideoCodec, VideoFrameHeader};
+
+/// Decision made by [`VideoContinuityGate`] before feeding an Annex-B frame to the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuityDecision {
+    Decode,
+    IgnoreStale,
+    NeedsKeyframe,
+}
+
+/// Pure-Rust strict `(gop_id, frame_id)` IPPP continuity gate (mirrors macOS `VelaHardwareVideoDecoder`).
+/// Never feeds an orphaned P-frame or broken reference chain into the hardware decoder.
+#[derive(Clone, Debug, Default)]
+pub struct VideoContinuityGate {
+    active_gop: u32,
+    last_frame_id: u32,
+    synced: bool,
+}
+
+impl VideoContinuityGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.active_gop = 0;
+        self.last_frame_id = 0;
+        self.synced = false;
+    }
+
+    pub fn evaluate(&mut self, header: &VideoFrameHeader) -> ContinuityDecision {
+        let is_kf = header.is_keyframe();
+        if !self.synced {
+            if is_kf {
+                self.active_gop = header.gop_id;
+                self.last_frame_id = header.frame_id;
+                self.synced = true;
+                return ContinuityDecision::Decode;
+            }
+            return ContinuityDecision::NeedsKeyframe;
+        }
+
+        if header.gop_id < self.active_gop {
+            return ContinuityDecision::IgnoreStale;
+        }
+
+        if header.gop_id > self.active_gop {
+            if is_kf {
+                self.active_gop = header.gop_id;
+                self.last_frame_id = header.frame_id;
+                return ContinuityDecision::Decode;
+            }
+            self.synced = false;
+            return ContinuityDecision::NeedsKeyframe;
+        }
+
+        // Same GOP
+        if is_kf {
+            if header.frame_id < self.last_frame_id {
+                return ContinuityDecision::IgnoreStale;
+            }
+            self.last_frame_id = header.frame_id;
+            return ContinuityDecision::Decode;
+        }
+
+        if header.frame_id <= self.last_frame_id {
+            return ContinuityDecision::IgnoreStale;
+        }
+        if header.frame_id != self.last_frame_id.wrapping_add(1) {
+            self.synced = false;
+            return ContinuityDecision::NeedsKeyframe;
+        }
+
+        self.last_frame_id = header.frame_id;
+        ContinuityDecision::Decode
+    }
+}
+
+/// Returns `true` when this Windows machine has an activatable Media Foundation HEVC decoder MFT
+/// (e.g. Microsoft HEVC Video Extension or GPU vendor MFT). Cached per process.
+pub fn probe_hevc_decoder_available() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        static HAS_HEVC: OnceLock<bool> = OnceLock::new();
+        *HAS_HEVC.get_or_init(win32::probe_hevc_decoder_win32)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Selects the optimal codec to advertise in `Hello.prefer_codec` on this Windows machine.
+pub fn preferred_client_video_codec() -> VideoCodec {
+    if probe_hevc_decoder_available() {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod win32 {
+    use super::{ContinuityDecision, VideoContinuityGate};
+    use anyhow::{Context, Result, anyhow};
+    use std::mem::ManuallyDrop;
+    use std::time::Instant;
+    use vela_protocol::{VideoCodec, VideoFrameHeader};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
+        D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DYNAMIC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFCollection, IMFDXGIBuffer,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+        MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown,
+        MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+    };
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::{GUID, Interface};
+
+    #[inline]
+    fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    #[inline]
+    fn unpack_u32_pair(val: u64) -> (u32, u32) {
+        ((val >> 32) as u32, (val & 0xFFFF_FFFF) as u32)
+    }
+
+    /// Result of decoding one remote Annex-B frame into a GPU D3D11 NV12/P010 texture.
+    pub struct DecodedGpuFrame {
+        pub texture: ID3D11Texture2D,
+        pub subresource: u32,
+        pub width: u32,
+        pub height: u32,
+        pub is_p010: bool,
+        pub is_hw_gpu: bool,
+        pub decode_us: u64,
+    }
+
+    pub enum DecodeOutcome {
+        Decoded(DecodedGpuFrame),
+        NoOutputYet,
+        IgnoredStale,
+        NeedsKeyframe,
+        Error(String),
+    }
+
+    fn collect_decoder_activates(codec: VideoCodec) -> Vec<(IMFActivate, bool)> {
+        let subtype: GUID = match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+        };
+        let in_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+
+        let mut out = Vec::new();
+        for (flags, is_hw) in [
+            (
+                MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
+                true,
+            ),
+            (
+                MFT_ENUM_FLAG(
+                    MFT_ENUM_FLAG_HARDWARE.0
+                        | MFT_ENUM_FLAG_ASYNCMFT.0
+                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
+                ),
+                true,
+            ),
+            (
+                MFT_ENUM_FLAG(
+                    MFT_ENUM_FLAG_SYNCMFT.0
+                        | MFT_ENUM_FLAG_ASYNCMFT.0
+                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
+                ),
+                false,
+            ),
+        ] {
+            let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            let res = unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    flags,
+                    Some(&in_info),
+                    None,
+                    &mut ptr,
+                    &mut count,
+                )
+            };
+            if res.is_ok() && count > 0 && !ptr.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, count as usize) };
+                for slot in slice.iter_mut() {
+                    if let Some(act) = slot.take() {
+                        out.push((act, is_hw));
+                    }
+                }
+            }
+            if !ptr.is_null() {
+                unsafe { CoTaskMemFree(Some(ptr.cast())) };
+            }
+        }
+        out
+    }
+
+    pub fn probe_hevc_decoder_win32() -> bool {
+        let co_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_ok();
+        let mut found = false;
+        if mf_ok {
+            for (act, _) in collect_decoder_activates(VideoCodec::Hevc) {
+                if unsafe { act.ActivateObject::<IMFTransform>() }.is_ok() {
+                    found = true;
+                    break;
+                }
+            }
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+        if co_ok {
+            unsafe { CoUninitialize() };
+        }
+        found
+    }
+
+    /// Stateful Media Foundation DXVA/D3D11 hardware video decoder for HEVC & H.264 Annex-B streams.
+    pub struct MfVideoDecoder {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        dxgi_manager: IMFDXGIDeviceManager,
+        mf_started: bool,
+        gate: VideoContinuityGate,
+
+        mft: Option<IMFTransform>,
+        active_codec: Option<VideoCodec>,
+        active_width: u32,
+        active_height: u32,
+        surface_width: u32,
+        surface_height: u32,
+        output_is_p010: bool,
+        output_stride: u32,
+        mft_provides_samples: bool,
+        d3d11_bound: bool,
+        is_hw_gpu: bool,
+
+        // Reusable CPU-upload fallback staging texture when MFT outputs system-memory NV12/P010.
+        upload_tex: Option<ID3D11Texture2D>,
+        upload_desc: (u32, u32, bool),
+    }
+
+    impl MfVideoDecoder {
+        pub fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .context("MFStartup failed for video decoder")?;
+
+            let mut reset_token: u32 = 0;
+            let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
+            unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt) }
+                .context("MFCreateDXGIDeviceManager failed for video decoder")?;
+            let dxgi_manager =
+                mgr_opt.ok_or_else(|| anyhow!("MFCreateDXGIDeviceManager returned null"))?;
+            unsafe { dxgi_manager.ResetDevice(&device, reset_token) }
+                .context("IMFDXGIDeviceManager::ResetDevice failed for video decoder")?;
+
+            Ok(Self {
+                device,
+                context,
+                dxgi_manager,
+                mf_started: true,
+                gate: VideoContinuityGate::new(),
+                mft: None,
+                active_codec: None,
+                active_width: 0,
+                active_height: 0,
+                surface_width: 0,
+                surface_height: 0,
+                output_is_p010: false,
+                output_stride: 0,
+                mft_provides_samples: false,
+                d3d11_bound: false,
+                is_hw_gpu: false,
+                upload_tex: None,
+                upload_desc: (0, 0, false),
+            })
+        }
+
+        pub fn reset(&mut self) {
+            self.gate.reset();
+            if let Some(ref mft) = self.mft {
+                unsafe {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                }
+            }
+        }
+
+        pub fn hard_reset(&mut self) {
+            self.gate.reset();
+            self.mft = None;
+            self.active_codec = None;
+            self.active_width = 0;
+            self.active_height = 0;
+            self.surface_width = 0;
+            self.surface_height = 0;
+            self.upload_tex = None;
+            self.upload_desc = (0, 0, false);
+        }
+
+        pub fn decode(&mut self, header: &VideoFrameHeader, payload: &[u8]) -> DecodeOutcome {
+            if payload.is_empty() {
+                return DecodeOutcome::NoOutputYet;
+            }
+            match self.gate.evaluate(header) {
+                ContinuityDecision::IgnoreStale => return DecodeOutcome::IgnoredStale,
+                ContinuityDecision::NeedsKeyframe => return DecodeOutcome::NeedsKeyframe,
+                ContinuityDecision::Decode => {}
+            }
+
+            let want_w = u32::from(header.width).max(64);
+            let want_h = u32::from(header.height).max(64);
+            let need_recreate = self.mft.is_none()
+                || self.active_codec != Some(header.codec)
+                || (header.is_keyframe()
+                    && (want_w != self.active_width || want_h != self.active_height));
+
+            if need_recreate {
+                if !header.is_keyframe() {
+                    self.gate.reset();
+                    return DecodeOutcome::NeedsKeyframe;
+                }
+                if let Err(err) =
+                    self.initialize_mft(header.codec, want_w, want_h, header.is_ten_bit())
+                {
+                    self.gate.reset();
+                    return DecodeOutcome::Error(format!("{err:#}"));
+                }
+            }
+
+            let t0 = Instant::now();
+            match self.process_annexb_frame(header, payload, t0) {
+                Ok(Some(frame)) => DecodeOutcome::Decoded(frame),
+                Ok(None) => DecodeOutcome::NoOutputYet,
+                Err(err) => {
+                    tracing::warn!("MF video decode error (requesting IDR): {err:#}");
+                    self.hard_reset();
+                    DecodeOutcome::Error(format!("{err:#}"))
+                }
+            }
+        }
+
+        fn initialize_mft(
+            &mut self,
+            codec: VideoCodec,
+            width: u32,
+            height: u32,
+            prefer_ten_bit: bool,
+        ) -> Result<()> {
+            self.mft = None;
+            self.d3d11_bound = false;
+            self.is_hw_gpu = false;
+
+            let candidates = collect_decoder_activates(codec);
+            let mut last_err = anyhow!("no Media Foundation video decoder MFT found for {codec:?}");
+
+            for (act, _hint_hw) in candidates {
+                let mft = match unsafe { act.ActivateObject::<IMFTransform>() } {
+                    Ok(m) => m,
+                    Err(e) => {
+                        last_err = anyhow!("ActivateObject failed: {e}");
+                        continue;
+                    }
+                };
+
+                // Skip async-only MFTs here if synchronous DXVA MFT is available; unlock if needed.
+                let mut is_d3d_aware = false;
+                if let Ok(attrs) = unsafe { mft.GetAttributes() } {
+                    if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0
+                        && unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }.is_err()
+                    {
+                        continue;
+                    }
+                    let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+                    is_d3d_aware = unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) != 0;
+                }
+
+                if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                    let v = VARIANT::from(true);
+                    unsafe {
+                        let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v);
+                    }
+                }
+
+                let mut d3d11_bound = false;
+                if is_d3d_aware {
+                    let mgr_ptr = self.dxgi_manager.as_raw() as usize;
+                    if unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_ptr) }.is_ok() {
+                        d3d11_bound = true;
+                    }
+                }
+
+                // Configure input media type (HEVC / H264 Annex-B).
+                let in_type = unsafe { MFCreateMediaType() }?;
+                let subtype = match codec {
+                    VideoCodec::H264 => MFVideoFormat_H264,
+                    VideoCodec::Hevc => MFVideoFormat_HEVC,
+                };
+                unsafe {
+                    in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    in_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                    in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
+                    in_type
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                }
+                if let Err(e) = unsafe { mft.SetInputType(0, &in_type, 0) } {
+                    last_err = anyhow!("SetInputType({codec:?}) failed: {e}");
+                    continue;
+                }
+
+                if let Err(e) = Self::select_output_type(&mft, prefer_ten_bit) {
+                    last_err = e;
+                    continue;
+                }
+
+                let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
+                let provides = (out_info.dwFlags
+                    & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                    != 0;
+
+                unsafe {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                }
+
+                let (out_w, out_h, is_p010, stride) = Self::inspect_current_output_type(&mft)
+                    .unwrap_or((width, height, prefer_ten_bit, width));
+
+                self.mft = Some(mft);
+                self.active_codec = Some(codec);
+                self.active_width = width;
+                self.active_height = height;
+                self.surface_width = out_w.max(width);
+                self.surface_height = out_h.max(height);
+                self.output_is_p010 = is_p010;
+                self.output_stride = stride;
+                self.mft_provides_samples = provides;
+                self.d3d11_bound = d3d11_bound;
+                self.is_hw_gpu = d3d11_bound;
+
+                tracing::info!(
+                    "Vela Windows Viewer MF decoder ready: codec={codec:?} {}x{} d3d11_hw={} p010={} provides_samples={}",
+                    self.active_width,
+                    self.active_height,
+                    self.d3d11_bound,
+                    self.output_is_p010,
+                    self.mft_provides_samples
+                );
+                return Ok(());
+            }
+
+            Err(last_err)
+        }
+
+        fn select_output_type(mft: &IMFTransform, prefer_ten_bit: bool) -> Result<()> {
+            let preferred_order: [GUID; 2] = if prefer_ten_bit {
+                [MFVideoFormat_P010, MFVideoFormat_NV12]
+            } else {
+                [MFVideoFormat_NV12, MFVideoFormat_P010]
+            };
+
+            let mut available: Vec<(GUID, IMFMediaType)> = Vec::new();
+            let mut idx = 0u32;
+            while let Ok(mt) = unsafe { mft.GetOutputAvailableType(0, idx) } {
+                if let Ok(sub) = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) } {
+                    available.push((sub, mt));
+                }
+                idx += 1;
+                if idx > 32 {
+                    break;
+                }
+            }
+
+            for target_guid in preferred_order {
+                if let Some((_, mt)) = available.iter().find(|(g, _)| *g == target_guid)
+                    && unsafe { mft.SetOutputType(0, mt, 0) }.is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("MF decoder exposes neither NV12 nor P010 output format")
+        }
+
+        fn inspect_current_output_type(mft: &IMFTransform) -> Result<(u32, u32, bool, u32)> {
+            let mt = unsafe { mft.GetOutputCurrentType(0) }?;
+            let sub = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }?;
+            let is_p010 = sub == MFVideoFormat_P010;
+            let (w, h) = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }
+                .map(unpack_u32_pair)
+                .unwrap_or((1920, 1080));
+            let default_stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+                .map(|v| (v as i32).unsigned_abs())
+                .unwrap_or_else(|_| if is_p010 { w * 2 } else { w });
+            Ok((w.max(2), h.max(2), is_p010, default_stride.max(w)))
+        }
+
+        fn process_annexb_frame(
+            &mut self,
+            header: &VideoFrameHeader,
+            payload: &[u8],
+            t0: Instant,
+        ) -> Result<Option<DecodedGpuFrame>> {
+            let mft = self
+                .mft
+                .as_ref()
+                .ok_or_else(|| anyhow!("MF video decoder not initialized"))?
+                .clone();
+
+            let sample = unsafe { MFCreateSample() }?;
+            let buf = unsafe { MFCreateMemoryBuffer(payload.len() as u32) }?;
+            let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+            unsafe {
+                buf.Lock(&mut dst_ptr, None, None)?;
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), dst_ptr, payload.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(payload.len() as u32)?;
+                sample.AddBuffer(&buf)?;
+                let pts_100ns = (header.pts_us as i64).saturating_mul(10);
+                let _ = sample.SetSampleTime(pts_100ns);
+            }
+
+            // Feed input sample (draining first if MFT reports MF_E_NOTACCEPTING).
+            let mut latest_output: Option<IMFSample> = None;
+            let in_res = unsafe { mft.ProcessInput(0, &sample, 0) };
+            if let Err(err) = in_res {
+                if err.code() == MF_E_NOTACCEPTING {
+                    if let Some(s) = self.drain_outputs(&mft, header.is_ten_bit())? {
+                        latest_output = Some(s);
+                    }
+                    unsafe { mft.ProcessInput(0, &sample, 0) }
+                        .context("MF ProcessInput failed after drain")?;
+                } else {
+                    return Err(err).context("MF ProcessInput failed");
+                }
+            }
+
+            if let Some(s) = self.drain_outputs(&mft, header.is_ten_bit())? {
+                latest_output = Some(s);
+            }
+
+            let Some(out_sample) = latest_output else {
+                return Ok(None);
+            };
+
+            let (texture, subresource, is_hw_gpu) = self.extract_gpu_texture(&out_sample)?;
+            let disp_w = u32::from(header.width).clamp(2, self.surface_width.max(2));
+            let disp_h = u32::from(header.height).clamp(2, self.surface_height.max(2));
+
+            Ok(Some(DecodedGpuFrame {
+                texture,
+                subresource,
+                width: disp_w,
+                height: disp_h,
+                is_p010: self.output_is_p010,
+                is_hw_gpu,
+                decode_us: t0.elapsed().as_micros() as u64,
+            }))
+        }
+
+        fn drain_outputs(
+            &mut self,
+            mft: &IMFTransform,
+            prefer_ten_bit: bool,
+        ) -> Result<Option<IMFSample>> {
+            let mut latest: Option<IMFSample> = None;
+            for _ in 0..8 {
+                let mut out_sample_opt: Option<IMFSample> = if self.mft_provides_samples {
+                    None
+                } else {
+                    let info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
+                    let min_size = info.cbSize.max(
+                        self.surface_width
+                            .saturating_mul(self.surface_height)
+                            .saturating_mul(if self.output_is_p010 { 3 } else { 2 }),
+                    );
+                    let s = unsafe { MFCreateSample() }?;
+                    let b = unsafe { MFCreateMemoryBuffer(min_size) }?;
+                    unsafe { s.AddBuffer(&b)? };
+                    Some(s)
+                };
+
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(out_sample_opt.take()),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None::<IMFCollection>),
+                }];
+                let mut status: u32 = 0;
+                let res = unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
+
+                // Always release pEvents and extract pSample cleanly to avoid COM leaks.
+                let produced_sample = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
+                let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
+
+                match res {
+                    Ok(()) => {
+                        if let Some(s) = produced_sample {
+                            latest = Some(s);
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        break;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        Self::select_output_type(mft, prefer_ten_bit)?;
+                        let (w, h, is_p010, stride) = Self::inspect_current_output_type(mft)?;
+                        self.surface_width = w;
+                        self.surface_height = h;
+                        self.output_is_p010 = is_p010;
+                        self.output_stride = stride;
+                        let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
+                        self.mft_provides_samples = (out_info.dwFlags
+                            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                            != 0;
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("MF ProcessOutput failed"),
+                }
+            }
+            Ok(latest)
+        }
+
+        fn extract_gpu_texture(
+            &mut self,
+            sample: &IMFSample,
+        ) -> Result<(ID3D11Texture2D, u32, bool)> {
+            let buffer: IMFMediaBuffer = unsafe { sample.GetBufferByIndex(0) }?;
+
+            // Fast zero-copy path: hardware DXVA/D3D11 MFT returned an IMFDXGIBuffer directly!
+            if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>() {
+                let mut tex_opt: Option<ID3D11Texture2D> = None;
+                let res = unsafe {
+                    dxgi_buf.GetResource(&ID3D11Texture2D::IID, (&raw mut tex_opt).cast())
+                };
+                if res.is_ok()
+                    && let Some(tex) = tex_opt
+                {
+                    let sub = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { tex.GetDesc(&mut desc) };
+                    self.output_is_p010 = desc.Format == DXGI_FORMAT_P010;
+                    self.surface_width = desc.Width;
+                    self.surface_height = desc.Height;
+                    return Ok((tex, sub, true));
+                }
+            }
+
+            // Software MFT fallback: copy NV12/P010 plane bytes into a reusable dynamic D3D11 texture.
+            let w = self.surface_width.max(2) & !1;
+            let h = self.surface_height.max(2) & !1;
+            let is_p010 = self.output_is_p010;
+            if self.upload_tex.is_none() || self.upload_desc != (w, h, is_p010) {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: if is_p010 {
+                        DXGI_FORMAT_P010
+                    } else {
+                        DXGI_FORMAT_NV12
+                    },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_DECODER.0) as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                };
+                // Some GPUs disallow DYNAMIC + BIND_DECODER; retry with SHADER_RESOURCE-only if needed.
+                let mut tex_opt: Option<ID3D11Texture2D> = None;
+                if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err()
+                {
+                    let mut desc2 = desc;
+                    desc2.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                    unsafe {
+                        self.device
+                            .CreateTexture2D(&desc2, None, Some(&mut tex_opt))
+                    }
+                    .context("CreateTexture2D failed for SW NV12 upload")?;
+                }
+                self.upload_tex = tex_opt;
+                self.upload_desc = (w, h, is_p010);
+            }
+
+            let tex = self
+                .upload_tex
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing SW upload texture"))?
+                .clone();
+
+            let mut src_ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len: u32 = 0;
+            unsafe { buffer.Lock(&mut src_ptr, None, Some(&mut cur_len)) }?;
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_res = unsafe {
+                self.context
+                    .Map(&tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            };
+            if map_res.is_ok() && !mapped.pData.is_null() {
+                let row_bytes = if is_p010 { w * 2 } else { w } as usize;
+                let src_stride = (self.output_stride as usize).max(row_bytes);
+                let dst_stride = mapped.RowPitch as usize;
+                let total_rows = (h + h / 2) as usize;
+                let avail = cur_len as usize;
+                for r in 0..total_rows {
+                    let src_off = r * src_stride;
+                    if src_off + row_bytes > avail {
+                        break;
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_ptr.add(src_off),
+                            mapped.pData.cast::<u8>().add(r * dst_stride),
+                            row_bytes,
+                        );
+                    }
+                }
+                unsafe { self.context.Unmap(&tex, 0) };
+            }
+            unsafe {
+                let _ = buffer.Unlock();
+            }
+
+            Ok((tex, 0, false))
+        }
+    }
+
+    impl Drop for MfVideoDecoder {
+        fn drop(&mut self) {
+            self.mft = None;
+            self.upload_tex = None;
+            if self.mf_started {
+                unsafe {
+                    let _ = MFShutdown();
+                }
+                self.mf_started = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vela_protocol::VIDEO_FLAG_KEYFRAME;
+
+    fn hdr(gop: u32, frame: u32, keyframe: bool) -> VideoFrameHeader {
+        VideoFrameHeader {
+            gop_id: gop,
+            frame_id: frame,
+            pts_us: u64::from(frame) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+        }
+    }
+
+    #[test]
+    fn continuity_gate_enforces_ippp_order_and_gop_fencing() {
+        let mut gate = VideoContinuityGate::new();
+        // Before first IDR, P-frames request keyframe
+        assert_eq!(
+            gate.evaluate(&hdr(1, 2, false)),
+            ContinuityDecision::NeedsKeyframe
+        );
+        // IDR syncs GOP 1
+        assert_eq!(gate.evaluate(&hdr(1, 10, true)), ContinuityDecision::Decode);
+        // Sequential P-frames decode cleanly
+        assert_eq!(
+            gate.evaluate(&hdr(1, 11, false)),
+            ContinuityDecision::Decode
+        );
+        assert_eq!(
+            gate.evaluate(&hdr(1, 12, false)),
+            ContinuityDecision::Decode
+        );
+        // Duplicate/older frame ignored
+        assert_eq!(
+            gate.evaluate(&hdr(1, 11, false)),
+            ContinuityDecision::IgnoreStale
+        );
+        // Gap (missing frame 13) triggers NeedsKeyframe instead of corrupted decode
+        assert_eq!(
+            gate.evaluate(&hdr(1, 14, false)),
+            ContinuityDecision::NeedsKeyframe
+        );
+        // Next GOP IDR recovers immediately
+        assert_eq!(gate.evaluate(&hdr(2, 15, true)), ContinuityDecision::Decode);
+        // Stale GOP 1 frame ignored
+        assert_eq!(
+            gate.evaluate(&hdr(1, 13, false)),
+            ContinuityDecision::IgnoreStale
+        );
+    }
+}

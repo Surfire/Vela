@@ -3,8 +3,8 @@
 //! `FastInputPacket` (`0x05`) binary pointer/scroll/stylus events, `SwitchSpace`, and `PinchZoom`.
 
 use crate::keymap::{
-    TranslatedKeyChord, is_extended_vk, pinch_zoom_chord, switch_space_chord, translate_key_chord,
-    vk,
+    KeyTranslationMode, TranslatedKeyChord, is_extended_vk, pinch_zoom_chord, switch_space_chord,
+    translate_key_chord, translate_key_chord_with_mode, vk,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -53,11 +53,20 @@ pub struct KeyboardStateTracker {
     explicit_modifiers: HashSet<u16>,
     held_keys: HashMap<u16, HeldKeyEntry>,
     synthesized_mod_counts: HashMap<u16, usize>,
+    translation_mode: KeyTranslationMode,
 }
 
 impl KeyboardStateTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_translation_mode(&mut self, mode: KeyTranslationMode) {
+        self.translation_mode = mode;
+    }
+
+    pub fn translation_mode(&self) -> KeyTranslationMode {
+        self.translation_mode
     }
 
     fn is_modifier_physically_down(&self, mod_vk: u16) -> bool {
@@ -108,7 +117,9 @@ impl KeyboardStateTracker {
             }
         }
 
-        let Some(chord) = translate_key_chord(mac_keycode, modifiers) else {
+        let Some(chord) =
+            translate_key_chord_with_mode(mac_keycode, modifiers, self.translation_mode)
+        else {
             return actions;
         };
 
@@ -241,6 +252,18 @@ pub fn release_all_held_keys() {
     }
 }
 
+/// Switches the active keyboard chord translation policy (Windows-native vs macOS-adaptive).
+pub fn set_key_translation_mode(mode: KeyTranslationMode) {
+    #[cfg(windows)]
+    {
+        windows_impl::set_key_translation_mode_win32(mode);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+    }
+}
+
 enum InputWorkerCmd {
     Input {
         event: InputEvent,
@@ -257,6 +280,7 @@ enum InputWorkerCmd {
         mime: String,
         bytes: Vec<u8>,
     },
+    SetKeyTranslationMode(KeyTranslationMode),
     ReleaseAllKeys,
     Shutdown,
 }
@@ -315,6 +339,9 @@ impl Win32InputWorker {
                             {
                                 tracing::warn!("write_clipboard_image_transient failed: {err:#}");
                             }
+                        }
+                        InputWorkerCmd::SetKeyTranslationMode(mode) => {
+                            set_key_translation_mode(mode);
                         }
                         InputWorkerCmd::ReleaseAllKeys => {
                             release_all_held_keys();
@@ -375,6 +402,10 @@ impl Win32InputWorker {
 
     pub fn send_clipboard_image(&self, mime: String, bytes: Vec<u8>) {
         let _ = self.tx.send(InputWorkerCmd::ClipboardImage { mime, bytes });
+    }
+
+    pub fn set_key_translation_mode(&self, mode: KeyTranslationMode) {
+        let _ = self.tx.send(InputWorkerCmd::SetKeyTranslationMode(mode));
     }
 
     pub fn release_all_keys(&self) {
@@ -790,6 +821,12 @@ mod windows_impl {
             .map(|mut tracker| tracker.release_all())
             .unwrap_or_default();
         send_key_actions(&actions);
+    }
+
+    pub fn set_key_translation_mode_win32(mode: super::KeyTranslationMode) {
+        if let Ok(mut tracker) = keyboard_state().lock() {
+            tracker.set_translation_mode(mode);
+        }
     }
 
     fn virtual_desktop_rect() -> (i32, i32, i32, i32) {

@@ -4,6 +4,7 @@ pub const CMD_TRAY_SHOW: u16 = 2001;
 pub const CMD_TRAY_COPY_PAIRING: u16 = 2002;
 pub const CMD_TRAY_CHECK_UPDATES: u16 = 2003;
 pub const CMD_TRAY_QUIT: u16 = 2004;
+pub const CMD_TRAY_OPEN_VIEWER: u16 = 2005;
 
 /// Dynamic status rendered into the Windows system tray context menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +301,11 @@ pub fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
         TrayMenuEntry::Item {
             id: CMD_TRAY_SHOW,
             label: pick("打开 Vela Host", "Open Vela Host"),
+            enabled: true,
+        },
+        TrayMenuEntry::Item {
+            id: CMD_TRAY_OPEN_VIEWER,
+            label: pick("连接其他电脑…", "Connect to Computer…"),
             enabled: true,
         },
         TrayMenuEntry::Item {

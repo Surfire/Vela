@@ -474,6 +474,7 @@ private struct VelaNetworkSettingsTab: View {
     @ObservedObject var model: VelaMenuBarViewModel
     @State private var showTailscaleGuide = false
     @State private var showP2PAdvanced = false
+    @State private var showRevokeConfirm = false
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
@@ -638,96 +639,153 @@ private struct VelaNetworkSettingsTab: View {
             }
 
             // QR & TLS Fingerprint Card
-            VelaEditorialCard(title: "mTLS 1.3 证书配对", icon: "qrcode") {
-                HStack(alignment: .top, spacing: 14) {
-                    if let qr = model.qrImage {
-                        Image(nsImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 112, height: 112)
-                            .padding(7)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(palette.wellBorder, lineWidth: 1)
-                            )
+            pairingSecurityCard
+                .alert("确认撤销全部已授权设备？", isPresented: $showRevokeConfirm) {
+                    Button("取消", role: .cancel) {}
+                    Button("立即撤销并刷新配对码", role: .destructive) {
+                        model.revokeAllAuthorizedPeers()
                     }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("SHA-256 证书指纹")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.inkTertiary)
-
-                        Text(model.fingerprint)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(palette.inkPrimary)
-                            .textSelection(.enabled)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-                        HStack(spacing: 8) {
-                            Button {
-                                model.copyPairingJSON()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 10.5))
-                                    Text("复制配对码")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                model.copyFingerprint()
-                            } label: {
-                                Text("复制指纹")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(palette.inkPrimary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
-                                    .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .strokeBorder(palette.wellBorder, lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                model.rotatePairingToken()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                        .font(.system(size: 10))
-                                    Text("重置配对码")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(palette.inkPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(palette.wellBorder, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if let fb = model.feedbackText {
-                            Text(fb)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(palette.green)
-                        }
-                    }
+                } message: {
+                    Text("将立即断开当前连接、清空全部 \(model.authorizedPeerCount) 台已配对设备凭证，并生成新的配对二维码。之后您的设备需重新扫码配对。")
                 }
+        }
+    }
+
+    @ViewBuilder
+    private var pairingSecurityCard: some View {
+        let isShielded = model.authorizedPeerCount > 0 && !model.isSettingsQRRevealed
+        VelaEditorialCard(
+            title: "mTLS 1.3 一次性证书配对",
+            icon: "qrcode",
+            trailing: {
+                VelaStatusPill(
+                    text: "已授权 \(model.authorizedPeerCount) 台",
+                    tone: model.authorizedPeerCount > 0 ? .green : .neutral
+                )
+            }
+        ) {
+            HStack(alignment: .top, spacing: 14) {
+                if let qr = model.qrImage {
+                    qrShieldPreview(qr: qr, isShielded: isShielded)
+                }
+                pairingSecurityDetails
+            }
+        }
+    }
+
+    private func qrShieldPreview(qr: NSImage, isShielded: Bool) -> some View {
+        ZStack {
+            Image(nsImage: qr)
+                .interpolation(.none)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 112, height: 112)
+                .padding(7)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .blur(radius: isShielded ? 9 : 0)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(palette.wellBorder, lineWidth: 1)
+                )
+
+            if isShielded {
+                VStack(spacing: 5) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("已防截屏保护")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                    Button("点击显示") {
+                        model.revealSettingsQRTemporarily()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(palette.primaryCtaFill, in: Capsule())
+                }
+                .frame(width: 126, height: 126)
+                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+        }
+    }
+
+    private var pairingSecurityDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("SHA-256 证书指纹")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.inkTertiary)
+
+            Text(model.fingerprint)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(palette.inkPrimary)
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            Text("一次性配对码在配对成功后自动刷新；若误将二维码截屏发群，可立即刷新配对码或撤销全部已授权设备。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(palette.amber)
+
+            HStack(spacing: 8) {
+                Button {
+                    model.copyPairingJSON()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10.5))
+                        Text("复制配对码")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.rotatePairingToken()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10))
+                        Text("刷新配对码")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(palette.inkPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(palette.wellBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if model.authorizedPeerCount > 0 {
+                    Button {
+                        showRevokeConfirm = true
+                    } label: {
+                        Text("撤销全部授权")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.red)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.redSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let fb = model.feedbackText {
+                Text(fb)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.green)
             }
         }
     }

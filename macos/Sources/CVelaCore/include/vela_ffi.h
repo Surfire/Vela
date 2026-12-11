@@ -99,6 +99,17 @@ size_t vela_server_rotate_pairing_token(
     size_t out_len
 );
 
+/// Returns the number of persistently enrolled client devices in `authorized_clients.json`.
+size_t vela_server_authorized_peer_count(const VelaServerHandle *handle);
+
+/// Emergency security reset: revokes all persistently enrolled clients, closes any active
+/// session immediately, and rotates the host pairing token.
+size_t vela_server_revoke_all_peers(
+    const VelaServerHandle *handle,
+    char *out_buf,
+    size_t out_len
+);
+
 /// Enables or disables mutual peer authentication enforcement on this server handle.
 bool vela_server_set_auth_policy(const VelaServerHandle *handle, bool enforced);
 
