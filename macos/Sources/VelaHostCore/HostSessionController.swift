@@ -80,6 +80,13 @@ public final class HostSessionController: @unchecked Sendable {
     private var explicitDisconnectReceived = false
     private var lastAccessibilityWarnUptime: TimeInterval = 0
     private var isClientConnected = false
+    private let screenNamesLock = NSLock()
+    private var cachedScreenNames: [CGDirectDisplayID: String] = [:]
+    private var screenParamsObserver: NSObjectProtocol?
+    private var activeDisplayTargetId: String = "virtual"
+    private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    private var isVideoStreamPaused: Bool = false
+    private var requestedVirtualSpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation) = (1920, 1080, 2, .landscape)
     private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
     private var pendingLockedDisplaySpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, codec: VelaVideoCodec)?
     private var cachedScreenSharingAvailable: Bool = true
@@ -200,6 +207,7 @@ public final class HostSessionController: @unchecked Sendable {
             autoFollowWorkItem?.cancel()
             removeAppActivationObserver()
             removeScreenLockObservers()
+            removeScreenParamsObserver()
         }
     }
 
@@ -207,8 +215,18 @@ public final class HostSessionController: @unchecked Sendable {
         serverHandleLock.withLock { serverHandle }
     }
 
+    private func currentActiveDisplayBounds() -> CGRect {
+        if activeDisplayTargetId == "virtual", let vd = displayManager.displayID {
+            let b = CGDisplayBounds(vd)
+            if b.width > 1 && b.height > 1 { return b }
+        }
+        let b = CGDisplayBounds(activeDisplayID)
+        if b.width > 1 && b.height > 1 { return b }
+        return CGDisplayBounds(CGMainDisplayID())
+    }
+
     private func updateCachedDisplayBounds(_ bounds: CGRect? = nil) {
-        let resolved = bounds ?? displayManager.currentBounds
+        let resolved = bounds ?? currentActiveDisplayBounds()
         displayBoundsLock.withLock {
             cachedDisplayBounds = resolved
         }
@@ -219,7 +237,7 @@ public final class HostSessionController: @unchecked Sendable {
         if snap.width > 1 && snap.height > 1 {
             return snap
         }
-        let fresh = displayManager.currentBounds
+        let fresh = currentActiveDisplayBounds()
         displayBoundsLock.withLock {
             cachedDisplayBounds = fresh
         }
@@ -261,6 +279,8 @@ public final class HostSessionController: @unchecked Sendable {
         _ = p2pBridge.p2pEndpointId(handle: handle)
         installAppActivationObserver()
         installScreenLockObservers()
+        installScreenParamsObserver()
+        refreshScreenNamesCacheAsync()
         usbAdbWatcher.start()
         refreshScreenSharingAvailabilityAsync(reemitIfChangedForGeneration: nil, locked: false)
 
@@ -366,6 +386,7 @@ public final class HostSessionController: @unchecked Sendable {
         clipboardSync?.stopMonitoring()
         removeAppActivationObserver()
         removeScreenLockObservers()
+        removeScreenParamsObserver()
         if let pipe = capturePipeline {
             let stopTask = pipe.enqueueStop()
             let sem = DispatchSemaphore(value: 0)
@@ -488,6 +509,9 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clientSupportsCursor = false
                 self.currentClientDeviceKey = nil
                 self.restoredSavedWorkspaceProfile = false
+                self.activeDisplayTargetId = "virtual"
+                self.activeDisplayID = CGMainDisplayID()
+                self.isVideoStreamPaused = false
                 self.windowOrchestrator.resetSessionState(clearIconCache: true)
                 self.clientMicReceiver.reset()
                 self.cursorTracker.stop()
@@ -502,6 +526,9 @@ public final class HostSessionController: @unchecked Sendable {
                 self.explicitDisconnectReceived = false
                 self.isClientConnected = false
                 self.activeStreamTarget = nil
+                self.activeDisplayTargetId = "virtual"
+                self.activeDisplayID = CGMainDisplayID()
+                self.isVideoStreamPaused = false
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
                 self.currentClientDeviceKey = nil
@@ -730,7 +757,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func syncCursorTrackerState() {
-        if isClientConnected && clientSupportsCursor && !Self.isScreenLocked() {
+        if isClientConnected && clientSupportsCursor && !isVideoStreamPaused && !Self.isScreenLocked() {
             cursorTracker.start(
                 displayBoundsProvider: { [weak self] in
                     self?.snapshotDisplayBounds() ?? CGDisplayBounds(CGMainDisplayID())
@@ -746,7 +773,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func startActiveCaptureStream() {
-        guard let target = activeStreamTarget else { return }
+        guard !isVideoStreamPaused, let target = activeStreamTarget else { return }
         let fps = Int(targetRefreshHz)
         let colorMode = resolvedVideoColorMode()
         let hideCursor = clientSupportsCursor
@@ -803,15 +830,18 @@ public final class HostSessionController: @unchecked Sendable {
             let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(clientName)
             self.currentClientDeviceKey = deviceKey
             let effectiveScale: UInt8
+            let preferredTarget: String
             if let savedProfile = workspaceProfileStore.profile(forClient: deviceKey) {
                 self.displayPlacement = savedProfile.resolvedPlacement
                 self.targetRefreshHz = savedProfile.targetRefreshHz
                 self.requestedColorMode = savedProfile.resolvedColorMode
                 self.restoredSavedWorkspaceProfile = true
                 effectiveScale = savedProfile.preferredScale
+                preferredTarget = savedProfile.preferredDisplayTarget ?? "virtual"
             } else {
                 self.restoredSavedWorkspaceProfile = false
                 effectiveScale = scale
+                preferredTarget = "virtual"
                 workspaceProfileStore.saveProfile(
                     forClient: deviceKey,
                     displayPlacement: displayPlacement,
@@ -820,6 +850,8 @@ public final class HostSessionController: @unchecked Sendable {
                     preferredScale: scale
                 )
             }
+            self.requestedVirtualSpec = (w, h, effectiveScale, ori)
+            self.isVideoStreamPaused = false
 
             // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
             // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
@@ -828,20 +860,42 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] Mac screen is currently locked; waking display natively via IOKit & holding keep-awake assertion for RFB remote unlock")
                 self.holdDisplayAwakeForUnlock()
                 self.pendingLockedDisplaySpec = (w, h, effectiveScale, ori, preferCodec)
-                let existingBounds = displayManager.currentBounds
-                let ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(effectiveScale)) : w
-                let ackH = existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(effectiveScale)) : h
+                let resolvedTargetId = Self.normalizeDisplayTarget(preferredTarget)
+                self.activeDisplayTargetId = resolvedTargetId
+                let existingBounds: CGRect
+                let ackW: UInt16
+                let ackH: UInt16
+                let ackScale: UInt8
+                let ackOri: VelaOrientation
+                if resolvedTargetId != "virtual",
+                   let physSpec = self.resolvePhysicalDisplaySpec(for: resolvedTargetId) {
+                    self.activeDisplayTargetId = physSpec.targetId
+                    self.activeDisplayID = physSpec.displayID
+                    existingBounds = CGDisplayBounds(physSpec.displayID)
+                    ackW = physSpec.streamWidth
+                    ackH = physSpec.streamHeight
+                    ackScale = physSpec.scale
+                    ackOri = physSpec.orientation
+                } else {
+                    existingBounds = displayManager.currentBounds
+                    ackW = existingBounds.width > 0 ? UInt16(existingBounds.width * CGFloat(effectiveScale)) : w
+                    ackH = existingBounds.height > 0 ? UInt16(existingBounds.height * CGFloat(effectiveScale)) : h
+                    ackScale = effectiveScale
+                    ackOri = ori
+                }
+                updateCachedDisplayBounds(existingBounds)
                 if let ack = ProtocolCodec.helloAck(
                     hostName: Host.current().localizedName ?? "Mac",
                     width: ackW,
                     height: ackH,
-                    scale: effectiveScale,
-                    orientation: ori,
+                    scale: ackScale,
+                    orientation: ackOri,
                     codec: preferCodec
                 ) {
                     sendControl(ack)
                 }
                 emitHostCapabilities()
+                emitHostDisplaysUpdate()
                 Self.wakeDisplayNatively()
                 emitCurrentScreenLockStateImmediate(locked: true)
                 return
@@ -849,35 +903,27 @@ public final class HostSessionController: @unchecked Sendable {
 
             self.releaseUnlockDisplayAwakeAssertion()
             self.pendingLockedDisplaySpec = nil
-            let target: (CGDirectDisplayID, UInt16, UInt16, UInt8)
-            if let vd = displayManager.ensureDisplay(
-                physWidth: w,
-                physHeight: h,
-                scale: effectiveScale,
-                orientation: ori,
-                refreshHz: targetRefreshHz,
-                placement: displayPlacement
-            ) {
-                target = vd
-            } else {
-                let mainID = CGMainDisplayID()
-                let b = CGDisplayBounds(mainID)
-                target = (mainID, UInt16(b.width), UInt16(b.height), 1)
-                print("[vela-host] Warning: CGVirtualDisplay unavailable; falling back to main display \(mainID)")
-            }
-            updateCachedDisplayBounds()
+            let activated = activateDisplayTarget(
+                preferredTarget,
+                virtualSpec: (w, h, effectiveScale, ori),
+                allowVirtualFallback: true
+            )
+            self.activeDisplayTargetId = activated.targetId
+            self.activeDisplayID = activated.displayID
+            updateCachedDisplayBounds(activated.bounds)
 
             if let ack = ProtocolCodec.helloAck(
                 hostName: Host.current().localizedName ?? "Mac",
-                width: target.1,
-                height: target.2,
-                scale: target.3,
-                orientation: ori,
+                width: activated.streamWidth,
+                height: activated.streamHeight,
+                scale: activated.scale,
+                orientation: activated.orientation,
                 codec: preferCodec
             ) {
                 sendControl(ack)
             }
             emitHostCapabilities()
+            emitHostDisplaysUpdate()
             emitCurrentScreenLockStateImmediate(locked: false)
 
             // Emit current frontmost app right after HelloAck
@@ -889,7 +935,7 @@ public final class HostSessionController: @unchecked Sendable {
                 }
             }
 
-            self.activeStreamTarget = (target.0, target.1, target.2, preferCodec)
+            self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, preferCodec)
 
             // Start ScreenCaptureKit + VideoToolbox pipeline immediately before window icon extraction
             startActiveCaptureStream()
@@ -902,6 +948,12 @@ public final class HostSessionController: @unchecked Sendable {
             sendWindowListAndMissingIcons()
 
         case let .setOrientation(ori, w, h, scale):
+            self.requestedVirtualSpec = (w, h, scale, ori)
+            guard activeDisplayTargetId == "virtual" else {
+                // Never mutate physical monitor resolution/scale or spawn CGVirtualDisplay while
+                // streaming a physical monitor.
+                return
+            }
             print("[vela-host] Orientation change -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
             guard let vd = displayManager.ensureDisplay(
                 physWidth: w,
@@ -911,6 +963,7 @@ public final class HostSessionController: @unchecked Sendable {
                 refreshHz: targetRefreshHz,
                 placement: displayPlacement
             ) else { return }
+            self.activeDisplayID = vd.0
             let bounds = displayManager.currentBounds
             updateCachedDisplayBounds(bounds)
             inputEngine.refitPulledWindows(to: bounds)
@@ -919,6 +972,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
             let codec = self.currentCodec
             self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
+            emitHostDisplaysUpdate()
             startActiveCaptureStream()
 
         case let .pointerMove(x, y):
@@ -1021,7 +1075,7 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .semanticTap(x, y):
             baselineKnownWindowsIfRemoteWasIdle()
-            let pt = inputEngine.mapNormalized(x, y, in: displayManager.currentBounds)
+            let pt = inputEngine.mapNormalized(x, y, in: snapshotDisplayBounds())
             if !inputEngine.trySemanticPressSync(at: pt) {
                 if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
                     sendControl(notice)
@@ -1047,6 +1101,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .pullWindow(wid):
+            guard activeDisplayTargetId == "virtual", displayManager.displayID != nil else { return }
             inputEngine.pullWindowToVirtualDisplay(windowId: wid, virtualBounds: displayManager.currentBounds)
             scheduleWindowListRefresh()
             // Follow-up refresh after split-screen/tiled window retry pass (140ms) completes.
@@ -1063,11 +1118,12 @@ public final class HostSessionController: @unchecked Sendable {
             scheduleWindowListRefresh()
 
         case let .focusWindow(wid):
+            guard activeDisplayTargetId == "virtual", displayManager.displayID != nil else { return }
             inputEngine.focusWindow(windowId: wid, virtualBounds: displayManager.currentBounds)
             scheduleWindowListRefresh()
 
         case let .axInspectRequest(x, y):
-            inputEngine.inspectElement(xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds) { [weak self] role, title, text, actions in
+            inputEngine.inspectElement(xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds()) { [weak self] role, title, text, actions in
                 if let resp = ProtocolCodec.axInspectResponse(role: role, title: title, text: text, actions: actions) {
                     self?.sendControl(resp)
                 }
@@ -1077,10 +1133,10 @@ public final class HostSessionController: @unchecked Sendable {
             clipboardSync?.handleIncomingText(text)
 
         case let .switchSpace(dir):
-            inputEngine.switchSpace(direction: dir, displayBounds: displayManager.currentBounds)
+            inputEngine.switchSpace(direction: dir, displayBounds: snapshotDisplayBounds())
 
         case let .pinchZoom(delta, x, y):
-            inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: displayManager.currentBounds)
+            inputEngine.pinchZoom(scaleDelta: delta, xNorm: x, yNorm: y, displayBounds: snapshotDisplayBounds())
 
         case let .audioControl(enabled):
             capturePipeline?.setAudioEnabled(enabled)
@@ -1249,6 +1305,12 @@ public final class HostSessionController: @unchecked Sendable {
             if newColor != prevColor && activeStreamTarget != nil {
                 startActiveCaptureStream()
             }
+
+        case let .displayTargetControl(rawTarget):
+            handleDisplayTargetControl(rawTarget)
+
+        case let .videoStreamControl(paused):
+            handleVideoStreamControl(paused: paused)
 
         case let .ping(tsUs):
             let currentKbps = capturePipeline?.currentBitrateKbps ?? CapturePipeline.initialBitrateKbps
@@ -1616,41 +1678,41 @@ public final class HostSessionController: @unchecked Sendable {
                 self.releaseUnlockDisplayAwakeAssertion()
                 guard self.isClientConnected else { return }
                 self.emitHostCapabilities()
+                self.emitHostDisplaysUpdate()
                 self.emitCurrentScreenLockStateImmediate(locked: false)
                 let gen = self.sessionGeneration
                 self.workQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
                     if let spec = self.pendingLockedDisplaySpec {
                         self.pendingLockedDisplaySpec = nil
-                        if let vd = self.displayManager.ensureDisplay(
-                            physWidth: spec.width,
-                            physHeight: spec.height,
-                            scale: spec.scale,
-                            orientation: spec.orientation,
-                            refreshHz: self.targetRefreshHz,
-                            placement: self.displayPlacement
+                        let activated = self.activateDisplayTarget(
+                            self.activeDisplayTargetId,
+                            virtualSpec: (spec.width, spec.height, spec.scale, spec.orientation),
+                            allowVirtualFallback: true
+                        )
+                        self.activeDisplayTargetId = activated.targetId
+                        self.activeDisplayID = activated.displayID
+                        self.updateCachedDisplayBounds(activated.bounds)
+                        self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, spec.codec)
+                        if let changed = ProtocolCodec.displayChanged(
+                            width: activated.streamWidth,
+                            height: activated.streamHeight,
+                            scale: activated.scale,
+                            orientation: activated.orientation
                         ) {
-                            self.activeStreamTarget = (vd.0, vd.1, vd.2, spec.codec)
-                            if let changed = ProtocolCodec.displayChanged(
-                                width: vd.1,
-                                height: vd.2,
-                                scale: vd.3,
-                                orientation: spec.orientation
-                            ) {
-                                self.sendControl(changed)
-                            }
-                        } else {
-                            let mainID = CGMainDisplayID()
-                            let b = CGDisplayBounds(mainID)
-                            self.activeStreamTarget = (mainID, UInt16(b.width), UInt16(b.height), spec.codec)
+                            self.sendControl(changed)
                         }
-                    } else if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
+                        self.emitHostDisplaysUpdate()
+                    } else if self.activeDisplayTargetId == "virtual",
+                              let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
                         print("[vela-host] Repaired post-unlock virtual display \(check.displayID) back to \(check.pixelWidth)x\(check.pixelHeight) @\(check.scale)x")
                         if let existing = self.activeStreamTarget {
                             self.activeStreamTarget = (check.displayID, check.pixelWidth, check.pixelHeight, existing.codec)
                         }
+                        self.updateCachedDisplayBounds()
+                    } else {
+                        self.updateCachedDisplayBounds()
                     }
-                    self.updateCachedDisplayBounds()
                     guard self.activeStreamTarget != nil else { return }
                     self.startActiveCaptureStream()
                     self.seedKnownWindowsSnapshot()
@@ -1660,7 +1722,7 @@ public final class HostSessionController: @unchecked Sendable {
                     // restoring display configuration slightly after screenIsUnlocked and silently
                     // revert a virtual display from 2x HiDPI down to 1x. Repair immediately if drifted.
                     self.workQueue.asyncAfter(deadline: .now() + 0.90) { [weak self] in
-                        guard let self, self.isClientConnected, self.sessionGeneration == gen else { return }
+                        guard let self, self.isClientConnected, self.sessionGeneration == gen, self.activeDisplayTargetId == "virtual" else { return }
                         if let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
                             let repairedBounds = self.displayManager.currentBounds
                             self.updateCachedDisplayBounds(repairedBounds)
@@ -1739,6 +1801,367 @@ public final class HostSessionController: @unchecked Sendable {
             fileTransferSupported: true
         ) {
             sendControl(caps)
+        }
+    }
+
+    // MARK: - Display Target Enumeration, Live Switching & Warm Standby
+
+    public static func isVirtualDisplaySupported() -> Bool {
+        NSClassFromString("CGVirtualDisplay") != nil
+    }
+
+    public static func normalizeDisplayTarget(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "primary" || trimmed == "virtual" {
+            return trimmed
+        }
+        if let id = parsePhysicalDisplayID(from: trimmed) {
+            return "physical:\(id)"
+        }
+        return "virtual"
+    }
+
+    public static func parsePhysicalDisplayID(from target: String) -> CGDirectDisplayID? {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("physical:") else { return nil }
+        let suffix = trimmed.dropFirst("physical:".count)
+        guard let rawId = UInt32(suffix), rawId != kCGNullDirectDisplay else { return nil }
+        return CGDirectDisplayID(rawId)
+    }
+
+    public static func clampedStreamDimensions(pixelWidth: Int, pixelHeight: Int) -> (width: UInt16, height: UInt16) {
+        let rawW = max(2, pixelWidth)
+        let rawH = max(2, pixelHeight)
+        if rawW <= Int(VelaViewerDisplayPlanner.maxWidth) && rawH <= Int(VelaViewerDisplayPlanner.maxHeight) {
+            let evenW = UInt16(max(2, rawW) & ~1)
+            let evenH = UInt16(max(2, rawH) & ~1)
+            return (evenW, evenH)
+        }
+        return VelaViewerDisplayPlanner.clampEvenDimensions(width: CGFloat(rawW), height: CGFloat(rawH))
+    }
+
+    private func installScreenParamsObserver() {
+        removeScreenParamsObserver()
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                self.refreshScreenNamesCacheOnMain()
+            }
+            self.workQueue.async { [weak self] in
+                guard let self, self.isClientConnected else { return }
+                self.emitHostDisplaysUpdate()
+            }
+        }
+    }
+
+    private func removeScreenParamsObserver() {
+        if let obs = screenParamsObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenParamsObserver = nil
+        }
+    }
+
+    private func refreshScreenNamesCacheAsync() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                refreshScreenNamesCacheOnMain()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.refreshScreenNamesCacheOnMain()
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshScreenNamesCacheOnMain() {
+        var names: [CGDirectDisplayID: String] = [:]
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                let did = CGDirectDisplayID(num.uint32Value)
+                let localized = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !localized.isEmpty {
+                    names[did] = localized
+                }
+            }
+        }
+        screenNamesLock.withLock {
+            cachedScreenNames = names
+        }
+    }
+
+    private func resolvePhysicalDisplaySpec(for targetId: String) -> (
+        targetId: String,
+        displayID: CGDirectDisplayID,
+        bounds: CGRect,
+        streamWidth: UInt16,
+        streamHeight: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation
+    )? {
+        let virtualID = displayManager.displayID
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        let activePhysical = ids.prefix(Int(count)).filter { $0 != kCGNullDirectDisplay && $0 != virtualID }
+        guard !activePhysical.isEmpty else { return nil }
+
+        let mainID = CGMainDisplayID()
+        let chosenID: CGDirectDisplayID
+        let resolvedTargetId: String
+        if targetId == "primary" {
+            chosenID = activePhysical.contains(mainID) ? mainID : activePhysical[0]
+            resolvedTargetId = "primary"
+        } else if let requestedID = Self.parsePhysicalDisplayID(from: targetId), activePhysical.contains(requestedID) {
+            chosenID = requestedID
+            resolvedTargetId = (requestedID == mainID) ? "primary" : "physical:\(requestedID)"
+        } else {
+            chosenID = activePhysical.contains(mainID) ? mainID : activePhysical[0]
+            resolvedTargetId = "primary"
+        }
+
+        let mode = CGDisplayCopyDisplayMode(chosenID)
+        let bounds = CGDisplayBounds(chosenID)
+        let pixW = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(chosenID))
+        let pixH = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(chosenID))
+        let logW = mode?.width ?? Int(bounds.width)
+        let scale: UInt8 = (logW > 0 && pixW >= logW * 2) ? 2 : 1
+        let streamDims = Self.clampedStreamDimensions(pixelWidth: pixW, pixelHeight: pixH)
+        let orientation: VelaOrientation = streamDims.height > streamDims.width ? .portrait : .landscape
+        return (
+            targetId: resolvedTargetId,
+            displayID: chosenID,
+            bounds: bounds,
+            streamWidth: streamDims.width,
+            streamHeight: streamDims.height,
+            scale: scale,
+            orientation: orientation
+        )
+    }
+
+    private func activateDisplayTarget(
+        _ rawTarget: String,
+        virtualSpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation),
+        allowVirtualFallback: Bool
+    ) -> (
+        targetId: String,
+        displayID: CGDirectDisplayID,
+        bounds: CGRect,
+        streamWidth: UInt16,
+        streamHeight: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation
+    ) {
+        let normalized = Self.normalizeDisplayTarget(rawTarget)
+        if normalized != "virtual", let phys = resolvePhysicalDisplaySpec(for: normalized) {
+            return phys
+        }
+        if normalized == "virtual" || allowVirtualFallback {
+            if let vd = displayManager.ensureDisplay(
+                physWidth: virtualSpec.width,
+                physHeight: virtualSpec.height,
+                scale: virtualSpec.scale,
+                orientation: virtualSpec.orientation,
+                refreshHz: targetRefreshHz,
+                placement: displayPlacement
+            ) {
+                return (
+                    targetId: "virtual",
+                    displayID: vd.0,
+                    bounds: displayManager.currentBounds,
+                    streamWidth: vd.1,
+                    streamHeight: vd.2,
+                    scale: vd.3,
+                    orientation: virtualSpec.orientation
+                )
+            }
+            print("[vela-host] Warning: CGVirtualDisplay unavailable; falling back to primary physical display")
+        }
+        if let phys = resolvePhysicalDisplaySpec(for: "primary") {
+            return phys
+        }
+        let mainID = CGMainDisplayID()
+        let b = CGDisplayBounds(mainID)
+        let dims = Self.clampedStreamDimensions(pixelWidth: Int(b.width), pixelHeight: Int(b.height))
+        return (
+            targetId: "primary",
+            displayID: mainID,
+            bounds: b,
+            streamWidth: dims.width,
+            streamHeight: dims.height,
+            scale: 1,
+            orientation: dims.height > dims.width ? .portrait : .landscape
+        )
+    }
+
+    private func enumerateSelectableDisplays() -> (displays: [VelaHostDisplayInfo], virtualSupported: Bool) {
+        let virtualSupported = Self.isVirtualDisplaySupported()
+        let activeVirtualID = displayManager.displayID
+
+        var result: [VelaHostDisplayInfo] = []
+        if virtualSupported {
+            let vDims: (w: UInt16, h: UInt16, s: UInt8)
+            if activeDisplayTargetId == "virtual",
+               let active = activeStreamTarget,
+               activeVirtualID != nil {
+                vDims = (active.width, active.height, requestedVirtualSpec.scale)
+            } else {
+                let logical = VirtualDisplayManager.computeLogicalDims(
+                    physWidth: requestedVirtualSpec.width,
+                    physHeight: requestedVirtualSpec.height,
+                    scale: requestedVirtualSpec.scale
+                )
+                let lw = (requestedVirtualSpec.orientation == .portrait) ? logical.short : logical.long
+                let lh = (requestedVirtualSpec.orientation == .portrait) ? logical.long : logical.short
+                let pw = UInt16(min(UInt32(UInt16.max), lw * UInt32(logical.scale)))
+                let ph = UInt16(min(UInt32(UInt16.max), lh * UInt32(logical.scale)))
+                vDims = (pw, ph, logical.scale)
+            }
+            result.append(VelaHostDisplayInfo(
+                id: "virtual",
+                name: "虚拟副屏",
+                width: vDims.w,
+                height: vDims.h,
+                scale: vDims.s,
+                isPrimary: false,
+                isVirtual: true
+            ))
+        }
+
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        if count > 0 {
+            var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            CGGetActiveDisplayList(count, &ids, &count)
+            let mainID = CGMainDisplayID()
+            let physicalIDs = ids.prefix(Int(count)).filter { $0 != kCGNullDirectDisplay && $0 != activeVirtualID }
+            let orderedPhysical = physicalIDs.sorted { lhs, rhs in
+                if lhs == mainID { return true }
+                if rhs == mainID { return false }
+                return lhs < rhs
+            }
+            let cachedNames = screenNamesLock.withLock { cachedScreenNames }
+            var extraIdx = 1
+            for did in orderedPhysical {
+                let isPrimary = (did == mainID)
+                let mode = CGDisplayCopyDisplayMode(did)
+                let bounds = CGDisplayBounds(did)
+                let pixW = mode?.pixelWidth ?? Int(CGDisplayPixelsWide(did))
+                let pixH = mode?.pixelHeight ?? Int(CGDisplayPixelsHigh(did))
+                let logW = mode?.width ?? Int(bounds.width)
+                let scale: UInt8 = (logW > 0 && pixW >= logW * 2) ? 2 : 1
+                let safeW = UInt16(max(1, min(Int(UInt16.max), pixW)))
+                let safeH = UInt16(max(1, min(Int(UInt16.max), pixH)))
+                let targetId = isPrimary ? "primary" : "physical:\(did)"
+                let name: String
+                if let cached = cachedNames[did], !cached.isEmpty {
+                    name = cached
+                } else if isPrimary {
+                    name = CGDisplayIsBuiltin(did) != 0 ? "Built-in Display" : "实体主屏"
+                } else {
+                    name = "副屏 \(extraIdx)"
+                    extraIdx += 1
+                }
+                result.append(VelaHostDisplayInfo(
+                    id: targetId,
+                    name: name,
+                    width: safeW,
+                    height: safeH,
+                    scale: scale,
+                    isPrimary: isPrimary,
+                    isVirtual: false
+                ))
+            }
+        }
+        return (result, virtualSupported)
+    }
+
+    private func emitHostDisplaysUpdate() {
+        let info = enumerateSelectableDisplays()
+        if let payload = ProtocolCodec.hostDisplaysUpdateJSON(
+            displays: info.displays,
+            activeDisplayId: activeDisplayTargetId,
+            virtualSupported: info.virtualSupported
+        ) {
+            sendControl(payload)
+        }
+    }
+
+    private func handleDisplayTargetControl(_ rawTarget: String) {
+        let requested = Self.normalizeDisplayTarget(rawTarget)
+        print("[vela-host] DisplayTargetControl requested=\(requested) current=\(activeDisplayTargetId)")
+
+        if requested == activeDisplayTargetId && activeStreamTarget != nil {
+            if let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(forClient: deviceKey, preferredDisplayTarget: activeDisplayTargetId)
+            }
+            emitHostDisplaysUpdate()
+            return
+        }
+
+        // 1. Stop capture cleanly before tearing down or switching displays.
+        cursorTracker.stop()
+        _ = capturePipeline?.enqueueStop()
+        inputEngine.resetPressedButtons()
+
+        // 2. If leaving virtual display, return pulled windows & tear down CGVirtualDisplay.
+        if activeDisplayTargetId == "virtual" && requested != "virtual" {
+            inputEngine.returnAllPulledWindows(synchronous: true)
+            displayManager.teardownNow()
+        }
+
+        // 3. Bind to target display (never mutating any physical monitor resolution/scale).
+        let activated = activateDisplayTarget(
+            requested,
+            virtualSpec: requestedVirtualSpec,
+            allowVirtualFallback: false
+        )
+        activeDisplayTargetId = activated.targetId
+        activeDisplayID = activated.displayID
+        updateCachedDisplayBounds(activated.bounds)
+        activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, currentCodec)
+
+        if activeDisplayTargetId == "virtual" {
+            seedKnownWindowsSnapshot()
+        }
+
+        if let deviceKey = currentClientDeviceKey {
+            workspaceProfileStore.saveProfile(forClient: deviceKey, preferredDisplayTarget: activeDisplayTargetId)
+        }
+
+        // 4. Emit DisplayChanged + HostDisplaysUpdate.
+        if let changed = ProtocolCodec.displayChanged(
+            width: activated.streamWidth,
+            height: activated.streamHeight,
+            scale: activated.scale,
+            orientation: activated.orientation
+        ) {
+            sendControl(changed)
+        }
+        emitHostDisplaysUpdate()
+
+        // 5. Restart capture unless stream is paused for warm standby.
+        if !isVideoStreamPaused {
+            startActiveCaptureStream()
+        }
+    }
+
+    private func handleVideoStreamControl(paused: Bool) {
+        let wasPaused = isVideoStreamPaused
+        isVideoStreamPaused = paused
+        if paused {
+            print("[vela-host] VideoStreamControl paused=true (entering warm standby)")
+            cursorTracker.stop()
+            _ = capturePipeline?.enqueueStop()
+        } else {
+            print("[vela-host] VideoStreamControl paused=false (resuming live stream, wasPaused=\(wasPaused))")
+            startActiveCaptureStream()
         }
     }
 

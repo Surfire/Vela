@@ -14,7 +14,15 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
     public var displayMode: VelaViewerDisplayMode
     public var preferredRefreshHz: UInt16
     public var audioEnabled: Bool
+    public var preferredDisplayTarget: String?
     public var lastConnectedAt: TimeInterval
+
+    /// PC/macOS Desktop Viewer defaults to `"primary"` (direct control of host's main display)
+    /// until the user explicitly switches to `"virtual"` or `"physical:<id>"` for this host.
+    public var resolvedDisplayTarget: String {
+        let trimmed = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "primary" : trimmed
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -29,6 +37,7 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         displayMode: VelaViewerDisplayMode = .auto,
         preferredRefreshHz: UInt16 = 0,
         audioEnabled: Bool = true,
+        preferredDisplayTarget: String? = nil,
         lastConnectedAt: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.id = id
@@ -43,6 +52,8 @@ public struct VelaSavedHost: Codable, Identifiable, Sendable, Equatable {
         self.displayMode = displayMode
         self.preferredRefreshHz = preferredRefreshHz
         self.audioEnabled = audioEnabled
+        let trimmedTarget = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredDisplayTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
         self.lastConnectedAt = lastConnectedAt
     }
 
@@ -167,6 +178,7 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
                     displayMode: incoming.displayMode,
                     preferredRefreshHz: incoming.preferredRefreshHz,
                     audioEnabled: incoming.audioEnabled,
+                    preferredDisplayTarget: incoming.preferredDisplayTarget ?? prev.preferredDisplayTarget,
                     lastConnectedAt: max(prev.lastConnectedAt, incoming.lastConnectedAt)
                 )
                 hosts[idx] = merged
@@ -199,13 +211,20 @@ public final class VelaSavedHostsStore: @unchecked Sendable {
         id: String,
         displayMode: VelaViewerDisplayMode? = nil,
         preferredRefreshHz: UInt16? = nil,
-        audioEnabled: Bool? = nil
+        audioEnabled: Bool? = nil,
+        preferredDisplayTarget: String? = nil
     ) -> Bool {
         lock.withLock {
             guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return false }
             if let displayMode { hosts[idx].displayMode = displayMode }
             if let preferredRefreshHz { hosts[idx].preferredRefreshHz = preferredRefreshHz }
             if let audioEnabled { hosts[idx].audioEnabled = audioEnabled }
+            if let preferredDisplayTarget {
+                let trimmed = preferredDisplayTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    hosts[idx].preferredDisplayTarget = trimmed
+                }
+            }
             persistLocked()
             return true
         }

@@ -3306,6 +3306,8 @@ final class VelaHostCoreTests: XCTestCase {
             "video_quality_control",
             "audio_mic_control_default_false",
             "audio_mic_control_enabled",
+            "display_target_control",
+            "video_stream_control_paused",
         ]
 
         var verifiedClientVectors = 0
@@ -3346,6 +3348,31 @@ final class VelaHostCoreTests: XCTestCase {
                     } else {
                         XCTFail("Expected .requestKeyframe for \(name)")
                     }
+                } else if name == "display_target_control" {
+                    if case let .displayTargetControl(target) = decodedCanonical {
+                        XCTAssertEqual(target, "primary")
+                    } else {
+                        XCTFail("Expected .displayTargetControl(\"primary\") for \(name)")
+                    }
+                } else if name == "video_stream_control_paused" {
+                    if case let .videoStreamControl(paused) = decodedCanonical {
+                        XCTAssertTrue(paused)
+                    } else {
+                        XCTFail("Expected .videoStreamControl(true) for \(name)")
+                    }
+                }
+            } else if name == "host_displays_update" {
+                let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
+                if case let .hostDisplaysUpdate(displays, activeId, virtualSupported) = decodedHost {
+                    XCTAssertEqual(displays.count, 2)
+                    XCTAssertEqual(displays[0].id, "virtual")
+                    XCTAssertEqual(displays[0].isVirtual, true)
+                    XCTAssertEqual(displays[1].id, "primary")
+                    XCTAssertEqual(displays[1].isPrimary, true)
+                    XCTAssertEqual(activeId, "primary")
+                    XCTAssertTrue(virtualSupported)
+                } else {
+                    XCTFail("Expected .hostDisplaysUpdate for \(name)")
                 }
             }
         }

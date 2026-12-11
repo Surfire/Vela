@@ -588,4 +588,303 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(decoder.decodedFrameCount, 6)
         XCTAssertEqual(decoder.decodeErrorCount, 0)
     }
+
+    // MARK: - v0.6 Display Target, Video Stream Control & Multi-Host Warm Standby Tests
+
+    func testProtocolCodecV06DisplayTargetAndVideoStreamRoundtrips() throws {
+        let displays = [
+            VelaHostDisplayInfo(
+                id: "virtual",
+                name: "虚拟副屏",
+                width: 3840,
+                height: 2160,
+                scale: 2,
+                isPrimary: false,
+                isVirtual: true
+            ),
+            VelaHostDisplayInfo(
+                id: "primary",
+                name: "Built-in Retina Display",
+                width: 3024,
+                height: 1964,
+                scale: 2,
+                isPrimary: true,
+                isVirtual: false
+            ),
+            VelaHostDisplayInfo(
+                id: "physical:42",
+                name: "Studio Display",
+                width: 3840,
+                height: 2160,
+                scale: 2,
+                isPrimary: false,
+                isVirtual: false
+            ),
+        ]
+        let encodedDisplays = try XCTUnwrap(
+            ProtocolCodec.hostDisplaysUpdateJSON(
+                displays: displays,
+                activeDisplayId: "primary",
+                virtualSupported: true
+            )
+        )
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(encodedDisplays),
+            .hostDisplaysUpdate(
+                displays: displays,
+                activeDisplayId: "primary",
+                virtualSupported: true
+            )
+        )
+
+        let targetData = try XCTUnwrap(ProtocolCodec.displayTargetControlJSON(target: "physical:42"))
+        if case let .displayTargetControl(target) = ProtocolCodec.decodeControl(targetData) {
+            XCTAssertEqual(target, "physical:42")
+        } else {
+            XCTFail("Expected .displayTargetControl roundtrip")
+        }
+
+        let pauseData = try XCTUnwrap(ProtocolCodec.videoStreamControlJSON(paused: true))
+        if case let .videoStreamControl(paused) = ProtocolCodec.decodeControl(pauseData) {
+            XCTAssertTrue(paused)
+        } else {
+            XCTFail("Expected .videoStreamControl(true) roundtrip")
+        }
+
+        let resumeData = try XCTUnwrap(ProtocolCodec.videoStreamControlJSON(paused: false))
+        if case let .videoStreamControl(paused) = ProtocolCodec.decodeControl(resumeData) {
+            XCTAssertFalse(paused)
+        } else {
+            XCTFail("Expected .videoStreamControl(false) roundtrip")
+        }
+    }
+
+    func testSavedHostPreferredDisplayTargetDefaultsToPrimaryAndPersistsAcrossReload() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-saved-host-target-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let storeURL = dir.appendingPathComponent("saved-hosts.json")
+
+        // Backward-compatibility: legacy JSON without preferredDisplayTarget decodes cleanly to nil -> "primary"
+        let legacyHostJSON = """
+        {
+          "version": 1,
+          "hosts": [
+            {
+              "id": "win-1",
+              "name": "Gaming-PC",
+              "hostOs": "windows",
+              "lanIp": "192.168.1.62",
+              "tailscaleIp": "",
+              "port": 47890,
+              "fingerprint": "abcdef01",
+              "p2pEndpointId": "",
+              "pairingToken": "",
+              "displayMode": "auto",
+              "preferredRefreshHz": 0,
+              "audioEnabled": true,
+              "lastConnectedAt": 1000
+            }
+          ]
+        }
+        """
+        try Data(legacyHostJSON.utf8).write(to: storeURL)
+
+        let store1 = VelaSavedHostsStore(fileURL: storeURL)
+        let loadedLegacy = try XCTUnwrap(store1.list().first)
+        XCTAssertNil(loadedLegacy.preferredDisplayTarget)
+        XCTAssertEqual(loadedLegacy.resolvedDisplayTarget, "primary")
+
+        // Switch target permanently for this host
+        XCTAssertTrue(store1.updatePreferences(id: "win-1", preferredDisplayTarget: "virtual"))
+        XCTAssertEqual(store1.list().first?.preferredDisplayTarget, "virtual")
+        XCTAssertEqual(store1.list().first?.resolvedDisplayTarget, "virtual")
+
+        // Upsert without specifying preferredDisplayTarget preserves remembered target
+        let reupserted = store1.upsert(
+            VelaSavedHost(
+                id: "win-1",
+                name: "Gaming-PC",
+                hostOs: "windows",
+                lanIp: "192.168.1.99",
+                fingerprint: "abcdef01",
+                preferredDisplayTarget: nil
+            )
+        )
+        XCTAssertEqual(reupserted.preferredDisplayTarget, "virtual")
+
+        // Fresh store instance reloads persisted preferredDisplayTarget from disk
+        let store2 = VelaSavedHostsStore(fileURL: storeURL)
+        XCTAssertEqual(store2.list().first?.preferredDisplayTarget, "virtual")
+        XCTAssertEqual(store2.list().first?.resolvedDisplayTarget, "virtual")
+    }
+
+    func testWorkspaceProfileStorePersistsPreferredDisplayTargetAndDecodesLegacyJSON() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-workspace-target-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("workspace-profiles.json")
+
+        // Legacy profile JSON without preferredDisplayTarget
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "profiles": {
+            "pixel-9": {
+              "deviceKey": "pixel-9",
+              "displayPlacement": "right",
+              "targetRefreshHz": 120,
+              "colorMode": "auto",
+              "preferredScale": 2,
+              "updatedAtEpochSec": 1700000000
+            }
+          }
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: fileURL)
+
+        let store1 = WorkspaceProfileStore(fileURL: fileURL)
+        let legacyProfile = try XCTUnwrap(store1.profile(forClient: "pixel-9"))
+        XCTAssertNil(legacyProfile.preferredDisplayTarget)
+
+        // Save new desktop client preference ("primary") and physical monitor preference ("physical:77")
+        store1.saveProfile(forClient: "MacBook-Viewer", preferredDisplayTarget: "primary", synchronous: true)
+        store1.saveProfile(forClient: "pixel-9", preferredDisplayTarget: "physical:77", synchronous: true)
+
+        let store2 = WorkspaceProfileStore(fileURL: fileURL)
+        XCTAssertEqual(store2.profile(forClient: "MacBook-Viewer")?.preferredDisplayTarget, "primary")
+        XCTAssertEqual(store2.profile(forClient: "pixel-9")?.preferredDisplayTarget, "physical:77")
+        XCTAssertEqual(store2.profile(forClient: "pixel-9")?.targetRefreshHz, 120)
+    }
+
+    func testMultiHostSessionPoolStandbyGatingAndCallbackIsolation() {
+        let pool = VelaViewerSessionPool()
+
+        let macHost = VelaSavedHost(id: "mac-1", name: "Mac Studio", hostOs: "macos", lanIp: "192.168.1.10", audioEnabled: true)
+        let winHost = VelaSavedHost(id: "win-1", name: "Workstation", hostOs: "windows", lanIp: "192.168.1.20", audioEnabled: false)
+        let legacyHost = VelaSavedHost(id: "old-1", name: "v0.5 Mac", hostOs: "macos", lanIp: "192.168.1.30", audioEnabled: true)
+        let fourthHost = VelaSavedHost(id: "win-2", name: "RenderNode", hostOs: "windows", lanIp: "192.168.1.40")
+        let fifthHost = VelaSavedHost(id: "win-3", name: "ExtraHost", hostOs: "windows", lanIp: "192.168.1.50")
+
+        // 1. Open v0.6 Mac host, receive HostDisplaysUpdate defaulting to "virtual" -> viewer auto-requests "primary" once
+        let open1 = pool.openSlot(for: macHost)
+        XCTAssertFalse(open1.atCapacity)
+        XCTAssertTrue(pool.isSlotActive("mac-1"))
+        pool.updateSlot("mac-1") {
+            $0.isConnecting = false
+            $0.isConnected = true
+        }
+        let sampleDisplays = [
+            VelaHostDisplayInfo(id: "virtual", name: "虚拟副屏", width: 3840, height: 2160, scale: 2, isPrimary: false, isVirtual: true),
+            VelaHostDisplayInfo(id: "primary", name: "Built-in", width: 3024, height: 1964, scale: 2, isPrimary: true, isVirtual: false),
+        ]
+        let initialCmds = pool.handleHostDisplaysUpdate(
+            slotId: "mac-1",
+            displays: sampleDisplays,
+            activeDisplayId: "virtual",
+            virtualSupported: true
+        )
+        XCTAssertEqual(initialCmds, [VelaViewerSlotCommand(slotId: "mac-1", kind: .displayTarget("primary"))])
+
+        // 2. Open 2nd host (Windows v0.6): outgoing v0.6 mac-1 MUST receive VideoStreamControl(paused: true) + AudioControl(false)
+        let open2 = pool.openSlot(for: winHost)
+        XCTAssertFalse(open2.atCapacity)
+        XCTAssertFalse(pool.isSlotActive("mac-1"))
+        XCTAssertTrue(pool.isSlotActive("win-1"))
+        XCTAssertEqual(
+            open2.commands,
+            [
+                VelaViewerSlotCommand(slotId: "mac-1", kind: .videoStreamPaused(true)),
+                VelaViewerSlotCommand(slotId: "mac-1", kind: .audioEnabled(false)),
+            ]
+        )
+        pool.updateSlot("win-1") {
+            $0.isConnecting = false
+            $0.isConnected = true
+        }
+        let winCmds = pool.handleHostDisplaysUpdate(
+            slotId: "win-1",
+            displays: sampleDisplays,
+            activeDisplayId: "primary",
+            virtualSupported: true
+        )
+        XCTAssertTrue(winCmds.isEmpty, "Already on primary so no extra DisplayTargetControl needed")
+
+        // 3. Switch back to mac-1 -> pauses win-1, resumes mac-1 + requests IDR + restores mac-1 audio (true)
+        let sw1 = pool.switchToSlot("mac-1")
+        XCTAssertTrue(sw1.switched)
+        XCTAssertTrue(pool.isSlotActive("mac-1"))
+        XCTAssertFalse(pool.isSlotActive("win-1"))
+        XCTAssertEqual(
+            sw1.commands,
+            [
+                VelaViewerSlotCommand(slotId: "win-1", kind: .videoStreamPaused(true)),
+                VelaViewerSlotCommand(slotId: "win-1", kind: .audioEnabled(false)),
+                VelaViewerSlotCommand(slotId: "mac-1", kind: .videoStreamPaused(false)),
+                VelaViewerSlotCommand(slotId: "mac-1", kind: .requestKeyframe),
+                VelaViewerSlotCommand(slotId: "mac-1", kind: .audioEnabled(true)),
+            ]
+        )
+
+        // 4. Open v0.5 host (never receives HostDisplaysUpdate -> supportsDisplayTargetAndPause == false)
+        _ = pool.openSlot(for: legacyHost)
+        pool.updateSlot("old-1") {
+            $0.isConnecting = false
+            $0.isConnected = true
+        }
+        XCTAssertTrue(pool.isSlotActive("old-1"))
+
+        // Switching away from v0.5 host MUST NOT send VideoStreamControl (only AudioControl(false))
+        let swFromLegacy = pool.switchToSlot("win-1")
+        XCTAssertTrue(swFromLegacy.switched)
+        XCTAssertEqual(
+            swFromLegacy.commands,
+            [
+                VelaViewerSlotCommand(slotId: "old-1", kind: .audioEnabled(false)),
+                VelaViewerSlotCommand(slotId: "win-1", kind: .videoStreamPaused(false)),
+                VelaViewerSlotCommand(slotId: "win-1", kind: .requestKeyframe),
+                VelaViewerSlotCommand(slotId: "win-1", kind: .audioEnabled(false)),
+            ]
+        )
+
+        // 5. Capacity cap at 4 hosts + shortcut / cycle helpers
+        let open4 = pool.openSlot(for: fourthHost)
+        XCTAssertFalse(open4.atCapacity)
+        let open5 = pool.openSlot(for: fifthHost)
+        XCTAssertTrue(open5.atCapacity)
+        XCTAssertEqual(pool.slotOrder.count, 4)
+        XCTAssertEqual(pool.slotId(atShortcutNumber: 1), "mac-1")
+        XCTAssertEqual(pool.slotId(atShortcutNumber: 4), "win-2")
+        XCTAssertNil(pool.slotId(atShortcutNumber: 5))
+
+        let cycled = pool.cycleSlot(forward: true)
+        XCTAssertTrue(cycled.switched)
+        XCTAssertTrue(pool.isSlotActive("mac-1"))
+
+        // 6. Remove active slot promotes next slot and resumes it cleanly
+        let rem = pool.removeSlot("mac-1")
+        XCTAssertEqual(rem.nextActiveSlotId, "win-1")
+        XCTAssertTrue(pool.isSlotActive("win-1"))
+        XCTAssertEqual(
+            rem.commands,
+            [
+                VelaViewerSlotCommand(slotId: "win-1", kind: .videoStreamPaused(false)),
+                VelaViewerSlotCommand(slotId: "win-1", kind: .requestKeyframe),
+                VelaViewerSlotCommand(slotId: "win-1", kind: .audioEnabled(false)),
+            ]
+        )
+
+        // 7. Host target helper parsing & clamping
+        XCTAssertEqual(HostSessionController.normalizeDisplayTarget(" primary "), "primary")
+        XCTAssertEqual(HostSessionController.normalizeDisplayTarget("physical:12345"), "physical:12345")
+        XCTAssertEqual(HostSessionController.normalizeDisplayTarget("bogus"), "virtual")
+        XCTAssertEqual(HostSessionController.parsePhysicalDisplayID(from: "physical:42"), 42)
+        XCTAssertNil(HostSessionController.parsePhysicalDisplayID(from: "primary"))
+        let clamped5k = HostSessionController.clampedStreamDimensions(pixelWidth: 5120, pixelHeight: 2880)
+        XCTAssertLessThanOrEqual(clamped5k.width, 3840)
+        XCTAssertEqual(clamped5k.width % 2, 0)
+        XCTAssertEqual(clamped5k.height % 2, 0)
+    }
 }

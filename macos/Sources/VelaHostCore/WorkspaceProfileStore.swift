@@ -10,6 +10,7 @@ public struct WorkspaceProfile: Codable, Equatable, Sendable {
     public var targetRefreshHz: UInt16
     public var colorMode: String
     public var preferredScale: UInt8
+    public var preferredDisplayTarget: String?
     public var updatedAtEpochSec: Int64
 
     public init(
@@ -18,6 +19,7 @@ public struct WorkspaceProfile: Codable, Equatable, Sendable {
         targetRefreshHz: UInt16 = 60,
         colorMode: String = VelaVideoColorMode.auto.rawValue,
         preferredScale: UInt8 = 2,
+        preferredDisplayTarget: String? = nil,
         updatedAtEpochSec: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
         self.deviceKey = deviceKey
@@ -25,6 +27,8 @@ public struct WorkspaceProfile: Codable, Equatable, Sendable {
         self.targetRefreshHz = VirtualDisplayManager.normalizeRefreshHz(targetRefreshHz)
         self.colorMode = VelaVideoColorMode(wireValue: colorMode).rawValue
         self.preferredScale = preferredScale >= 2 ? 2 : 1
+        let trimmedTarget = preferredDisplayTarget?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredDisplayTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
         self.updatedAtEpochSec = updatedAtEpochSec
     }
 
@@ -122,6 +126,7 @@ public final class WorkspaceProfileStore: @unchecked Sendable {
         targetRefreshHz: UInt16? = nil,
         colorMode: VelaVideoColorMode? = nil,
         preferredScale: UInt8? = nil,
+        preferredDisplayTarget: String? = nil,
         synchronous: Bool = false
     ) -> WorkspaceProfile {
         let key = Self.normalizeDeviceKey(rawClientId)
@@ -138,6 +143,12 @@ public final class WorkspaceProfileStore: @unchecked Sendable {
             }
             if let preferredScale {
                 entry.preferredScale = preferredScale >= 2 ? 2 : 1
+            }
+            if let preferredDisplayTarget {
+                let trimmed = preferredDisplayTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    entry.preferredDisplayTarget = trimmed
+                }
             }
             entry.updatedAtEpochSec = Int64(Date().timeIntervalSince1970)
             profiles[key] = entry
@@ -214,6 +225,7 @@ public final class WorkspaceProfileStore: @unchecked Sendable {
                     targetRefreshHz: rawProfile.targetRefreshHz,
                     colorMode: rawProfile.colorMode,
                     preferredScale: rawProfile.preferredScale,
+                    preferredDisplayTarget: rawProfile.preferredDisplayTarget,
                     updatedAtEpochSec: rawProfile.updatedAtEpochSec
                 )
             }

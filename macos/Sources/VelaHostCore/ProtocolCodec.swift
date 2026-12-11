@@ -188,6 +188,44 @@ public struct VelaWindowThumbnail: Sendable {
     }
 }
 
+public struct VelaHostDisplayInfo: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let width: UInt16
+    public let height: UInt16
+    public let scale: UInt8
+    public let isPrimary: Bool
+    public let isVirtual: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case width
+        case height
+        case scale
+        case isPrimary = "is_primary"
+        case isVirtual = "is_virtual"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8,
+        isPrimary: Bool,
+        isVirtual: Bool
+    ) {
+        self.id = id
+        self.name = name
+        self.width = width
+        self.height = height
+        self.scale = scale
+        self.isPrimary = isPrimary
+        self.isVirtual = isVirtual
+    }
+}
+
 public enum IncomingControl: Sendable {
     case hello(clientName: String, width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, preferCodec: VelaVideoCodec)
     case setOrientation(orientation: VelaOrientation, width: UInt16, height: UInt16, scale: UInt8)
@@ -228,6 +266,8 @@ public enum IncomingControl: Sendable {
     case displayPlacementControl(placement: String)
     case refreshRateControl(targetHz: UInt16)
     case videoQualityControl(colorMode: String)
+    case displayTargetControl(target: String)
+    case videoStreamControl(paused: Bool)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -440,6 +480,16 @@ public enum ProtocolCodec {
             return .videoQualityControl(
                 colorMode: o["color_mode"] as? String ?? "auto"
             )
+
+        case "DisplayTargetControl":
+            guard let o = val as? [String: Any] else { return nil }
+            let target = o["target"] as? String ?? "virtual"
+            return .displayTargetControl(target: target)
+
+        case "VideoStreamControl":
+            guard let o = val as? [String: Any] else { return nil }
+            let paused = (o["paused"] as? Bool) ?? false
+            return .videoStreamControl(paused: paused)
 
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
@@ -873,6 +923,46 @@ public enum ProtocolCodec {
         ])
     }
 
+    public static func hostDisplaysUpdateJSON(
+        displays: [VelaHostDisplayInfo],
+        activeDisplayId: String,
+        virtualSupported: Bool
+    ) -> Data? {
+        var displayDicts: [[String: Any]] = []
+        displayDicts.reserveCapacity(displays.count)
+        for d in displays {
+            let entry: [String: Any] = [
+                "id": d.id,
+                "name": d.name,
+                "width": d.width,
+                "height": d.height,
+                "scale": d.scale,
+                "is_primary": d.isPrimary,
+                "is_virtual": d.isVirtual,
+            ]
+            displayDicts.append(entry)
+        }
+        let body: [String: Any] = [
+            "displays": displayDicts,
+            "active_display_id": activeDisplayId,
+            "virtual_supported": virtualSupported,
+        ]
+        let root: [String: Any] = ["HostDisplaysUpdate": body]
+        return encodeJSON(root)
+    }
+
+    public static func displayTargetControlJSON(target: String) -> Data? {
+        let body: [String: Any] = ["target": target]
+        let root: [String: Any] = ["DisplayTargetControl": body]
+        return encodeJSON(root)
+    }
+
+    public static func videoStreamControlJSON(paused: Bool) -> Data? {
+        let body: [String: Any] = ["paused": paused]
+        let root: [String: Any] = ["VideoStreamControl": body]
+        return encodeJSON(root)
+    }
+
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {
         encodeJSON([
             "Pong": [
@@ -1009,6 +1099,38 @@ public enum ProtocolCodec {
                 suggestedUsername: suggestedUsername
             )
 
+        case "HostDisplaysUpdate":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawDisplays = o["displays"] as? [[String: Any]] ?? []
+            var parsedDisplays: [VelaHostDisplayInfo] = []
+            parsedDisplays.reserveCapacity(rawDisplays.count)
+            for item in rawDisplays {
+                guard let id = item["id"] as? String, !id.isEmpty else { continue }
+                let name = item["name"] as? String ?? id
+                let width = clampedUInt16(item["width"])
+                let height = clampedUInt16(item["height"])
+                let scale = clampedUInt8(item["scale"], min: 1, max: 3, default: 1)
+                let isPrimary = (item["is_primary"] as? Bool) ?? false
+                let isVirtual = (item["is_virtual"] as? Bool) ?? false
+                let info = VelaHostDisplayInfo(
+                    id: id,
+                    name: name,
+                    width: width,
+                    height: height,
+                    scale: scale,
+                    isPrimary: isPrimary,
+                    isVirtual: isVirtual
+                )
+                parsedDisplays.append(info)
+            }
+            let activeDisplayId = o["active_display_id"] as? String ?? ""
+            let virtualSupported = (o["virtual_supported"] as? Bool) ?? false
+            return .hostDisplaysUpdate(
+                displays: parsedDisplays,
+                activeDisplayId: activeDisplayId,
+                virtualSupported: virtualSupported
+            )
+
         default:
             return nil
         }
@@ -1044,5 +1166,6 @@ public enum VelaHostControlMessage: Sendable, Equatable {
     case clipboardImage(mime: String, dataBase64: String, contentHash: String)
     case focusRequiredNotice(reason: String, xNorm: Double, yNorm: Double)
     case screenLockState(locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)
+    case hostDisplaysUpdate(displays: [VelaHostDisplayInfo], activeDisplayId: String, virtualSupported: Bool)
     case disconnect
 }

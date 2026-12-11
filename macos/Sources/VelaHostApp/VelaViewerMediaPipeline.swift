@@ -416,6 +416,8 @@ final class VelaViewerCanvasNSView: NSView {
     var onKeyEvent: ((UInt16, UInt32, Bool) -> Void)?
     var onTopEdgeHoverChanged: ((Bool) -> Void)?
     var onToggleFullScreenRequested: (() -> Void)?
+    var onSwitchHostTabShortcut: ((Int) -> Bool)?
+    var onCycleHostTabShortcut: ((Bool) -> Bool)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -759,6 +761,25 @@ final class VelaViewerCanvasNSView: NSView {
         if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
             onToggleFullScreenRequested?()
             return true
+        }
+        if mods == .command {
+            let tabNumber: Int?
+            switch event.keyCode {
+            case 18: tabNumber = 1
+            case 19: tabNumber = 2
+            case 20: tabNumber = 3
+            case 21: tabNumber = 4
+            default: tabNumber = nil
+            }
+            if let tabNumber, onSwitchHostTabShortcut?(tabNumber) == true {
+                return true
+            }
+        }
+        if (mods == .control || mods == [.control, .shift]) && event.keyCode == 48 {
+            let forward = !mods.contains(.shift)
+            if onCycleHostTabShortcut?(forward) == true {
+                return true
+            }
         }
         guard isRemoteConnected, window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
