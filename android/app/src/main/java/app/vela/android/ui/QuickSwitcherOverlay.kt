@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.session.HostSlotStatus
@@ -38,6 +39,7 @@ fun QuickSwitcherOverlay(
     selectedIndex: Int?,
     inCancelZone: Boolean,
     verticalLayout: Boolean,
+    maxHorizontalWidth: Dp = 360.dp,
     modifier: Modifier = Modifier
 ) {
     if (items.isEmpty()) return
@@ -52,7 +54,7 @@ fun QuickSwitcherOverlay(
             width = 1.dp,
             color = if (inCancelZone) VelaColors.Hairline else VelaColors.AccentCyan.copy(alpha = 0.45f)
         ),
-        modifier = modifier
+        modifier = if (verticalLayout) modifier else modifier.widthIn(max = maxHorizontalWidth)
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
@@ -82,9 +84,10 @@ fun QuickSwitcherOverlay(
                 }
             } else {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val cardWeightMod = if (items.size >= 4) Modifier.weight(1f, fill = false) else Modifier
                     items.forEachIndexed { index, item ->
                         if (hasHostsAndDisplays && index == firstDisplayIdx) {
                             Box(
@@ -98,7 +101,8 @@ fun QuickSwitcherOverlay(
                         QuickSwitcherCard(
                             item = item,
                             highlighted = index == selectedIndex,
-                            compactVertical = false
+                            compactVertical = false,
+                            modifier = cardWeightMod
                         )
                     }
                 }
@@ -118,7 +122,8 @@ fun QuickSwitcherOverlay(
 private fun QuickSwitcherCard(
     item: QuickSwitcherItem,
     highlighted: Boolean,
-    compactVertical: Boolean
+    compactVertical: Boolean,
+    modifier: Modifier = Modifier
 ) {
     val bgColor = when {
         highlighted -> VelaColors.AccentCyan.copy(alpha = 0.24f)
@@ -135,11 +140,13 @@ private fun QuickSwitcherCard(
         color = bgColor,
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(if (highlighted) 1.5.dp else 1.dp, borderColor),
-        modifier = if (compactVertical) {
-            Modifier.widthIn(min = 112.dp, max = 148.dp)
-        } else {
-            Modifier.widthIn(min = 78.dp, max = 122.dp)
-        }
+        modifier = modifier.then(
+            if (compactVertical) {
+                Modifier.widthIn(min = 112.dp, max = 148.dp)
+            } else {
+                Modifier.widthIn(min = 64.dp, max = 118.dp)
+            }
+        )
     ) {
         when (item) {
             is QuickSwitcherItem.HostItem -> {

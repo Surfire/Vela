@@ -1452,6 +1452,11 @@ class SessionActivity : FragmentActivity() {
             lastSentDisplayH = spec.pixelHeight
             lastSentPortrait = spec.isPortrait
             sessionStore.setPortrait(spec.isPortrait)
+            // When streaming a physical monitor, never request host display rotation/resize or
+            // show a misleading host-orientation toast; Android's viewport scales cleanly instead.
+            if (latest.hostSupportsDisplaySwitch && latest.activeDisplayId != "virtual") {
+                return@Runnable
+            }
             client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
             val toastMsg = if (orientationChanged) {
                 if (spec.isPortrait) "已切换竖屏" else "已切换横屏"

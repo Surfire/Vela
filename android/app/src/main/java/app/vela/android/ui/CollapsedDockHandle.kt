@@ -158,61 +158,79 @@ fun CollapsedDockHandleLayer(
 
         val estimatedCardSpanPx = with(density) { (if (isHorizontal) 96.dp else 64.dp).toPx() }
         val overlayMarginPx = with(density) { 12.dp.toPx() }
-        val overlayAxisSpanPx = (latestItems.size.coerceAtLeast(1) * estimatedCardSpanPx)
+        val maxOverlayHorizontalDp = (maxWidth - 24.dp).coerceAtLeast(180.dp)
+        val estimatedOverlayAxisSpanPx = (latestItems.size.coerceAtLeast(1) * estimatedCardSpanPx)
             .coerceAtMost(
                 if (isHorizontal) (containerW - overlayMarginPx * 2f).coerceAtLeast(estimatedCardSpanPx)
                 else (containerH - overlayMarginPx * 2f).coerceAtLeast(estimatedCardSpanPx)
             )
-        val overlayAxisStartPx = if (isHorizontal) {
-            (dockedCenterX - overlayAxisSpanPx * 0.5f)
-                .coerceIn(overlayMarginPx, (containerW - overlayAxisSpanPx - overlayMarginPx).coerceAtLeast(overlayMarginPx))
+        val estimatedOverlayAxisStartPx = if (isHorizontal) {
+            (dockedCenterX - estimatedOverlayAxisSpanPx * 0.5f)
+                .coerceIn(overlayMarginPx, (containerW - estimatedOverlayAxisSpanPx - overlayMarginPx).coerceAtLeast(overlayMarginPx))
         } else {
-            (dockedCenterY - overlayAxisSpanPx * 0.5f)
-                .coerceIn(overlayMarginPx, (containerH - overlayAxisSpanPx - overlayMarginPx).coerceAtLeast(overlayMarginPx))
+            (dockedCenterY - estimatedOverlayAxisSpanPx * 0.5f)
+                .coerceIn(overlayMarginPx, (containerH - estimatedOverlayAxisSpanPx - overlayMarginPx).coerceAtLeast(overlayMarginPx))
         }
+
+        var measuredOverlayStartPx by remember { mutableFloatStateOf(0f) }
+        var measuredOverlaySpanPx by remember { mutableFloatStateOf(0f) }
+        val effectiveOverlayStartPx = if (measuredOverlaySpanPx > 1f) measuredOverlayStartPx else estimatedOverlayAxisStartPx
+        val effectiveOverlaySpanPx = if (measuredOverlaySpanPx > 1f) measuredOverlaySpanPx else estimatedOverlayAxisSpanPx
 
         // Quick Switcher Preview Bar positioned inward from the handle's docked edge
         AnimatedVisibility(
             visible = showQuickSwitcher && latestItems.isNotEmpty(),
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(140)),
-            modifier = Modifier.offset {
-                val clearancePx = with(density) { 58.dp.toPx() }
-                when (latestAnchor.edge) {
-                    DockHandleEdge.BOTTOM -> {
-                        val x = overlayAxisStartPx.roundToInt()
-                        val y = (dockedCenterY - clearancePx - with(density) { 78.dp.toPx() })
-                            .coerceAtLeast(overlayMarginPx)
-                            .roundToInt()
-                        IntOffset(x, y)
-                    }
-                    DockHandleEdge.TOP -> {
-                        val x = overlayAxisStartPx.roundToInt()
-                        val y = (dockedCenterY + clearancePx)
-                            .coerceAtMost((containerH - with(density) { 96.dp.toPx() }).coerceAtLeast(overlayMarginPx))
-                            .roundToInt()
-                        IntOffset(x, y)
-                    }
-                    DockHandleEdge.LEFT -> {
-                        val x = (dockedCenterX + clearancePx).roundToInt()
-                        val y = overlayAxisStartPx.roundToInt()
-                        IntOffset(x, y)
-                    }
-                    DockHandleEdge.RIGHT -> {
-                        val x = (dockedCenterX - clearancePx - with(density) { 150.dp.toPx() })
-                            .coerceAtLeast(overlayMarginPx)
-                            .roundToInt()
-                        val y = overlayAxisStartPx.roundToInt()
-                        IntOffset(x, y)
+            modifier = Modifier
+                .offset {
+                    val clearancePx = with(density) { 58.dp.toPx() }
+                    when (latestAnchor.edge) {
+                        DockHandleEdge.BOTTOM -> {
+                            val x = estimatedOverlayAxisStartPx.roundToInt()
+                            val y = (dockedCenterY - clearancePx - with(density) { 78.dp.toPx() })
+                                .coerceAtLeast(overlayMarginPx)
+                                .roundToInt()
+                            IntOffset(x, y)
+                        }
+                        DockHandleEdge.TOP -> {
+                            val x = estimatedOverlayAxisStartPx.roundToInt()
+                            val y = (dockedCenterY + clearancePx)
+                                .coerceAtMost((containerH - with(density) { 96.dp.toPx() }).coerceAtLeast(overlayMarginPx))
+                                .roundToInt()
+                            IntOffset(x, y)
+                        }
+                        DockHandleEdge.LEFT -> {
+                            val x = (dockedCenterX + clearancePx).roundToInt()
+                            val y = estimatedOverlayAxisStartPx.roundToInt()
+                            IntOffset(x, y)
+                        }
+                        DockHandleEdge.RIGHT -> {
+                            val x = (dockedCenterX - clearancePx - with(density) { 150.dp.toPx() })
+                                .coerceAtLeast(overlayMarginPx)
+                                .roundToInt()
+                            val y = estimatedOverlayAxisStartPx.roundToInt()
+                            IntOffset(x, y)
+                        }
                     }
                 }
-            }
+                .onGloballyPositioned { coords ->
+                    val pos = coords.positionInParent()
+                    if (isHorizontal) {
+                        measuredOverlayStartPx = pos.x
+                        measuredOverlaySpanPx = coords.size.width.toFloat()
+                    } else {
+                        measuredOverlayStartPx = pos.y
+                        measuredOverlaySpanPx = coords.size.height.toFloat()
+                    }
+                }
         ) {
             QuickSwitcherOverlay(
                 items = latestItems,
                 selectedIndex = scrubSelectedIndex,
                 inCancelZone = scrubInCancelZone,
-                verticalLayout = !isHorizontal
+                verticalLayout = !isHorizontal,
+                maxHorizontalWidth = maxOverlayHorizontalDp
             )
         }
 
@@ -328,8 +346,8 @@ fun CollapsedDockHandleLayer(
                             val moveEvent = gestureStateMachine.onPointerMove(
                                 x = containerX,
                                 y = containerY,
-                                barStartPx = overlayAxisStartPx,
-                                barSpanPx = overlayAxisSpanPx,
+                                barStartPx = effectiveOverlayStartPx,
+                                barSpanPx = effectiveOverlaySpanPx,
                                 itemCount = latestItems.size
                             )
                             change.consume()
