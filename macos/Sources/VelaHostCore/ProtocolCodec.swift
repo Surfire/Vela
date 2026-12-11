@@ -884,6 +884,21 @@ public enum ProtocolCodec {
         ])
     }
 
+    private static func clampedUInt8(_ raw: Any?, min minValue: Int = 0, max maxValue: Int = Int(UInt8.max), default fallback: Int = 0) -> UInt8 {
+        let value = (raw as? NSNumber)?.intValue ?? fallback
+        return UInt8(Swift.max(minValue, Swift.min(maxValue, value)))
+    }
+
+    private static func clampedUInt16(_ raw: Any?, default fallback: Int = 0) -> UInt16 {
+        let value = (raw as? NSNumber)?.intValue ?? fallback
+        return UInt16(Swift.max(0, Swift.min(Int(UInt16.max), value)))
+    }
+
+    private static func clampedUInt32(_ raw: Any?, default fallback: Int64 = 0) -> UInt32 {
+        let value = (raw as? NSNumber)?.int64Value ?? fallback
+        return UInt32(Swift.max(0, Swift.min(Int64(UInt32.max), value)))
+    }
+
     /// Decodes Host -> Client `ControlMessage` JSON frames for macOS Desktop Viewer.
     public static func decodeHostControl(_ data: Data) -> VelaHostControlMessage? {
         guard let raw = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
@@ -898,70 +913,100 @@ public enum ProtocolCodec {
         switch key {
         case "HelloAck":
             guard let o = val as? [String: Any] else { return nil }
+            let hostName = o["host_name"] as? String ?? ""
+            let displayWidth = clampedUInt16(o["display_width"])
+            let displayHeight = clampedUInt16(o["display_height"])
+            let scale = clampedUInt8(o["scale"], min: 1, max: 3, default: 1)
+            let orientation = VelaOrientation(rawValue: o["orientation"] as? String ?? "Landscape") ?? .landscape
+            let activeCodec = VelaVideoCodec(rawValue: o["active_codec"] as? String ?? "Hevc") ?? .hevc
             return .helloAck(
-                hostName: o["host_name"] as? String ?? "",
-                displayWidth: UInt16(max(0, min(Int(UInt16.max), (o["display_width"] as? NSNumber)?.intValue ?? 0))),
-                displayHeight: UInt16(max(0, min(Int(UInt16.max), (o["display_height"] as? NSNumber)?.intValue ?? 0))),
-                scale: UInt8(max(1, min(3, (o["scale"] as? NSNumber)?.intValue ?? 1))),
-                orientation: VelaOrientation(rawValue: o["orientation"] as? String ?? "Landscape") ?? .landscape,
-                activeCodec: VelaVideoCodec(rawValue: o["active_codec"] as? String ?? "Hevc") ?? .hevc
+                hostName: hostName,
+                displayWidth: displayWidth,
+                displayHeight: displayHeight,
+                scale: scale,
+                orientation: orientation,
+                activeCodec: activeCodec
             )
 
         case "HostCapabilities":
             guard let o = val as? [String: Any] else { return nil }
+            let hostOs = (o["host_os"] as? String ?? "unknown").lowercased()
+            let audioSupported = (o["audio_supported"] as? Bool) ?? false
+            let p2pEndpointId = o["p2p_endpoint_id"] as? String ?? ""
+            let fileTransferSupported = (o["file_transfer_supported"] as? Bool) ?? false
             return .hostCapabilities(
-                hostOs: (o["host_os"] as? String ?? "unknown").lowercased(),
-                audioSupported: (o["audio_supported"] as? Bool) ?? false,
-                p2pEndpointId: o["p2p_endpoint_id"] as? String ?? "",
-                fileTransferSupported: (o["file_transfer_supported"] as? Bool) ?? false
+                hostOs: hostOs,
+                audioSupported: audioSupported,
+                p2pEndpointId: p2pEndpointId,
+                fileTransferSupported: fileTransferSupported
             )
 
         case "DisplayChanged":
             guard let o = val as? [String: Any] else { return nil }
+            let width = clampedUInt16(o["width"])
+            let height = clampedUInt16(o["height"])
+            let scale = clampedUInt8(o["scale"], min: 1, max: 3, default: 1)
+            let orientation = VelaOrientation(rawValue: o["orientation"] as? String ?? "Landscape") ?? .landscape
+            let colorPrimaries = o["color_primaries"] as? String
+            let colorTransfer = o["color_transfer"] as? String
             return .displayChanged(
-                width: UInt16(max(0, min(Int(UInt16.max), (o["width"] as? NSNumber)?.intValue ?? 0))),
-                height: UInt16(max(0, min(Int(UInt16.max), (o["height"] as? NSNumber)?.intValue ?? 0))),
-                scale: UInt8(max(1, min(3, (o["scale"] as? NSNumber)?.intValue ?? 1))),
-                orientation: VelaOrientation(rawValue: o["orientation"] as? String ?? "Landscape") ?? .landscape,
-                colorPrimaries: o["color_primaries"] as? String,
-                colorTransfer: o["color_transfer"] as? String
+                width: width,
+                height: height,
+                scale: scale,
+                orientation: orientation,
+                colorPrimaries: colorPrimaries,
+                colorTransfer: colorTransfer
             )
 
         case "Pong":
             guard let o = val as? [String: Any] else { return nil }
+            let tsUs = (o["ts_us"] as? NSNumber)?.uint64Value ?? 0
+            let rttUs = clampedUInt32(o["rtt_us"])
+            let fps = clampedUInt8(o["fps"])
+            let bitrateKbps = clampedUInt32(o["bitrate_kbps"])
             return .pong(
-                tsUs: (o["ts_us"] as? NSNumber)?.uint64Value ?? 0,
-                rttUs: UInt32(max(0, min(Int64(UInt32.max), (o["rtt_us"] as? NSNumber)?.int64Value ?? 0))),
-                fps: UInt8(max(0, min(Int(UInt8.max), (o["fps"] as? NSNumber)?.intValue ?? 0))),
-                bitrateKbps: UInt32(max(0, min(Int64(UInt32.max), (o["bitrate_kbps"] as? NSNumber)?.int64Value ?? 0)))
+                tsUs: tsUs,
+                rttUs: rttUs,
+                fps: fps,
+                bitrateKbps: bitrateKbps
             )
 
         case "ClipboardPush":
             guard let o = val as? [String: Any] else { return nil }
-            return .clipboardPush(text: o["text"] as? String ?? "")
+            let text = o["text"] as? String ?? ""
+            return .clipboardPush(text: text)
 
         case "ClipboardImage":
             guard let o = val as? [String: Any] else { return nil }
+            let mime = o["mime"] as? String ?? "image/png"
+            let dataBase64 = o["data_base64"] as? String ?? ""
+            let contentHash = o["content_hash"] as? String ?? ""
             return .clipboardImage(
-                mime: o["mime"] as? String ?? "image/png",
-                dataBase64: o["data_base64"] as? String ?? "",
-                contentHash: o["content_hash"] as? String ?? ""
+                mime: mime,
+                dataBase64: dataBase64,
+                contentHash: contentHash
             )
 
         case "FocusRequiredNotice":
             guard let o = val as? [String: Any] else { return nil }
+            let reason = o["reason"] as? String ?? "目标电脑物理键鼠活跃中"
+            let xNorm = (o["x_norm"] as? NSNumber)?.doubleValue ?? 0.5
+            let yNorm = (o["y_norm"] as? NSNumber)?.doubleValue ?? 0.5
             return .focusRequiredNotice(
-                reason: o["reason"] as? String ?? "目标电脑物理键鼠活跃中",
-                xNorm: (o["x_norm"] as? NSNumber)?.doubleValue ?? 0.5,
-                yNorm: (o["y_norm"] as? NSNumber)?.doubleValue ?? 0.5
+                reason: reason,
+                xNorm: xNorm,
+                yNorm: yNorm
             )
 
         case "ScreenLockState":
             guard let o = val as? [String: Any] else { return nil }
+            let locked = (o["locked"] as? Bool) ?? false
+            let screenSharingAvailable = (o["screen_sharing_available"] as? Bool) ?? false
+            let suggestedUsername = o["suggested_username"] as? String ?? ""
             return .screenLockState(
-                locked: (o["locked"] as? Bool) ?? false,
-                screenSharingAvailable: (o["screen_sharing_available"] as? Bool) ?? false,
-                suggestedUsername: o["suggested_username"] as? String ?? ""
+                locked: locked,
+                screenSharingAvailable: screenSharingAvailable,
+                suggestedUsername: suggestedUsername
             )
 
         default:
