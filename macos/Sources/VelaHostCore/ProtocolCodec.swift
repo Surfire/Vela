@@ -188,6 +188,27 @@ public struct VelaWindowThumbnail: Sendable {
     }
 }
 
+public struct VelaDisplayThumbnailEntry: Codable, Sendable, Equatable {
+    public let displayId: String
+    public let width: UInt16
+    public let height: UInt16
+    public let jpegBase64: String
+
+    enum CodingKeys: String, CodingKey {
+        case displayId = "display_id"
+        case width
+        case height
+        case jpegBase64 = "jpeg_base64"
+    }
+
+    public init(displayId: String, width: UInt16, height: UInt16, jpegBase64: String) {
+        self.displayId = displayId
+        self.width = width
+        self.height = height
+        self.jpegBase64 = jpegBase64
+    }
+}
+
 public struct VelaHostDisplayInfo: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let name: String
@@ -268,6 +289,7 @@ public enum IncomingControl: Sendable {
     case videoQualityControl(colorMode: String)
     case displayTargetControl(target: String)
     case videoStreamControl(paused: Bool)
+    case displayThumbnailsRequest(maxWidth: UInt16, maxHeight: UInt16)
     case ping(tsUs: UInt64)
     case disconnect
 }
@@ -490,6 +512,12 @@ public enum ProtocolCodec {
             guard let o = val as? [String: Any] else { return nil }
             let paused = (o["paused"] as? Bool) ?? false
             return .videoStreamControl(paused: paused)
+
+        case "DisplayThumbnailsRequest":
+            guard let o = val as? [String: Any] else { return nil }
+            let maxW: UInt16 = Swift.max(1, clampedUInt16(o["max_width"], default: 384))
+            let maxH: UInt16 = Swift.max(1, clampedUInt16(o["max_height"], default: 240))
+            return .displayThumbnailsRequest(maxWidth: maxW, maxHeight: maxH)
 
         case "Ping":
             guard let o = val as? [String: Any] else { return nil }
@@ -963,6 +991,32 @@ public enum ProtocolCodec {
         return encodeJSON(root)
     }
 
+    public static func displayThumbnailsRequestJSON(maxWidth: UInt16, maxHeight: UInt16) -> Data? {
+        let body: [String: Any] = [
+            "max_width": maxWidth,
+            "max_height": maxHeight,
+        ]
+        let root: [String: Any] = ["DisplayThumbnailsRequest": body]
+        return encodeJSON(root)
+    }
+
+    public static func displayThumbnailsResponseJSON(_ thumbnails: [VelaDisplayThumbnailEntry]) -> Data? {
+        var entries: [[String: Any]] = []
+        entries.reserveCapacity(thumbnails.count)
+        for t in thumbnails {
+            let entry: [String: Any] = [
+                "display_id": t.displayId,
+                "width": t.width,
+                "height": t.height,
+                "jpeg_base64": t.jpegBase64,
+            ]
+            entries.append(entry)
+        }
+        let body: [String: Any] = ["thumbnails": entries]
+        let root: [String: Any] = ["DisplayThumbnailsResponse": body]
+        return encodeJSON(root)
+    }
+
     public static func pong(tsUs: UInt64, rttUs: UInt32, fps: UInt8, bitrateKbps: UInt32) -> Data? {
         encodeJSON([
             "Pong": [
@@ -1131,6 +1185,26 @@ public enum ProtocolCodec {
                 virtualSupported: virtualSupported
             )
 
+        case "DisplayThumbnailsResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawThumbs = o["thumbnails"] as? [[String: Any]] ?? []
+            var parsed: [VelaDisplayThumbnailEntry] = []
+            parsed.reserveCapacity(rawThumbs.count)
+            for item in rawThumbs {
+                guard let displayId: String = item["display_id"] as? String, !displayId.isEmpty else { continue }
+                let width: UInt16 = clampedUInt16(item["width"])
+                let height: UInt16 = clampedUInt16(item["height"])
+                let jpegBase64: String = item["jpeg_base64"] as? String ?? ""
+                let entry = VelaDisplayThumbnailEntry(
+                    displayId: displayId,
+                    width: width,
+                    height: height,
+                    jpegBase64: jpegBase64
+                )
+                parsed.append(entry)
+            }
+            return .displayThumbnailsResponse(thumbnails: parsed)
+
         default:
             return nil
         }
@@ -1167,5 +1241,6 @@ public enum VelaHostControlMessage: Sendable, Equatable {
     case focusRequiredNotice(reason: String, xNorm: Double, yNorm: Double)
     case screenLockState(locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)
     case hostDisplaysUpdate(displays: [VelaHostDisplayInfo], activeDisplayId: String, virtualSupported: Bool)
+    case displayThumbnailsResponse(thumbnails: [VelaDisplayThumbnailEntry])
     case disconnect
 }

@@ -887,4 +887,69 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(clamped5k.width % 2, 0)
         XCTAssertEqual(clamped5k.height % 2, 0)
     }
+
+    func testDisplayThumbnailsCodecRoundtripsAndThumbnailDimensionClamping() throws {
+        let reqData = try XCTUnwrap(ProtocolCodec.displayThumbnailsRequestJSON(maxWidth: 420, maxHeight: 280))
+        if case let .displayThumbnailsRequest(maxW, maxH) = ProtocolCodec.decodeControl(reqData) {
+            XCTAssertEqual(maxW, 420)
+            XCTAssertEqual(maxH, 280)
+        } else {
+            XCTFail("Expected .displayThumbnailsRequest roundtrip")
+        }
+
+        let entries = [
+            VelaDisplayThumbnailEntry(displayId: "virtual", width: 384, height: 216, jpegBase64: "/9j/virtual"),
+            VelaDisplayThumbnailEntry(displayId: "primary", width: 320, height: 208, jpegBase64: "/9j/primary"),
+            VelaDisplayThumbnailEntry(displayId: "physical:42", width: 480, height: 270, jpegBase64: "/9j/phys42"),
+        ]
+        let respData = try XCTUnwrap(ProtocolCodec.displayThumbnailsResponseJSON(entries))
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(respData),
+            .displayThumbnailsResponse(thumbnails: entries)
+        )
+
+        let emptyRespData = try XCTUnwrap(ProtocolCodec.displayThumbnailsResponseJSON([]))
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(emptyRespData),
+            .displayThumbnailsResponse(thumbnails: [])
+        )
+
+        // Dimension clamping: aspect-preserving inside min(maxWidth, 512) x min(maxHeight, 320), >= 16px, even
+        let d1 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 3840, sourceHeight: 2160, maxWidth: 384, maxHeight: 240)
+        XCTAssertEqual(d1.width, 384)
+        XCTAssertEqual(d1.height, 216)
+
+        let d2 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 6016, sourceHeight: 3384, maxWidth: 1024, maxHeight: 768)
+        XCTAssertLessThanOrEqual(d2.width, 512)
+        XCTAssertLessThanOrEqual(d2.height, 320)
+        XCTAssertEqual(d2.width % 2, 0)
+        XCTAssertEqual(d2.height % 2, 0)
+
+        let d3 = CapturePipeline.computeDisplayThumbnailDimensions(sourceWidth: 1920, sourceHeight: 1080, maxWidth: 8, maxHeight: 8)
+        XCTAssertEqual(d3.width, 16)
+        XCTAssertEqual(d3.height, 16)
+    }
+
+    func testCapturePipelineWarmPauseStateTogglingAndStopReset() async {
+        let callbacks = EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        )
+        let pipeline = CapturePipeline(callbacks: callbacks)
+        XCTAssertFalse(pipeline.isWarmPaused)
+        XCTAssertFalse(pipeline.isActivelyCapturing(displayID: CGMainDisplayID(), width: 1920, height: 1080, codec: .hevc))
+
+        pipeline.setWarmPaused(true)
+        XCTAssertTrue(pipeline.isWarmPaused)
+
+        pipeline.setWarmPaused(false)
+        XCTAssertFalse(pipeline.isWarmPaused)
+
+        pipeline.setWarmPaused(true)
+        XCTAssertTrue(pipeline.isWarmPaused)
+
+        // enqueueStop synchronously clears warm-pause state
+        await pipeline.enqueueStop().value
+        XCTAssertFalse(pipeline.isWarmPaused)
+    }
 }

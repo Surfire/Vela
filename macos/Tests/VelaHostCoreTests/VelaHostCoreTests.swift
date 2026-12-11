@@ -3308,6 +3308,7 @@ final class VelaHostCoreTests: XCTestCase {
             "audio_mic_control_enabled",
             "display_target_control",
             "video_stream_control_paused",
+            "display_thumbnails_request",
         ]
 
         var verifiedClientVectors = 0
@@ -3360,6 +3361,13 @@ final class VelaHostCoreTests: XCTestCase {
                     } else {
                         XCTFail("Expected .videoStreamControl(true) for \(name)")
                     }
+                } else if name == "display_thumbnails_request" {
+                    if case let .displayThumbnailsRequest(maxWidth, maxHeight) = decodedCanonical {
+                        XCTAssertEqual(maxWidth, 384)
+                        XCTAssertEqual(maxHeight, 240)
+                    } else {
+                        XCTFail("Expected .displayThumbnailsRequest(384, 240) for \(name)")
+                    }
                 }
             } else if name == "host_displays_update" {
                 let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
@@ -3374,9 +3382,46 @@ final class VelaHostCoreTests: XCTestCase {
                 } else {
                     XCTFail("Expected .hostDisplaysUpdate for \(name)")
                 }
+            } else if name == "display_thumbnails_response" {
+                let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
+                if case let .displayThumbnailsResponse(thumbnails) = decodedHost {
+                    XCTAssertEqual(
+                        thumbnails,
+                        [
+                            VelaDisplayThumbnailEntry(
+                                displayId: "primary",
+                                width: 384,
+                                height: 216,
+                                jpegBase64: "/9j/4AAQ"
+                            )
+                        ]
+                    )
+                } else {
+                    XCTFail("Expected .displayThumbnailsResponse for \(name)")
+                }
             }
         }
         XCTAssertEqual(verifiedClientVectors, clientToHostNames.count)
+
+        let reqRoundtripData = try XCTUnwrap(ProtocolCodec.displayThumbnailsRequestJSON(maxWidth: 384, maxHeight: 240))
+        if case let .displayThumbnailsRequest(maxW, maxH) = ProtocolCodec.decodeControl(reqRoundtripData) {
+            XCTAssertEqual(maxW, 384)
+            XCTAssertEqual(maxH, 240)
+        } else {
+            XCTFail("Expected displayThumbnailsRequestJSON roundtrip")
+        }
+
+        let respEntry = VelaDisplayThumbnailEntry(
+            displayId: "primary",
+            width: 384,
+            height: 216,
+            jpegBase64: "/9j/4AAQ"
+        )
+        let respRoundtripData = try XCTUnwrap(ProtocolCodec.displayThumbnailsResponseJSON([respEntry]))
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(respRoundtripData),
+            .displayThumbnailsResponse(thumbnails: [respEntry])
+        )
 
         // Verify host->client encoders produce exact canonical structure matching golden vectors
         let hdrDisplayChanged = try XCTUnwrap(ProtocolCodec.displayChanged(

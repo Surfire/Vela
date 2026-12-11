@@ -1132,6 +1132,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 remoteScreenLocked = locked
             }
 
+        case .displayThumbnailsResponse:
+            break
+
         case .disconnect:
             disconnectSlot(slotId)
         }

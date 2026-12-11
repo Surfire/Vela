@@ -86,6 +86,8 @@ public final class HostSessionController: @unchecked Sendable {
     private var activeDisplayTargetId: String = "virtual"
     private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var isVideoStreamPaused: Bool = false
+    private var isCaptureWarmPaused: Bool = false
+    private var warmPauseTeardownItem: DispatchWorkItem?
     private var requestedVirtualSpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation) = (1920, 1080, 2, .landscape)
     private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
     private var pendingLockedDisplaySpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, codec: VelaVideoCodec)?
@@ -371,6 +373,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     public func teardownVirtualDisplayNow() {
         cursorTracker.stop()
+        cancelWarmPauseTeardown()
         _ = capturePipeline?.enqueueStop()
         inputEngine.returnAllPulledWindows(synchronous: true)
         displayManager.teardownNow()
@@ -381,6 +384,9 @@ public final class HostSessionController: @unchecked Sendable {
         releaseUnlockDisplayAwakeAssertion()
         autoFollowWorkItem?.cancel()
         autoFollowWorkItem = nil
+        workQueue.async { [weak self] in
+            self?.cancelWarmPauseTeardown()
+        }
         usbAdbWatcher.stop()
         cursorTracker.stop()
         clipboardSync?.stopMonitoring()
@@ -512,6 +518,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.activeDisplayTargetId = "virtual"
                 self.activeDisplayID = CGMainDisplayID()
                 self.isVideoStreamPaused = false
+                self.cancelWarmPauseTeardown()
                 self.windowOrchestrator.resetSessionState(clearIconCache: true)
                 self.clientMicReceiver.reset()
                 self.cursorTracker.stop()
@@ -529,6 +536,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.activeDisplayTargetId = "virtual"
                 self.activeDisplayID = CGMainDisplayID()
                 self.isVideoStreamPaused = false
+                self.cancelWarmPauseTeardown()
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
                 self.currentClientDeviceKey = nil
@@ -852,6 +860,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
             self.requestedVirtualSpec = (w, h, effectiveScale, ori)
             self.isVideoStreamPaused = false
+            self.cancelWarmPauseTeardown()
 
             // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
             // touching CGVirtualDisplay or extracting 30 app icons on serial iconQueue!
@@ -973,6 +982,10 @@ public final class HostSessionController: @unchecked Sendable {
             let codec = self.currentCodec
             self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
             emitHostDisplaysUpdate()
+            if isCaptureWarmPaused {
+                cancelWarmPauseTeardown()
+                _ = capturePipeline?.enqueueStop()
+            }
             startActiveCaptureStream()
 
         case let .pointerMove(x, y):
@@ -1096,6 +1109,22 @@ public final class HostSessionController: @unchecked Sendable {
                 guard let self, let payload = ProtocolCodec.windowThumbnailsResponse(thumbs) else { return }
                 self.workQueue.async { [weak self] in
                     guard let self, self.sessionGeneration == gen else { return }
+                    self.sendControl(payload)
+                }
+            }
+
+        case let .displayThumbnailsRequest(maxW, maxH):
+            let gen = self.sessionGeneration
+            let targets = self.displayThumbnailTargets()
+            Task.detached(priority: .utility) { [weak self] in
+                let thumbs = await CapturePipeline.captureDisplayThumbnails(
+                    targets: targets,
+                    maxWidth: maxW,
+                    maxHeight: maxH
+                )
+                guard let self, let payload = ProtocolCodec.displayThumbnailsResponseJSON(thumbs) else { return }
+                self.workQueue.async { [weak self] in
+                    guard let self, self.sessionGeneration == gen, self.isClientConnected else { return }
                     self.sendControl(payload)
                 }
             }
@@ -1265,6 +1294,10 @@ public final class HostSessionController: @unchecked Sendable {
 
             let newColor = resolvedVideoColorMode()
             if activeStreamTarget != nil && (newHz != prevHz || newColor != prevColor || clientSupportsCursor != prevCursor) {
+                if isCaptureWarmPaused {
+                    cancelWarmPauseTeardown()
+                    _ = capturePipeline?.enqueueStop()
+                }
                 startActiveCaptureStream()
             }
 
@@ -1291,6 +1324,10 @@ public final class HostSessionController: @unchecked Sendable {
             _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
             print("[vela-host] RefreshRateControl updated -> \(newHz)Hz")
             if changed && activeStreamTarget != nil {
+                if isCaptureWarmPaused {
+                    cancelWarmPauseTeardown()
+                    _ = capturePipeline?.enqueueStop()
+                }
                 startActiveCaptureStream()
             }
 
@@ -1303,6 +1340,10 @@ public final class HostSessionController: @unchecked Sendable {
             let newColor = resolvedVideoColorMode()
             print("[vela-host] VideoQualityControl updated -> requested=\(requestedColorMode.rawValue) resolved=\(newColor.rawValue)")
             if newColor != prevColor && activeStreamTarget != nil {
+                if isCaptureWarmPaused {
+                    cancelWarmPauseTeardown()
+                    _ = capturePipeline?.enqueueStop()
+                }
                 startActiveCaptureStream()
             }
 
@@ -1658,6 +1699,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
                 self.cursorTracker.stop()
+                self.cancelWarmPauseTeardown()
                 _ = self.capturePipeline?.enqueueStop()
                 if self.isClientConnected {
                     self.holdDisplayAwakeForUnlock()
@@ -2107,6 +2149,7 @@ public final class HostSessionController: @unchecked Sendable {
 
         // 1. Stop capture cleanly before tearing down or switching displays.
         cursorTracker.stop()
+        cancelWarmPauseTeardown()
         _ = capturePipeline?.enqueueStop()
         inputEngine.resetPressedButtons()
 
@@ -2152,16 +2195,77 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    private func cancelWarmPauseTeardown(resetFlag: Bool = true) {
+        warmPauseTeardownItem?.cancel()
+        warmPauseTeardownItem = nil
+        if resetFlag {
+            isCaptureWarmPaused = false
+        }
+    }
+
+    private func displayThumbnailTargets() -> [(displayId: String, cgDisplayID: CGDirectDisplayID)] {
+        let selectable = enumerateSelectableDisplays()
+        let virtualID = displayManager.displayID
+        let mainID = CGMainDisplayID()
+        var targets: [(displayId: String, cgDisplayID: CGDirectDisplayID)] = []
+        targets.reserveCapacity(selectable.displays.count)
+        for d in selectable.displays {
+            if d.id == "virtual" {
+                if let virtualID, virtualID != kCGNullDirectDisplay {
+                    targets.append((displayId: "virtual", cgDisplayID: virtualID))
+                }
+            } else if d.id == "primary" {
+                targets.append((displayId: "primary", cgDisplayID: mainID))
+            } else if let physID = Self.parsePhysicalDisplayID(from: d.id) {
+                targets.append((displayId: d.id, cgDisplayID: physID))
+            }
+        }
+        return targets
+    }
+
     private func handleVideoStreamControl(paused: Bool) {
         let wasPaused = isVideoStreamPaused
         isVideoStreamPaused = paused
         if paused {
-            print("[vela-host] VideoStreamControl paused=true (entering warm standby)")
+            print("[vela-host] VideoStreamControl paused=true (entering 30s warm standby)")
             cursorTracker.stop()
-            _ = capturePipeline?.enqueueStop()
+            capturePipeline?.setWarmPaused(true)
+            isCaptureWarmPaused = true
+            cancelWarmPauseTeardown(resetFlag: false)
+            let gen = sessionGeneration
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.warmPauseTeardownItem = nil
+                guard self.sessionGeneration == gen, self.isVideoStreamPaused else { return }
+                print("[vela-host] Warm-standby 30s grace expired; tearing down capture pipeline")
+                self.isCaptureWarmPaused = false
+                _ = self.capturePipeline?.enqueueStop()
+            }
+            warmPauseTeardownItem = item
+            workQueue.asyncAfter(deadline: .now() + 30.0, execute: item)
         } else {
-            print("[vela-host] VideoStreamControl paused=false (resuming live stream, wasPaused=\(wasPaused))")
-            startActiveCaptureStream()
+            cancelWarmPauseTeardown(resetFlag: false)
+            if isCaptureWarmPaused,
+               let target = activeStreamTarget,
+               let pipe = capturePipeline,
+               pipe.isActivelyCapturing(
+                   displayID: target.displayID,
+                   width: target.width,
+                   height: target.height,
+                   codec: target.codec
+               )
+            {
+                isCaptureWarmPaused = false
+                pipe.setWarmPaused(false)
+                pipe.requestKeyframe()
+                syncCursorTrackerState()
+                print("[vela-host] VideoStreamControl paused=false (warm-resume IDR, wasPaused=\(wasPaused))")
+            } else {
+                isCaptureWarmPaused = false
+                capturePipeline?.setWarmPaused(false)
+                print("[vela-host] VideoStreamControl paused=false (cold-start capture, wasPaused=\(wasPaused))")
+                startActiveCaptureStream()
+            }
         }
     }
 

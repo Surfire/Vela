@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ImageIO
+import os
 @preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 import VideoToolbox
@@ -127,11 +128,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private let audioQueue = DispatchQueue(label: "app.vela.audio", qos: .userInteractive)
     private let audioEncoder: AudioCaptureEncoder
     private let stateLock = NSLock()
+    private let warmPausedLock = OSAllocatedUnfairLock(initialState: false)
     private let annexBLock = NSLock()
     private var reusableAnnexB = Data(capacity: 256 * 1024)
 
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
+    private var activeDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
     private var compressionSession: VTCompressionSession?
     private var lifecycleGeneration: UInt64 = 0
     private var lifecycleTailTask: Task<Void, Never>?
@@ -195,6 +198,43 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.withLock { audioEnabled }
     }
 
+    /// Whether capture ingress is warm-paused (keeps SCStream + VTCompressionSession hot while
+    /// dropping sample buffers at the very top of `didOutputSampleBuffer` with zero GPU/network work).
+    public var isWarmPaused: Bool {
+        warmPausedLock.withLock { $0 }
+    }
+
+    /// Toggles warm-pause state thread-safely without tearing down `SCStream` or `VTCompressionSession`.
+    public func setWarmPaused(_ paused: Bool) {
+        warmPausedLock.withLock { $0 = paused }
+        if paused {
+            captureQueue.async { [weak self] in
+                self?.idleStillWorkItem?.cancel()
+                self?.idleStillWorkItem = nil
+                self?.idleStillTask?.cancel()
+                self?.idleStillTask = nil
+            }
+        }
+    }
+
+    /// Returns whether the pipeline currently holds an active `SCStream` + `VTCompressionSession`
+    /// matching the requested display target, resolution, and codec.
+    public func isActivelyCapturing(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec
+    ) -> Bool {
+        stateLock.withLock {
+            stream != nil
+                && compressionSession != nil
+                && activeDisplayID == displayID
+                && self.width == width
+                && self.height == height
+                && self.codec == codec
+        }
+    }
+
     /// Gates audio encoding/emission live without restarting the video SCStream.
     public func setAudioEnabled(_ enabled: Bool) {
         let shouldReset: Bool = stateLock.withLock {
@@ -247,10 +287,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     /// Stops any currently installed `SCStream` and invalidates the active `VTCompressionSession`
     /// without advancing `lifecycleGeneration`. Called strictly inside serialized lifecycle tasks.
     private func stopActiveResources() async {
+        setWarmPaused(false)
         let oldStream: SCStream? = stateLock.withLock {
             let s = stream
             stream = nil
             activeFilter = nil
+            activeDisplayID = kCGNullDirectDisplay
             motionGeneration &+= 1
             encoderRecoveryInFlight = false
             return s
@@ -331,6 +373,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     ) -> Task<Bool, Error> {
         let clampedFps = max(30, min(120, targetFps))
         let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+        setWarmPaused(false)
 
         struct PreparedCapture: @unchecked Sendable {
             let stream: SCStream
@@ -412,6 +455,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 self?.stateLock.withLock {
                     self?.stream = prepared.stream
                     self?.activeFilter = prepared.filter
+                    self?.activeDisplayID = displayID
                     self?.activeColorModeStorage = prepared.resolvedMode
                 }
             },
@@ -423,6 +467,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     if self?.stream === prepared.stream {
                         self?.stream = nil
                         self?.activeFilter = nil
+                        self?.activeDisplayID = kCGNullDirectDisplay
                     }
                     self?.motionGeneration &+= 1
                 }
@@ -457,7 +502,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     /// Synchronously invalidates any in-flight start and enqueues a serialized stop.
     @discardableResult
     public func enqueueStop() -> Task<Void, Never> {
-        stateLock.withLock {
+        setWarmPaused(false)
+        return stateLock.withLock {
             lifecycleGeneration &+= 1
             let prevTask = lifecycleTailTask
             let runner = Task<Void, Never> { [weak self] in
@@ -726,6 +772,10 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if isWarmPaused {
+            return
+        }
+
         if type == .audio {
             let allowAudio: Bool = stateLock.withLock { self.stream === stream && audioEnabled }
             guard allowAudio else { return }
@@ -811,7 +861,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             guard let self, let expectedStream = stream else { return }
             self.idleStillWorkItem = nil
             let snap: (filter: SCContentFilter, width: UInt16, height: UInt16, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hideCursor: Bool, gopId: UInt32, frameId: UInt32)? = self.stateLock.withLock {
-                guard self.stream === expectedStream,
+                guard !self.isWarmPaused,
+                      self.stream === expectedStream,
                       self.motionGeneration == myMotionGen,
                       self.stillOverlayEnabledStorage,
                       let filter = self.activeFilter,
@@ -832,13 +883,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: snap.filter, configuration: cfg) else {
                     return
                 }
-                guard !Task.isCancelled, let self, let expectedStream else { return }
+                guard !Task.isCancelled, let self, let expectedStream, !self.isWarmPaused else { return }
                 let stillCurrent: Bool = self.stateLock.withLock {
                     self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
                 }
                 guard stillCurrent, let encoded = Self.encodeStillImage(cgImage) else { return }
                 let finalCurrent: Bool = self.stateLock.withLock {
-                    self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
+                    !self.isWarmPaused && self.stream === expectedStream && self.motionGeneration == myMotionGen && self.stillOverlayEnabledStorage
                 }
                 guard finalCurrent else { return }
                 self.callbacks.onStill(snap.gopId, snap.frameId, snap.width, snap.height, encoded.format, encoded.data)
@@ -941,6 +992,90 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                         jpegBase64: jpegData.base64EncodedString()
                     )
                     return (idx, thumb)
+                }
+            }
+
+            for await item in group {
+                if let item {
+                    indexedResults.append(item)
+                }
+            }
+        }
+
+        indexedResults.sort { $0.0 < $1.0 }
+        return indexedResults.map { $0.1 }
+    }
+
+    /// Computes even, aspect-preserving thumbnail dimensions (`>= 16px`) inside
+    /// `min(maxWidth, 512) x min(maxHeight, 320)`.
+    public static func computeDisplayThumbnailDimensions(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        maxWidth: UInt16,
+        maxHeight: UInt16
+    ) -> (width: Int, height: Int) {
+        let boundW = max(16, min(512, Int(maxWidth))) & ~1
+        let boundH = max(16, min(320, Int(maxHeight))) & ~1
+        let srcW = max(1, sourceWidth)
+        let srcH = max(1, sourceHeight)
+        let scale = min(Double(boundW) / Double(srcW), Double(boundH) / Double(srcH), 1.0)
+        let rawW = Int((Double(srcW) * scale).rounded()) & ~1
+        let rawH = Int((Double(srcH) * scale).rounded()) & ~1
+        return (
+            width: max(16, min(boundW, rawW)),
+            height: max(16, min(boundH, rawH))
+        )
+    }
+
+    /// On-demand hardware-scaled display thumbnails via `SCScreenshotManager.captureImage`
+    /// encoded as JPEG Q72 without creating persistent `SCStream` sessions.
+    public static func captureDisplayThumbnails(
+        targets: [(displayId: String, cgDisplayID: CGDirectDisplayID)],
+        maxWidth: UInt16,
+        maxHeight: UInt16
+    ) async -> [VelaDisplayThumbnailEntry] {
+        guard !targets.isEmpty else { return [] }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+            return []
+        }
+
+        var displaysByID: [CGDirectDisplayID: SCDisplay] = [:]
+        displaysByID.reserveCapacity(content.displays.count)
+        for d in content.displays {
+            displaysByID[d.displayID] = d
+        }
+
+        var indexedResults: [(Int, VelaDisplayThumbnailEntry)] = []
+        await withTaskGroup(of: (Int, VelaDisplayThumbnailEntry)?.self) { group in
+            for (idx, target) in targets.enumerated() {
+                guard let scDisplay = displaysByID[target.cgDisplayID] else { continue }
+                let dims = computeDisplayThumbnailDimensions(
+                    sourceWidth: scDisplay.width,
+                    sourceHeight: scDisplay.height,
+                    maxWidth: maxWidth,
+                    maxHeight: maxHeight
+                )
+                let displayId = target.displayId
+                group.addTask {
+                    let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                    let cfg = SCStreamConfiguration()
+                    cfg.width = dims.width
+                    cfg.height = dims.height
+                    cfg.showsCursor = false
+                    cfg.scalesToFit = true
+                    cfg.capturesAudio = false
+
+                    guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
+                          let jpegData = Self.encodeJPEG(cgImage, quality: 0.72)
+                    else { return nil }
+
+                    let entry = VelaDisplayThumbnailEntry(
+                        displayId: displayId,
+                        width: UInt16(clamping: cgImage.width),
+                        height: UInt16(clamping: cgImage.height),
+                        jpegBase64: jpegData.base64EncodedString()
+                    )
+                    return (idx, entry)
                 }
             }
 
@@ -1072,6 +1207,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        stateLock.withLock {
+            if self.stream === stream {
+                self.stream = nil
+                self.activeFilter = nil
+                self.activeDisplayID = kCGNullDirectDisplay
+            }
+        }
         print("[vela-capture] SCStream stopped with error: \(error)")
     }
 }
