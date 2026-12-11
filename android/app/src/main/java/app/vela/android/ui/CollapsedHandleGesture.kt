@@ -286,9 +286,9 @@ data class RelativeScrubState(
 /**
  * Pure 1:1 relative thumb-tracked carousel mapper anchored at [initialIndex] when scrubbing begins.
  *
- * - `continuousIndex = (initialIndex + (pointerAxisPx - anchorAxisPx) / stepPx).coerceIn(0f, (itemCount - 1).toFloat())`
- * - `selectedIndex = null` when the pointer returns into the edge cancel zone (`inwardDepthPx < cancelThresholdPx`),
- *   otherwise `continuousIndex.roundToInt().coerceIn(0, itemCount - 1)`.
+ * Guarantees full reachability to both ends (`0` and `itemCount - 1`) before the thumb hits either
+ * screen bezel by dynamically capping each side's step size to `availSide / stepsOnSide` whenever
+ * [containerAxisSpanPx] > 0, while preserving a comfortable [stepPx] cap when plenty of room exists.
  */
 fun computeRelativeScrubState(
     pointerAxisPx: Float,
@@ -297,7 +297,10 @@ fun computeRelativeScrubState(
     stepPx: Float,
     inwardDepthPx: Float,
     cancelThresholdPx: Float,
-    itemCount: Int
+    itemCount: Int,
+    containerAxisSpanPx: Float = 0f,
+    edgeMarginPx: Float = 0f,
+    minStepPx: Float = 18f
 ): RelativeScrubState {
     if (
         itemCount <= 0 ||
@@ -315,8 +318,31 @@ fun computeRelativeScrubState(
     }
     val maxIdx = itemCount - 1
     val clampedInitial = initialIndex.coerceIn(0, maxIdx)
-    val dx = pointerAxisPx - anchorAxisPx
-    val continuous = (clampedInitial.toFloat() + dx / stepPx).coerceIn(0f, maxIdx.toFloat())
+    val delta = pointerAxisPx - anchorAxisPx
+    val safeMinStep = minStepPx.coerceIn(1f, stepPx)
+    val effectiveStep = if (containerAxisSpanPx.isFinite() && containerAxisSpanPx > 0f) {
+        val margin = edgeMarginPx.coerceIn(0f, containerAxisSpanPx * 0.25f)
+        if (delta >= 0f) {
+            val stepsPos = maxIdx - clampedInitial
+            if (stepsPos > 0) {
+                val availPos = (containerAxisSpanPx - margin - anchorAxisPx).coerceAtLeast(safeMinStep)
+                minOf(stepPx, availPos / stepsPos.toFloat()).coerceAtLeast(safeMinStep)
+            } else {
+                stepPx
+            }
+        } else {
+            val stepsNeg = clampedInitial
+            if (stepsNeg > 0) {
+                val availNeg = (anchorAxisPx - margin).coerceAtLeast(safeMinStep)
+                minOf(stepPx, availNeg / stepsNeg.toFloat()).coerceAtLeast(safeMinStep)
+            } else {
+                stepPx
+            }
+        }
+    } else {
+        stepPx
+    }
+    val continuous = (clampedInitial.toFloat() + delta / effectiveStep).coerceIn(0f, maxIdx.toFloat())
     val inCancelZone = inwardDepthPx < cancelThresholdPx
     val selected = if (inCancelZone) null else continuous.roundToInt().coerceIn(0, maxIdx)
     return RelativeScrubState(
@@ -348,7 +374,9 @@ data class CollapsedHandleGestureThresholds(
     val inwardOpenPx: Float,
     val inwardCancelPx: Float,
     val scrubStepPortraitPx: Float = SCRUB_STEP_PORTRAIT_DP,
-    val scrubStepLandscapePx: Float = SCRUB_STEP_LANDSCAPE_DP
+    val scrubStepLandscapePx: Float = SCRUB_STEP_LANDSCAPE_DP,
+    val scrubEdgeMarginPx: Float = SCRUB_EDGE_MARGIN_DP,
+    val scrubMinStepPx: Float = SCRUB_MIN_STEP_DP
 ) {
     fun scrubStepPx(isLandscape: Boolean): Float =
         if (isLandscape) scrubStepLandscapePx else scrubStepPortraitPx
@@ -360,8 +388,10 @@ data class CollapsedHandleGestureThresholds(
         const val ALONG_EDGE_SWIPE_DP = 36f
         const val INWARD_OPEN_DP = 28f
         const val INWARD_CANCEL_DP = 16f
-        const val SCRUB_STEP_PORTRAIT_DP = 104f
-        const val SCRUB_STEP_LANDSCAPE_DP = 128f
+        const val SCRUB_STEP_PORTRAIT_DP = 52f
+        const val SCRUB_STEP_LANDSCAPE_DP = 68f
+        const val SCRUB_EDGE_MARGIN_DP = 32f
+        const val SCRUB_MIN_STEP_DP = 18f
         const val AUTO_DIM_DELAY_MS = 3_000L
         const val DIMMED_ALPHA = 0.26f
         const val ACTIVE_ALPHA = 1.0f
@@ -376,7 +406,9 @@ data class CollapsedHandleGestureThresholds(
                 inwardOpenPx = INWARD_OPEN_DP * d,
                 inwardCancelPx = INWARD_CANCEL_DP * d,
                 scrubStepPortraitPx = SCRUB_STEP_PORTRAIT_DP * d,
-                scrubStepLandscapePx = SCRUB_STEP_LANDSCAPE_DP * d
+                scrubStepLandscapePx = SCRUB_STEP_LANDSCAPE_DP * d,
+                scrubEdgeMarginPx = SCRUB_EDGE_MARGIN_DP * d,
+                scrubMinStepPx = SCRUB_MIN_STEP_DP * d
             )
         }
     }
@@ -426,7 +458,7 @@ class CollapsedHandleGestureStateMachine(
     private var lastX: Float = 0f
     private var lastY: Float = 0f
     private var downTimeMs: Long = 0L
-    private var scrubOriginX: Float = 0f
+    private var scrubOriginAxis: Float = 0f
     private var scrubInitialIndex: Int = 0
 
     fun onPointerDown(x: Float, y: Float, timeMs: Long, edge: DockHandleEdge) {
@@ -437,7 +469,7 @@ class CollapsedHandleGestureStateMachine(
         lastX = x
         lastY = y
         downTimeMs = timeMs
-        scrubOriginX = x
+        scrubOriginAxis = if (edge.isHorizontalEdge) x else y
         scrubInitialIndex = 0
         continuousScrubIndex = 0f
         selectedScrubIndex = null
@@ -457,13 +489,20 @@ class CollapsedHandleGestureStateMachine(
         y: Float,
         initialIndex: Int,
         stepPx: Float,
-        itemCount: Int
+        itemCount: Int,
+        containerWidth: Float = 0f,
+        containerHeight: Float = 0f
     ): CollapsedHandleGestureEvent {
         lastX = x
         lastY = y
         val dx = x - downX
         val dy = y - downY
         val (inwardPx, alongPx) = decomposeAxisDeltas(activeEdge, dx, dy)
+        // Scrub along the axis orthogonal to the docked edge's inward/cancel axis:
+        // - Top/Bottom docked -> horizontal X (zero conflict with vertical cancel zone)
+        // - Left/Right docked -> vertical Y (zero conflict with horizontal cancel zone)
+        val scrubPointerAxis = if (activeEdge.isHorizontalEdge) x else y
+        val containerAxisSpan = if (activeEdge.isHorizontalEdge) containerWidth else containerHeight
 
         return when (mode) {
             CollapsedHandleGestureMode.IDLE,
@@ -476,16 +515,19 @@ class CollapsedHandleGestureStateMachine(
             CollapsedHandleGestureMode.PRESSING -> {
                 if (itemCount > 0 && inwardPx >= thresholds.inwardOpenPx && inwardPx > abs(alongPx)) {
                     mode = CollapsedHandleGestureMode.SCRUBBING_SWITCHER
-                    scrubOriginX = x
+                    scrubOriginAxis = scrubPointerAxis
                     scrubInitialIndex = initialIndex.coerceIn(0, itemCount - 1)
                     val state = computeRelativeScrubState(
-                        pointerAxisPx = x,
-                        anchorAxisPx = scrubOriginX,
+                        pointerAxisPx = scrubPointerAxis,
+                        anchorAxisPx = scrubOriginAxis,
                         initialIndex = scrubInitialIndex,
                         stepPx = stepPx,
                         inwardDepthPx = inwardPx,
                         cancelThresholdPx = thresholds.inwardCancelPx,
-                        itemCount = itemCount
+                        itemCount = itemCount,
+                        containerAxisSpanPx = containerAxisSpan,
+                        edgeMarginPx = thresholds.scrubEdgeMarginPx,
+                        minStepPx = thresholds.scrubMinStepPx
                     )
                     continuousScrubIndex = state.continuousIndex
                     selectedScrubIndex = state.selectedIndex
@@ -505,13 +547,16 @@ class CollapsedHandleGestureStateMachine(
 
             CollapsedHandleGestureMode.SCRUBBING_SWITCHER -> {
                 val state = computeRelativeScrubState(
-                    pointerAxisPx = x,
-                    anchorAxisPx = scrubOriginX,
+                    pointerAxisPx = scrubPointerAxis,
+                    anchorAxisPx = scrubOriginAxis,
                     initialIndex = scrubInitialIndex,
                     stepPx = stepPx,
                     inwardDepthPx = inwardPx,
                     cancelThresholdPx = thresholds.inwardCancelPx,
-                    itemCount = itemCount
+                    itemCount = itemCount,
+                    containerAxisSpanPx = containerAxisSpan,
+                    edgeMarginPx = thresholds.scrubEdgeMarginPx,
+                    minStepPx = thresholds.scrubMinStepPx
                 )
                 continuousScrubIndex = state.continuousIndex
                 selectedScrubIndex = state.selectedIndex

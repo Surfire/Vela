@@ -297,7 +297,9 @@ fun CollapsedDockHandleLayer(
                                 y = containerY,
                                 initialIndex = activeQuickSwitcherIndex(currentItems),
                                 stepPx = scrubStepPx,
-                                itemCount = currentItems.size
+                                itemCount = currentItems.size,
+                                containerWidth = containerW,
+                                containerHeight = containerH
                             )
                             change.consume()
 

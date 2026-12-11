@@ -176,42 +176,87 @@ class CollapsedHandleGestureTest {
             sm.onPointerUp(600f + landscapeStep, 60f, timeMs = 1200L, containerWidth = 1600f, containerHeight = 800f)
         )
 
-        // RIGHT edge: swipe LEFT (>28dp inward) opens full-screen horizontal stage anchored at active index 2;
-        // continuing horizontally left moves continuousIndex -> 1.0f (ignores vertical Y jitter!)
+        // RIGHT edge: swipe LEFT (>28dp inward) opens full-screen stage anchored at active index 2;
+        // scrubbing along orthogonal Y axis glides smoothly without hitting the right-edge cancel zone
         sm.onPointerDown(1584f, 400f, timeMs = 2000L, edge = DockHandleEdge.RIGHT)
-        val rightOpen = sm.onPointerMove(1550f, 400f, initialIndex = 2, stepPx = landscapeStep, itemCount = 4)
-            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        val rightOpen = sm.onPointerMove(
+            1550f,
+            400f,
+            initialIndex = 2,
+            stepPx = landscapeStep,
+            itemCount = 4,
+            containerWidth = 1600f,
+            containerHeight = 800f
+        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
         assertEquals(CollapsedHandleGestureMode.SCRUBBING_SWITCHER, sm.mode)
         assertEquals(2.0f, rightOpen.continuousIndex, 0.001f)
         assertEquals(2, rightOpen.selectedIndex)
 
-        val rightScrubLeft = sm.onPointerMove(1550f - landscapeStep, 310f, initialIndex = 2, stepPx = landscapeStep, itemCount = 4)
-            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
-        assertEquals(1.0f, rightScrubLeft.continuousIndex, 0.001f)
-        assertEquals(1, rightScrubLeft.selectedIndex)
+        val rightScrubUp = sm.onPointerMove(
+            1540f,
+            400f - landscapeStep,
+            initialIndex = 2,
+            stepPx = landscapeStep,
+            itemCount = 4,
+            containerWidth = 1600f,
+            containerHeight = 800f
+        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(1.0f, rightScrubUp.continuousIndex, 0.001f)
+        assertEquals(1, rightScrubUp.selectedIndex)
         assertEquals(
             CollapsedHandleGestureEvent.SwitcherCommitted(1),
-            sm.onPointerUp(1550f - landscapeStep, 310f, timeMs = 2250L, containerWidth = 1600f, containerHeight = 800f)
+            sm.onPointerUp(1540f, 400f - landscapeStep, timeMs = 2250L, containerWidth = 1600f, containerHeight = 800f)
         )
 
-        // LEFT edge: swipe RIGHT (>28dp inward) opens full-screen horizontal stage anchored at index 0;
-        // continuing horizontally right moves continuousIndex -> 1.0f -> 2.0f
-        sm.onPointerDown(16f, 400f, timeMs = 3000L, edge = DockHandleEdge.LEFT)
-        val leftOpen = sm.onPointerMove(52f, 400f, initialIndex = 0, stepPx = landscapeStep, itemCount = 4)
-            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        // LEFT edge: swipe RIGHT (>28dp inward) opens full-screen stage anchored at index 0;
+        // scrubbing vertically down reaches index 2 cleanly
+        sm.onPointerDown(16f, 200f, timeMs = 3000L, edge = DockHandleEdge.LEFT)
+        val leftOpen = sm.onPointerMove(
+            52f,
+            200f,
+            initialIndex = 0,
+            stepPx = landscapeStep,
+            itemCount = 4,
+            containerWidth = 1600f,
+            containerHeight = 800f
+        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
         assertEquals(0.0f, leftOpen.continuousIndex, 0.001f)
         assertEquals(0, leftOpen.selectedIndex)
-        val leftScrubRight = sm.onPointerMove(52f + landscapeStep * 2f, 440f, initialIndex = 0, stepPx = landscapeStep, itemCount = 4)
-            as CollapsedHandleGestureEvent.SwitcherScrubUpdated
-        assertEquals(2.0f, leftScrubRight.continuousIndex, 0.001f)
-        assertEquals(2, leftScrubRight.selectedIndex)
+        val leftScrubDown = sm.onPointerMove(
+            60f,
+            200f + landscapeStep * 2f,
+            initialIndex = 0,
+            stepPx = landscapeStep,
+            itemCount = 4,
+            containerWidth = 1600f,
+            containerHeight = 800f
+        ) as CollapsedHandleGestureEvent.SwitcherScrubUpdated
+        assertEquals(2.0f, leftScrubDown.continuousIndex, 0.001f)
+        assertEquals(2, leftScrubDown.selectedIndex)
         assertEquals(
             CollapsedHandleGestureEvent.SwitcherCommitted(2),
-            sm.onPointerUp(52f + landscapeStep * 2f, 440f, timeMs = 3250L, containerWidth = 1600f, containerHeight = 800f)
+            sm.onPointerUp(60f, 200f + landscapeStep * 2f, timeMs = 3250L, containerWidth = 1600f, containerHeight = 800f)
         )
 
+        // Reachability guarantee on narrow 390dp Portrait phone: starting from center (195dp) with
+        // initialIndex = 0 and 6 items, moving thumb to right edge margin (358dp) MUST reach index 5!
+        val reachLast = computeRelativeScrubState(
+            pointerAxisPx = 358f,
+            anchorAxisPx = 195f,
+            initialIndex = 0,
+            stepPx = thresholds.scrubStepPx(isLandscape = false),
+            inwardDepthPx = 48f,
+            cancelThresholdPx = thresholds.inwardCancelPx,
+            itemCount = 6,
+            containerAxisSpanPx = 390f,
+            edgeMarginPx = thresholds.scrubEdgeMarginPx,
+            minStepPx = thresholds.scrubMinStepPx
+        )
+        assertEquals(5.0f, reachLast.continuousIndex, 0.001f)
+        assertEquals(5, reachLast.selectedIndex)
+
         // Direct computeRelativeScrubState edge cases (empty list & cancel zone)
-        val emptyState = computeRelativeScrubState(100f, 100f, 0, 104f, 40f, 16f, itemCount = 0)
+        val emptyState = computeRelativeScrubState(100f, 100f, 0, 52f, 40f, 16f, itemCount = 0)
         assertNull(emptyState.selectedIndex)
         assertTrue(emptyState.inCancelZone)
         val cancelState = computeRelativeScrubState(200f, 100f, 1, 100f, 10f, 16f, itemCount = 4)
