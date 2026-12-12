@@ -14,6 +14,7 @@ import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
 import android.widget.ImageView
+import app.vela.android.diagnostics.VelaDiagnosticLog
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -1159,7 +1160,11 @@ class FrameSurfacePresenter(
                                 }
                                 recordDecodedFrames(1, w, h, false)
                             }
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            VelaDiagnosticLog.e(
+                                "MediaCodec",
+                                "outputBuffer error session=$sessionId err=${t.javaClass.simpleName}: ${t.message}"
+                            )
                             releaseCodecLocked()
                             waitingForKeyframe = true
                             onRequestKeyframe()
@@ -1168,6 +1173,10 @@ class FrameSurfacePresenter(
 
                     override fun onError(activeCodec: MediaCodec, e: MediaCodec.CodecException) {
                         if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                        VelaDiagnosticLog.e(
+                            "MediaCodec",
+                            "onError session=$sessionId code=${e.errorCode} recoverable=${e.isRecoverable} transient=${e.isTransient} msg=${e.diagnosticInfo}"
+                        )
                         releaseCodecLocked()
                         waitingForKeyframe = true
                         onRequestKeyframe()
@@ -1179,14 +1188,25 @@ class FrameSurfacePresenter(
                 },
                 decodeHandler
             )
+            var configMode = "full"
             val configured = try {
                 mc.configure(buildFormat(true, key.isTenBit || key.isChroma444), s, null, 0)
                 true
-            } catch (_: Throwable) {
+            } catch (firstErr: Throwable) {
+                VelaDiagnosticLog.w(
+                    "MediaCodec",
+                    "configure primary failed mime=$mime ${key.width}x${key.height} retrying without profile hint: ${firstErr.javaClass.simpleName}: ${firstErr.message}"
+                )
                 try {
+                    configMode = "no-profile-hint"
                     mc.configure(buildFormat(true, false), s, null, 0)
                     true
-                } catch (_: Throwable) {
+                } catch (secondErr: Throwable) {
+                    VelaDiagnosticLog.w(
+                        "MediaCodec",
+                        "configure no-profile failed mime=$mime ${key.width}x${key.height} retrying minimal format: ${secondErr.javaClass.simpleName}: ${secondErr.message}"
+                    )
+                    configMode = "minimal"
                     mc.configure(buildFormat(false, false), s, null, 0)
                     true
                 }
@@ -1198,8 +1218,16 @@ class FrameSurfacePresenter(
             mc.start()
             codec = mc
             configuredKey = key
+            VelaDiagnosticLog.i(
+                "MediaCodec",
+                "configured session=$sessionId mime=$mime ${key.width}x${key.height} mode=$configMode tenBit=${key.isTenBit} chroma444=${key.isChroma444} std=${key.colorStandard} xfer=${key.colorTransfer}"
+            )
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            VelaDiagnosticLog.e(
+                "MediaCodec",
+                "reconfigure failed session=$sessionId mime=$mime ${key.width}x${key.height} err=${t.javaClass.simpleName}: ${t.message}"
+            )
             releaseCodecLocked()
             false
         }

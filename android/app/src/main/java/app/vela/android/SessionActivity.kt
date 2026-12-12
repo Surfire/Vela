@@ -1,6 +1,7 @@
 package app.vela.android
 
 import android.Manifest
+import app.vela.android.diagnostics.VelaDiagnosticLog
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -1163,6 +1164,10 @@ class SessionActivity : FragmentActivity() {
         syncActiveHostFieldsFromSlot(incoming)
         projectSlotToSessionStore(incoming)
         if (result.switchedDisplayTarget != null) {
+            VelaDiagnosticLog.i(
+                "Display",
+                "DisplayTargetControl host=${incoming.hostId} target=${result.switchedDisplayTarget} locked=$locked virtualSpec=${desiredVirtual.pixelWidth}x${desiredVirtual.pixelHeight}@${desiredVirtual.scale}x portrait=${desiredVirtual.isPortrait}"
+            )
             if (result.switchedDisplayTarget == "virtual" && !locked) {
                 lastSentDisplayW = desiredVirtual.pixelWidth
                 lastSentDisplayH = desiredVirtual.pixelHeight
@@ -1375,6 +1380,12 @@ class SessionActivity : FragmentActivity() {
             lastSentPortrait = desired.isPortrait
             sessionStore.setPortrait(desired.isPortrait)
         }
+        if (synced) {
+            VelaDiagnosticLog.i(
+                "Orientation",
+                "SetOrientation sent host=$hostId targetDisplay=${targetDisplayId ?: "active"} ${desired.pixelWidth}x${desired.pixelHeight}@${desired.scale}x portrait=${desired.isPortrait}"
+            )
+        }
         return synced
     }
 
@@ -1405,6 +1416,10 @@ class SessionActivity : FragmentActivity() {
                 orientationLocked = locked
             )
         ) {
+            VelaDiagnosticLog.i(
+                "Display",
+                "DisplayTargetControl sent host=${active.hostId} target=$targetId locked=$locked virtualSpec=${desiredVirtual.pixelWidth}x${desiredVirtual.pixelHeight}@${desiredVirtual.scale}x portrait=${desiredVirtual.isPortrait}"
+            )
             if (targetId == "virtual" && !locked) {
                 lastSentDisplayW = desiredVirtual.pixelWidth
                 lastSentDisplayH = desiredVirtual.pixelHeight
@@ -1425,6 +1440,7 @@ class SessionActivity : FragmentActivity() {
             val label = active.displays.firstOrNull { it.id == targetId }?.displayLabel ?: targetId
             showAmbientBadge("显示目标 · $label", 1400L)
         } else {
+            VelaDiagnosticLog.w("Display", "DisplayTargetControl rejected host=${active.hostId} target=$targetId")
             clearSwitchTransitionPreview(expectedToken = switchToken)
         }
     }
@@ -2159,12 +2175,17 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun applySessionOrientationMode(mode: SessionOrientationMode) {
-        requestedOrientation = when (mode) {
+        val next = when (mode) {
             SessionOrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
             SessionOrientationMode.LOCKED -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
             SessionOrientationMode.FORCE_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             SessionOrientationMode.FORCE_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
+        VelaDiagnosticLog.i(
+            "Orientation",
+            "applySessionOrientationMode mode=$mode requestedOrientation=$next"
+        )
+        requestedOrientation = next
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -2172,6 +2193,10 @@ class SessionActivity : FragmentActivity() {
         applyVelaImmersiveFullscreen()
         val (cw, ch) = currentContainerSize()
         val portraitNow = if (cw > 0 && ch > 0) ch >= cw else newConfig.orientation == Configuration.ORIENTATION_PORTRAIT
+        VelaDiagnosticLog.i(
+            "Orientation",
+            "onConfigurationChanged cfgOrientation=${newConfig.orientation} container=${cw}x${ch} portrait=$portraitNow"
+        )
         sessionStore.setPortrait(portraitNow)
         scheduleGeometryResizeCheck(cw, ch)
     }
@@ -2254,13 +2279,23 @@ class SessionActivity : FragmentActivity() {
             )
             val activeId = sessionHub.activeHostId
             if (activeId != null) {
-                sessionHub.syncVirtualOrientationIfNeeded(
+                val synced = sessionHub.syncVirtualOrientationIfNeeded(
                     hostId = activeId,
                     desiredSpec = virtSpec,
                     orientationLocked = false
                 )
+                if (synced) {
+                    VelaDiagnosticLog.i(
+                        "Orientation",
+                        "SetOrientation sent host=$activeId container=${cw}x${ch} ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait}"
+                    )
+                }
             } else {
                 client.sendOrientation(spec.isPortrait, spec.pixelWidth, spec.pixelHeight, spec.scale)
+                VelaDiagnosticLog.i(
+                    "Orientation",
+                    "SetOrientation sent fallback container=${cw}x${ch} ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait}"
+                )
             }
             val toastMsg = if (orientationChanged) {
                 if (spec.isPortrait) "已切换竖屏" else "已切换横屏"
@@ -4765,6 +4800,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun onSlotConnected(hostId: String, generation: Int, remoteAddr: String, fingerprintHex: String) {
         android.util.Log.i("Vela", "onConnected host=$hostId gen=$generation remote=$remoteAddr")
+        VelaDiagnosticLog.i("Session", "onConnected host=$hostId gen=$generation remote=$remoteAddr")
         mainHandler.post {
             val slot = sessionHub.getSlot(hostId) ?: return@post
             if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
@@ -4843,6 +4879,10 @@ class SessionActivity : FragmentActivity() {
                 "Vela",
                 "sendHello host=$hostId gen=$generation ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} token=${slot.spec.pairingToken.isNotBlank()} ok=$sent"
             )
+            VelaDiagnosticLog.i(
+                "Session",
+                "Hello sent host=$hostId gen=$generation ${spec.pixelWidth}x${spec.pixelHeight}@${spec.scale}x portrait=${spec.isPortrait} form=${spec.formFactor} hasToken=${slot.spec.pairingToken.isNotBlank()} ok=$sent"
+            )
 
             acquireLowLatencyWifiLock()
 
@@ -4893,6 +4933,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun onSlotDisconnected(hostId: String, generation: Int, reason: String) {
         android.util.Log.w("Vela", "onDisconnected host=$hostId gen=$generation reason=$reason")
+        VelaDiagnosticLog.w("Session", "onDisconnected host=$hostId gen=$generation reason=$reason")
         mainHandler.post {
             val slot = sessionHub.getSlot(hostId) ?: return@post
             if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
@@ -5232,6 +5273,10 @@ class SessionActivity : FragmentActivity() {
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
                         val ackScale = o.optInt("scale", 1).coerceIn(1, 4)
+                        VelaDiagnosticLog.i(
+                            "Session",
+                            "HelloAck host=$hostId gen=$generation display=${w}x${h}@${ackScale}x active=${ackResult.isActiveSlot}"
+                        )
                         if (w > 0 && h > 0) {
                             slot.remoteVideoWidth = w
                             slot.remoteVideoHeight = h
@@ -5502,6 +5547,10 @@ class SessionActivity : FragmentActivity() {
                     root.has("DisplayChanged") -> {
                         val o = root.getJSONObject("DisplayChanged")
                         val dc = SessionControlParser.parseDisplayChanged(o)
+                        VelaDiagnosticLog.i(
+                            "Display",
+                            "DisplayChanged host=$hostId ${dc.width}x${dc.height}@${dc.scale}x portrait=${dc.height >= dc.width} primaries=${dc.colorPrimaries ?: "default"} transfer=${dc.colorTransfer ?: "default"} active=$isActive"
+                        )
                         if (dc.width > 0 && dc.height > 0) {
                             slot.remoteVideoWidth = dc.width
                             slot.remoteVideoHeight = dc.height
@@ -6535,6 +6584,10 @@ class SessionActivity : FragmentActivity() {
         val fallback = videoDecodeRoute.onKotlinVideoFrame { it.isValid }
         if (fallback.shouldDetachNdk) {
             android.util.Log.w("Vela", "NDK video decoder fell back to Kotlin MediaCodec; re-attaching surface")
+            VelaDiagnosticLog.w(
+                "Video",
+                "NDK video decoder fell back to Kotlin MediaCodec host=$hostId gen=$generation ${width}x${height} codec=$codec"
+            )
             stopNdkTelemetryPolling()
             sessionHub.detachAllSurfaces()
             presenter?.setTargetRefreshHz(effectiveTargetRefreshHz().toFloat())

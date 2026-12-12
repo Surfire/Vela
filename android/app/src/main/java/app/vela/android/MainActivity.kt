@@ -44,6 +44,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import app.vela.android.diagnostics.VelaDiagnosticLog
 import app.vela.android.prefs.DisplayZoomPreset
 import app.vela.android.prefs.HomeHostCardModel
 import app.vela.android.prefs.HomeHostHierarchy
@@ -83,6 +84,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VelaDiagnosticLog.init(applicationContext)
         applyVelaEdgeToEdge()
         consumeOpenQrExtra(intent)
 
@@ -334,6 +336,9 @@ private fun VelaHomeScreen(
     var skippedDownloadSources by remember { mutableStateOf<Set<String>>(emptySet()) }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
+    var isExportingLogs by remember { mutableStateOf(false) }
+    var logExportStatus by remember { mutableStateOf<String?>(null) }
+    var logExportIsError by remember { mutableStateOf(false) }
 
     LaunchedEffect(isInitialLoadComplete) {
         if (!isInitialLoadComplete) return@LaunchedEffect
@@ -1630,7 +1635,7 @@ private fun VelaHomeScreen(
                     }
                 }
 
-                // 4. 版本与更新 — Channel selector, check, verified APK download & install
+                // 4. 诊断与版本 — Channel selector, check, verified APK download & diagnostics log export
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1638,7 +1643,7 @@ private fun VelaHomeScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "版本与更新",
+                            text = "诊断与版本",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             color = VelaColors.TextSecondary
@@ -1799,6 +1804,91 @@ private fun VelaHomeScreen(
                                             .height(4.dp)
                                             .clip(CircleShape)
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        color = VelaColors.CardSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "诊断日志",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextPrimary
+                                )
+                                Text(
+                                    text = logExportStatus ?: "已自动脱敏 IP 与配对令牌",
+                                    fontSize = 12.sp,
+                                    color = if (logExportIsError) VelaColors.DestructiveRed else VelaColors.TextSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Spacer(Modifier.width(12.dp))
+
+                            OutlinedButton(
+                                onClick = {
+                                    if (isExportingLogs) return@OutlinedButton
+                                    isExportingLogs = true
+                                    logExportStatus = "正在生成脱敏日志…"
+                                    logExportIsError = false
+                                    coroutineScope.launch {
+                                        val result = runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                VelaDiagnosticLog.exportDiagnosticsFile(context)
+                                            }
+                                        }
+                                        isExportingLogs = false
+                                        result.onSuccess { logFile ->
+                                            runCatching {
+                                                val shareIntent = VelaDiagnosticLog.buildShareIntent(context, logFile)
+                                                context.startActivity(shareIntent)
+                                            }.onSuccess {
+                                                logExportStatus = "已导出 ${logFile.name}"
+                                                logExportIsError = false
+                                            }.onFailure { err ->
+                                                logExportStatus = "无法打开分享面板：${err.message ?: "未知错误"}"
+                                                logExportIsError = true
+                                            }
+                                        }.onFailure { err ->
+                                            logExportStatus = "导出失败：${err.message ?: "存储异常"}"
+                                            logExportIsError = true
+                                        }
+                                    }
+                                },
+                                enabled = !isExportingLogs,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                if (isExportingLogs) {
+                                    CircularProgressIndicator(
+                                        color = VelaColors.AccentBlue,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("导出中…", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                } else {
+                                    Text("导出诊断日志", fontSize = 12.sp, color = VelaColors.TextPrimary)
                                 }
                             }
                         }

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import app.vela.android.diagnostics.VelaDiagnosticLog
 import app.vela.android.transport.VelaNativeClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -941,10 +942,18 @@ object VelaUpdateChecker {
             } else {
                 null
             }
+            VelaDiagnosticLog.i(
+                "Update",
+                "checkForUpdate ok channel=${channel.key} viaDirect=${outcome?.viaDirect} latest=${release?.version ?: "none"} updateAvailable=${update != null}"
+            )
             Result.success(update)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            VelaDiagnosticLog.w(
+                "Update",
+                "checkForUpdate failed channel=${channel.key} err=${t.javaClass.simpleName}: ${t.message}"
+            )
             Result.failure(t)
         }
     }
@@ -1372,7 +1381,14 @@ object VelaUpdateChecker {
                 activeConns.forEach { runCatching { it.disconnect() } }
             }
         }
-        return rankCandidatesWithProbeScores(candidates, scores, failedIds)
+        val ranked = rankCandidatesWithProbeScores(candidates, scores, failedIds)
+        val top = ranked.firstOrNull()
+        val topScore = top?.let { scores[it.id] }
+        VelaDiagnosticLog.i(
+            "Update",
+            "mirrorProbe probed=${toProbe.size} passed=${scores.size} failed=${failedIds.size} top=${top?.label ?: "none"} rate=${topScore?.let { formatTransferSpeed(it.bytesPerSecond) } ?: "n/a"}"
+        )
+        return ranked
     }
 
     /**
@@ -1457,14 +1473,26 @@ object VelaUpdateChecker {
                 if (candidate.mirrorPrefix != null) {
                     lastFastestMirrorPrefix = candidate.mirrorPrefix
                 }
+                VelaDiagnosticLog.i(
+                    "Update",
+                    "download complete version=${release.version} source=${candidate.label} bytes=${downloadedFile.length()}"
+                )
                 return@withContext downloadedFile
             } catch (ce: CancellationException) {
                 throw ce
             } catch (sec: SecurityException) {
+                VelaDiagnosticLog.w(
+                    "Update",
+                    "download security failover source=${candidate.label} isDirect=${candidate.isDirect} err=${sec.message}"
+                )
                 if (candidate.isDirect) throw sec
                 // Tampered/corrupt mirror: delete partial file and fail over to next candidate.
                 lastErr = sec
             } catch (t: Throwable) {
+                VelaDiagnosticLog.w(
+                    "Update",
+                    "download failover source=${candidate.label} hasMore=$hasMoreCandidates err=${t.javaClass.simpleName}: ${t.message}"
+                )
                 lastErr = t
             }
         }
