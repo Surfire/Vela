@@ -408,6 +408,9 @@ final class VelaViewerCanvasNSView: NSView {
     private var pointerFlushWorkItem: DispatchWorkItem?
     /// Tracks keycodes pressed while `Command` was held (AppKit suppresses `keyUp` for Cmd+Key chords).
     private var commandHeldKeyCodes: Set<UInt16> = []
+    /// Tracks modifier keycodes currently pressed remotely so local viewer shortcuts (`⌃⌘F`, `⌘1..4`)
+    /// never leave remote modifier keys stuck down when focus/Space changes.
+    private var activeRemoteModifierKeyCodes: Set<UInt16> = []
 
     var onPointerMove: ((Float, Float) -> Void)?
     var onMouseButton: ((Double, Double, VelaMouseButton, Bool) -> Void)?
@@ -753,33 +756,64 @@ final class VelaViewerCanvasNSView: NSView {
         onPinchZoom?(Double(event.magnification), x, y)
     }
 
+    /// Releases any remote modifier / Cmd-held keys before executing a local viewer shortcut
+    /// (such as toggling native fullscreen or switching host tabs).
+    func releaseHeldRemoteModifiers() {
+        guard isRemoteConnected else {
+            commandHeldKeyCodes.removeAll()
+            activeRemoteModifierKeyCodes.removeAll()
+            return
+        }
+        if !commandHeldKeyCodes.isEmpty {
+            let held = commandHeldKeyCodes
+            commandHeldKeyCodes.removeAll()
+            for code in held {
+                onKeyEvent?(code, 0, false)
+            }
+        }
+        if !activeRemoteModifierKeyCodes.isEmpty {
+            let mods = activeRemoteModifierKeyCodes
+            activeRemoteModifierKeyCodes.removeAll()
+            for code in mods {
+                onKeyEvent?(code, 0, false)
+            }
+        }
+    }
+
+    private static func classifyShortcut(for event: NSEvent) -> VelaViewerKeyboardShortcut {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        return VelaViewerKeyboardShortcut.classify(
+            keyCode: event.keyCode,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            hasControl: mods.contains(.control),
+            hasCommand: mods.contains(.command),
+            hasOption: mods.contains(.option),
+            hasShift: mods.contains(.shift)
+        )
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
+        switch Self.classifyShortcut(for: event) {
+        case .toggleFullScreen:
+            releaseHeldRemoteModifiers()
             onToggleFullScreenRequested?()
             return true
-        }
-        if mods == .command {
-            let tabNumber: Int?
-            switch event.keyCode {
-            case 18: tabNumber = 1
-            case 19: tabNumber = 2
-            case 20: tabNumber = 3
-            case 21: tabNumber = 4
-            default: tabNumber = nil
-            }
-            if let tabNumber, onSwitchHostTabShortcut?(tabNumber) == true {
+        case let .switchHostTab(tabNumber):
+            if onSwitchHostTabShortcut?(tabNumber) == true {
+                releaseHeldRemoteModifiers()
                 return true
             }
-        }
-        if (mods == .control || mods == [.control, .shift]) && event.keyCode == 48 {
-            let forward = !mods.contains(.shift)
+        case let .cycleHostTab(forward):
             if onCycleHostTabShortcut?(forward) == true {
+                releaseHeldRemoteModifiers()
                 return true
             }
+        case .forwardToRemote:
+            break
         }
         guard isRemoteConnected, window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
@@ -797,7 +831,8 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
+        if Self.classifyShortcut(for: event) == .toggleFullScreen {
+            releaseHeldRemoteModifiers()
             onToggleFullScreenRequested?()
             return
         }
@@ -813,8 +848,7 @@ final class VelaViewerCanvasNSView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
+        if Self.classifyShortcut(for: event) == .toggleFullScreen {
             return
         }
         guard isRemoteConnected else {
@@ -835,6 +869,11 @@ final class VelaViewerCanvasNSView: NSView {
         case 58, 61: isDown = event.modifierFlags.contains(.option)
         case 55, 54: isDown = event.modifierFlags.contains(.command)
         default: return
+        }
+        if isDown {
+            activeRemoteModifierKeyCodes.insert(event.keyCode)
+        } else {
+            activeRemoteModifierKeyCodes.remove(event.keyCode)
         }
         if (event.keyCode == 55 || event.keyCode == 54) && !isDown && !commandHeldKeyCodes.isEmpty {
             let held = commandHeldKeyCodes

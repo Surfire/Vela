@@ -174,6 +174,7 @@ public final class VelaClientBridge: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
     private var closed: Bool = false
+    private var permanentlyCancelled: Bool = false
     private let onEvent: @Sendable (VelaClientEvent) -> Void
 
     public init(onEvent: @escaping @Sendable (VelaClientEvent) -> Void) {
@@ -206,6 +207,19 @@ public final class VelaClientBridge: @unchecked Sendable {
         return String(decoding: buf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
+    public var isCancelled: Bool {
+        handleLock.withLock { permanentlyCancelled }
+    }
+
+    /// Permanently cancels this bridge instance so any not-yet-started or in-flight `connect()`
+    /// immediately aborts without dialing or holding open sockets.
+    public func cancel() {
+        handleLock.withLock {
+            permanentlyCancelled = true
+        }
+        disconnect()
+    }
+
     /// Connects to a Vela Host via candidate `"ip:port"` list and/or `iroh` P2P EndpointId.
     /// Returns `true` when the QUIC connection + TLS handshake succeeded and callbacks are armed.
     @discardableResult
@@ -214,9 +228,19 @@ public final class VelaClientBridge: @unchecked Sendable {
         pinnedFingerprintHex: String? = nil,
         p2pEndpointId: String? = nil
     ) -> Bool {
+        if handleLock.withLock({ permanentlyCancelled }) {
+            return false
+        }
         disconnect()
-        handleLock.withLock {
+        let abortedBeforeDial: Bool = handleLock.withLock {
+            if permanentlyCancelled {
+                return true
+            }
             closed = false
+            return false
+        }
+        if abortedBeforeDial {
+            return false
         }
 
         let box = CallbackBox(self)
@@ -233,7 +257,7 @@ public final class VelaClientBridge: @unchecked Sendable {
             return false
         }
         let cancelledDuringDial: Bool = handleLock.withLock {
-            if closed {
+            if closed || permanentlyCancelled {
                 return true
             }
             handle = rawHandle
