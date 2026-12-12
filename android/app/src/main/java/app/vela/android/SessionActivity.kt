@@ -152,6 +152,7 @@ import app.vela.android.ui.VelaShortcutEditorSheetContent
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.video.FrameSurfacePresenter
+import app.vela.android.video.ImeViewportSyncState
 import app.vela.android.video.RemoteCursorOverlayView
 import app.vela.android.video.VideoColorSpaceSpec
 import app.vela.android.video.VideoDecodeRouteState
@@ -321,10 +322,15 @@ class SessionActivity : FragmentActivity() {
     @Volatile
     private var currentImeBottomPx: Int = 0
     @Volatile
+    private var lastRawImeBottomPx: Int = 0
+    @Volatile
     private var currentViewportShiftY: Float = 0f
     private var imeGlobalLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
     private var imeShiftAnimator: android.animation.ValueAnimator? = null
-    private var imeAnimationActive: Boolean = false
+    private val imeSyncState = ImeViewportSyncState()
+    private var imeSettleRunnable: Runnable? = null
+    private var imeAnimWatchdogRunnable: Runnable? = null
+    private var pendingViewportRelayout: Boolean = false
     private val imeVisibleFrameRect = android.graphics.Rect()
     private val imeRootLoc = IntArray(2)
 
@@ -1689,7 +1695,11 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun isLikelyImeOnlyHeightChange(newW: Int, newH: Int): Boolean {
-        if (currentImeBottomPx <= 0 || lastSentContainerW <= 0) return false
+        val imeActive = sessionStore.current.imeVisible ||
+            currentImeBottomPx > 0 ||
+            lastRawImeBottomPx > 0 ||
+            imeSyncState.isAnimationActive
+        if (!imeActive || lastSentContainerW <= 0) return false
         val widthDelta = kotlin.math.abs(newW - lastSentContainerW).toFloat() / lastSentContainerW.toFloat()
         return widthDelta <= 0.05f && newH != lastSentContainerH
     }
@@ -1778,6 +1788,24 @@ class SessionActivity : FragmentActivity() {
         if (cw <= 0 || ch <= 0) return
         val rect = VideoViewportRect.computeFitRect(cw, ch, remoteVideoWidth, remoteVideoHeight)
         currentViewportRect = rect
+        if (root.isInLayout) {
+            if (!pendingViewportRelayout) {
+                pendingViewportRelayout = true
+                root.post {
+                    pendingViewportRelayout = false
+                    if (!isDestroyed && !isFinishing) {
+                        val latest = currentViewportRect
+                        if (latest.isValid) {
+                            applyViewportLayout(videoSurfaceView, latest)
+                            applyViewportLayout(videoStillOverlay, latest)
+                            applyViewportLayout(videoCursorOverlay, latest)
+                        }
+                        updateImeViewportShift(animate = false)
+                    }
+                }
+            }
+            return
+        }
         applyViewportLayout(videoSurfaceView, rect)
         applyViewportLayout(videoStillOverlay, rect)
         applyViewportLayout(videoCursorOverlay, rect)
@@ -2107,8 +2135,23 @@ class SessionActivity : FragmentActivity() {
         // `displayCutoutPadding()` never swallows `WindowInsets.Type.ime()` and we never have
         // duplicate competing listeners fighting over `translationY`.
         ViewCompat.setOnApplyWindowInsetsListener(contentView) { v, insets ->
-            if (!imeAnimationActive) {
-                applyWindowImeInsets(insets, animate = true)
+            val nowMs = SystemClock.uptimeMillis()
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val rawBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            when (imeSyncState.onApplyWindowInsets(imeVisible, rawBottom, nowMs)) {
+                ImeViewportSyncState.ApplyDecision.APPLY_ANIMATE -> {
+                    cancelImeAnimWatchdog()
+                    applyWindowImeInsets(insets, animate = true)
+                }
+                ImeViewportSyncState.ApplyDecision.APPLY_IMMEDIATE -> {
+                    cancelImeAnimWatchdog()
+                    applyWindowImeInsets(insets, animate = false)
+                }
+                ImeViewportSyncState.ApplyDecision.DEFER_TO_ANIMATION -> {
+                    // Guard against OEM IME cancellations (`PHASE_CLIENT_ON_CONTROLS_CHANGED`)
+                    // that drop `onEnd`: reconcile against authoritative root insets after timeout.
+                    scheduleImeAnimWatchdog()
+                }
             }
             ViewCompat.onApplyWindowInsets(v, insets)
         }
@@ -2117,7 +2160,11 @@ class SessionActivity : FragmentActivity() {
             object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
                 override fun onPrepare(animation: WindowInsetsAnimationCompat) {
                     if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
-                        imeAnimationActive = true
+                        imeSyncState.onAnimationPrepare(
+                            token = System.identityHashCode(animation),
+                            nowMs = SystemClock.uptimeMillis()
+                        )
+                        scheduleImeAnimWatchdog()
                     }
                 }
 
@@ -2126,6 +2173,7 @@ class SessionActivity : FragmentActivity() {
                     runningAnimations: MutableList<WindowInsetsAnimationCompat>
                 ): WindowInsetsCompat {
                     if (runningAnimations.any { (it.typeMask and WindowInsetsCompat.Type.ime()) != 0 }) {
+                        imeSyncState.onAnimationProgress(SystemClock.uptimeMillis())
                         applyWindowImeInsets(insets, animate = false)
                     }
                     return insets
@@ -2133,8 +2181,15 @@ class SessionActivity : FragmentActivity() {
 
                 override fun onEnd(animation: WindowInsetsAnimationCompat) {
                     if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
-                        imeAnimationActive = false
-                        applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = false)
+                        val allFinished = imeSyncState.onAnimationEnd(
+                            token = System.identityHashCode(animation),
+                            nowMs = SystemClock.uptimeMillis()
+                        )
+                        if (allFinished) {
+                            cancelImeAnimWatchdog()
+                            applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = false)
+                            schedulePostImeSettleCheck()
+                        }
                     }
                 }
             }
@@ -2151,20 +2206,127 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
+    private fun cancelImeAnimWatchdog() {
+        imeAnimWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        imeAnimWatchdogRunnable = null
+    }
+
+    private fun scheduleImeAnimWatchdog() {
+        cancelImeAnimWatchdog()
+        val task = Runnable {
+            imeAnimWatchdogRunnable = null
+            if (isDestroyed || isFinishing) return@Runnable
+            if (imeSyncState.expireStaleAnimations(SystemClock.uptimeMillis())) {
+                android.util.Log.w("VelaIme", "IME animation watchdog expired stale token; reconciling root insets")
+                applyWindowImeInsets(ViewCompat.getRootWindowInsets(window.decorView), animate = false)
+                schedulePostImeSettleCheck()
+            }
+        }
+        imeAnimWatchdogRunnable = task
+        mainHandler.postDelayed(task, ImeViewportSyncState.ANIM_STALE_TIMEOUT_MS + 40L)
+    }
+
+    private fun schedulePostImeSettleCheck() {
+        imeSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        val decorView = window.decorView
+        val task = Runnable {
+            imeSettleRunnable = null
+            if (isDestroyed || isFinishing) return@Runnable
+            val latestInsets = ViewCompat.getRootWindowInsets(decorView)
+            applyWindowImeInsets(latestInsets, animate = false)
+            if (currentImeBottomPx == 0 && currentViewportShiftY == 0f) {
+                syncSurfaceViewGeometryAfterImeReset()
+            }
+        }
+        imeSettleRunnable = task
+        // Run both on next frame and after 120ms so late rootWindowInsets updates (e.g. OEM IME
+        // hide settling 2–80ms after onEnd) and SurfaceControl position commits converge cleanly.
+        decorView.post {
+            if (!isDestroyed && !isFinishing) {
+                applyWindowImeInsets(ViewCompat.getRootWindowInsets(decorView), animate = false)
+            }
+        }
+        mainHandler.postDelayed(task, 120L)
+    }
+
+    /**
+     * Forces Android 14–17 `SurfaceView` BLAST `SurfaceControl` and `RemoteCursorOverlayView` to
+     * commit a fresh unshifted `(left, top)` geometry transaction after an IME pan returns to `0f`.
+     * Calling `requestLayout()` without changing width/height never recreates the `Surface` or
+     * resets `MediaCodec`; it only invokes `SurfaceView.updateSurface()` to lock `mScreenRect`.
+     */
+    private fun syncSurfaceViewGeometryAfterImeReset() {
+        val root = videoRootContainer ?: return
+        val targets = listOfNotNull(videoSurfaceView, videoStillOverlay, videoCursorOverlay)
+        targets.forEach { v ->
+            v.animate().cancel()
+            if (v.translationY != 0f) {
+                v.translationY = 0f
+            }
+            v.invalidateOutline()
+            v.invalidate()
+        }
+        val flushLayout = Runnable {
+            if (isDestroyed || isFinishing) return@Runnable
+            videoSurfaceView?.requestLayout()
+            videoCursorOverlay?.invalidate()
+            videoRootContainer?.requestLayout()
+        }
+        if (root.isInLayout) {
+            root.post(flushLayout)
+        } else {
+            flushLayout.run()
+        }
+    }
+
+    /**
+     * Zero-hot-path-tax touch-time self-healing guard: when `currentViewportShiftY == 0f` and
+     * view translations are already `0f` (the normal steady state), returns in 3 float checks.
+     * If any shift lingers after the OS reports IME hidden, snaps immediately back to `0f`.
+     */
+    private fun selfHealStaleImeShiftIfNeeded() {
+        val surfaceTy = videoSurfaceView?.translationY ?: 0f
+        val cursorTy = videoCursorOverlay?.translationY ?: 0f
+        if (currentViewportShiftY == 0f && surfaceTy == 0f && cursorTy == 0f) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val rootInsets = ViewCompat.getRootWindowInsets(window.decorView) ?: return
+        val rootImeVisible = rootInsets.isVisible(WindowInsetsCompat.Type.ime())
+        val rootImeBottom = rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        if (
+            imeSyncState.shouldSelfHealOnUserInput(
+                apiAtLeastR = true,
+                rootImeVisible = rootImeVisible,
+                rootImeBottomPx = rootImeBottom,
+                currentShiftY = currentViewportShiftY,
+                surfaceTranslationY = surfaceTy,
+                cursorTranslationY = cursorTy,
+                nowMs = SystemClock.uptimeMillis()
+            )
+        ) {
+            android.util.Log.w(
+                "VelaIme",
+                "selfHeal stale shiftY=$currentViewportShiftY surfaceTy=$surfaceTy cursorTy=$cursorTy"
+            )
+            currentImeBottomPx = 0
+            lastRawImeBottomPx = 0
+            sessionStore.setImeVisible(false)
+            updateImeViewportShift(animate = false)
+            syncSurfaceViewGeometryAfterImeReset()
+        }
+    }
+
     private fun applyWindowImeInsets(insets: WindowInsetsCompat?, animate: Boolean) {
         val decorView = window.decorView
         val decorH = decorView.height
         val imeReportedVisible = insets?.isVisible(WindowInsetsCompat.Type.ime()) ?: false
-        val rawImeBottom = if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            !imeAnimationActive &&
-            insets != null &&
-            !imeReportedVisible
-        ) {
-            0
-        } else {
-            insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
-        }
+        val rawInsetsBottom = insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+        val rawImeBottom = imeSyncState.resolveRawImeBottomPx(
+            apiAtLeastR = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && insets != null,
+            imeReportedVisible = imeReportedVisible,
+            rawInsetsBottomPx = rawInsetsBottom,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        lastRawImeBottomPx = rawImeBottom
         val navBottom = insets?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
         val allowVisibleFrameFallback = Build.VERSION.SDK_INT < Build.VERSION_CODES.R
         if (allowVisibleFrameFallback) {
@@ -2211,11 +2373,13 @@ class SessionActivity : FragmentActivity() {
                 imeProxyView?.discardUncommittedComposing()
                 imeProxyView?.clearFocus()
                 videoRootContainer?.requestFocus()
+                applyVelaImmersiveFullscreen()
             }
         }
         val needsResetToZero = overlapPx == 0 && (
             currentViewportShiftY != 0f ||
                 (videoSurfaceView?.translationY ?: 0f) != 0f ||
+                (videoStillOverlay?.translationY ?: 0f) != 0f ||
                 (videoCursorOverlay?.translationY ?: 0f) != 0f
             )
         if (overlapPx != currentImeBottomPx || needsResetToZero) {
@@ -2234,7 +2398,8 @@ class SessionActivity : FragmentActivity() {
             focusYNorm = lastFocusYNorm,
             clearancePx = clearancePx
         )
-        if (targetShift != currentViewportShiftY) {
+        val prevShift = currentViewportShiftY
+        if (targetShift != prevShift) {
             android.util.Log.w(
                 "VelaIme",
                 "imeShift imeBottom=$currentImeBottomPx focusY=${"%.3f".format(lastFocusYNorm)} shiftY=${targetShift.toInt()} containerH=${root.height} animate=$animate"
@@ -2243,6 +2408,7 @@ class SessionActivity : FragmentActivity() {
         currentViewportShiftY = targetShift
         val targetTy = -targetShift
         val targets = listOfNotNull(videoSurfaceView, videoStillOverlay, videoCursorOverlay)
+        val hadNonZeroTy = prevShift != 0f || targets.any { it.translationY != 0f }
         imeShiftAnimator?.cancel()
         imeShiftAnimator = null
         if (!animate || targets.isEmpty()) {
@@ -2252,6 +2418,9 @@ class SessionActivity : FragmentActivity() {
                 v.invalidate()
             }
             root.invalidate()
+            if (targetTy == 0f && hadNonZeroTy) {
+                syncSurfaceViewGeometryAfterImeReset()
+            }
             return
         }
         val startTy = targets.first().translationY
@@ -2261,6 +2430,9 @@ class SessionActivity : FragmentActivity() {
                 v.invalidate()
             }
             root.invalidate()
+            if (targetTy == 0f && hadNonZeroTy) {
+                syncSurfaceViewGeometryAfterImeReset()
+            }
             return
         }
         // Drive translationY on the UI thread via ValueAnimator (not RenderThread ViewPropertyAnimator)
@@ -2276,6 +2448,13 @@ class SessionActivity : FragmentActivity() {
                 }
                 root.invalidate()
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (currentViewportShiftY == 0f) {
+                        syncSurfaceViewGeometryAfterImeReset()
+                    }
+                }
+            })
             start()
         }
     }
@@ -3397,6 +3576,7 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun activeVideoViewport(root: FrameLayout): VideoViewportRect {
+        selfHealStaleImeShiftIfNeeded()
         val base = currentViewportRect.let {
             if (it.width > 0 && it.height > 0) it else VideoViewportRect(0, 0, root.width, root.height)
         }
@@ -5626,6 +5806,10 @@ class SessionActivity : FragmentActivity() {
         markIntentionalDisconnect()
         imeShiftAnimator?.cancel()
         imeShiftAnimator = null
+        cancelImeAnimWatchdog()
+        imeSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        imeSettleRunnable = null
+        imeSyncState.reset()
         imeGlobalLayoutListener?.let { listener ->
             findViewById<View>(android.R.id.content)?.viewTreeObserver?.let { vto ->
                 if (vto.isAlive) vto.removeOnGlobalLayoutListener(listener)
