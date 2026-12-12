@@ -96,6 +96,7 @@ pub enum UiToHost {
     InstallUpdate,
     ReturnAllWindows,
     DisconnectSession,
+    ExportDiagnosticsLog,
     OpenExternalUrl {
         url: String,
     },
@@ -1232,6 +1233,10 @@ mod tests {
         assert_eq!(
             decode_ui_message(r#"{"type":"rotate_pairing_token"}"#).unwrap(),
             UiToHost::RotatePairingToken
+        );
+        assert_eq!(
+            decode_ui_message(r#"{"type":"export_diagnostics_log"}"#).unwrap(),
+            UiToHost::ExportDiagnosticsLog
         );
     }
 }

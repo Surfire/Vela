@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
+use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use vela_protocol::{
     AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputPacket,
     InputEvent, VideoCodec, WindowInfo, WindowThumbnailEntry,
@@ -27,6 +28,7 @@ use vela_win::capture::{
 use vela_win::clipboard;
 use vela_win::config::{self, HostConfig};
 use vela_win::cursor::CursorTrackerController;
+use vela_win::diag_log;
 use vela_win::display::vdd::{
     DisplayPlacement, VirtualDisplayManager, VirtualDisplayResult, VirtualDisplaySpec,
 };
@@ -566,6 +568,12 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn restore_virtual_display(&self) {
+        let auto_detach = self
+            .config
+            .read()
+            .map(|c| c.auto_detach_virtual_display)
+            .unwrap_or(true);
+        self.vdd.set_auto_detach_virtual_display(auto_detach);
         let _ = self.vdd.restore_and_release();
     }
 
@@ -633,6 +641,43 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn return_all_windows(&self) {
         self.windows_mgr.return_all_windows();
+    }
+
+    fn evacuate_virtual_display_windows(&self) -> usize {
+        let monitors = display::enumerate_monitors();
+        if monitors.len() < 2 {
+            return 0;
+        }
+        let active_dev = self.vdd.active_device_name();
+        let vdd_mon = active_dev
+            .as_deref()
+            .and_then(|dev| {
+                monitors
+                    .iter()
+                    .find(|m| m.is_virtual && m.device_name.eq_ignore_ascii_case(dev))
+            })
+            .or_else(|| monitors.iter().find(|m| m.is_virtual));
+        let Some(vdd_mon) = vdd_mon else {
+            return 0;
+        };
+        if vdd_mon.is_primary {
+            return 0;
+        }
+        let primary_work_area = display::primary_monitor_work_area().or_else(|| {
+            display::find_primary_monitor(&monitors)
+                .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+        });
+        let Some(primary_work_area) = primary_work_area else {
+            return 0;
+        };
+        let vdd_bounds = (
+            vdd_mon.left,
+            vdd_mon.top,
+            i32::from(vdd_mon.width),
+            i32::from(vdd_mon.height),
+        );
+        self.windows_mgr
+            .evacuate_windows_from_monitor(vdd_bounds, primary_work_area)
     }
 
     fn focus_window(&self, window_id: u32) {
@@ -1224,6 +1269,7 @@ unsafe extern "system" fn headless_console_ctrl_handler(ctrl_type: u32) -> windo
                 ctx.session_control.disconnect_active();
                 ctx.platform.release_all_keys();
                 ctx.platform.return_all_windows();
+                let _ = ctx.platform.evacuate_virtual_display_windows();
                 let _ = ctx.vdd.restore_and_release();
                 ctx.shutdown_notify.notify_waiters();
             }
@@ -1280,14 +1326,19 @@ fn install_headless_console_ctrl_handler(
 fn main() -> Result<()> {
     install_panic_hook();
     enable_per_monitor_v2_dpi_awareness();
+
+    let opts = parse_cli_args(std::env::args_os().skip(1))?;
+    let is_service_log_mode = opts.service || opts.session_agent || service::is_running_as_system();
+    let rolling_log_writer = diag_log::RollingLogWriter::new(is_service_log_mode);
+    let combined_writer = diag_log::BestEffortStderr.and(rolling_log_writer);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_ansi(false)
+        .with_writer(combined_writer)
         .init();
-
-    let opts = parse_cli_args(std::env::args_os().skip(1))?;
 
     if opts.service {
         return service::run_windows_service();
@@ -1425,6 +1476,7 @@ fn main() -> Result<()> {
     }
 
     let vdd = Arc::new(VirtualDisplayManager::new());
+    vdd.set_auto_detach_virtual_display(cfg.auto_detach_virtual_display);
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
@@ -1564,6 +1616,7 @@ fn main() -> Result<()> {
         let mdns_ref = Arc::clone(&mdns_holder);
         let cfg_ref = Arc::clone(&config_arc);
         let prefer_vdd_ref = Arc::clone(&prefer_virtual_flag);
+        let vdd_ref = Arc::clone(&vdd);
         let mdns_host = host_name.clone();
         let mdns_fp = fp.clone();
         let refresh_notify_bg = Arc::clone(&state_refresh_notify);
@@ -1622,6 +1675,9 @@ fn main() -> Result<()> {
                         .to_string();
                         if let Ok(reloaded) = HostConfig::load_default() {
                             prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
+                            vdd_ref.set_auto_detach_virtual_display(
+                                reloaded.auto_detach_virtual_display,
+                            );
                             if let Ok(mut guard) = cfg_ref.write() {
                                 *guard = reloaded;
                             }
@@ -1711,6 +1767,7 @@ fn main() -> Result<()> {
         session_control.disconnect_active();
         platform.release_all_keys();
         platform.return_all_windows();
+        let _ = platform.evacuate_virtual_display_windows();
         let _ = vdd.restore_and_release();
         if is_service_agent {
             config::remove_service_state();
@@ -1746,6 +1803,7 @@ fn main() -> Result<()> {
         session_control.disconnect_active();
         platform.release_all_keys();
         platform.return_all_windows();
+        let _ = platform.evacuate_virtual_display_windows();
         if is_service_agent {
             config::remove_service_state();
         }
@@ -1771,6 +1829,7 @@ fn main() -> Result<()> {
         session_control.disconnect_active();
         platform.release_all_keys();
         platform.return_all_windows();
+        let _ = platform.evacuate_virtual_display_windows();
         if is_service_agent {
             config::remove_service_state();
         }
@@ -1794,6 +1853,7 @@ mod windows_shell {
     #[cfg(windows)]
     use vela_win::clipboard;
     use vela_win::config::{self, HostConfig, ServiceRuntimeState};
+    use vela_win::diag_log;
     use vela_win::display;
     use vela_win::display::vdd::{
         SnapshotRestoreStatus, VirtualDisplayManager, detect_installed_vdd_driver,
@@ -2221,6 +2281,9 @@ mod windows_shell {
                     let save_res = config.save_default();
                     self.prefer_virtual_flag
                         .store(config.prefer_virtual_display, Ordering::Relaxed);
+                    if let Some(ref vdd) = self.vdd {
+                        vdd.set_auto_detach_virtual_display(config.auto_detach_virtual_display);
+                    }
                     self.viewer_is_zh
                         .store(config.language != "en", Ordering::Relaxed);
                     if let Ok(mut relay) = self.viewer_relay.write() {
@@ -2357,6 +2420,7 @@ mod windows_shell {
                             .name("vela-win-return-windows".to_string())
                             .spawn(move || {
                                 plat_bg.return_all_windows();
+                                let _ = plat_bg.evacuate_virtual_display_windows();
                             });
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message: "已归还所有窗口 / Returned all windows".to_string(),
@@ -2393,6 +2457,50 @@ mod windows_shell {
                                     .to_string(),
                             is_error: true,
                         });
+                    }
+                }
+                UiToHost::ExportDiagnosticsLog => {
+                    self.refresh_companion_state_now();
+                    let id = self.effective_identity();
+                    let extra_header = vec![
+                        ("Service Mode Active", id.service_mode_active.to_string()),
+                        ("Session Connected", id.session.connected.to_string()),
+                        (
+                            "Connected Client",
+                            if id.session.client_name.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                id.session.client_name.clone()
+                            },
+                        ),
+                        ("VDD Driver Label", id.vdd_driver.clone()),
+                    ];
+                    match diag_log::export_diagnostics_log(&extra_header) {
+                        Ok(path) => {
+                            let reveal_res = diag_log::reveal_in_explorer(&path);
+                            let fname = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            if let Err(err) = reveal_res {
+                                tracing::warn!(
+                                    "Failed to reveal exported diagnostics log: {err:#}"
+                                );
+                            }
+                            self.ui_window.send_to_ui(&HostToUi::Toast {
+                                message: format!(
+                                    "已导出诊断日志: {fname} / Exported diagnostics: {fname}"
+                                ),
+                                is_error: false,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("Failed to export diagnostics log: {err:#}");
+                            self.ui_window.send_to_ui(&HostToUi::Toast {
+                                message: format!("导出诊断日志失败: {err}"),
+                                is_error: true,
+                            });
+                        }
                     }
                 }
                 UiToHost::OpenExternalUrl { url } => {
@@ -3037,6 +3145,7 @@ mod windows_shell {
                     if let Some(ref platform) = state.platform {
                         platform.release_all_keys();
                         platform.return_all_windows();
+                        let _ = platform.evacuate_virtual_display_windows();
                     }
                     if let Some(ref vdd) = state.vdd {
                         let _ = vdd.restore_and_release();

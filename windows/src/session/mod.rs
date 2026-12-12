@@ -194,6 +194,12 @@ pub trait HostPlatform: Send + Sync + 'static {
     }
     fn return_window(&self, window_id: u32);
     fn return_all_windows(&self);
+    /// Evacuates any remaining visible top-level user windows still on the virtual display
+    /// (e.g. user-dragged or newly created windows) safely onto the primary physical work area
+    /// before restoring or detaching the virtual display.
+    fn evacuate_virtual_display_windows(&self) -> usize {
+        0
+    }
     fn focus_window(&self, window_id: u32);
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_image(&self, mime: &str, bytes: &[u8]);
@@ -767,6 +773,16 @@ impl ActiveVideoHandles {
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
         let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+        info!(
+            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} target={:?}",
+            req.width,
+            req.height,
+            req.fps,
+            req.bitrate_kbps,
+            req.codec,
+            req.color_mode,
+            req.target_device_name
+        );
         if let Some(started) = platform.start_video_session(req, v_tx, Some(s_tx)) {
             if let Ok(mut guard) = self.shared_ctrl.lock() {
                 *guard = Some(Arc::clone(&started.control));
@@ -818,7 +834,10 @@ impl ActiveVideoHandles {
                             ctrl_v.request_keyframe();
                         }
                         Ok(false) => {}
-                        Err(_) => break,
+                        Err(err) => {
+                            warn!("Video frame pump stopped on transport send error: {err}");
+                            break;
+                        }
                     }
                 }
             }));
@@ -843,6 +862,8 @@ impl ActiveVideoHandles {
             }));
 
             self.started = Some(started);
+        } else {
+            warn!("HostPlatform::start_video_session returned None; video capture did not start");
         }
     }
 
@@ -2181,6 +2202,16 @@ async fn handle_session_with_grace(
                     height,
                     scale,
                 } => {
+                    info!(
+                        "SetOrientation received: orientation={:?} req={}x{} scale={} active_is_virtual={} target={:?} video_paused={}",
+                        orientation,
+                        width,
+                        height,
+                        scale,
+                        active_target_is_virtual,
+                        current_display_target,
+                        video_paused
+                    );
                     current_req_width = width;
                     current_req_height = height;
                     current_req_scale = scale.clamp(1, 3);
@@ -2323,6 +2354,29 @@ async fn handle_session_with_grace(
                             Some(res) => res.is_virtual(),
                             None => disp.has_virtual_display && resolved_dev.is_some(),
                         };
+                        match vdd_res.as_ref() {
+                            Some(VirtualDisplayResult::FallbackPhysical {
+                                driver_detected,
+                                reason,
+                                ..
+                            }) => {
+                                warn!(
+                                    "SetOrientation virtual display fallback to physical: driver={:?} resolved={}x{} dev={:?} reason={}",
+                                    driver_detected, enc_w, enc_h, resolved_dev, reason
+                                );
+                            }
+                            _ => {
+                                info!(
+                                    "SetOrientation resolved: {}x{} scale={}x orient={:?} dev={:?} is_virtual={}",
+                                    enc_w,
+                                    enc_h,
+                                    resolved_scale,
+                                    resolved_orientation,
+                                    resolved_dev,
+                                    is_actually_virtual
+                                );
+                            }
+                        }
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
                         current_enc_scale = resolved_scale;
@@ -2429,10 +2483,21 @@ async fn handle_session_with_grace(
 
                     match parsed_target {
                         DisplayTargetRequest::Primary | DisplayTargetRequest::Physical(_) => {
+                            info!(
+                                "DisplayTargetControl switching to physical target '{}' (was_virtual={})",
+                                sanitized_target, active_target_is_virtual
+                            );
                             if active_target_is_virtual || has_vdd_flag.load(Ordering::Relaxed) {
                                 let plat_teardown = Arc::clone(&platform);
                                 let _ = tokio::task::spawn_blocking(move || {
                                     plat_teardown.return_all_windows();
+                                    let evacuated =
+                                        plat_teardown.evacuate_virtual_display_windows();
+                                    if evacuated > 0 {
+                                        info!(
+                                            "Evacuated {evacuated} stranded window(s) from virtual display before switching to physical monitor"
+                                        );
+                                    }
                                     plat_teardown.restore_virtual_display();
                                 })
                                 .await;
@@ -2820,7 +2885,14 @@ async fn handle_session_with_grace(
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
     let _ = tokio::task::spawn_blocking(move || {
+        info!("Session disconnected; returning pulled windows, evacuating virtual display, and restoring/detaching VDD");
         plat_cleanup.return_all_windows();
+        let evacuated = plat_cleanup.evacuate_virtual_display_windows();
+        if evacuated > 0 {
+            info!(
+                "Evacuated {evacuated} stranded window(s) from virtual display on session disconnect"
+            );
+        }
         plat_cleanup.restore_virtual_display();
     })
     .await;

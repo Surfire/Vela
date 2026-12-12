@@ -398,6 +398,10 @@
       document.getElementById("opt-launch").checked = !!s.config.launch_at_login;
       document.getElementById("opt-clipboard").checked = !!s.config.clipboard_sync;
       document.getElementById("opt-vdd").checked = !!s.config.prefer_virtual_display;
+      const optAutoDetach = document.getElementById("opt-auto-detach-vdd");
+      if (optAutoDetach) {
+        optAutoDetach.checked = s.config.auto_detach_virtual_display !== false;
+      }
       document.getElementById("opt-audio").checked = !!s.config.audio_enabled;
       document.getElementById("opt-p2p").checked = !!s.config.p2p_enabled;
       document.getElementById("opt-relay").value = s.config.custom_relay_url || "";
@@ -681,6 +685,10 @@
       p2p_enabled: document.getElementById("opt-p2p").checked,
       custom_relay_url: document.getElementById("opt-relay").value.trim(),
       prefer_virtual_display: document.getElementById("opt-vdd").checked,
+      auto_detach_virtual_display: !!(
+        document.getElementById("opt-auto-detach-vdd")
+        && document.getElementById("opt-auto-detach-vdd").checked
+      ),
       update_channel: document.getElementById("opt-channel").value || "stable",
       audio_enabled: document.getElementById("opt-audio").checked,
       language: document.getElementById("opt-lang").value || "zh-Hans",
@@ -818,6 +826,12 @@
   document.getElementById("btn-save-config").addEventListener("click", () => {
     postToHost({ type: "save_config", config: collectConfig() });
   });
+  const btnExportDiagnostics = document.getElementById("btn-export-diagnostics");
+  if (btnExportDiagnostics) {
+    btnExportDiagnostics.addEventListener("click", () => {
+      postToHost({ type: "export_diagnostics_log" });
+    });
+  }
   document.getElementById("btn-check-updates").addEventListener("click", () => {
     postToHost({ type: "save_config", config: collectConfig() });
     postToHost({ type: "check_updates" });

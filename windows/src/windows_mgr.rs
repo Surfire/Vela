@@ -109,6 +109,33 @@ impl WindowManager {
         }
     }
 
+    /// Unconditionally evacuates all visible top-level user windows whose center currently lies
+    /// inside `vdd_bounds` `(left, top, width, height)` onto `primary_work_area`
+    /// `(left, top, width, height)` (`rcWork`), preventing user-dragged or newly opened windows
+    /// from being stranded when the virtual display disconnects or detaches.
+    pub fn evacuate_windows_from_monitor(
+        &self,
+        vdd_bounds: (i32, i32, i32, i32),
+        primary_work_area: (i32, i32, i32, i32),
+    ) -> usize {
+        if vdd_bounds.2 <= 0
+            || vdd_bounds.3 <= 0
+            || primary_work_area.2 <= 0
+            || primary_work_area.3 <= 0
+        {
+            return 0;
+        }
+        #[cfg(windows)]
+        {
+            windows_impl::evacuate_windows_from_monitor_win32(vdd_bounds, primary_work_area)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (vdd_bounds, primary_work_area);
+            0
+        }
+    }
+
     /// Raises and activates `window_id`.
     pub fn focus_window(&self, window_id: u32) {
         #[cfg(windows)]
@@ -352,6 +379,40 @@ pub fn compute_pulled_rect(
     }
 }
 
+/// Computes a safe target rectangle `(left, top, width, height)` inside `primary_work_area`
+/// `(left, top, width, height)` for a window evacuated from a departing virtual display.
+///
+/// Preserves the window's dimensions when they fit inside `primary_work_area`, clamps oversized
+/// windows cleanly with a modest inset margin when space permits, and centers the resulting box
+/// strictly within `primary_work_area`.
+pub fn compute_evacuated_rect(
+    win_rect: (i32, i32, i32, i32),
+    primary_work_area: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (_wl, _wt, ww, wh) = win_rect;
+    let (pl, pt, pw, ph) = primary_work_area;
+    let safe_pw = pw.max(1);
+    let safe_ph = ph.max(1);
+    let pad = 24;
+    let max_w = if safe_pw > pad * 2 + 320 {
+        safe_pw - pad * 2
+    } else {
+        safe_pw
+    };
+    let max_h = if safe_ph > pad * 2 + 240 {
+        safe_ph - pad * 2
+    } else {
+        safe_ph
+    };
+    let min_w = 320.min(safe_pw);
+    let min_h = 240.min(safe_ph);
+    let w = ww.max(min_w).min(max_w);
+    let h = wh.max(min_h).min(max_h);
+    let left = pl + ((safe_pw - w) / 2).max(0);
+    let top = pt + ((safe_ph - h) / 2).max(0);
+    (left, top, w, h)
+}
+
 /// Computes aspect-ratio-preserving thumbnail dimensions clamped to `<= max_width x max_height`
 /// without upscaling small windows beyond their native size.
 pub fn compute_thumbnail_dimensions(
@@ -571,9 +632,9 @@ pub fn capture_display_thumbnails(
 mod windows_impl {
     use super::{
         APP_ICON_SIZE, MAX_WINDOW_THUMBNAILS, MonitorDescriptor, SavedWindowRect, bgra_to_rgba,
-        capture_display_thumbnails_with, compute_pulled_rect, compute_thumbnail_dimensions,
-        encode_rgba_png_base64, is_auto_follow_window_size, is_center_in_monitor,
-        scale_rgba_bilinear,
+        capture_display_thumbnails_with, compute_evacuated_rect, compute_pulled_rect,
+        compute_thumbnail_dimensions, encode_rgba_png_base64, is_auto_follow_window_size,
+        is_center_in_monitor, scale_rgba_bilinear,
     };
     use std::ffi::c_void;
     use std::path::Path;
@@ -942,6 +1003,101 @@ mod windows_impl {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
         }
+    }
+
+    pub fn evacuate_windows_from_monitor_win32(
+        vdd_bounds: (i32, i32, i32, i32),
+        primary_work_area: (i32, i32, i32, i32),
+    ) -> usize {
+        let windows = enumerate_user_windows(vdd_bounds);
+        let mut evacuated = 0usize;
+
+        for win in windows {
+            if !win.is_on_virtual_display {
+                continue;
+            }
+            let hwnd = HWND(win.window_id as usize as *mut c_void);
+            if hwnd.0.is_null()
+                || unsafe { !IsWindow(Some(hwnd)).as_bool() }
+                || unsafe { IsIconic(hwnd).as_bool() }
+            {
+                continue;
+            }
+            let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+            let rect = if was_maximized {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+                    wp.rcNormalPosition
+                } else {
+                    let mut r = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+                        continue;
+                    }
+                    r
+                }
+            } else {
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+                    continue;
+                }
+                r
+            };
+
+            let win_rect = (
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            );
+            let (new_l, new_t, new_w, new_h) = compute_evacuated_rect(win_rect, primary_work_area);
+
+            unsafe {
+                if was_maximized {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                // Apply twice so Per-Monitor-V2 DPI apps settle WM_DPICHANGED cleanly onto the
+                // primary monitor's work area.
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    new_l,
+                    new_t,
+                    new_w,
+                    new_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    new_l,
+                    new_t,
+                    new_w,
+                    new_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if was_maximized {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            tracing::info!(
+                "Evacuated stranded window '{}' (app={}, hwnd={:#x}, was_max={}) from virtual monitor {:?} to ({}, {}, {}x{})",
+                win.title,
+                win.bundle_id,
+                win.window_id,
+                was_maximized,
+                vdd_bounds,
+                new_l,
+                new_t,
+                new_w,
+                new_h
+            );
+            evacuated += 1;
+        }
+
+        evacuated
     }
 
     pub fn should_auto_follow_hwnd_win32(window_id: u32) -> bool {
@@ -1749,5 +1905,32 @@ mod tests {
         assert_eq!((all_three[2].width, all_three[2].height), (384, 216));
 
         assert!(capture_display_thumbnails_with(&monitors, 0, 240, |_, _, _| None).is_empty());
+    }
+
+    #[test]
+    fn compute_evacuated_rect_clamps_and_centers_within_primary_work_area() {
+        // Normal window on virtual display (e.g. 1200x800) preserves exact size and centers in 1920x1040 work area.
+        let work = (0, 0, 1920, 1040);
+        let r1 = compute_evacuated_rect((3840, 200, 1200, 800), work);
+        assert_eq!(r1, (360, 120, 1200, 800));
+        assert!(r1.0 >= work.0 && r1.0 + r1.2 <= work.0 + work.2);
+        assert!(r1.1 >= work.1 && r1.1 + r1.3 <= work.1 + work.3);
+
+        // Oversized tablet window (2960x1848 from Tab S9 Ultra) clamps cleanly inside primary work area.
+        let r2 = compute_evacuated_rect((1920, 0, 2960, 1848), work);
+        assert_eq!(r2, (24, 24, 1872, 992));
+        assert!(r2.0 >= work.0 && r2.0 + r2.2 <= work.0 + work.2);
+        assert!(r2.1 >= work.1 && r2.1 + r2.3 <= work.1 + work.3);
+
+        // Offset work area (e.g. top taskbar at y=40, left offset -1920) stays strictly inside.
+        let offset_work = (-1920, 40, 1920, 1000);
+        let r3 = compute_evacuated_rect((5000, 3000, 2400, 1600), offset_work);
+        assert!(r3.0 >= offset_work.0 && r3.0 + r3.2 <= offset_work.0 + offset_work.2);
+        assert!(r3.1 >= offset_work.1 && r3.1 + r3.3 <= offset_work.1 + offset_work.3);
+
+        // Tiny degenerate work area never panics or overflows.
+        let tiny_work = (10, 20, 280, 180);
+        let r4 = compute_evacuated_rect((4000, 0, 1000, 800), tiny_work);
+        assert_eq!(r4, (10, 20, 280, 180));
     }
 }

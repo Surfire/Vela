@@ -97,6 +97,10 @@ impl UpdateChannel {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent host configuration stored in `%APPDATA%\Vela\config.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -107,6 +111,8 @@ pub struct HostConfig {
     pub p2p_enabled: bool,
     pub custom_relay_url: String,
     pub prefer_virtual_display: bool,
+    #[serde(default = "default_true")]
+    pub auto_detach_virtual_display: bool,
     pub update_channel: UpdateChannel,
     pub audio_enabled: bool,
     pub language: String,
@@ -121,6 +127,7 @@ impl Default for HostConfig {
             p2p_enabled: true,
             custom_relay_url: String::new(),
             prefer_virtual_display: true,
+            auto_detach_virtual_display: true,
             update_channel: UpdateChannel::Stable,
             audio_enabled: true,
             language: "zh-Hans".to_string(),
@@ -1006,6 +1013,7 @@ mod tests {
             p2p_enabled: true,
             custom_relay_url: "  https://relay.vela.example/  ".to_string(),
             prefer_virtual_display: false,
+            auto_detach_virtual_display: true,
             update_channel: UpdateChannel::Prerelease,
             audio_enabled: false,
             language: "en-US".to_string(),
@@ -1212,6 +1220,33 @@ mod tests {
         assert!(!is_systemprofile_path(Path::new(
             r"C:\Users\Alice\AppData\Roaming\Vela"
         )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_detach_virtual_display_defaults_true_and_roundtrips() {
+        let dir = temp_config_path("auto-detach")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let path = dir.join("config.json");
+
+        // Legacy config JSON lacking `auto_detach_virtual_display` must default to `true`.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"port":47890,"prefer_virtual_display":true}"#).unwrap();
+        let legacy_loaded = HostConfig::load_from(&path).unwrap();
+        assert!(legacy_loaded.auto_detach_virtual_display);
+        assert!(HostConfig::default().auto_detach_virtual_display);
+
+        // Explicit `false` must roundtrip cleanly.
+        let cfg = HostConfig {
+            auto_detach_virtual_display: false,
+            ..HostConfig::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let loaded = HostConfig::load_from(&path).unwrap();
+        assert!(!loaded.auto_detach_virtual_display);
 
         let _ = fs::remove_dir_all(&dir);
     }

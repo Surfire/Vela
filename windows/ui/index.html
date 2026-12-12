@@ -341,6 +341,14 @@
           <div class="hairline"></div>
           <label class="toggle-row">
             <div>
+              <div class="row-title" data-zh="断开连接后自动关闭虚拟屏" data-en="Auto-Detach Virtual Display on Disconnect">断开连接后自动关闭虚拟屏</div>
+              <div class="row-desc" data-zh="断开连接或切回主屏时自动归还窗口并关闭虚拟副屏，避免窗口残留，下次连接自动恢复" data-en="Evacuates windows and detaches the virtual display on disconnect so windows never get stranded; re-attaches automatically next session">断开连接或切回主屏时自动归还窗口并关闭虚拟副屏，避免窗口残留，下次连接自动恢复</div>
+            </div>
+            <input id="opt-auto-detach-vdd" type="checkbox" class="switch" />
+          </label>
+          <div class="hairline"></div>
+          <label class="toggle-row">
+            <div>
               <div class="row-title" data-zh="系统声音串流" data-en="System Audio Streaming">系统声音串流</div>
               <div class="row-desc" data-zh="按需将电脑正在播放的立体声低延迟传输到 Android 设备" data-en="Streams desktop audio to Android in low-latency stereo when enabled">按需将电脑正在播放的立体声低延迟传输到 Android 设备</div>
             </div>
@@ -376,6 +384,16 @@
 
           <div class="save-bar">
             <button id="btn-save-config" class="btn primary" type="button" data-zh="保存设置" data-en="Save Settings">保存设置</button>
+          </div>
+        </article>
+
+        <article class="card settings-card">
+          <div class="toggle-row">
+            <div>
+              <div class="row-title" data-zh="问题排查与诊断日志" data-en="Troubleshooting &amp; Diagnostics">问题排查与诊断日志</div>
+              <div class="row-desc" data-zh="导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查" data-en="Exports a redacted bundle with logs, display topology, and VDD status (IPs, tokens, and secrets are automatically stripped)">导出脱敏后的运行日志、显示器拓扑与虚拟屏状态（自动隐藏 IP、配对码与密钥），方便反馈排查</div>
+            </div>
+            <button id="btn-export-diagnostics" class="btn secondary" type="button" data-zh="导出诊断日志" data-en="Export Diagnostics Log">导出诊断日志</button>
           </div>
         </article>
       </section>
