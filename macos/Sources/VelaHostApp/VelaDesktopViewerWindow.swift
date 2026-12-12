@@ -333,35 +333,32 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         let existing = hostsStore.find(fingerprint: info.fingerprint, p2pEndpointId: info.p2pEndpointId ?? "")
         let displayName = !info.hostName.isEmpty ? info.hostName : (existing?.name ?? info.lanIp)
-        let saved = hostsStore.upsert(
-            VelaSavedHost(
-                id: existing?.id ?? UUID().uuidString,
-                name: displayName.isEmpty ? "远程电脑" : displayName,
-                hostOs: existing?.hostOs ?? "unknown",
-                lanIp: info.lanIp,
-                tailscaleIp: info.tailscaleIp,
-                port: info.port,
-                fingerprint: info.fingerprint,
-                p2pEndpointId: info.p2pEndpointId ?? "",
-                pairingToken: info.pairingToken ?? "",
-                displayMode: existing?.displayMode ?? displayMode,
-                preferredRefreshHz: existing?.preferredRefreshHz ?? preferredRefreshHz,
-                audioEnabled: existing?.audioEnabled ?? audioEnabled,
-                preferredDisplayTarget: existing?.preferredDisplayTarget
-            )
+        let draft = VelaSavedHost(
+            id: existing?.id ?? UUID().uuidString,
+            name: displayName.isEmpty ? "远程电脑" : displayName,
+            hostOs: existing?.hostOs ?? "unknown",
+            lanIp: info.lanIp,
+            tailscaleIp: info.tailscaleIp,
+            port: info.port,
+            fingerprint: info.fingerprint,
+            p2pEndpointId: info.p2pEndpointId ?? "",
+            pairingToken: info.pairingToken ?? "",
+            displayMode: existing?.displayMode ?? displayMode,
+            preferredRefreshHz: existing?.preferredRefreshHz ?? preferredRefreshHz,
+            audioEnabled: existing?.audioEnabled ?? audioEnabled,
+            preferredDisplayTarget: existing?.preferredDisplayTarget
         )
-        reloadSavedHosts()
 
-        hostNameInput = saved.name
-        hostAddress = saved.candidatesCSV ?? ""
-        pinnedFingerprint = saved.fingerprint
-        p2pEndpointId = saved.p2pEndpointId
-        pairingToken = saved.pairingToken
-        displayMode = saved.displayMode
-        preferredRefreshHz = saved.preferredRefreshHz
-        audioEnabled = saved.audioEnabled
-        statusText = "已导入并保存「\(saved.name)」，正在连接…"
-        startSlotConnection(for: saved)
+        hostNameInput = draft.name
+        hostAddress = draft.candidatesCSV ?? ""
+        pinnedFingerprint = draft.fingerprint
+        p2pEndpointId = draft.p2pEndpointId
+        pairingToken = draft.pairingToken
+        displayMode = draft.displayMode
+        preferredRefreshHz = draft.preferredRefreshHz
+        audioEnabled = draft.audioEnabled
+        statusText = "已导入「\(draft.name)」，正在验证连接…"
+        startSlotConnection(for: draft)
     }
 
     // MARK: - Connection Lifecycle & Multi-Host Pool
@@ -403,6 +400,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
 
         let slotId = openRes.slotId
+        let epoch = openRes.connectionEpoch
         let token = host.pairingToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let fp = host.fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         let initialTarget = plannedDisplayTarget(for: host)
@@ -414,25 +412,26 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             slot.didAutoCorrectDpiForSession = false
         }
 
-        // Route hot-path media frames strictly from the currently active slot onto dedicated serial queues!
+        // Route hot-path media frames strictly by connection epoch so rekeyed slots keep receiving
+        // frames while stale / standby / unauthenticated connections stay completely isolated.
         let bridge = VelaClientBridge { [weak self] event in
             guard let self else { return }
             switch event {
             case let .videoFrame(frame):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
+                guard self.sessionPool.isEpochActive(epoch) else { return }
                 self.videoPipeline.enqueueVideoFrame(frame)
             case let .stillFrame(still):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
+                guard self.sessionPool.isEpochActive(epoch) else { return }
                 self.videoPipeline.enqueueStillFrame(still)
             case let .audioFrame(audio):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
+                guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
                 self.audioPlayer.enqueue(audio)
             case let .cursorUpdate(data):
-                guard self.sessionPool.isSlotActive(slotId) else { return }
-                self.handleCursorUpdateBackground(data, slotId: slotId)
+                guard self.sessionPool.isEpochActiveAndConnected(epoch) else { return }
+                self.handleCursorUpdateBackground(data, epoch: epoch)
             case .connected, .disconnected, .controlJSON, .binaryAsset:
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleMainActorClientEvent(event, forSlotId: slotId)
+                    self?.handleMainActorClientEvent(event, epoch: epoch)
                 }
             }
         }
@@ -475,14 +474,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             } else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.bridges.removeValue(forKey: slotId)?.disconnect()
-                    let rem = self.sessionPool.removeSlot(slotId)
+                    guard let rem = self.sessionPool.removeSlot(forEpoch: epoch) else { return }
+                    self.bridges.removeValue(forKey: rem.removedSlotId)?.disconnect()
+                    let msg = "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码"
                     if rem.nextActiveSlotId != nil {
-                        self.handlePostSlotRemoval(rem, failureBanner: "连接「\(host.name)」失败：请确认网络可达、端口放行及首次配对码")
+                        self.handlePostSlotRemoval(rem, failureBanner: msg)
                     } else {
                         self.resetSharedDecoderAndCanvas(removingDisplayedImage: true)
                         self.syncPublishedFromPool()
-                        self.statusText = "连接失败：请确认网络可达、端口放行及首次配对码"
+                        self.statusText = msg
                     }
                 }
             }
@@ -836,11 +836,21 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         if prefHz >= 30 {
             return min(120, prefHz)
         }
-        let activeSlot = sessionPool.activeSlot
-        return VelaViewerDisplayPlanner.recommendedAutoRefreshHz(
+        let resolvedRtt: Int?
+        let resolvedIsWan: Bool
+        if let isWan {
+            resolvedRtt = rttMs ?? liveRttMs
+            resolvedIsWan = isWan
+        } else {
+            let activeSlot = sessionPool.activeSlot
+            resolvedRtt = rttMs ?? activeSlot?.liveRttMs ?? liveRttMs
+            resolvedIsWan = activeSlot?.isLikelyWanRoute ?? false
+        }
+        return VelaViewerSessionPool.computeTargetRefreshHz(
+            preferredHz: prefHz,
             screenMaxHz: currentMacScreenMaxHz(),
-            rttMs: rttMs ?? activeSlot?.liveRttMs ?? liveRttMs,
-            isLikelyWanRoute: isWan ?? activeSlot?.isLikelyWanRoute ?? false
+            rttMs: resolvedRtt,
+            isLikelyWanRoute: resolvedIsWan
         )
     }
 
@@ -895,7 +905,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     // MARK: - Event Handling
 
-    nonisolated private func handleCursorUpdateBackground(_ data: Data, slotId: String) {
+    nonisolated private func handleCursorUpdateBackground(_ data: Data, epoch: UInt64) {
         guard let update = VelaDecodedCursorUpdate.decode(data) else { return }
         let shouldHopMain: Bool = lastCursorShapeLock.withLock { state in
             let changed = update.hasImage || state.hash != update.shapeHash || state.visible != update.visible
@@ -907,7 +917,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         guard shouldHopMain else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self,
-                  self.sessionPool.isSlotActive(slotId),
+                  self.sessionPool.isEpochActiveAndConnected(epoch),
+                  let slotId = self.sessionPool.slotId(forEpoch: epoch),
                   let slot = self.sessionPool.slot(for: slotId),
                   slot.isConnected else { return }
             let cursor = self.cursorCache.apply(update, remoteScale: slot.remoteResolvedScale)
@@ -915,98 +926,108 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
-    private func handleMainActorClientEvent(_ event: VelaClientEvent, forSlotId rawSlotId: String) {
+    private func handleMainActorClientEvent(_ event: VelaClientEvent, epoch: UInt64) {
         switch event {
         case let .connected(remote, fingerprint):
+            // Transport connected (QUIC + mTLS). Keep `isConnected = false` until host confirms via `HelloAck`.
             let isWan = Self.isWanRemoteAddress(remote)
-            if !fingerprint.isEmpty && sessionPool.isSlotActive(rawSlotId) && pinnedFingerprint.isEmpty {
-                pinnedFingerprint = fingerprint
-            }
-            let finalSlotId = persistConnectedHost(slotId: rawSlotId, remoteAddr: remote, fingerprint: fingerprint)
-            sessionPool.updateSlot(finalSlotId) { slot in
-                slot.isConnecting = false
-                slot.isConnected = true
-                slot.isLikelyWanRoute = isWan
-                slot.statusText = "已连接 · \(remote)"
-                slot.isStandby = !sessionPool.isSlotActive(finalSlotId)
-            }
-            ensureSessionSidecarsRunning()
-
-            if sessionPool.isSlotActive(finalSlotId) {
-                canvasView.isRemoteConnected = true
-                applyAudioStateToActiveSlot()
-                canvasView.window?.makeFirstResponder(canvasView)
-            } else if let slot = sessionPool.slot(for: finalSlotId) {
-                if slot.supportsDisplayTargetAndPause,
-                   let pauseMsg = ProtocolCodec.videoStreamControlJSON(paused: true) {
-                    _ = bridges[finalSlotId]?.sendControlJSON(pauseMsg)
-                }
-                if let muteMsg = ProtocolCodec.audioControl(enabled: false) {
-                    _ = bridges[finalSlotId]?.sendControlJSON(muteMsg)
-                }
+            guard let outcome = sessionPool.markSlotTransportConnected(
+                epoch: epoch,
+                remote: remote,
+                fingerprint: fingerprint,
+                isLikelyWanRoute: isWan
+            ) else { return }
+            if !outcome.fingerprint.isEmpty && outcome.isActive && pinnedFingerprint.isEmpty {
+                pinnedFingerprint = outcome.fingerprint
             }
             syncPublishedFromPool()
 
         case let .disconnected(reason):
-            bridges.removeValue(forKey: rawSlotId)?.disconnect()
-            let wasActive = sessionPool.isSlotActive(rawSlotId)
-            let rem = sessionPool.removeSlot(rawSlotId)
-            if sessionPool.slotOrder.isEmpty {
+            guard let rem = sessionPool.removeSlot(forEpoch: epoch) else { return }
+            bridges.removeValue(forKey: rem.removedSlotId)?.disconnect()
+            let hasRemaining = !sessionPool.slotOrder.isEmpty
+            let msg = VelaViewerSessionPool.formatDisconnectMessage(
+                reason: reason,
+                wasConnected: rem.wasConnected,
+                hostName: rem.hostName,
+                hasRemainingSlot: hasRemaining
+            )
+            if !hasRemaining {
                 stopSessionSidecars()
                 resetSharedDecoderAndCanvas(removingDisplayedImage: true)
                 syncPublishedFromPool()
-                statusText = reason.isEmpty ? "已断开连接" : "已断开 · \(reason)"
-            } else if wasActive {
-                let banner = reason.isEmpty ? "当前主机已断开" : "当前主机已断开 · \(reason)"
-                handlePostSlotRemoval(rem, failureBanner: banner)
+                statusText = msg
+            } else if rem.wasActive {
+                handlePostSlotRemoval(rem, failureBanner: msg)
             } else {
                 syncPublishedFromPool()
+                if !rem.wasConnected {
+                    statusText = msg
+                }
             }
 
         case let .controlJSON(data):
             guard let msg = ProtocolCodec.decodeHostControl(data) else { return }
-            handleHostControlMessage(msg, forSlotId: rawSlotId)
+            handleHostControlMessage(msg, epoch: epoch)
 
         case .videoFrame, .stillFrame, .audioFrame, .cursorUpdate, .binaryAsset:
             break
         }
     }
 
-    private func handleHostControlMessage(_ msg: VelaHostControlMessage, forSlotId slotId: String) {
-        let isActive = sessionPool.isSlotActive(slotId)
+    private func handleHostControlMessage(_ msg: VelaHostControlMessage, epoch: UInt64) {
+        guard let initialSlotId = sessionPool.slotId(forEpoch: epoch) else { return }
+        let isActive = sessionPool.isSlotActive(initialSlotId)
         switch msg {
         case let .helloAck(hostName, displayWidth, displayHeight, scale, _, activeCodec):
-            var savedUpdate: VelaSavedHost?
-            sessionPool.updateSlot(slotId) { slot in
-                if !hostName.isEmpty {
-                    slot.hostName = hostName
-                    slot.savedHost.name = hostName
-                    savedUpdate = slot.savedHost
-                }
-                slot.remoteResolvedScale = scale
+            let screenMaxHz = currentMacScreenMaxHz()
+            guard let outcome = sessionPool.markSlotHelloAcked(
+                epoch: epoch,
+                hostName: hostName,
+                displayWidth: displayWidth,
+                displayHeight: displayHeight,
+                scale: scale,
+                codecLabel: activeCodec.rawValue,
+                screenMaxHz: screenMaxHz
+            ) else { return }
+
+            let finalSlotId = persistConnectedHost(
+                slotId: outcome.slotId,
+                remoteAddr: outcome.slot.remoteAddress,
+                fingerprint: outcome.slot.verifiedFingerprint
+            )
+            let stillActive = sessionPool.isSlotActive(finalSlotId)
+            ensureSessionSidecarsRunning()
+
+            if stillActive {
                 if displayWidth > 0 && displayHeight > 0 {
-                    slot.remoteVideoSize = CGSize(width: Int(displayWidth), height: Int(displayHeight))
-                    slot.remoteResolutionText = "\(displayWidth)×\(displayHeight) · \(activeCodec.rawValue)"
+                    canvasView.remoteVideoSize = CGSize(width: Int(displayWidth), height: Int(displayHeight))
                 }
-            }
-            if let savedUpdate {
-                _ = hostsStore.upsert(savedUpdate)
-                reloadSavedHosts()
-            }
-            if isActive, displayWidth > 0 && displayHeight > 0 {
-                canvasView.remoteVideoSize = CGSize(width: Int(displayWidth), height: Int(displayHeight))
-            }
-            if let slot = sessionPool.slot(for: slotId) {
-                let targetHz = effectiveTargetRefreshHz(for: slot.savedHost, rttMs: slot.liveRttMs, isWan: slot.isLikelyWanRoute)
-                sessionPool.updateSlot(slotId) { $0.lastAppliedRefreshHz = targetHz }
-                if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: targetHz) {
-                    _ = bridges[slotId]?.sendControlJSON(hzMsg)
+                canvasView.isRemoteConnected = true
+                applyAudioStateToActiveSlot()
+                canvasView.window?.makeFirstResponder(canvasView)
+            } else {
+                let rekeyedCmds = outcome.commands.map { cmd in
+                    VelaViewerSlotCommand(
+                        slotId: cmd.slotId == outcome.slotId ? finalSlotId : cmd.slotId,
+                        kind: cmd.kind
+                    )
                 }
-                maybeAutoCorrectOversizedDpi(slotId: slotId, width: displayWidth, height: displayHeight, scale: scale)
+                executeSlotCommands(rekeyedCmds)
             }
-            if isActive { syncPublishedFromPool() } else { connectedSlots = sessionPool.orderedSlots }
+
+            if let hzMsg = ProtocolCodec.refreshRateControl(targetHz: outcome.targetRefreshHz) {
+                _ = bridges[finalSlotId]?.sendControlJSON(hzMsg)
+            }
+            maybeAutoCorrectOversizedDpi(slotId: finalSlotId, width: displayWidth, height: displayHeight, scale: scale)
+            if stillActive {
+                syncPublishedFromPool()
+            } else {
+                connectedSlots = sessionPool.orderedSlots
+            }
 
         case let .hostCapabilities(hostOs, audioSupported, p2pId, _):
+            let slotId = initialSlotId
             var prevOs = "unknown"
             var savedUpdate: VelaSavedHost?
             var shouldReplanAuto = false
@@ -1018,7 +1039,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 if !p2pId.isEmpty {
                     slot.savedHost.p2pEndpointId = p2pId
                 }
-                savedUpdate = slot.savedHost
+                if slot.isConnected {
+                    savedUpdate = slot.savedHost
+                }
                 shouldReplanAuto = (prevOs == "unknown" && hostOs != "unknown" && slot.displayMode == .auto)
             }
             if let savedUpdate {
@@ -1039,6 +1062,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
 
         case let .hostDisplaysUpdate(displays, activeDisplayId, virtualSupported):
+            let slotId = initialSlotId
             let cmds = sessionPool.handleHostDisplaysUpdate(
                 slotId: slotId,
                 displays: displays,
@@ -1053,6 +1077,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
 
         case let .displayChanged(width, height, scale, _, _, _):
+            let slotId = initialSlotId
             sessionPool.updateSlot(slotId) { slot in
                 slot.remoteResolvedScale = scale
                 if width > 0 && height > 0 {
@@ -1078,22 +1103,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             } else {
                 measuredRtt = nil
             }
-            var desiredHzUpdate: UInt16?
-            sessionPool.updateSlot(slotId) { slot in
-                if let measuredRtt { slot.liveRttMs = measuredRtt }
-                slot.remoteBitrateKbps = bitrateKbps
-                if slot.preferredRefreshHz == 0 {
-                    let desired = effectiveTargetRefreshHz(for: slot.savedHost, rttMs: slot.liveRttMs, isWan: slot.isLikelyWanRoute)
-                    if desired != slot.lastAppliedRefreshHz {
-                        slot.lastAppliedRefreshHz = desired
-                        desiredHzUpdate = desired
-                    }
-                }
+            let screenMaxHz = currentMacScreenMaxHz()
+            guard let outcome = sessionPool.recordPong(
+                epoch: epoch,
+                measuredRttMs: measuredRtt,
+                bitrateKbps: bitrateKbps,
+                screenMaxHz: screenMaxHz
+            ) else { return }
+            if let desiredHzUpdate = outcome.desiredRefreshHzUpdate,
+               let hzMsg = ProtocolCodec.refreshRateControl(targetHz: desiredHzUpdate) {
+                _ = bridges[outcome.slotId]?.sendControlJSON(hzMsg)
             }
-            if let desiredHzUpdate, let hzMsg = ProtocolCodec.refreshRateControl(targetHz: desiredHzUpdate) {
-                _ = bridges[slotId]?.sendControlJSON(hzMsg)
-            }
-            if isActive {
+            if outcome.isActive {
                 if let measuredRtt { liveRttMs = measuredRtt }
                 remoteBitrateKbps = bitrateKbps
             }
@@ -1109,6 +1130,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
 
         case let .focusRequiredNotice(reason, xNorm, yNorm):
+            let slotId = initialSlotId
             sessionPool.updateSlot(slotId) { slot in
                 slot.pendingFocusNoticePoint = VelaNormalizedPoint(xNorm: xNorm, yNorm: yNorm)
                 slot.focusNoticeText = reason
@@ -1117,9 +1139,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 focusNoticeText = reason
                 focusNoticeWorkItem?.cancel()
                 let item = DispatchWorkItem { [weak self] in
-                    self?.sessionPool.updateSlot(slotId) { $0.focusNoticeText = nil }
-                    if self?.activeHostId == slotId {
-                        self?.focusNoticeText = nil
+                    guard let self, let liveId = self.sessionPool.slotId(forEpoch: epoch) else { return }
+                    self.sessionPool.updateSlot(liveId) { $0.focusNoticeText = nil }
+                    if self.activeHostId == liveId {
+                        self.focusNoticeText = nil
                     }
                 }
                 focusNoticeWorkItem = item
@@ -1127,6 +1150,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
 
         case let .screenLockState(locked, _, _):
+            let slotId = initialSlotId
             sessionPool.updateSlot(slotId) { $0.remoteScreenLocked = locked }
             if isActive {
                 remoteScreenLocked = locked
@@ -1136,7 +1160,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             break
 
         case .disconnect:
-            disconnectSlot(slotId)
+            disconnectSlot(initialSlotId)
         }
     }
 
