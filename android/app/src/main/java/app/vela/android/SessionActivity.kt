@@ -78,6 +78,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -108,6 +109,7 @@ import app.vela.android.input.VelaShortcutCodec
 import app.vela.android.input.VelaShortcutPrefs
 import app.vela.android.input.VsyncInputDispatcher
 import app.vela.android.prefs.DeviceFormFactor
+import app.vela.android.prefs.HomeHostHierarchy
 import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.TargetDisplaySpec
 import app.vela.android.prefs.VelaAppPrefs
@@ -116,7 +118,11 @@ import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
+import app.vela.android.session.BoundedThumbnailCache
+import app.vela.android.session.ControlMessageRouter
 import app.vela.android.session.FocusBorrowNotice
+import app.vela.android.session.HeavyControlMessageKind
+import app.vela.android.session.HeavyControlPayloadParser
 import app.vela.android.session.HostSessionSlot
 import app.vela.android.session.HostSessionSpec
 import app.vela.android.session.HostSlotStatus
@@ -128,6 +134,9 @@ import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionStateStore
 import app.vela.android.session.SwitchTransitionCoordinator
 import app.vela.android.session.SwitchTransitionKind
+import app.vela.android.session.ThumbnailKind
+import app.vela.android.session.ThumbnailRequestBudget
+import app.vela.android.session.ThumbnailRequestBudgeter
 import app.vela.android.session.VirtualDisplayOrientationSpec
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
@@ -205,6 +214,14 @@ class SessionActivity : FragmentActivity() {
          */
         private val sessionTeardownExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "vela-session-teardown").apply { isDaemon = true }
+        }
+
+        /**
+         * Dedicated daemon executor for non-blocking preview JPEG persistence, strictly isolated
+         * from [sessionTeardownExecutor] so exit teardown never blocks on disk or JPEG encoding.
+         */
+        private val previewPersistExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "vela-preview-persist").apply { isDaemon = true }
         }
     }
 
@@ -346,10 +363,28 @@ class SessionActivity : FragmentActivity() {
     private var toastHideRunnable: Runnable? = null
     private var ambientBadgeHideRunnable: Runnable? = null
     private var launchPreviewBitmap by mutableStateOf<ImageBitmap?>(null)
+    private val thumbnailBudgeter = ThumbnailRequestBudgeter()
+    private val displayPreviewCache = BoundedThumbnailCache<String, ImageBitmap>(
+        maxEntries = 16,
+        maxBytes = 16L * 1024L * 1024L
+    )
+    private val windowThumbnailCache = BoundedThumbnailCache<Int, ImageBitmap>(
+        maxEntries = 24,
+        maxBytes = 12L * 1024L * 1024L
+    )
+    private val appIconCache = BoundedThumbnailCache<String, ImageBitmap>(
+        maxEntries = 64,
+        maxBytes = 4L * 1024L * 1024L
+    )
+    private val activeDisplayThumbnailBudgets = ConcurrentHashMap<String, ThumbnailRequestBudget>()
+    @Volatile
+    private var activeWindowThumbnailBudget: ThumbnailRequestBudget? = null
     private var previewThumbnails by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
     private val switchTransitionCoordinator = SwitchTransitionCoordinator()
     private var switchTransitionPreview by mutableStateOf<ImageBitmap?>(null)
+    private var switchTransitionLabel by mutableStateOf("正在切换…")
     private var switchTransitionBlockingInput by mutableStateOf(false)
+    private var showTapQuickSwitcher by mutableStateOf(false)
     private var switchTransitionTimeoutRunnable: Runnable? = null
     private var firstFrameWatchdogRunnable: Runnable? = null
     private var quickPreviewCopyThread: HandlerThread? = null
@@ -677,6 +712,11 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun handleSessionBackPressed() {
+        if (showTapQuickSwitcher) {
+            showTapQuickSwitcher = false
+            lastBackPressMs = 0L
+            return
+        }
         if (sessionStore.current.axInspectSnapshot != null) {
             sessionStore.dismissAxInspect()
             lastBackPressMs = 0L
@@ -772,6 +812,7 @@ class SessionActivity : FragmentActivity() {
         if (slot.intentionalDisconnect) return
         val nativeClient = slot.nativeClient ?: return
         val generation = ++slot.connectGeneration
+        thumbnailBudgeter.invalidateHost(hostId)
         slot.isTransportConnected = false
         slot.helloAcked = false
         if (sessionHub.isActive(hostId)) {
@@ -831,6 +872,10 @@ class SessionActivity : FragmentActivity() {
                         slot.status = HostSlotStatus.DISCONNECTED
                         slot.reconnectExhausted = true
                         slot.statusText = "连接失败：请确认电脑已运行 Vela Host (UDP $port)"
+                        persistHostMetadataAsync(
+                            hostId = hostId,
+                            lastSessionOutcome = HomeHostHierarchy.OUTCOME_OFFLINE
+                        )
                         if (sessionHub.isActive(hostId)) {
                             sessionStore.onInitialConnectFailed(port)
                         }
@@ -858,6 +903,10 @@ class SessionActivity : FragmentActivity() {
             slot.status = HostSlotStatus.DISCONNECTED
             slot.reconnectExhausted = true
             slot.statusText = "连接中断，自动重连失败"
+            persistHostMetadataAsync(
+                hostId = hostId,
+                lastSessionOutcome = HomeHostHierarchy.OUTCOME_OFFLINE
+            )
             if (sessionHub.isActive(hostId)) {
                 sessionStore.onAutoReconnectExhausted()
             }
@@ -965,6 +1014,8 @@ class SessionActivity : FragmentActivity() {
         remoteLockedFlag.set(slot.remoteLocked)
         macScreenSharingAvailable = slot.screenSharingAvailable
         windowsList = slot.windowsList
+        thumbnailBudgeter.invalidateKind(ThumbnailKind.WINDOW_THUMBNAIL)
+        windowThumbnailCache.clear()
         windowThumbnails = emptyMap()
         remoteVideoWidth = slot.remoteVideoWidth
         remoteVideoHeight = slot.remoteVideoHeight
@@ -1055,12 +1106,17 @@ class SessionActivity : FragmentActivity() {
         val targetDisplayKey = targetSlot.activeDisplayId.takeIf { it.isNotBlank() }?.let {
             "display:$targetHostId:$it"
         }
+        val outgoingFallbackKey = outgoingHostId?.takeIf { it.isNotBlank() }?.let { outId ->
+            outgoingDisplayId.takeIf { it.isNotBlank() }?.let { "display:$outId:$it" } ?: "host:$outId"
+        }
         val switchToken = armSwitchTransitionPreview(
             targetHostId = targetHostId,
             targetGeneration = targetSlot.connectGeneration,
             kind = SwitchTransitionKind.HOST_SWITCH,
             primaryKey = targetDisplayKey ?: "host:$targetHostId",
-            fallbackKey = "host:$targetHostId"
+            fallbackKey = "host:$targetHostId",
+            outgoingFallbackKey = outgoingFallbackKey,
+            transitionLabel = "正在切换到 ${targetSlot.spec.hostName}"
         )
 
         val liveSurface = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
@@ -1118,7 +1174,12 @@ class SessionActivity : FragmentActivity() {
             showToast("最多同时连接 ${MultiHostSessionHub.MAX_CONCURRENT_HOSTS} 台主机", 2000L)
             return
         }
-        captureActiveSurfacePreviewAsync(sessionHub.activeHostId, sessionHub.activeSlot?.activeDisplayId.orEmpty())
+        val outgoingId = sessionHub.activeHostId
+        val outgoingDisplay = sessionHub.activeSlot?.activeDisplayId.orEmpty()
+        val outgoingFallbackKey = outgoingId?.takeIf { it.isNotBlank() }?.let { outId ->
+            outgoingDisplay.takeIf { it.isNotBlank() }?.let { "display:$outId:$it" } ?: "host:$outId"
+        }
+        captureActiveSurfacePreviewAsync(outgoingId, outgoingDisplay)
         prepareOutgoingActiveHostForSwitch()
         clipboardBridge?.stop()
         val newSlot = sessionHub.openOrGetSlot(
@@ -1133,7 +1194,9 @@ class SessionActivity : FragmentActivity() {
             targetHostId = newSlot.hostId,
             targetGeneration = newSlot.connectGeneration,
             kind = SwitchTransitionKind.HOST_SWITCH,
-            primaryKey = "host:${savedHost.id}"
+            primaryKey = "host:${savedHost.id}",
+            outgoingFallbackKey = outgoingFallbackKey,
+            transitionLabel = "正在切换到 ${savedHost.name}"
         )
         syncActiveHostFieldsFromSlot(newSlot)
         projectSlotToSessionStore(newSlot)
@@ -1165,6 +1228,8 @@ class SessionActivity : FragmentActivity() {
 
     private fun disconnectSingleHost(hostId: String) {
         val closingSlot = sessionHub.getSlot(hostId) ?: return
+        thumbnailBudgeter.invalidateHost(hostId)
+        activeDisplayThumbnailBudgets.remove(hostId)
         slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
         closingSlot.reconnectBackoff.cancel()
         val wasActive = sessionHub.isActive(hostId)
@@ -1197,7 +1262,8 @@ class SessionActivity : FragmentActivity() {
                     targetGeneration = nextActive.connectGeneration,
                     kind = SwitchTransitionKind.HOST_SWITCH,
                     primaryKey = targetDisplayKey ?: "host:${nextActive.hostId}",
-                    fallbackKey = "host:${nextActive.hostId}"
+                    fallbackKey = "host:${nextActive.hostId}",
+                    transitionLabel = "正在切换到 ${nextActive.spec.hostName}"
                 )
             }
             syncActiveHostFieldsFromSlot(nextActive)
@@ -1264,13 +1330,19 @@ class SessionActivity : FragmentActivity() {
         val active = sessionHub.activeSlot ?: return
         if (!active.supportsV06Controls || !active.isConnected) return
         if (targetId == active.activeDisplayId) return
+        val outgoingDisplayKey = active.activeDisplayId.takeIf { it.isNotBlank() }?.let {
+            "display:${active.hostId}:$it"
+        } ?: "host:${active.hostId}"
+        val targetDisplayLabel = active.displays.firstOrNull { it.id == targetId }?.displayLabel ?: targetId
         captureActiveSurfacePreviewAsync(active.hostId, active.activeDisplayId)
         presenter?.resetFirstFrameNotification()
         val switchToken = armSwitchTransitionPreview(
             targetHostId = active.hostId,
             targetGeneration = active.connectGeneration,
             kind = SwitchTransitionKind.DISPLAY_SWITCH,
-            primaryKey = "display:${active.hostId}:$targetId"
+            primaryKey = "display:${active.hostId}:$targetId",
+            outgoingFallbackKey = outgoingDisplayKey,
+            transitionLabel = "正在切换到 $targetDisplayLabel"
         )
         val desiredVirtual = currentVirtualOrientationSpec()
         val locked = sessionStore.current.orientationLocked
@@ -1287,13 +1359,11 @@ class SessionActivity : FragmentActivity() {
                 lastSentPortrait = desiredVirtual.isPortrait
                 sessionStore.setPortrait(desiredVirtual.isPortrait)
             }
-            lifecycleScope.launch(Dispatchers.IO) {
-                VelaHostStore.updateHostMetadata(
-                    context = this@SessionActivity,
-                    hostId = active.hostId,
-                    preferredDisplayTarget = targetId
-                )
-            }
+            persistHostMetadataAsync(
+                hostId = active.hostId,
+                preferredDisplayTarget = targetId,
+                lastDisplayName = targetDisplayLabel
+            )
             sessionStore.onHostDisplaysUpdate(
                 displays = active.displays,
                 activeDisplayId = active.activeDisplayId,
@@ -1351,7 +1421,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun preloadSavedHostPreviewsAsync() {
         lifecycleScope.launch(Dispatchers.IO) {
-            val loaded = HashMap<String, ImageBitmap>()
+            val loaded = LinkedHashMap<String, Pair<ImageBitmap, Long>>()
             val hosts = try {
                 VelaHostStore.load(this@SessionActivity).hosts
             } catch (_: Throwable) {
@@ -1361,9 +1431,13 @@ class SessionActivity : FragmentActivity() {
                 try {
                     val file = VelaHostStore.previewFileForHost(filesDir, host.id)
                     if (file.exists() && file.length() > 0L) {
-                        val bmp = BitmapFactory.decodeFile(file.absolutePath)
-                        if (bmp != null) {
-                            loaded["host:${host.id}"] = bmp.asImageBitmap()
+                        val decoded = decodeSampledBitmapFile(
+                            path = file.absolutePath,
+                            maxWidth = ThumbnailRequestBudgeter.MAX_DISPLAY_THUMB_DIM_PX,
+                            maxHeight = ThumbnailRequestBudgeter.MAX_DISPLAY_THUMB_DIM_PX
+                        )
+                        if (decoded != null) {
+                            loaded["host:${host.id}"] = decoded
                         }
                     }
                 } catch (_: Throwable) {
@@ -1373,7 +1447,15 @@ class SessionActivity : FragmentActivity() {
                 withContext(Dispatchers.Main) {
                     if (!isDestroyed && !isFinishing) {
                         // Never overwrite newer live previews already captured in memory
-                        previewThumbnails = loaded + previewThumbnails
+                        var changed = false
+                        for ((k, pair) in loaded) {
+                            if (displayPreviewCache.putIfAbsent(k, pair.first, pair.second)) {
+                                changed = true
+                            }
+                        }
+                        if (changed) {
+                            previewThumbnails = displayPreviewCache.snapshot()
+                        }
                     }
                 }
             }
@@ -1426,16 +1508,15 @@ class SessionActivity : FragmentActivity() {
                 { copyResult ->
                     quickPreviewCopyInFlight.set(false)
                     if (copyResult == PixelCopy.SUCCESS && !isDestroyed && !isFinishing) {
+                        val sizeBytes = targetBitmap.allocationByteCount.toLong().coerceAtLeast(1L)
                         val img = targetBitmap.asImageBitmap()
                         mainHandler.post {
                             if (!isDestroyed && !isFinishing) {
-                                val updated = LinkedHashMap<String, ImageBitmap>(previewThumbnails.size + 2)
-                                updated.putAll(previewThumbnails)
-                                updated["host:$hostId"] = img
+                                displayPreviewCache.put("host:$hostId", img, sizeBytes)
                                 if (targetDisplayId.isNotBlank()) {
-                                    updated["display:$hostId:$targetDisplayId"] = img
+                                    displayPreviewCache.put("display:$hostId:$targetDisplayId", img, sizeBytes)
                                 }
-                                previewThumbnails = updated
+                                previewThumbnails = displayPreviewCache.snapshot()
                             }
                         }
                     } else {
@@ -1524,7 +1605,9 @@ class SessionActivity : FragmentActivity() {
         targetGeneration: Int,
         kind: SwitchTransitionKind,
         primaryKey: String,
-        fallbackKey: String? = null
+        fallbackKey: String? = null,
+        outgoingFallbackKey: String? = null,
+        transitionLabel: String = "正在切换…"
     ): Long {
         cancelFirstFrameWatchdog()
         switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1541,8 +1624,11 @@ class SessionActivity : FragmentActivity() {
             baselineWidth = remoteVideoWidth,
             baselineHeight = remoteVideoHeight
         )
-        val preview = previewThumbnails[primaryKey] ?: fallbackKey?.let { previewThumbnails[it] }
+        val preview = previewThumbnails[primaryKey]
+            ?: fallbackKey?.let { previewThumbnails[it] }
+            ?: outgoingFallbackKey?.let { previewThumbnails[it] }
         switchTransitionPreview = preview
+        switchTransitionLabel = transitionLabel.ifBlank { "正在切换…" }
         switchTransitionBlockingInput = true
         scheduleSwitchTransitionTimeout(targetHostId, targetGeneration, snap.token)
         return snap.token
@@ -1669,8 +1755,124 @@ class SessionActivity : FragmentActivity() {
     private fun handleQuickSwitcherOpened() {
         val activeSlot = sessionHub.activeSlot
         captureActiveSurfacePreviewAsync(activeSlot?.hostId, activeSlot?.activeDisplayId.orEmpty())
+        val slotsSnapshot = sessionHub.allSlots().map { slot ->
+            Triple(slot.hostId, slot.connectGeneration, slot.displays.size.coerceAtLeast(1))
+        }
+        val viewportEdge = maxOf(
+            resources.displayMetrics.widthPixels,
+            resources.displayMetrics.heightPixels
+        ).coerceIn(360, ThumbnailRequestBudgeter.MAX_DISPLAY_THUMB_DIM_PX)
         lifecycleScope.launch(Dispatchers.IO) {
-            sessionHub.requestDisplayThumbnailsFromAllV06Slots(maxWidth = 960, maxHeight = 960)
+            for ((slotHostId, slotGen, displayCount) in slotsSnapshot) {
+                val planned = thumbnailBudgeter.planDisplayThumbnailRequest(
+                    hostId = slotHostId,
+                    connectGeneration = slotGen,
+                    isVisible = true,
+                    visibleCount = displayCount,
+                    viewportMaxEdgePx = viewportEdge
+                )
+                activeDisplayThumbnailBudgets[slotHostId] = planned.budget
+                sessionHub.requestDisplayThumbnailsForSlot(
+                    hostId = slotHostId,
+                    maxWidth = planned.budget.maxWidth,
+                    maxHeight = planned.budget.maxHeight
+                )
+            }
+        }
+    }
+
+    private fun requestBudgetedWindowThumbnails() {
+        val activeSlot = sessionHub.activeSlot ?: return
+        val planned = thumbnailBudgeter.planWindowThumbnailRequest(
+            hostId = activeSlot.hostId,
+            connectGeneration = activeSlot.connectGeneration,
+            isVisible = true,
+            visibleWindowCount = windowsList.size.coerceAtLeast(6)
+        )
+        activeWindowThumbnailBudget = planned.budget
+        client.requestWindowThumbnails(
+            maxWidth = planned.budget.maxWidth,
+            maxHeight = planned.budget.maxHeight
+        )
+    }
+
+    private fun persistHostMetadataAsync(
+        hostId: String?,
+        fingerprint: String? = null,
+        p2pEndpointId: String? = null,
+        hostOs: String? = null,
+        lanIp: String? = null,
+        rfbUsername: String? = null,
+        preferredDisplayTarget: String? = null,
+        lastDisplayName: String? = null,
+        lastSessionOutcome: String? = null,
+        markConnectedNow: Boolean = false
+    ) {
+        val appCtx = applicationContext
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                VelaHostStore.updateHostMetadata(
+                    context = appCtx,
+                    hostId = hostId?.ifBlank { null },
+                    fingerprint = fingerprint,
+                    p2pEndpointId = p2pEndpointId,
+                    hostOs = hostOs,
+                    lanIp = lanIp,
+                    rfbUsername = rfbUsername,
+                    preferredDisplayTarget = preferredDisplayTarget,
+                    lastDisplayName = lastDisplayName,
+                    lastSessionOutcome = lastSessionOutcome,
+                    markConnectedNow = markConnectedNow
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun decodeSampledBitmapBytes(
+        bytes: ByteArray,
+        maxWidth: Int,
+        maxHeight: Int
+    ): Pair<ImageBitmap, Long>? {
+        if (bytes.isEmpty()) return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val sampleSize = ThumbnailRequestBudgeter.computeInSampleSize(
+                srcWidth = bounds.outWidth,
+                srcHeight = bounds.outHeight,
+                maxWidth = maxWidth,
+                maxHeight = maxHeight
+            )
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            val byteSize = bmp.allocationByteCount.toLong().coerceAtLeast(1L)
+            bmp.asImageBitmap() to byteSize
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeSampledBitmapFile(
+        path: String,
+        maxWidth: Int,
+        maxHeight: Int
+    ): Pair<ImageBitmap, Long>? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            val sampleSize = ThumbnailRequestBudgeter.computeInSampleSize(
+                srcWidth = bounds.outWidth,
+                srcHeight = bounds.outHeight,
+                maxWidth = maxWidth,
+                maxHeight = maxHeight
+            )
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bmp = BitmapFactory.decodeFile(path, opts) ?: return null
+            val byteSize = bmp.allocationByteCount.toLong().coerceAtLeast(1L)
+            bmp.asImageBitmap() to byteSize
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -1977,7 +2179,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun openWindowsOverview() {
         client.requestWindows()
-        client.requestWindowThumbnails()
+        requestBudgetedWindowThumbnails()
         sessionStore.setShowWindowsSheet(true)
     }
 
@@ -2698,30 +2900,45 @@ class SessionActivity : FragmentActivity() {
             val scale = minOf(1f, maxSide.toFloat() / maxOf(src.width, src.height).coerceAtLeast(1))
             val outW = (src.width * scale).toInt().coerceAtLeast(1)
             val outH = (src.height * scale).toInt().coerceAtLeast(1)
-            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(src, outW, outH, true) else src
-            val dst = VelaHostStore.previewFileForHost(filesDir, hostId)
-            val tmp = File(filesDir, "${dst.name}.tmp")
-            FileOutputStream(tmp).use { fos ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 82, fos)
-            }
+            // Always copy/scale into an owned bitmap before async persistence so caller can
+            // recycle [src] immediately without racing or blocking exit teardown.
+            val owned = if (scale < 0.99f) {
+                Bitmap.createScaledBitmap(src, outW, outH, true)
+            } else {
+                src.copy(Bitmap.Config.ARGB_8888, false)
+            } ?: return
             val inMemCopy = try {
-                scaled.copy(Bitmap.Config.ARGB_8888, false)
+                if (!isDestroyed && !isFinishing) owned.copy(Bitmap.Config.ARGB_8888, false) else null
             } catch (_: Throwable) {
                 null
             }
-            if (scaled !== src) scaled.recycle()
-            tmp.renameTo(dst)
+            val appFilesDir = applicationContext.filesDir
+            previewPersistExecutor.execute {
+                try {
+                    val dst = VelaHostStore.previewFileForHost(appFilesDir, hostId)
+                    val tmp = File(appFilesDir, "${dst.name}.tmp")
+                    FileOutputStream(tmp).use { fos ->
+                        owned.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                    }
+                    tmp.renameTo(dst)
+                } catch (_: Throwable) {
+                } finally {
+                    try {
+                        if (!owned.isRecycled) owned.recycle()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             if (inMemCopy != null && hostId.isNotBlank() && !isDestroyed && !isFinishing) {
+                val byteSize = inMemCopy.allocationByteCount.toLong().coerceAtLeast(1L)
                 val img = inMemCopy.asImageBitmap()
                 mainHandler.post {
                     if (!isDestroyed && !isFinishing) {
-                        val updated = LinkedHashMap<String, ImageBitmap>(previewThumbnails.size + 2)
-                        updated.putAll(previewThumbnails)
-                        updated["host:$hostId"] = img
+                        displayPreviewCache.put("host:$hostId", img, byteSize)
                         if (displayId.isNotBlank()) {
-                            updated["display:$hostId:$displayId"] = img
+                            displayPreviewCache.put("display:$hostId:$displayId", img, byteSize)
                         }
-                        previewThumbnails = updated
+                        previewThumbnails = displayPreviewCache.snapshot()
                     }
                 }
             }
@@ -2794,13 +3011,18 @@ class SessionActivity : FragmentActivity() {
         val uiState by sessionStore.state.collectAsState()
         val composeView = LocalView.current
 
-        // Zero-black-flash instant switch transition preview over SurfaceView
+        // Zero-black-flash instant switch transition preview over SurfaceView:
+        // Keeps the old/target preview visibly marked "正在切换" while strictly blocking remote
+        // pointer/click input until a real post-switch decoded frame renders.
         var lastRenderedTransitionPreview by remember { mutableStateOf<ImageBitmap?>(null) }
         if (switchTransitionPreview != null) {
             lastRenderedTransitionPreview = switchTransitionPreview
         }
+        val showSwitchOverlay = (switchTransitionBlockingInput || switchTransitionPreview != null) &&
+            !uiState.waitingForFrameRecovery &&
+            !showRfbUnlockUi
         AnimatedVisibility(
-            visible = switchTransitionPreview != null || (switchTransitionBlockingInput && uiState.hasFirstFrame),
+            visible = showSwitchOverlay,
             enter = fadeIn(tween(durationMillis = 0)),
             exit = fadeOut(tween(durationMillis = 140)),
             modifier = Modifier.fillMaxSize()
@@ -2808,16 +3030,72 @@ class SessionActivity : FragmentActivity() {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(VelaColors.OledBlack),
+                    .background(VelaColors.OledBlack)
+                    .pointerInput(Unit) {
+                        // Consume all pointer input while switch transition is active so zero
+                        // stray clicks or drags can leak to the outgoing/incoming remote canvas.
+                        awaitPointerEventScope {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                ev.changes.forEach { it.consume() }
+                            }
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 lastRenderedTransitionPreview?.takeIf { switchTransitionPreview != null }?.let { bmp ->
                     Image(
                         bitmap = bmp,
-                        contentDescription = null,
+                        contentDescription = "正在切换画面预览",
                         contentScale = ContentScale.Fit,
+                        alpha = 0.58f,
                         modifier = Modifier.fillMaxSize()
                     )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x66000000))
+                    )
+                }
+                Surface(
+                    color = VelaColors.GlassPillHigh,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = VelaColors.AccentCyan,
+                                strokeWidth = 2.2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "正在切换",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.TextPrimary
+                            )
+                        }
+                        if (switchTransitionLabel.isNotBlank() && switchTransitionLabel != "正在切换" && switchTransitionLabel != "正在切换…") {
+                            Text(
+                                text = switchTransitionLabel,
+                                fontSize = 12.sp,
+                                color = VelaColors.TextSecondary
+                            )
+                        }
+                        Text(
+                            text = "已暂停远程触控，等待新画面就绪",
+                            fontSize = 11.sp,
+                            color = VelaColors.TextTertiary
+                        )
+                    }
                 }
             }
         }
@@ -2926,11 +3204,18 @@ class SessionActivity : FragmentActivity() {
 
         SessionStatusAndNoticesOverlay(
             uiState = uiState,
+            targetRefreshHz = effectiveTargetRefreshHz(),
             isMacLocked = isMacLocked,
             macScreenSharingAvailable = macScreenSharingAvailable,
             showRfbUnlockUi = showRfbUnlockUi,
             hasRfbCandidates = rfbCandidates.isNotEmpty(),
             onRetryManualReconnect = { retryManualReconnect() },
+            onRequestKeyframe = {
+                if (sessionStore.current.isConnected) {
+                    client.requestKeyframe()
+                    showToast("已请求刷新关键帧", 1400L)
+                }
+            },
             onReturnToHome = {
                 markIntentionalDisconnect()
                 val homeIntent = Intent(this@SessionActivity, MainActivity::class.java).apply {
@@ -2984,6 +3269,13 @@ class SessionActivity : FragmentActivity() {
             customShortcuts = customShortcuts,
             collapsedHandleAnchor = activeHandleAnchor,
             previewThumbnails = previewThumbnails,
+            showTapSwitcher = showTapQuickSwitcher,
+            onOpenTapSwitcher = {
+                releaseMousePointerCapture()
+                handleQuickSwitcherOpened()
+                showTapQuickSwitcher = true
+            },
+            onDismissTapSwitcher = { showTapQuickSwitcher = false },
             onQuickSwitcherOpened = { handleQuickSwitcherOpened() },
             onCollapsedHandleAnchorCommitted = { snapped ->
                 val clamped = snapped.clamped()
@@ -2994,8 +3286,14 @@ class SessionActivity : FragmentActivity() {
                 }
                 DockHandleAnchor.save(this@SessionActivity, uiState.isPortrait, clamped)
             },
-            onQuickSwitchHost = { targetHostId -> switchOrConnectHost(targetHostId) },
-            onQuickSwitchDisplay = { targetDisplayId -> selectDisplayTarget(targetDisplayId) },
+            onQuickSwitchHost = { targetHostId ->
+                showTapQuickSwitcher = false
+                switchOrConnectHost(targetHostId)
+            },
+            onQuickSwitchDisplay = { targetDisplayId ->
+                showTapQuickSwitcher = false
+                selectDisplayTarget(targetDisplayId)
+            },
             onToggleDirectTouch = {
                 val next = sessionStore.toggleDirectTouchMode()
                 showToast(if (next) "直触模式" else "触控板模式", 1400L)
@@ -3031,10 +3329,16 @@ class SessionActivity : FragmentActivity() {
             },
             onCollapseDock = { sessionStore.setDockExpanded(false) },
             onExpandDock = { sessionStore.setDockExpanded(true) },
-            onSendKeyTap = { keycode, modifiers -> client.sendKeyTap(keycode, modifiers) },
+            onSendKeyTap = { keycode, modifiers ->
+                if (!isSwitchTransitionBlockingInput()) {
+                    client.sendKeyTap(keycode, modifiers)
+                }
+            },
             onSwitchSpace = { direction ->
-                inputDispatcher?.flushNow()
-                client.sendSwitchSpace(direction)
+                if (!isSwitchTransitionBlockingInput()) {
+                    inputDispatcher?.flushNow()
+                    client.sendSwitchSpace(direction)
+                }
             }
         )
 
@@ -3049,6 +3353,36 @@ class SessionActivity : FragmentActivity() {
                 uiState = uiState,
                 windowsList = windowsList,
                 maxPanelRefreshHz = hardwareCapabilities.maxRefreshHz,
+                onRequestKeyframe = {
+                    if (sessionStore.current.isConnected) {
+                        client.requestKeyframe()
+                        showToast("已请求刷新关键帧", 1400L)
+                    }
+                },
+                onRetryReconnect = {
+                    sessionStore.setShowMoreSheet(false)
+                    retryManualReconnect()
+                },
+                onOpenQuickSwitcher = {
+                    sessionStore.setShowMoreSheet(false)
+                    handleQuickSwitcherOpened()
+                    showTapQuickSwitcher = true
+                },
+                onToggleVoice = {
+                    sessionStore.setShowMoreSheet(false)
+                    releaseMousePointerCapture()
+                    toggleVoiceInput()
+                },
+                onOpenWindowsOverview = {
+                    sessionStore.setShowMoreSheet(false)
+                    releaseMousePointerCapture()
+                    openWindowsOverview()
+                },
+                onToggleShortcutStrip = {
+                    sessionStore.setShowMoreSheet(false)
+                    sessionStore.setDockExpanded(true)
+                    sessionStore.toggleShortcutStrip()
+                },
                 onSwitchHost = { targetHostId ->
                     sessionStore.setShowMoreSheet(false)
                     switchOrConnectHost(targetHostId)
@@ -3184,7 +3518,7 @@ class SessionActivity : FragmentActivity() {
                 activeAppBundleId = uiState.activeAppBundleId,
                 onRefresh = {
                     client.requestWindows()
-                    client.requestWindowThumbnails()
+                    requestBudgetedWindowThumbnails()
                 },
                 onReturnAll = {
                     VelaHaptics.gestureEnd(composeView)
@@ -4432,6 +4766,7 @@ class SessionActivity : FragmentActivity() {
                 statusText = authMsg,
                 connectGeneration = generation
             )
+            thumbnailBudgeter.invalidateHost(hostId)
 
             if (isActive) {
                 helloAckedForCurrentConn = false
@@ -4451,6 +4786,11 @@ class SessionActivity : FragmentActivity() {
             }
 
             if (isAuthRejected) {
+                thumbnailBudgeter.invalidateHost(hostId)
+                persistHostMetadataAsync(
+                    hostId = hostId,
+                    lastSessionOutcome = HomeHostHierarchy.OUTCOME_AUTH_REJECTED
+                )
                 slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
                 slot.reconnectBackoff.cancel()
                 if (isActive) {
@@ -4482,6 +4822,7 @@ class SessionActivity : FragmentActivity() {
                 return@post
             }
             val isActive = sessionHub.isActive(hostId)
+            thumbnailBudgeter.invalidateHost(hostId)
             slot.isTransportConnected = false
             slot.helloAcked = false
             slot.lastError = error
@@ -4512,13 +4853,219 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun onSlotControlJson(hostId: String, generation: Int, json: String) {
-        mainHandler.post {
-            try {
-                val slot = sessionHub.getSlot(hostId) ?: return@post
-                if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
-                    return@post
+        if (intentionalDisconnect || isDestroyed || isFinishing) return
+        // Detect heavy Base64-bearing messages in O(1) on the background tokio callback thread
+        // BEFORE constructing JSONObject(json) so multi-hundred-KB payloads never touch Main.
+        ControlMessageRouter.route(
+            json = json,
+            onHeavyOffMain = { kind, rawJson ->
+                handleHeavySlotControlJsonOffMain(hostId, generation, kind, rawJson)
+            },
+            onLightMain = { rawJson ->
+                mainHandler.post {
+                    handleLightSlotControlJsonOnMain(hostId, generation, rawJson)
                 }
-                val slotClient = slot.nativeClient ?: return@post
+            }
+        )
+    }
+
+    private fun handleHeavySlotControlJsonOffMain(
+        hostId: String,
+        generation: Int,
+        kind: HeavyControlMessageKind,
+        json: String
+    ) {
+        if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
+            return
+        }
+        lifecycleScope.launch(Dispatchers.Default) {
+            if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
+                return@launch
+            }
+            try {
+                when (kind) {
+                    HeavyControlMessageKind.DISPLAY_THUMBNAILS -> {
+                        val tag = thumbnailBudgeter.resolveIncomingTag(
+                            hostId = hostId,
+                            connectGeneration = generation,
+                            kind = ThumbnailKind.DISPLAY_PREVIEW,
+                            allowUnsolicited = true
+                        ) ?: return@launch
+                        val budget = activeDisplayThumbnailBudgets[hostId]
+                            ?: ThumbnailRequestBudget(
+                                maxItems = ThumbnailRequestBudgeter.MAX_DISPLAY_ITEMS,
+                                maxWidth = ThumbnailRequestBudgeter.MAX_DISPLAY_THUMB_DIM_PX,
+                                maxHeight = ThumbnailRequestBudgeter.MAX_DISPLAY_THUMB_DIM_PX,
+                                maxTotalEncodedBytes = ThumbnailRequestBudgeter.MAX_DISPLAY_RESPONSE_ENCODED_BYTES,
+                                maxSingleEntryEncodedBytes = ThumbnailRequestBudgeter.MAX_SINGLE_DISPLAY_ENCODED_BYTES
+                            )
+                        val entries = HeavyControlPayloadParser.parseDisplayThumbnails(json, budget)
+                        if (entries.isEmpty()) return@launch
+                        val activeDisplayForSlot = sessionHub.getSlot(hostId)?.activeDisplayId.orEmpty()
+                        val decoded = LinkedHashMap<String, Pair<ImageBitmap, Long>>(entries.size + 1)
+                        var hostFallback: Pair<ImageBitmap, Long>? = null
+                        for (entry in entries) {
+                            if (!isCurrentSlotGeneration(hostId, generation) || isDestroyed || isFinishing) {
+                                return@launch
+                            }
+                            try {
+                                val bytes = Base64.decode(entry.jpegBase64, Base64.DEFAULT)
+                                val sampled = decodeSampledBitmapBytes(bytes, budget.maxWidth, budget.maxHeight)
+                                if (sampled != null) {
+                                    decoded["display:$hostId:${entry.displayId}"] = sampled
+                                    if (hostFallback == null) {
+                                        hostFallback = sampled
+                                    }
+                                    if (entry.displayId == activeDisplayForSlot) {
+                                        decoded["host:$hostId"] = sampled
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        if (!decoded.containsKey("host:$hostId") && hostFallback != null) {
+                            decoded["host:$hostId"] = hostFallback
+                        }
+                        if (decoded.isEmpty() || isDestroyed || isFinishing) return@launch
+                        withContext(Dispatchers.Main) {
+                            if (isDestroyed || isFinishing || intentionalDisconnect) return@withContext
+                            val inserted = displayPreviewCache.putAllIfValid(decoded) {
+                                val liveSlot = sessionHub.getSlot(hostId)
+                                liveSlot != null &&
+                                    !liveSlot.intentionalDisconnect &&
+                                    thumbnailBudgeter.isResponseValid(
+                                        tag = tag,
+                                        activeHostId = sessionHub.activeHostId,
+                                        currentSlotGeneration = liveSlot.connectGeneration,
+                                        requireActiveHost = false
+                                    )
+                            }
+                            if (inserted > 0) {
+                                previewThumbnails = displayPreviewCache.snapshot()
+                            }
+                        }
+                    }
+
+                    HeavyControlMessageKind.WINDOW_THUMBNAILS -> {
+                        if (!isActiveSlotGeneration(hostId, generation)) return@launch
+                        val tag = thumbnailBudgeter.resolveIncomingTag(
+                            hostId = hostId,
+                            connectGeneration = generation,
+                            kind = ThumbnailKind.WINDOW_THUMBNAIL,
+                            allowUnsolicited = true
+                        ) ?: return@launch
+                        val budget = activeWindowThumbnailBudget
+                            ?: ThumbnailRequestBudget(
+                                maxItems = ThumbnailRequestBudgeter.MAX_WINDOW_ITEMS,
+                                maxWidth = ThumbnailRequestBudgeter.DEFAULT_WINDOW_THUMB_WIDTH_PX,
+                                maxHeight = ThumbnailRequestBudgeter.DEFAULT_WINDOW_THUMB_HEIGHT_PX,
+                                maxTotalEncodedBytes = ThumbnailRequestBudgeter.MAX_WINDOW_RESPONSE_ENCODED_BYTES,
+                                maxSingleEntryEncodedBytes = ThumbnailRequestBudgeter.MAX_SINGLE_WINDOW_ENCODED_BYTES
+                            )
+                        val entries = HeavyControlPayloadParser.parseWindowThumbnails(json, budget)
+                        if (entries.isEmpty()) return@launch
+                        val decoded = LinkedHashMap<Int, Pair<ImageBitmap, Long>>(entries.size)
+                        for (entry in entries) {
+                            if (!isActiveSlotGeneration(hostId, generation) || isDestroyed || isFinishing) {
+                                return@launch
+                            }
+                            try {
+                                val bytes = Base64.decode(entry.jpegBase64, Base64.DEFAULT)
+                                val sampled = decodeSampledBitmapBytes(bytes, budget.maxWidth, budget.maxHeight)
+                                if (sampled != null) {
+                                    decoded[entry.windowId] = sampled
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        if (decoded.isEmpty() || isDestroyed || isFinishing) return@launch
+                        withContext(Dispatchers.Main) {
+                            if (isDestroyed || isFinishing || intentionalDisconnect) return@withContext
+                            val inserted = windowThumbnailCache.putAllIfValid(decoded) {
+                                val liveSlot = sessionHub.getSlot(hostId)
+                                liveSlot != null &&
+                                    !liveSlot.intentionalDisconnect &&
+                                    thumbnailBudgeter.isResponseValid(
+                                        tag = tag,
+                                        activeHostId = sessionHub.activeHostId,
+                                        currentSlotGeneration = liveSlot.connectGeneration,
+                                        requireActiveHost = true
+                                    )
+                            }
+                            if (inserted > 0) {
+                                windowThumbnails = windowThumbnailCache.snapshot()
+                            }
+                        }
+                    }
+
+                    HeavyControlMessageKind.APP_ICONS -> {
+                        if (!isActiveSlotGeneration(hostId, generation)) return@launch
+                        val planned = thumbnailBudgeter.bindAppIconResponseTag(hostId, generation)
+                        val entries = HeavyControlPayloadParser.parseAppIcons(json, planned.budget)
+                        if (entries.isEmpty()) return@launch
+                        val decoded = LinkedHashMap<String, Pair<ImageBitmap, Long>>(entries.size)
+                        for (entry in entries) {
+                            if (!isActiveSlotGeneration(hostId, generation) || isDestroyed || isFinishing) {
+                                return@launch
+                            }
+                            try {
+                                val bytes = Base64.decode(entry.pngBase64, Base64.DEFAULT)
+                                val sampled = decodeSampledBitmapBytes(
+                                    bytes = bytes,
+                                    maxWidth = planned.budget.maxWidth,
+                                    maxHeight = planned.budget.maxHeight
+                                )
+                                if (sampled != null) {
+                                    decoded[entry.bundleId] = sampled
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        if (decoded.isEmpty() || isDestroyed || isFinishing) return@launch
+                        withContext(Dispatchers.Main) {
+                            if (isDestroyed || isFinishing || intentionalDisconnect) return@withContext
+                            val inserted = appIconCache.putAllIfValid(decoded) {
+                                val liveSlot = sessionHub.getSlot(hostId)
+                                liveSlot != null &&
+                                    !liveSlot.intentionalDisconnect &&
+                                    thumbnailBudgeter.isResponseValid(
+                                        tag = planned.tag,
+                                        activeHostId = sessionHub.activeHostId,
+                                        currentSlotGeneration = liveSlot.connectGeneration,
+                                        requireActiveHost = true
+                                    )
+                            }
+                            if (inserted > 0) {
+                                appIcons = appIconCache.snapshot()
+                            }
+                        }
+                    }
+
+                    HeavyControlMessageKind.CLIPBOARD_IMAGE -> {
+                        if (!isActiveSlotGeneration(hostId, generation)) return@launch
+                        val payload = HeavyControlPayloadParser.parseClipboardImage(json) ?: return@launch
+                        if (!isActiveSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
+                            return@launch
+                        }
+                        clipboardBridge?.applyRemoteImage(
+                            mime = payload.mime,
+                            dataBase64 = payload.dataBase64,
+                            contentHash = payload.contentHash
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handleLightSlotControlJsonOnMain(hostId: String, generation: Int, json: String) {
+            try {
+                val slot = sessionHub.getSlot(hostId) ?: return
+                if (!isCurrentSlotGeneration(hostId, generation) || intentionalDisconnect || isDestroyed || isFinishing) {
+                    return
+                }
+                val slotClient = slot.nativeClient ?: return
                 val isActive = sessionHub.isActive(hostId)
                 val root = JSONObject(json)
                 when {
@@ -4526,8 +5073,13 @@ class SessionActivity : FragmentActivity() {
                         val ackResult = sessionHub.onSlotHelloAcked(
                             hostId = hostId,
                             connectGeneration = generation
-                        ) ?: return@post
+                        ) ?: return
                         slot.reconnectBackoff.reset()
+                        persistHostMetadataAsync(
+                            hostId = hostId,
+                            lastSessionOutcome = HomeHostHierarchy.OUTCOME_OK,
+                            markConnectedNow = true
+                        )
                         val o = root.getJSONObject("HelloAck")
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
@@ -4614,9 +5166,8 @@ class SessionActivity : FragmentActivity() {
                                 audioPlayer?.setMuted(!slot.audioEnabled)
                             }
                         }
-                        VelaHostStore.updateHostMetadata(
-                            context = this@SessionActivity,
-                            hostId = hostId.ifBlank { null },
+                        persistHostMetadataAsync(
+                            hostId = hostId,
                             p2pEndpointId = if (p2pChanged) p2pEndpointId else null,
                             hostOs = resolvedOs
                         )
@@ -4632,6 +5183,15 @@ class SessionActivity : FragmentActivity() {
                                 "Auto-applied saved display target host=$hostId target=${updateRes.autoSwitchedTarget}"
                             )
                         }
+                        val resolvedDisplayLabel = slot.displays
+                            .firstOrNull { it.id == slot.activeDisplayId }
+                            ?.displayLabel
+                        if (!resolvedDisplayLabel.isNullOrBlank()) {
+                            persistHostMetadataAsync(
+                                hostId = hostId,
+                                lastDisplayName = resolvedDisplayLabel
+                            )
+                        }
                         if (isActive) {
                             sessionStore.onHostDisplaysUpdate(
                                 displays = slot.displays,
@@ -4640,54 +5200,28 @@ class SessionActivity : FragmentActivity() {
                             )
                         }
                         refreshHostSummaries()
-                        // Softly warm up screen preview thumbnails 1.2s after HostDisplaysUpdate (throttled in hub)
+                        // Softly warm up screen preview thumbnails 1.2s after HostDisplaysUpdate
+                        // with conservative non-visible warmup budget (throttled in hub)
                         mainHandler.postDelayed({
                             if (!intentionalDisconnect && !isDestroyed && !isFinishing &&
                                 isCurrentSlotGeneration(hostId, generation)
                             ) {
+                                val planned = thumbnailBudgeter.planDisplayThumbnailRequest(
+                                    hostId = hostId,
+                                    connectGeneration = generation,
+                                    isVisible = false,
+                                    visibleCount = slot.displays.size.coerceAtLeast(1)
+                                )
+                                activeDisplayThumbnailBudgets[hostId] = planned.budget
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     sessionHub.requestDisplayThumbnailsForSlot(
                                         hostId = hostId,
-                                        maxWidth = 960,
-                                        maxHeight = 960
+                                        maxWidth = planned.budget.maxWidth,
+                                        maxHeight = planned.budget.maxHeight
                                     )
                                 }
                             }
                         }, DISPLAY_THUMBNAIL_WARMUP_DELAY_MS)
-                    }
-                    root.has("DisplayThumbnailsResponse") -> {
-                        val o = root.getJSONObject("DisplayThumbnailsResponse")
-                        val entries = SessionControlParser.parseDisplayThumbnails(o)
-                        if (entries.isNotEmpty()) {
-                            val activeDisplayForSlot = slot.activeDisplayId
-                            lifecycleScope.launch(Dispatchers.Default) {
-                                val decoded = LinkedHashMap<String, ImageBitmap>(entries.size + 1)
-                                for (entry in entries) {
-                                    try {
-                                        val bytes = Base64.decode(entry.jpegBase64, Base64.DEFAULT)
-                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                        if (bmp != null) {
-                                            val img = bmp.asImageBitmap()
-                                            decoded["display:$hostId:${entry.displayId}"] = img
-                                            if (entry.displayId == activeDisplayForSlot) {
-                                                decoded["host:$hostId"] = img
-                                            }
-                                        }
-                                    } catch (_: Throwable) {
-                                    }
-                                }
-                                if (!decoded.containsKey("host:$hostId") && decoded.isNotEmpty()) {
-                                    decoded["host:$hostId"] = decoded.values.first()
-                                }
-                                if (decoded.isNotEmpty() && !isDestroyed && !isFinishing) {
-                                    withContext(Dispatchers.Main) {
-                                        if (!isDestroyed && !isFinishing) {
-                                            previewThumbnails = previewThumbnails + decoded
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                     root.has("Pong") -> {
                         val o = root.getJSONObject("Pong")
@@ -4707,7 +5241,7 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("AxInspectResponse") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("AxInspectResponse")
                         val snapshot = SessionControlParser.parseAxInspectResponse(o)
                         if (snapshot.hasContent) {
@@ -4717,21 +5251,12 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("ClipboardPush") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("ClipboardPush")
                         clipboardBridge?.applyRemoteText(o.optString("text"))
                     }
-                    root.has("ClipboardImage") -> {
-                        if (!isActive) return@post
-                        val o = root.getJSONObject("ClipboardImage")
-                        clipboardBridge?.applyRemoteImage(
-                            mime = o.optString("mime"),
-                            dataBase64 = o.optString("data_base64"),
-                            contentHash = o.optString("content_hash")
-                        )
-                    }
                     root.has("FileOffer") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("FileOffer")
                         val transferId = o.optLong("transfer_id", 0L)
                         val safeName = VelaFileTransferUtils.sanitizeFilename(o.optString("filename"))
@@ -4758,7 +5283,7 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("FileResponse") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("FileResponse")
                         val transferId = o.optLong("transfer_id", 0L)
                         val accepted = o.optBoolean("accepted", false)
@@ -4790,7 +5315,7 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("FileProgress") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("FileProgress")
                         val transferId = o.optLong("transfer_id", 0L)
                         val bytesDone = o.optLong("bytes_done", 0L)
@@ -4837,7 +5362,7 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("FocusRequiredNotice") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("FocusRequiredNotice")
                         val notice = FocusBorrowNotice(
                             reason = o.optString("reason"),
@@ -4872,80 +5397,8 @@ class SessionActivity : FragmentActivity() {
                         if (isActive) {
                             windowsList = items
                             val activeIds = items.mapTo(HashSet(items.size)) { it.windowId }
-                            if (windowThumbnails.keys.any { it !in activeIds }) {
-                                windowThumbnails = windowThumbnails.filterKeys { it in activeIds }
-                            }
-                        }
-                    }
-                    root.has("WindowThumbnailsResponse") -> {
-                        if (!isActive) return@post
-                        val arr = root.getJSONObject("WindowThumbnailsResponse").optJSONArray("thumbnails")
-                        if (arr != null && arr.length() > 0) {
-                            val entries = ArrayList<Pair<Int, String>>(arr.length())
-                            for (i in 0 until arr.length()) {
-                                val item = arr.optJSONObject(i) ?: continue
-                                val winId = item.optInt("window_id", -1)
-                                val jpegBase64 = item.optString("jpeg_base64")
-                                if (winId > 0 && jpegBase64.isNotBlank()) {
-                                    entries.add(winId to jpegBase64)
-                                }
-                            }
-                            if (entries.isNotEmpty()) {
-                                lifecycleScope.launch(Dispatchers.Default) {
-                                    val decoded = HashMap<Int, ImageBitmap>(entries.size)
-                                    for ((winId, jpegBase64) in entries) {
-                                        try {
-                                            val bytes = Base64.decode(jpegBase64, Base64.DEFAULT)
-                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                            if (bmp != null) {
-                                                decoded[winId] = bmp.asImageBitmap()
-                                            }
-                                        } catch (_: Throwable) {
-                                        }
-                                    }
-                                    if (decoded.isNotEmpty()) {
-                                        withContext(Dispatchers.Main) {
-                                            if (sessionHub.isActive(hostId)) {
-                                                windowThumbnails = windowThumbnails + decoded
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    root.has("AppIconsResponse") -> {
-                        if (!isActive) return@post
-                        val arr = root.getJSONObject("AppIconsResponse").optJSONArray("icons")
-                        if (arr != null && arr.length() > 0) {
-                            val entries = ArrayList<Pair<String, String>>(arr.length())
-                            for (i in 0 until arr.length()) {
-                                val item = arr.optJSONObject(i) ?: continue
-                                val bundleId = item.optString("bundle_id")
-                                val pngBase64 = item.optString("png_base64")
-                                if (bundleId.isNotBlank() && pngBase64.isNotBlank()) {
-                                    entries.add(bundleId to pngBase64)
-                                }
-                            }
-                            if (entries.isNotEmpty()) {
-                                lifecycleScope.launch(Dispatchers.Default) {
-                                    val decoded = HashMap<String, ImageBitmap>(entries.size)
-                                    for ((bundleId, pngBase64) in entries) {
-                                        try {
-                                            val bytes = Base64.decode(pngBase64, Base64.DEFAULT)
-                                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                            if (bmp != null) {
-                                                decoded[bundleId] = bmp.asImageBitmap()
-                                            }
-                                        } catch (_: Throwable) {
-                                        }
-                                    }
-                                    if (decoded.isNotEmpty()) {
-                                        withContext(Dispatchers.Main) {
-                                            appIcons = appIcons + decoded
-                                        }
-                                    }
-                                }
+                            if (windowThumbnailCache.retainKeys(activeIds)) {
+                                windowThumbnails = windowThumbnailCache.snapshot()
                             }
                         }
                     }
@@ -4966,7 +5419,7 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("TextInputFocus") -> {
-                        if (!isActive) return@post
+                        if (!isActive) return
                         val o = root.getJSONObject("TextInputFocus")
                         val active = o.optBoolean("active", false)
                         lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat().coerceIn(0f, 1f)
@@ -4989,10 +5442,14 @@ class SessionActivity : FragmentActivity() {
                         val suggestedUser = o.optString("suggested_username").orEmpty()
                         slot.remoteLocked = locked
                         slot.screenSharingAvailable = sharingAvail
+                        persistHostMetadataAsync(
+                            hostId = hostId,
+                            lastSessionOutcome = if (locked) HomeHostHierarchy.OUTCOME_LOCKED else HomeHostHierarchy.OUTCOME_OK
+                        )
                         if (suggestedUser.isNotBlank() && slot.rfbSuggestedUsername.isBlank()) {
                             slot.rfbSuggestedUsername = suggestedUser
                         }
-                        if (!isActive) return@post
+                        if (!isActive) return
                         macScreenSharingAvailable = sharingAvail
                         if (suggestedUser.isNotBlank() && rfbSuggestedUsername.isBlank()) {
                             rfbSuggestedUsername = suggestedUser
@@ -5094,7 +5551,6 @@ class SessionActivity : FragmentActivity() {
                 }
             } catch (_: Throwable) {
             }
-        }
     }
 
     private fun currentVaultHostKey(): String = VelaCredentialVault.resolveHostKey(
@@ -6235,6 +6691,11 @@ class SessionActivity : FragmentActivity() {
         ambientBadgeHideRunnable = null
         cancelFirstFrameWatchdog()
         clearSwitchTransitionPreview()
+        thumbnailBudgeter.clear()
+        displayPreviewCache.clear()
+        windowThumbnailCache.clear()
+        appIconCache.clear()
+        activeDisplayThumbnailBudgets.clear()
         quickPreviewCopyThread?.quitSafely()
         quickPreviewCopyThread = null
         quickPreviewCopyHandler = null

@@ -173,6 +173,7 @@ data class SessionUiState(
     val authRejected: Boolean = false,
     val liveFps: Int = 0,
     val liveStillActive: Boolean = false,
+    val hasReceivedFpsSample: Boolean = false,
     val thermalThrottled: Boolean = false,
     val transientToast: String? = null,
     val ambientBadgeText: String? = null,

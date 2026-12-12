@@ -32,7 +32,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -106,6 +109,7 @@ fun CapsuleAppSwitcherButton(
     appIcons: Map<String, ImageBitmap>,
     activeAppBundleId: String,
     activeAppName: String,
+    visualSize: Dp = 40.dp,
     onClick: () -> Unit
 ) {
     val pulledWindows = windowsList.filter { it.onVirtual }
@@ -115,64 +119,78 @@ fun CapsuleAppSwitcherButton(
     } ?: pulledWindows.firstOrNull()
     val displayIcon = activeIcon ?: featuredPulled?.let { appIcons[it.bundleId] }
     val showAppBadge = pulledWindows.isNotEmpty() || displayIcon != null
+    val accessibilityLabel = if (pulledWindows.isNotEmpty()) {
+        "窗口全览，当前副屏有 ${pulledWindows.size} 个窗口"
+    } else {
+        "打开窗口全览"
+    }
 
     Box(
         modifier = Modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .semantics { contentDescription = "窗口全览" }
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics {
+                contentDescription = accessibilityLabel
+                role = Role.Button
+            }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        if (showAppBadge) {
-            Box(modifier = Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                MacAppIconBadge(
-                    bundleId = activeAppBundleId.ifBlank { featuredPulled?.bundleId.orEmpty() },
-                    appName = activeAppName.ifBlank { featuredPulled?.appName.orEmpty() },
-                    icon = displayIcon,
-                    size = 24.dp,
-                    cornerRadius = 6.dp,
-                    modifier = Modifier.border(0.75.dp, VelaColors.HairlineStrong, RoundedCornerShape(6.dp))
-                )
-                if (pulledWindows.size > 1) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(14.dp)
-                            .clip(CircleShape)
-                            .background(VelaColors.AccentBlue)
-                            .border(1.2.dp, VelaColors.GlassPill, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = pulledWindows.size.coerceAtMost(9).toString(),
-                            color = VelaColors.OnAccent,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 8.sp
+        Box(
+            modifier = Modifier
+                .size(visualSize)
+                .clip(CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (showAppBadge) {
+                Box(modifier = Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                    MacAppIconBadge(
+                        bundleId = activeAppBundleId.ifBlank { featuredPulled?.bundleId.orEmpty() },
+                        appName = activeAppName.ifBlank { featuredPulled?.appName.orEmpty() },
+                        icon = displayIcon,
+                        size = 24.dp,
+                        cornerRadius = 6.dp,
+                        modifier = Modifier.border(0.75.dp, VelaColors.HairlineStrong, RoundedCornerShape(6.dp))
+                    )
+                    if (pulledWindows.size > 1) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(VelaColors.AccentBlue)
+                                .border(1.2.dp, VelaColors.GlassPill, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = pulledWindows.size.coerceAtMost(9).toString(),
+                                color = VelaColors.OnAccent,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold,
+                                lineHeight = 8.sp
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (pulledWindows.isNotEmpty()) VelaColors.ConnectedGreen
+                                    else VelaColors.AccentBlue
+                                )
+                                .border(1.2.dp, VelaColors.GlassPill, CircleShape)
                         )
                     }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (pulledWindows.isNotEmpty()) VelaColors.ConnectedGreen
-                                else VelaColors.AccentBlue
-                            )
-                            .border(1.2.dp, VelaColors.GlassPill, CircleShape)
-                    )
                 }
+            } else {
+                Icon(
+                    imageVector = VelaIcons.WindowStack,
+                    contentDescription = null,
+                    tint = VelaColors.TextPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
             }
-        } else {
-            Icon(
-                imageVector = VelaIcons.WindowStack,
-                contentDescription = "窗口全览",
-                tint = VelaColors.TextPrimary,
-                modifier = Modifier.size(20.dp)
-            )
         }
     }
 }
@@ -190,61 +208,69 @@ fun EmptyVirtualDesktopPrompt(
         .distinctBy { it.bundleId.ifBlank { it.appName } }
         .take(3)
 
-    Surface(
-        color = VelaColors.GlassPillHigh,
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
+            .heightIn(min = 48.dp)
+            .semantics {
+                contentDescription = "副屏为空，点击打开窗口全览"
+                role = Role.Button
+            }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Surface(
+            color = VelaColors.GlassPillHigh,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, VelaColors.HairlineStrong)
         ) {
-            if (previewApps.isNotEmpty()) {
-                val iconSize = 20.dp
-                val step = 12.dp
-                val totalWidth = iconSize + step * (previewApps.size - 1)
-                Box(
-                    modifier = Modifier
-                        .width(totalWidth)
-                        .height(iconSize)
-                ) {
-                    previewApps.forEachIndexed { idx, app ->
-                        Box(
-                            modifier = Modifier
-                                .padding(start = step * idx)
-                                .size(iconSize)
-                                .clip(RoundedCornerShape(6.dp))
-                                .border(1.5.dp, VelaColors.GlassPillHigh, RoundedCornerShape(6.dp))
-                        ) {
-                            MacAppIconBadge(
-                                bundleId = app.bundleId,
-                                appName = app.appName,
-                                icon = appIcons[app.bundleId],
-                                size = iconSize,
-                                cornerRadius = 6.dp
-                            )
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (previewApps.isNotEmpty()) {
+                    val iconSize = 20.dp
+                    val step = 12.dp
+                    val totalWidth = iconSize + step * (previewApps.size - 1)
+                    Box(
+                        modifier = Modifier
+                            .width(totalWidth)
+                            .height(iconSize)
+                    ) {
+                        previewApps.forEachIndexed { idx, app ->
+                            Box(
+                                modifier = Modifier
+                                    .padding(start = step * idx)
+                                    .size(iconSize)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.5.dp, VelaColors.GlassPillHigh, RoundedCornerShape(6.dp))
+                            ) {
+                                MacAppIconBadge(
+                                    bundleId = app.bundleId,
+                                    appName = app.appName,
+                                    icon = appIcons[app.bundleId],
+                                    size = iconSize,
+                                    cornerRadius = 6.dp
+                                )
+                            }
                         }
                     }
                 }
+                Text(
+                    text = "副屏为空 · 打开窗口全览",
+                    color = VelaColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = VelaIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = VelaColors.TextSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
             }
-            Text(
-                text = "副屏为空 · 打开窗口全览",
-                color = VelaColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Icon(
-                imageVector = VelaIcons.ChevronRight,
-                contentDescription = null,
-                tint = VelaColors.TextSecondary,
-                modifier = Modifier.size(14.dp)
-            )
         }
     }
 }
@@ -317,14 +343,17 @@ fun VelaAppSwitcherSheetContent(
         0.08f
     }
 
+    val config = LocalConfiguration.current
+    val isNarrowScreen = config.screenWidthDp < 380
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp)
+            .padding(horizontal = if (isNarrowScreen) 14.dp else 18.dp)
             .padding(bottom = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Header: "窗口全览" + "全部归位" (when pulled > 0) + "刷新"
+        // Header: "窗口全览" + "全部归位" (when pulled > 0) + "刷新" (all >= 48dp hit targets)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -332,7 +361,7 @@ fun VelaAppSwitcherSheetContent(
         ) {
             Text(
                 text = "窗口全览",
-                fontSize = 19.sp,
+                fontSize = if (isNarrowScreen) 17.sp else 19.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = VelaColors.TextPrimary
             )
@@ -341,11 +370,17 @@ fun VelaAppSwitcherSheetContent(
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 if (pulledCount > 0) {
-                    TextButton(onClick = onReturnAll) {
+                    TextButton(
+                        onClick = onReturnAll,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
                         Text("全部归位", color = VelaColors.DestructiveRed, fontSize = 13.sp)
                     }
                 }
-                TextButton(onClick = onRefresh) {
+                TextButton(
+                    onClick = onRefresh,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
                     Text("刷新", color = VelaColors.AccentBlue, fontSize = 13.sp)
                 }
             }
@@ -372,35 +407,43 @@ fun VelaAppSwitcherSheetContent(
             }
         }
         LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             items(filters, key = { it.second }) { (filter, label) ->
                 val isSelected = selectedFilter == filter
-                Surface(
-                    color = if (isSelected) VelaColors.AccentBlue.copy(alpha = 0.24f) else VelaColors.ElevatedSurface,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isSelected) VelaColors.AccentBlue.copy(alpha = 0.7f) else VelaColors.Hairline
-                    ),
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { selectedFilter = filter }
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics {
+                            contentDescription = "按屏幕筛选：$label"
+                            role = Role.Tab
+                            selected = isSelected
+                        }
+                        .clickable { selectedFilter = filter },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = label,
-                        fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (isSelected) VelaColors.TextPrimary else VelaColors.TextSecondary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
+                    Surface(
+                        color = if (isSelected) VelaColors.AccentBlue.copy(alpha = 0.24f) else VelaColors.ElevatedSurface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isSelected) VelaColors.AccentBlue.copy(alpha = 0.7f) else VelaColors.Hairline
+                        )
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) VelaColors.TextPrimary else VelaColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
         }
 
         // Responsive Visual Card Grid (2 cols Phone Portrait / 3 cols Landscape & Foldable / 4 cols Tablet)
-        val config = LocalConfiguration.current
         val screenWidthDp = config.screenWidthDp.dp
         val dynamicGridMaxHeight = (config.screenHeightDp * 0.68f).dp.coerceIn(220.dp, 640.dp)
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -464,6 +507,15 @@ private fun MissionControlWindowCard(
         else -> VelaColors.Hairline
     }
 
+    val cardDescription = buildString {
+        append(window.appName.ifBlank { "窗口" })
+        if (window.title.isNotBlank() && window.title != window.appName) {
+            append("，")
+            append(window.title)
+        }
+        append(if (window.onVirtual) "，当前在副屏，点击聚焦" else "，当前在屏 ${window.displayIndex}，点击拉入副屏")
+    }
+
     Surface(
         color = VelaColors.CardSurface,
         shape = cardShape,
@@ -471,6 +523,10 @@ private fun MissionControlWindowCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(cardShape)
+            .semantics {
+                contentDescription = cardDescription
+                role = Role.Button
+            }
             .clickable(onClick = onCardClick)
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -527,28 +583,35 @@ private fun MissionControlWindowCard(
                     )
                 }
 
-                // Top-right circular "↩" return button for windows currently on virtual display
+                // Top-right circular "↩" return button: compact 28dp visual inside 48dp hit target
                 if (window.onVirtual) {
-                    Surface(
-                        color = Color(0xCC16171C),
-                        shape = CircleShape,
-                        border = BorderStroke(0.75.dp, VelaColors.HairlineStrong),
+                    Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .semantics { contentDescription = "归位窗口" }
+                            .size(48.dp)
+                            .semantics {
+                                contentDescription = "将 ${window.title.ifBlank { window.appName }} 归位到主屏"
+                                role = Role.Button
+                            }
                             .clickable(onClick = onReturnClick)
+                            .padding(6.dp),
+                        contentAlignment = Alignment.TopEnd
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "↩",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = VelaColors.TextPrimary,
-                                lineHeight = 12.sp
-                            )
+                        Surface(
+                            color = Color(0xCC16171C),
+                            shape = CircleShape,
+                            border = BorderStroke(0.75.dp, VelaColors.HairlineStrong),
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "↩",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextPrimary,
+                                    lineHeight = 12.sp
+                                )
+                            }
                         }
                     }
                 }

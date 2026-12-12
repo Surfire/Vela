@@ -3,6 +3,8 @@ package app.vela.android.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -14,7 +16,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -31,6 +35,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +67,9 @@ fun QuickSwitcherOverlay(
     selectedIndex: Int?,
     inCancelZone: Boolean,
     previewThumbnails: Map<String, ImageBitmap> = emptyMap(),
+    interactiveTapMode: Boolean = false,
+    onTapSelectItem: ((QuickSwitcherItem) -> Unit)? = null,
+    onDismissTapMode: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (items.isEmpty()) return
@@ -76,7 +87,14 @@ fun QuickSwitcherOverlay(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.72f))
+            .background(Color.Black.copy(alpha = 0.76f))
+            .then(
+                if (interactiveTapMode && onDismissTapMode != null) {
+                    Modifier.clickable(onClick = onDismissTapMode)
+                } else {
+                    Modifier
+                }
+            )
     ) {
         val stageWidth = maxWidth
         val stageHeight = maxHeight
@@ -98,128 +116,235 @@ fun QuickSwitcherOverlay(
         ) {
             Spacer(modifier = Modifier.height(if (isPhoneLandscape) 8.dp else 24.dp))
 
-            // Full-bleed horizontal CoverFlow stage with true per-card Portrait vs Landscape bezels
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                items.forEachIndexed { index, item ->
-                    val distance = index.toFloat() - safeContinuous
-                    if (abs(distance) <= 3.4f) {
-                        val focus = 1f - abs(distance).coerceIn(0f, 1f)
-                        val scale = 0.82f + 0.30f * focus
-                        val cardAlpha = if (inCancelZone) {
-                            0.36f + 0.24f * focus
-                        } else {
-                            0.58f + 0.42f * focus
+            if (interactiveTapMode) {
+                // 1-Tap Switcher Carousel: every host & display card is directly tappable with
+                // clear live status badges; tapping outside or "取消" dismisses cleanly.
+                Text(
+                    text = "切换主机与屏幕",
+                    fontSize = if (isPhoneLandscape) 15.sp else 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = VelaColors.TextPrimary,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items.forEach { item ->
+                            val preview = previewThumbnails[item.previewKey]
+                            val screenAspect = resolveScreenAspect(item, preview)
+                            val isCardPortrait = screenAspect < 0.92f
+                            val (cardW, cardH) = computePreviewCardSize(
+                                stageWidth = stageWidth,
+                                stageHeight = stageHeight,
+                                isPhoneLandscape = isPhoneLandscape,
+                                screenAspect = screenAspect,
+                                isCardPortrait = isCardPortrait
+                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                QuickSwitcherPreviewCard(
+                                    item = item,
+                                    previewBitmap = preview,
+                                    isFocused = item.isActive,
+                                    isPhoneLandscape = isPhoneLandscape,
+                                    isCardPortrait = isCardPortrait,
+                                    interactiveTapMode = true,
+                                    modifier = Modifier
+                                        .size(width = cardW, height = cardH)
+                                        .semantics {
+                                            contentDescription = "${item.title}，${item.subtitle}"
+                                            role = Role.Button
+                                        }
+                                        .clickable {
+                                            if (item.isActive) {
+                                                onDismissTapMode?.invoke()
+                                            } else {
+                                                onTapSelectItem?.invoke(item)
+                                            }
+                                        }
+                                )
+                                Text(
+                                    text = item.title,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.subtitle,
+                                    fontSize = 11.5.sp,
+                                    color = VelaColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        val isFocused = !inCancelZone && focus > 0.55f
-                        val preview = previewThumbnails[item.previewKey]
-                        val screenAspect = resolveScreenAspect(item, preview)
-                        val isCardPortrait = screenAspect < 0.92f
-                        val (cardW, cardH) = computePreviewCardSize(
-                            stageWidth = stageWidth,
-                            stageHeight = stageHeight,
-                            isPhoneLandscape = isPhoneLandscape,
-                            screenAspect = screenAspect,
-                            isCardPortrait = isCardPortrait
-                        )
-
-                        QuickSwitcherPreviewCard(
-                            item = item,
-                            previewBitmap = preview,
-                            isFocused = isFocused,
-                            isPhoneLandscape = isPhoneLandscape,
-                            isCardPortrait = isCardPortrait,
-                            modifier = Modifier
-                                .size(width = cardW, height = cardH)
-                                .zIndex(focus)
-                                .graphicsLayer {
-                                    translationX = distance * cardStridePx
-                                    scaleX = scale
-                                    scaleY = scale
-                                    alpha = cardAlpha
-                                }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = if (isPhoneLandscape) 20.dp else 36.dp)
+                        .sizeIn(minWidth = 88.dp, minHeight = 48.dp)
+                        .semantics {
+                            contentDescription = "取消切换"
+                            role = Role.Button
+                        }
+                        .clickable { onDismissTapMode?.invoke() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = VelaColors.GlassPillHigh,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, VelaColors.HairlineStrong)
+                    ) {
+                        Text(
+                            text = "取消",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 8.dp)
                         )
                     }
                 }
-            }
+            } else {
+                // Full-bleed horizontal CoverFlow stage with true per-card Portrait vs Landscape bezels
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    items.forEachIndexed { index, item ->
+                        val distance = index.toFloat() - safeContinuous
+                        if (abs(distance) <= 3.4f) {
+                            val focus = 1f - abs(distance).coerceIn(0f, 1f)
+                            val scale = 0.82f + 0.30f * focus
+                            val cardAlpha = if (inCancelZone) {
+                                0.36f + 0.24f * focus
+                            } else {
+                                0.58f + 0.42f * focus
+                            }
+                            val isFocused = !inCancelZone && focus > 0.55f
+                            val preview = previewThumbnails[item.previewKey]
+                            val screenAspect = resolveScreenAspect(item, preview)
+                            val isCardPortrait = screenAspect < 0.92f
+                            val (cardW, cardH) = computePreviewCardSize(
+                                stageWidth = stageWidth,
+                                stageHeight = stageHeight,
+                                isPhoneLandscape = isPhoneLandscape,
+                                screenAspect = screenAspect,
+                                isCardPortrait = isCardPortrait
+                            )
 
-            // Bottom focused-card caption, page indicator dots & gesture hint
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = 24.dp,
-                        end = 24.dp,
-                        bottom = if (isPhoneLandscape) 34.dp else 54.dp
-                    ),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(if (isPhoneLandscape) 5.dp else 8.dp)
-            ) {
-                Text(
-                    text = focusedItem.title,
-                    fontSize = if (isPhoneLandscape) 16.sp else 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (inCancelZone) VelaColors.TextSecondary else VelaColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-
-                Text(
-                    text = focusedItem.subtitle,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (inCancelZone) VelaColors.TextTertiary else VelaColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-
-                if (items.size > 1) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 2.dp)
-                    ) {
-                        items.indices.forEach { dotIdx ->
-                            val isCurrentDot = dotIdx == focusedIndex && !inCancelZone
-                            Box(
+                            QuickSwitcherPreviewCard(
+                                item = item,
+                                previewBitmap = preview,
+                                isFocused = isFocused,
+                                isPhoneLandscape = isPhoneLandscape,
+                                isCardPortrait = isCardPortrait,
+                                interactiveTapMode = false,
                                 modifier = Modifier
-                                    .width(if (isCurrentDot) 18.dp else 5.dp)
-                                    .height(5.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (isCurrentDot) VelaColors.AccentCyan
-                                        else Color.White.copy(alpha = 0.28f)
-                                    )
+                                    .size(width = cardW, height = cardH)
+                                    .zIndex(focus)
+                                    .graphicsLayer {
+                                        translationX = distance * cardStridePx
+                                        scaleX = scale
+                                        scaleY = scale
+                                        alpha = cardAlpha
+                                    }
                             )
                         }
                     }
                 }
 
-                Surface(
-                    color = if (inCancelZone) {
-                        VelaColors.CardSurface.copy(alpha = 0.85f)
-                    } else {
-                        VelaColors.GlassPill
-                    },
-                    shape = CircleShape,
-                    border = BorderStroke(
-                        width = 0.75.dp,
-                        color = if (inCancelZone) VelaColors.Hairline else VelaColors.AccentCyan.copy(alpha = 0.35f)
-                    )
+                // Bottom focused-card caption, page indicator dots & gesture hint
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = 24.dp,
+                            end = 24.dp,
+                            bottom = if (isPhoneLandscape) 34.dp else 54.dp
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(if (isPhoneLandscape) 5.dp else 8.dp)
                 ) {
                     Text(
-                        text = if (inCancelZone) "松手取消" else "左右滑动放大预览 · 松手切换",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (inCancelZone) VelaColors.TextTertiary else VelaColors.AccentCyan,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        text = focusedItem.title,
+                        fontSize = if (isPhoneLandscape) 16.sp else 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (inCancelZone) VelaColors.TextSecondary else VelaColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
                     )
+
+                    Text(
+                        text = focusedItem.subtitle,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (inCancelZone) VelaColors.TextTertiary else VelaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+
+                    if (items.size > 1) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(top = 2.dp)
+                        ) {
+                            items.indices.forEach { dotIdx ->
+                                val isCurrentDot = dotIdx == focusedIndex && !inCancelZone
+                                Box(
+                                    modifier = Modifier
+                                        .width(if (isCurrentDot) 18.dp else 5.dp)
+                                        .height(5.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isCurrentDot) VelaColors.AccentCyan
+                                            else Color.White.copy(alpha = 0.28f)
+                                        )
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        color = if (inCancelZone) {
+                            VelaColors.CardSurface.copy(alpha = 0.85f)
+                        } else {
+                            VelaColors.GlassPill
+                        },
+                        shape = CircleShape,
+                        border = BorderStroke(
+                            width = 0.75.dp,
+                            color = if (inCancelZone) VelaColors.Hairline else VelaColors.AccentCyan.copy(alpha = 0.35f)
+                        )
+                    ) {
+                        Text(
+                            text = if (inCancelZone) "松手取消" else "左右滑动预览 · 滑回边缘松手取消 · 松手切换",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (inCancelZone) VelaColors.TextTertiary else VelaColors.AccentCyan,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -287,6 +412,7 @@ private fun QuickSwitcherPreviewCard(
     isFocused: Boolean,
     isPhoneLandscape: Boolean,
     isCardPortrait: Boolean,
+    interactiveTapMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val cardShape = RoundedCornerShape(if (isCardPortrait) 22.dp else 16.dp)
@@ -384,24 +510,38 @@ private fun QuickSwitcherPreviewCard(
                 }
             }
 
-            // Subtle top-right active badge when card represents the current screen
-            if (item.isActive) {
-                Surface(
-                    color = VelaColors.ConnectedGreen.copy(alpha = 0.22f),
-                    shape = CircleShape,
-                    border = BorderStroke(0.75.dp, VelaColors.ConnectedGreen.copy(alpha = 0.55f)),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                ) {
-                    Text(
-                        text = "当前",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = VelaColors.ConnectedGreen,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
+            // Explicit target-card status pill (top-right): shows active / standby / connecting / disconnected / switchable
+            val (cardStatusLabel, cardStatusColor) = when (item) {
+                is QuickSwitcherItem.HostItem -> when {
+                    item.isActive -> "当前" to VelaColors.ConnectedGreen
+                    item.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切" to VelaColors.AccentCyan
+                    item.status == HostSlotStatus.CONNECTING || item.status == HostSlotStatus.HANDSHAKING ->
+                        "连接中" to VelaColors.WarningAmber
+                    item.status == HostSlotStatus.RECONNECTING -> "重连中" to VelaColors.WarningAmber
+                    item.status == HostSlotStatus.DISCONNECTED -> "已断开" to VelaColors.DestructiveRed
+                    else -> (if (interactiveTapMode) "点击连接" else "松手连接") to VelaColors.TextSecondary
                 }
+                is QuickSwitcherItem.DisplayItem -> if (item.isActive) {
+                    "当前" to VelaColors.ConnectedGreen
+                } else {
+                    (if (interactiveTapMode) "点击切换" else "可切换") to VelaColors.AccentCyan
+                }
+            }
+            Surface(
+                color = VelaColors.GlassPillHigh.copy(alpha = 0.88f),
+                shape = CircleShape,
+                border = BorderStroke(0.75.dp, cardStatusColor.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = cardStatusLabel,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cardStatusColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
             }
         }
     }

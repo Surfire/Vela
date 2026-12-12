@@ -30,6 +30,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,7 +43,13 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import app.vela.android.prefs.DisplayZoomPreset
+import app.vela.android.prefs.HomeHostCardModel
+import app.vela.android.prefs.HomeHostHierarchy
+import app.vela.android.prefs.HomeHostPrimaryAction
+import app.vela.android.prefs.HomeHostStatus
+import app.vela.android.prefs.HomePreferencesSnapshot
 import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaHostStore
@@ -80,7 +90,10 @@ class MainActivity : FragmentActivity() {
                     openQrRequestNonce = openQrRequestNonce,
                     loadPreviewForHost = { hostId -> loadPreviewSnapshot(hostId) },
                     onConnectHost = { host ->
-                        VelaHostStore.selectHost(this, host.id)
+                        val appCtx = applicationContext
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            runCatching { VelaHostStore.selectHost(appCtx, host.id) }
+                        }
                         val intent = Intent(this, SessionActivity::class.java).apply {
                             putExtra("host_id", host.id)
                             putExtra("name", host.name.trim().ifEmpty { "My Computer" })
@@ -154,16 +167,10 @@ private fun VelaHomeScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
-    var hostSnapshot by remember { mutableStateOf(VelaHostStore.load(context)) }
-    LaunchedEffect(refreshNonce) {
-        hostSnapshot = VelaHostStore.load(context)
-    }
-
-    val savedHosts = hostSnapshot.hosts
-    val selectedHost = hostSnapshot.selectedHost
-    val previewBitmap = remember(refreshNonce, selectedHost?.id) {
-        loadPreviewForHost(selectedHost?.id)
-    }
+    var hostSnapshot by remember { mutableStateOf(VelaHostStore.Snapshot(emptyList(), null)) }
+    var isInitialLoadComplete by remember { mutableStateOf(false) }
+    var userManuallySelectedHost by remember { mutableStateOf(false) }
+    var manualSelectedHostId by remember { mutableStateOf<String?>(null) }
 
     // Bottom-sheet form fields: `editingHostId == null` adds a brand-new computer; non-null edits that saved host.
     var editingHostId by remember { mutableStateOf<String?>(null) }
@@ -175,17 +182,76 @@ private fun VelaHomeScreen(
     var formP2pEndpointId by remember { mutableStateOf("") }
     var formHostOs by remember { mutableStateOf("") }
 
-    var zoomPreset by remember { mutableStateOf(VelaAppPrefs.loadDisplayZoomPreset(context)) }
-    var defaultDirectTouch by remember { mutableStateOf(VelaAppPrefs.loadDefaultDirectTouch(context)) }
-    var autoShowKeyboard by remember { mutableStateOf(VelaAppPrefs.loadAutoShowKeyboard(context)) }
-    var remoteAudioEnabled by remember { mutableStateOf(VelaAppPrefs.isRemoteAudioEnabled(context)) }
-    var clipboardSyncEnabled by remember { mutableStateOf(VelaAppPrefs.isClipboardSyncEnabled(context)) }
-    var swapCtrlCmdEnabled by remember { mutableStateOf(VelaAppPrefs.isSwapCtrlCmdEnabled(context)) }
-    var autoAcceptFilesEnabled by remember { mutableStateOf(VelaAppPrefs.isAutoAcceptFilesEnabled(context)) }
-    var p2pEnabled by remember { mutableStateOf(VelaAppPrefs.isP2pEnabled(context)) }
-    var customRelayUrl by remember { mutableStateOf(VelaAppPrefs.getCustomRelayUrl(context)) }
+    var homePrefs by remember { mutableStateOf(HomePreferencesSnapshot()) }
+    var zoomPreset by remember { mutableStateOf(homePrefs.zoomPreset) }
+    var defaultDirectTouch by remember { mutableStateOf(homePrefs.defaultDirectTouch) }
+    var autoShowKeyboard by remember { mutableStateOf(homePrefs.autoShowKeyboard) }
+    var remoteAudioEnabled by remember { mutableStateOf(homePrefs.remoteAudioEnabled) }
+    var clipboardSyncEnabled by remember { mutableStateOf(homePrefs.clipboardSyncEnabled) }
+    var swapCtrlCmdEnabled by remember { mutableStateOf(homePrefs.swapCtrlCmdEnabled) }
+    var autoAcceptFilesEnabled by remember { mutableStateOf(homePrefs.autoAcceptFilesEnabled) }
+    var p2pEnabled by remember { mutableStateOf(homePrefs.p2pEnabled) }
+    var customRelayUrl by remember { mutableStateOf(homePrefs.customRelayUrl) }
+    var updateChannel by remember { mutableStateOf(VelaUpdateChannel.fromKey(homePrefs.updateChannelKey)) }
     var showAdvancedNetwork by remember { mutableStateOf(false) }
     var showManualHostForm by remember { mutableStateOf(false) }
+
+    // Off-main-thread load & resume reload: zero synchronous SharedPreferences / JSON I/O in composition.
+    // Reloads both saved hosts AND session-mutated preferences (including swapCtrlCmdEnabled) on every resume!
+    LaunchedEffect(refreshNonce) {
+        val (loadedHosts, loadedPrefs) = withContext(Dispatchers.IO) {
+            VelaHostStore.load(context) to VelaAppPrefs.loadHomeSnapshot(context)
+        }
+        hostSnapshot = loadedHosts
+        homePrefs = loadedPrefs
+        zoomPreset = loadedPrefs.zoomPreset
+        defaultDirectTouch = loadedPrefs.defaultDirectTouch
+        autoShowKeyboard = loadedPrefs.autoShowKeyboard
+        remoteAudioEnabled = loadedPrefs.remoteAudioEnabled
+        clipboardSyncEnabled = loadedPrefs.clipboardSyncEnabled
+        swapCtrlCmdEnabled = loadedPrefs.swapCtrlCmdEnabled
+        autoAcceptFilesEnabled = loadedPrefs.autoAcceptFilesEnabled
+        p2pEnabled = loadedPrefs.p2pEnabled
+        customRelayUrl = loadedPrefs.customRelayUrl
+        updateChannel = VelaUpdateChannel.fromKey(loadedPrefs.updateChannelKey)
+        userManuallySelectedHost = false
+        manualSelectedHostId = loadedHosts.selectedHostId
+        isInitialLoadComplete = true
+    }
+
+    val savedHosts = hostSnapshot.hosts
+    val hostOrdering = remember(savedHosts, manualSelectedHostId, userManuallySelectedHost, hostSnapshot.selectedHostId) {
+        HomeHostHierarchy.orderHostsForResume(
+            hosts = savedHosts,
+            explicitSelectedHostId = if (userManuallySelectedHost) manualSelectedHostId else hostSnapshot.selectedHostId,
+            preferExplicitSelection = userManuallySelectedHost
+        )
+    }
+    val selectedHost = hostOrdering.heroHost
+    val remainingSavedHosts = hostOrdering.remainingHosts
+
+    // Off-main-thread cached preview snapshot decode (zero synchronous BitmapFactory.decodeFile on Main).
+    var previewBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var previewBitmapHostId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(refreshNonce, selectedHost?.id) {
+        val targetHostId = selectedHost?.id
+        if (targetHostId.isNullOrBlank()) {
+            previewBitmap = null
+            previewBitmapHostId = null
+            return@LaunchedEffect
+        }
+        if (previewBitmapHostId != targetHostId) {
+            previewBitmap = null
+            previewBitmapHostId = targetHostId
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            loadPreviewForHost(targetHostId)
+        }
+        if (selectedHost?.id == targetHostId) {
+            previewBitmap = decoded
+            previewBitmapHostId = targetHostId
+        }
+    }
 
     // R1.2: Lifecycle-scoped LAN mDNS discovery (active ONLY while Home screen is resumed)
     val mdnsBrowser = remember(context) { VelaMdnsBrowser(context) }
@@ -208,35 +274,39 @@ private fun VelaHomeScreen(
         }
     }
 
-    // Silently refresh LAN IP & OS metadata for ANY saved host discovered on LAN by matching fingerprint or IP
+    // Silently refresh LAN IP & OS metadata off-main-thread for ANY saved host discovered on LAN
     LaunchedEffect(discoveredHosts, savedHosts) {
-        var latest = hostSnapshot
-        var changed = false
-        for (saved in latest.hosts) {
-            val ipRefresh = detectLanIpRefresh(
-                savedFingerprint = saved.fingerprint,
-                currentLanIp = saved.lanIp,
-                discoveredHosts = discoveredHosts
-            )
-            val matchedDisc = ipRefresh ?: discoveredHosts.firstOrNull { disc ->
-                disc.matchesSavedFingerprint(saved.fingerprint) ||
-                    (disc.lanIp.isNotBlank() && disc.lanIp == saved.lanIp && disc.port == saved.port)
-            }
-            val newLan = ipRefresh?.lanIp
-            val newOs = matchedDisc?.hostOs
-                ?.takeIf { it.isNotBlank() && !it.equals(saved.hostOs, ignoreCase = true) }
-            if (newLan != null || newOs != null) {
-                latest = VelaHostStore.updateHostMetadata(
-                    context = context,
-                    hostId = saved.id,
-                    lanIp = newLan,
-                    hostOs = newOs
+        if (discoveredHosts.isEmpty() || savedHosts.isEmpty()) return@LaunchedEffect
+        val updated = withContext(Dispatchers.IO) {
+            var latest = hostSnapshot
+            var changed = false
+            for (saved in latest.hosts) {
+                val ipRefresh = detectLanIpRefresh(
+                    savedFingerprint = saved.fingerprint,
+                    currentLanIp = saved.lanIp,
+                    discoveredHosts = discoveredHosts
                 )
-                changed = true
+                val matchedDisc = ipRefresh ?: discoveredHosts.firstOrNull { disc ->
+                    disc.matchesSavedFingerprint(saved.fingerprint) ||
+                        (disc.lanIp.isNotBlank() && disc.lanIp == saved.lanIp && disc.port == saved.port)
+                }
+                val newLan = ipRefresh?.lanIp
+                val newOs = matchedDisc?.hostOs
+                    ?.takeIf { it.isNotBlank() && !it.equals(saved.hostOs, ignoreCase = true) }
+                if (newLan != null || newOs != null) {
+                    latest = VelaHostStore.updateHostMetadata(
+                        context = context,
+                        hostId = saved.id,
+                        lanIp = newLan,
+                        hostOs = newOs
+                    )
+                    changed = true
+                }
             }
+            if (changed) latest else null
         }
-        if (changed) {
-            hostSnapshot = latest
+        if (updated != null) {
+            hostSnapshot = updated
         }
     }
 
@@ -251,9 +321,6 @@ private fun VelaHomeScreen(
     }
 
     // R1.4: Update channel & 24h throttled background check (zero startup hot-path blocking)
-    var updateChannel by remember {
-        mutableStateOf(VelaUpdateChannel.fromKey(VelaAppPrefs.loadUpdateChannelKey(context)))
-    }
     var availableRelease by remember { mutableStateOf<VelaAndroidRelease?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -262,15 +329,21 @@ private fun VelaHomeScreen(
     var downloadProgress by remember { mutableFloatStateOf(0f) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
 
-    LaunchedEffect(Unit) {
-        if (VelaAppPrefs.shouldRunBackgroundUpdateCheck(context)) {
+    LaunchedEffect(isInitialLoadComplete) {
+        if (!isInitialLoadComplete) return@LaunchedEffect
+        val shouldCheck = withContext(Dispatchers.IO) {
+            VelaAppPrefs.shouldRunBackgroundUpdateCheck(context)
+        }
+        if (shouldCheck) {
             val result = VelaUpdateChecker.checkForUpdate(
                 channel = updateChannel,
                 currentVersion = BuildConfig.VERSION_NAME,
                 currentVersionCode = BuildConfig.VERSION_CODE
             )
             result.onSuccess { release ->
-                VelaAppPrefs.saveLastUpdateCheckMs(context, System.currentTimeMillis())
+                withContext(Dispatchers.IO) {
+                    VelaAppPrefs.saveLastUpdateCheckMs(context, System.currentTimeMillis())
+                }
                 availableRelease = release
             }
         }
@@ -358,7 +431,6 @@ private fun VelaHomeScreen(
         }
     }
 
-    val hasAnyEndpoint = selectedHost?.hasAnyEndpoint == true
     var showConfigSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
@@ -411,36 +483,42 @@ private fun VelaHomeScreen(
 
     fun applyPairingPayload(payload: VelaPairingPayload, autoConnect: Boolean) {
         val resolvedName = payload.name.ifBlank { "My Computer" }
-        val (updated, saved) = VelaHostStore.upsertHost(
-            context = context,
-            explicitHostId = null, // Deduplicates by fingerprint/P2P ID -> never overwrites a different computer!
-            name = resolvedName,
-            lanIp = payload.lanIp,
-            remoteIp = payload.tailscaleIp,
-            port = payload.port,
-            fingerprint = payload.fingerprint,
-            p2pEndpointId = payload.p2pEndpointId,
-            hostOs = payload.hostOs,
-            markConnectedNow = autoConnect,
-            pairingToken = payload.pairingToken.takeIf { it.isNotBlank() }
-        )
-        hostSnapshot = updated
-        editingHostId = saved.id
-        formName = saved.name
-        formLanIp = saved.lanIp
-        formRemoteIp = saved.remoteIp
-        formPort = saved.port.toString()
-        formFingerprint = saved.fingerprint
-        formP2pEndpointId = saved.p2pEndpointId
-        formHostOs = saved.hostOs
-        if (autoConnect) {
-            showQrScanner = false
-            showConfigSheet = false
-            onConnectHost(saved)
+        coroutineScope.launch {
+            val (updated, saved) = withContext(Dispatchers.IO) {
+                VelaHostStore.upsertHost(
+                    context = context,
+                    explicitHostId = null, // Deduplicates by fingerprint/P2P ID -> never overwrites a different computer!
+                    name = resolvedName,
+                    lanIp = payload.lanIp,
+                    remoteIp = payload.tailscaleIp,
+                    port = payload.port,
+                    fingerprint = payload.fingerprint,
+                    p2pEndpointId = payload.p2pEndpointId,
+                    hostOs = payload.hostOs,
+                    markConnectedNow = autoConnect,
+                    pairingToken = payload.pairingToken.takeIf { it.isNotBlank() }
+                )
+            }
+            hostSnapshot = updated
+            userManuallySelectedHost = true
+            manualSelectedHostId = saved.id
+            editingHostId = saved.id
+            formName = saved.name
+            formLanIp = saved.lanIp
+            formRemoteIp = saved.remoteIp
+            formPort = saved.port.toString()
+            formFingerprint = saved.fingerprint
+            formP2pEndpointId = saved.p2pEndpointId
+            formHostOs = saved.hostOs
+            if (autoConnect) {
+                showQrScanner = false
+                showConfigSheet = false
+                onConnectHost(saved)
+            }
         }
     }
 
-    fun pastePairingFromClipboard(): Boolean {
+    fun pastePairingFromClipboard(autoConnect: Boolean = false): Boolean {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val raw = cm?.primaryClip
             ?.takeIf { it.itemCount > 0 }
@@ -450,12 +528,31 @@ private fun VelaHomeScreen(
             .orEmpty()
         val parsed = VelaPairingPayload.parse(raw)
         return if (parsed != null) {
-            applyPairingPayload(parsed, autoConnect = false)
+            applyPairingPayload(parsed, autoConnect = autoConnect)
             sheetFeedback = "已解析配对码并添加到电脑列表" to false
             true
         } else {
             sheetFeedback = "剪贴板中未找到有效的配对码" to true
             false
+        }
+    }
+
+    val heroCardModel = remember(selectedHost, discoveredHosts, previewBitmap) {
+        selectedHost?.let {
+            HomeHostHierarchy.resolveHostCard(
+                host = it,
+                discoveredHosts = discoveredHosts,
+                hasCachedPreview = previewBitmap != null
+            )
+        }
+    }
+    val remainingCardModels = remember(remainingSavedHosts, discoveredHosts) {
+        remainingSavedHosts.map {
+            HomeHostHierarchy.resolveHostCard(
+                host = it,
+                discoveredHosts = discoveredHosts,
+                hasCachedPreview = false
+            )
         }
     }
 
@@ -476,12 +573,31 @@ private fun VelaHomeScreen(
     }
 
     val onPrimaryAction: () -> Unit = {
+        val model = heroCardModel
         val target = selectedHost
-        if (target != null && target.hasAnyEndpoint) {
-            VelaHaptics.confirm(hostView)
-            onConnectHost(target)
-        } else {
-            showQrScanner = true
+        when {
+            target == null || model == null -> showQrScanner = true
+            model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN -> {
+                VelaHaptics.tick(hostView)
+                showQrScanner = true
+            }
+            target.hasAnyEndpoint -> {
+                VelaHaptics.confirm(hostView)
+                onConnectHost(target)
+            }
+            else -> showQrScanner = true
+        }
+    }
+
+    val onSelectSavedHost: (SavedVelaHost) -> Unit = { host ->
+        VelaHaptics.tick(hostView)
+        userManuallySelectedHost = true
+        manualSelectedHostId = host.id
+        coroutineScope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                VelaHostStore.selectHost(context, host.id)
+            }
+            hostSnapshot = updated
         }
     }
 
@@ -551,24 +667,22 @@ private fun VelaHomeScreen(
 
             Spacer(Modifier.height(if (isTwoPaneLandscape) 12.dp else 14.dp))
 
-            // Multi-host switcher pill strip (shows whenever >=2 computers are paired, so switching Mac <-> Windows is 1 tap!)
-            if (savedHosts.size >= 2) {
-                SavedHostsSwitcherStrip(
-                    hosts = savedHosts,
-                    selectedHostId = selectedHost?.id,
-                    onSelectHost = { host ->
-                        VelaHaptics.tick(hostView)
-                        hostSnapshot = VelaHostStore.selectHost(context, host.id)
-                    },
-                    onAddClick = { openAddHostSheet() }
-                )
-                Spacer(Modifier.height(if (isTwoPaneLandscape) 12.dp else 14.dp))
-            } else {
-                Spacer(Modifier.height(if (isTwoPaneLandscape) 6.dp else 8.dp))
-            }
-
-            if (savedHosts.isEmpty()) {
-                // First-30-Seconds Onboarding Hero: Primary "扫码配对" + 1-tap mDNS direct connect
+            if (!isInitialLoadComplete) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = VelaColors.AccentCyan,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            } else if (savedHosts.isEmpty()) {
+                // First-30-Seconds Onboarding Hero: QR scan as single primary action;
+                // discovered mDNS hosts explicitly state "需要扫码配对".
                 FirstRunOnboardingHero(
                     isTwoPaneLandscape = isTwoPaneLandscape,
                     discoveredHosts = unpairedDiscoveredHosts,
@@ -578,9 +692,7 @@ private fun VelaHomeScreen(
                     },
                     onPastePairingClick = {
                         VelaHaptics.tick(hostView)
-                        if (pastePairingFromClipboard()) {
-                            selectedHost?.let(onConnectHost)
-                        } else {
+                        if (!pastePairingFromClipboard(autoConnect = true)) {
                             openAddHostSheet(expandManualForm = false)
                         }
                     },
@@ -588,8 +700,8 @@ private fun VelaHomeScreen(
                         VelaHaptics.tick(hostView)
                         openAddHostSheet(expandManualForm = true)
                     },
-                    onDirectConnectDiscovered = { _ ->
-                        VelaHaptics.confirm(hostView)
+                    onSelectDiscoveredNeedsQr = { _ ->
+                        VelaHaptics.tick(hostView)
                         showQrScanner = true
                     },
                     modifier = Modifier
@@ -597,6 +709,7 @@ private fun VelaHomeScreen(
                         .weight(1f)
                 )
             } else if (isTwoPaneLandscape) {
+                val activeModel = heroCardModel!!
                 // 2-pane landscape hero for Tablet & Unfolded Foldable
                 Row(
                     modifier = Modifier
@@ -607,38 +720,54 @@ private fun VelaHomeScreen(
                 ) {
                     HostPreviewCard(
                         previewBitmap = previewBitmap,
+                        previewBadgeLabel = activeModel.previewBadgeLabel,
                         onClick = onPrimaryAction,
                         modifier = Modifier
-                            .weight(0.55f)
+                            .weight(0.54f)
                             .fillMaxHeight(0.84f)
                             .heightIn(min = 240.dp, max = 440.dp)
                     )
                     Column(
-                        modifier = Modifier.weight(0.45f),
-                        verticalArrangement = Arrangement.spacedBy(20.dp),
+                        modifier = Modifier
+                            .weight(0.46f)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                         horizontalAlignment = Alignment.Start
                     ) {
                         HostIdentityBlock(
-                            hostName = selectedHost?.name ?: "添加一台电脑",
-                            osLabel = selectedHost?.osDisplayLabel ?: "Mac / Windows",
+                            model = activeModel,
                             networkLabel = networkLabel,
-                            hasAnyEndpoint = hasAnyEndpoint,
                             alignment = Alignment.Start
                         )
                         HostPrimaryActionsRow(
-                            hasAnyEndpoint = hasAnyEndpoint,
-                            onConnectClick = onPrimaryAction,
+                            model = activeModel,
+                            onPrimaryClick = onPrimaryAction,
                             onConfigClick = {
                                 selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
                             }
                         )
+                        if (remainingCardModels.isNotEmpty()) {
+                            RemainingSavedHostsSection(
+                                hosts = remainingCardModels,
+                                onSelectHost = onSelectSavedHost,
+                                onQuickConnectHost = { model ->
+                                    if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
+                                        showQrScanner = true
+                                    } else {
+                                        VelaHaptics.confirm(hostView)
+                                        onConnectHost(model.host)
+                                    }
+                                },
+                                onAddClick = { openAddHostSheet() }
+                            )
+                        }
                         if (unpairedDiscoveredHosts.isNotEmpty()) {
                             DiscoveredHostsSection(
                                 hosts = unpairedDiscoveredHosts,
-                                title = "局域网发现的新电脑 · 扫码配对",
-                                showDirectConnectBadge = true,
+                                title = "局域网发现的新电脑 · 需要扫码配对",
+                                showRequiresPairBadge = true,
                                 onSelectHost = { _ ->
-                                    VelaHaptics.confirm(hostView)
+                                    VelaHaptics.tick(hostView)
                                     showQrScanner = true
                                 }
                             )
@@ -646,51 +775,72 @@ private fun VelaHomeScreen(
                     }
                 }
             } else {
-                // Centered single-column hero for Phone & Portrait Tablet
-                HostPreviewCard(
-                    previewBitmap = previewBitmap,
-                    onClick = onPrimaryAction,
+                val activeModel = heroCardModel!!
+                // Scrollable single-column returning-user home hierarchy for Phone & Portrait Tablet:
+                // 1. Prominent 1-Tap Resume Hero Card ("继续到 <Host> · <上次屏幕>")
+                // 2. Remaining Saved Hosts sorted by Most Recently Used
+                // 3. Unpaired mDNS LAN devices explicitly marked "需要扫码配对"
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(min = 240.dp, max = 360.dp)
-                )
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    HostPreviewCard(
+                        previewBitmap = previewBitmap,
+                        previewBadgeLabel = activeModel.previewBadgeLabel,
+                        onClick = onPrimaryAction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 210.dp, max = 300.dp)
+                    )
 
-                Spacer(Modifier.height(20.dp))
+                    HostIdentityBlock(
+                        model = activeModel,
+                        networkLabel = networkLabel,
+                        alignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                HostIdentityBlock(
-                    hostName = selectedHost?.name ?: "添加一台电脑",
-                    osLabel = selectedHost?.osDisplayLabel ?: "Mac / Windows",
-                    networkLabel = networkLabel,
-                    hasAnyEndpoint = hasAnyEndpoint,
-                    alignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(Modifier.height(22.dp))
-
-                HostPrimaryActionsRow(
-                    hasAnyEndpoint = hasAnyEndpoint,
-                    onConnectClick = onPrimaryAction,
-                    onConfigClick = {
-                        selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
-                    }
-                )
-
-                if (unpairedDiscoveredHosts.isNotEmpty()) {
-                    Spacer(Modifier.height(14.dp))
-                    DiscoveredHostsSection(
-                        hosts = unpairedDiscoveredHosts,
-                        title = "局域网发现的新电脑 · 扫码配对",
-                        showDirectConnectBadge = true,
-                        onSelectHost = { _ ->
-                            VelaHaptics.confirm(hostView)
-                            showQrScanner = true
+                    HostPrimaryActionsRow(
+                        model = activeModel,
+                        onPrimaryClick = onPrimaryAction,
+                        onConfigClick = {
+                            selectedHost?.let(::openEditHostSheet) ?: openAddHostSheet()
                         }
                     )
-                }
 
-                Spacer(Modifier.weight(1f, fill = true))
+                    if (remainingCardModels.isNotEmpty()) {
+                        RemainingSavedHostsSection(
+                            hosts = remainingCardModels,
+                            onSelectHost = onSelectSavedHost,
+                            onQuickConnectHost = { model ->
+                                if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
+                                    showQrScanner = true
+                                } else {
+                                    VelaHaptics.confirm(hostView)
+                                    onConnectHost(model.host)
+                                }
+                            },
+                            onAddClick = { openAddHostSheet() }
+                        )
+                    }
+
+                    if (unpairedDiscoveredHosts.isNotEmpty()) {
+                        DiscoveredHostsSection(
+                            hosts = unpairedDiscoveredHosts,
+                            title = "局域网发现的新电脑 · 需要扫码配对",
+                            showRequiresPairBadge = true,
+                            onSelectHost = { _ ->
+                                VelaHaptics.tick(hostView)
+                                showQrScanner = true
+                            }
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                }
             }
         }
     }
@@ -930,9 +1080,16 @@ private fun VelaHomeScreen(
                         editingHostId?.let { idToDelete ->
                             TextButton(
                                 onClick = {
-                                    VelaCredentialVault.clearCredential(context, vaultHostKey)
-                                    hostSnapshot = VelaHostStore.deleteHost(context, idToDelete)
-                                    showConfigSheet = false
+                                    coroutineScope.launch {
+                                        val updated = withContext(Dispatchers.IO) {
+                                            VelaCredentialVault.clearCredential(context, vaultHostKey)
+                                            VelaHostStore.deleteHost(context, idToDelete)
+                                        }
+                                        hostSnapshot = updated
+                                        userManuallySelectedHost = false
+                                        manualSelectedHostId = updated.selectedHostId
+                                        showConfigSheet = false
+                                    }
                                 },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
@@ -951,19 +1108,33 @@ private fun VelaHomeScreen(
                     OutlinedButton(
                         onClick = {
                             if (formLanIp.isNotBlank() || formRemoteIp.isNotBlank() || formP2pEndpointId.isNotBlank()) {
-                                val (updated, _) = VelaHostStore.upsertHost(
-                                    context = context,
-                                    explicitHostId = editingHostId,
-                                    name = formName,
-                                    lanIp = formLanIp,
-                                    remoteIp = formRemoteIp,
-                                    port = formPort.trim().toIntOrNull() ?: 47890,
-                                    fingerprint = formFingerprint,
-                                    p2pEndpointId = formP2pEndpointId,
-                                    hostOs = formHostOs
-                                )
-                                hostSnapshot = updated
-                                showConfigSheet = false
+                                val targetEditId = editingHostId
+                                val nameVal = formName
+                                val lanVal = formLanIp
+                                val remoteVal = formRemoteIp
+                                val portVal = formPort.trim().toIntOrNull() ?: 47890
+                                val fpVal = formFingerprint
+                                val p2pVal = formP2pEndpointId
+                                val osVal = formHostOs
+                                coroutineScope.launch {
+                                    val (updated, saved) = withContext(Dispatchers.IO) {
+                                        VelaHostStore.upsertHost(
+                                            context = context,
+                                            explicitHostId = targetEditId,
+                                            name = nameVal,
+                                            lanIp = lanVal,
+                                            remoteIp = remoteVal,
+                                            port = portVal,
+                                            fingerprint = fpVal,
+                                            p2pEndpointId = p2pVal,
+                                            hostOs = osVal
+                                        )
+                                    }
+                                    hostSnapshot = updated
+                                    userManuallySelectedHost = true
+                                    manualSelectedHostId = saved.id
+                                    showConfigSheet = false
+                                }
                             } else {
                                 sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
                             }
@@ -979,21 +1150,35 @@ private fun VelaHomeScreen(
                     Button(
                         onClick = {
                             if (formLanIp.isNotBlank() || formRemoteIp.isNotBlank() || formP2pEndpointId.isNotBlank()) {
-                                val (updated, saved) = VelaHostStore.upsertHost(
-                                    context = context,
-                                    explicitHostId = editingHostId,
-                                    name = formName,
-                                    lanIp = formLanIp,
-                                    remoteIp = formRemoteIp,
-                                    port = formPort.trim().toIntOrNull() ?: 47890,
-                                    fingerprint = formFingerprint,
-                                    p2pEndpointId = formP2pEndpointId,
-                                    hostOs = formHostOs,
-                                    markConnectedNow = true
-                                )
-                                hostSnapshot = updated
-                                showConfigSheet = false
-                                onConnectHost(saved)
+                                val targetEditId = editingHostId
+                                val nameVal = formName
+                                val lanVal = formLanIp
+                                val remoteVal = formRemoteIp
+                                val portVal = formPort.trim().toIntOrNull() ?: 47890
+                                val fpVal = formFingerprint
+                                val p2pVal = formP2pEndpointId
+                                val osVal = formHostOs
+                                coroutineScope.launch {
+                                    val (updated, saved) = withContext(Dispatchers.IO) {
+                                        VelaHostStore.upsertHost(
+                                            context = context,
+                                            explicitHostId = targetEditId,
+                                            name = nameVal,
+                                            lanIp = lanVal,
+                                            remoteIp = remoteVal,
+                                            port = portVal,
+                                            fingerprint = fpVal,
+                                            p2pEndpointId = p2pVal,
+                                            hostOs = osVal,
+                                            markConnectedNow = true
+                                        )
+                                    }
+                                    hostSnapshot = updated
+                                    userManuallySelectedHost = false
+                                    manualSelectedHostId = saved.id
+                                    showConfigSheet = false
+                                    onConnectHost(saved)
+                                }
                             } else {
                                 sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
                             }
@@ -1663,6 +1848,7 @@ private fun <T> SegmentedPillSelector(
 @Composable
 private fun HostPreviewCard(
     previewBitmap: ImageBitmap?,
+    previewBadgeLabel: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1677,7 +1863,7 @@ private fun HostPreviewCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(vertical = 22.dp, horizontal = 24.dp),
+                .padding(vertical = 18.dp, horizontal = 20.dp),
             contentAlignment = Alignment.Center
         ) {
             if (previewBitmap != null) {
@@ -1693,10 +1879,30 @@ private fun HostPreviewCard(
                 ) {
                     Image(
                         bitmap = previewBitmap,
-                        contentDescription = "上次会话画面预览",
+                        contentDescription = previewBadgeLabel.ifBlank { "历史快照预览" },
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
+                    if (previewBadgeLabel.isNotBlank()) {
+                        Surface(
+                            color = VelaColors.GlassPillHigh.copy(alpha = 0.90f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.75.dp, VelaColors.HairlineStrong),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = previewBadgeLabel,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                 }
             } else {
                 MinimalMacWorkspacePlaceholder()
@@ -1705,90 +1911,191 @@ private fun HostPreviewCard(
     }
 }
 
+private fun homeStatusColor(status: HomeHostStatus): Color = when (status) {
+    HomeHostStatus.ONLINE_LAN -> VelaColors.ConnectedGreen
+    HomeHostStatus.HOST_LOCKED -> VelaColors.WarningAmber
+    HomeHostStatus.OFFLINE -> VelaColors.WarningAmber
+    HomeHostStatus.NEEDS_REPAIR -> VelaColors.DestructiveRed
+    HomeHostStatus.STANDBY_PAIRED -> VelaColors.TextSecondary
+}
+
 @Composable
-private fun SavedHostsSwitcherStrip(
-    hosts: List<SavedVelaHost>,
-    selectedHostId: String?,
+private fun RemainingSavedHostsSection(
+    hosts: List<HomeHostCardModel>,
     onSelectHost: (SavedVelaHost) -> Unit,
+    onQuickConnectHost: (HomeHostCardModel) -> Unit,
     onAddClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        color = VelaColors.CardSurface,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, VelaColors.Hairline),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        hosts.forEach { host ->
-            val selected = host.id == selectedHostId
-            Surface(
-                color = if (selected) VelaColors.AccentBlue.copy(alpha = 0.18f) else VelaColors.CardSurface,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(
-                    width = if (selected) 1.5.dp else 1.dp,
-                    color = if (selected) VelaColors.AccentBlue else VelaColors.Hairline
-                ),
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .clickable { onSelectHost(host) }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .background(
-                                color = if (selected) VelaColors.AccentBlue else VelaColors.TextTertiary,
-                                shape = CircleShape
-                            )
-                    )
-                    Text(
-                        text = host.name,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) VelaColors.TextPrimary else VelaColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = host.osShortTag,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (selected) VelaColors.AccentBlue else VelaColors.TextTertiary
-                    )
-                }
-            }
-        }
-        Surface(
-            color = VelaColors.CardSurface,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, VelaColors.Hairline),
+        Column(
             modifier = Modifier
-                .height(38.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .clickable(onClick = onAddClick)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = VelaIcons.Plus,
-                    contentDescription = "添加电脑",
-                    tint = VelaColors.TextSecondary,
-                    modifier = Modifier.size(14.dp)
-                )
                 Text(
-                    text = "添加",
+                    text = "其他已保存电脑（按最近使用）",
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     color = VelaColors.TextSecondary
                 )
+                Box(
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics {
+                            contentDescription = "添加新电脑"
+                            role = Role.Button
+                        }
+                        .clickable(onClick = onAddClick),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = VelaColors.ElevatedSurface,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, VelaColors.Hairline)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = VelaIcons.Plus,
+                                contentDescription = null,
+                                tint = VelaColors.TextPrimary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "添加",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+
+            hosts.forEach { model ->
+                val statusColor = homeStatusColor(model.status)
+                val lastScreen = HomeHostHierarchy.resolveLastDisplayLabel(model.host)
+                val actionLabel = when (model.primaryAction) {
+                    HomeHostPrimaryAction.REPAIR_QR_SCAN -> "重配对"
+                    HomeHostPrimaryAction.UNLOCK_AND_RESUME -> "解锁"
+                    HomeHostPrimaryAction.RETRY_CONNECT -> "重试"
+                    HomeHostPrimaryAction.RESUME_SESSION -> "继续"
+                }
+                Surface(
+                    color = VelaColors.ElevatedSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, VelaColors.Hairline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onSelectHost(model.host) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(statusColor, CircleShape)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = model.host.name,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Text(
+                                    text = model.host.osShortTag,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextSecondary
+                                )
+                            }
+                            Text(
+                                text = buildString {
+                                    append(model.statusBadgeLabel)
+                                    if (!lastScreen.isNullOrBlank()) {
+                                        append(" · ")
+                                        append(lastScreen)
+                                    }
+                                },
+                                fontSize = 11.5.sp,
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics {
+                                    contentDescription = "${model.host.name}：$actionLabel"
+                                    role = Role.Button
+                                }
+                                .clickable { onQuickConnectHost(model) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                color = if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
+                                    VelaColors.DestructiveRed.copy(alpha = 0.16f)
+                                } else {
+                                    VelaColors.AccentCyan.copy(alpha = 0.16f)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
+                                        VelaColors.DestructiveRed.copy(alpha = 0.45f)
+                                    } else {
+                                        VelaColors.AccentCyan.copy(alpha = 0.45f)
+                                    }
+                                )
+                            ) {
+                                Text(
+                                    text = actionLabel,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN) {
+                                        VelaColors.DestructiveRed
+                                    } else {
+                                        VelaColors.AccentCyan
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1796,20 +2103,43 @@ private fun SavedHostsSwitcherStrip(
 
 @Composable
 private fun HostIdentityBlock(
-    hostName: String,
-    osLabel: String,
+    model: HomeHostCardModel,
     networkLabel: String,
-    hasAnyEndpoint: Boolean,
     alignment: Alignment.Horizontal,
     modifier: Modifier = Modifier
 ) {
+    val statusColor = homeStatusColor(model.status)
+    val lastScreen = HomeHostHierarchy.resolveLastDisplayLabel(model.host)
     Column(
         modifier = modifier,
         horizontalAlignment = alignment,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
+        Surface(
+            color = statusColor.copy(alpha = 0.15f),
+            shape = CircleShape,
+            border = BorderStroke(0.75.dp, statusColor.copy(alpha = 0.42f))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(statusColor, CircleShape)
+                )
+                Text(
+                    text = model.statusBadgeLabel,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor
+                )
+            }
+        }
         Text(
-            text = hostName.ifBlank { "My Computer" },
+            text = model.host.name.ifBlank { "My Computer" },
             fontSize = 26.sp,
             fontWeight = FontWeight.SemiBold,
             color = VelaColors.TextPrimary,
@@ -1827,24 +2157,30 @@ private fun HostIdentityBlock(
                 modifier = Modifier.size(15.dp)
             )
             Text(
-                text = osLabel,
-                fontSize = 14.sp,
-                color = VelaColors.TextSecondary
+                text = if (!lastScreen.isNullOrBlank()) {
+                    "${model.host.osDisplayLabel} · 上次屏幕：$lastScreen"
+                } else {
+                    model.host.osDisplayLabel
+                },
+                fontSize = 13.5.sp,
+                color = VelaColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = "·",
-                fontSize = 14.sp,
+                fontSize = 13.5.sp,
                 color = VelaColors.TextTertiary
             )
             Icon(
                 imageVector = VelaIcons.WifiSignal,
                 contentDescription = null,
-                tint = if (hasAnyEndpoint) VelaColors.ConnectedGreen else VelaColors.TextTertiary,
+                tint = if (model.isLiveLanOnline) VelaColors.ConnectedGreen else VelaColors.TextTertiary,
                 modifier = Modifier.size(15.dp)
             )
             Text(
                 text = networkLabel,
-                fontSize = 14.sp,
+                fontSize = 13.5.sp,
                 color = VelaColors.TextSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1855,51 +2191,128 @@ private fun HostIdentityBlock(
 
 @Composable
 private fun HostPrimaryActionsRow(
-    hasAnyEndpoint: Boolean,
-    onConnectClick: () -> Unit,
+    model: HomeHostCardModel,
+    onPrimaryClick: () -> Unit,
     onConfigClick: () -> Unit
 ) {
+    val isRepair = model.primaryAction == HomeHostPrimaryAction.REPAIR_QR_SCAN
+    val isOffline = model.primaryAction == HomeHostPrimaryAction.RETRY_CONNECT
+    val isLocked = model.primaryAction == HomeHostPrimaryAction.UNLOCK_AND_RESUME
+
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
-            color = VelaColors.AccentCyan,
+            color = if (isRepair) VelaColors.DestructiveRed else VelaColors.AccentCyan,
             shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, Color(0x667AF0FA)),
+            border = BorderStroke(
+                1.dp,
+                if (isRepair) VelaColors.DestructiveRed.copy(alpha = 0.65f) else Color(0x667AF0FA)
+            ),
             modifier = Modifier
                 .weight(1f)
-                .height(56.dp)
+                .heightIn(min = 56.dp)
                 .clip(RoundedCornerShape(28.dp))
-                .clickable(onClick = onConnectClick)
+                .semantics {
+                    contentDescription = model.primaryButtonLabel
+                    role = Role.Button
+                }
+                .clickable(onClick = onPrimaryClick)
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isRepair) {
+                    Icon(
+                        imageVector = VelaIcons.QrCode,
+                        contentDescription = null,
+                        tint = VelaColors.OledBlack,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                } else if (isLocked) {
+                    Icon(
+                        imageVector = VelaIcons.Lock,
+                        contentDescription = null,
+                        tint = VelaColors.OnAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                } else if (isOffline) {
+                    Icon(
+                        imageVector = VelaIcons.Refresh,
+                        contentDescription = null,
+                        tint = VelaColors.OnAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                }
                 Text(
-                    text = if (hasAnyEndpoint) "连接" else "扫码配对",
-                    fontSize = 17.sp,
+                    text = model.primaryButtonLabel,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = VelaColors.OnAccent
+                    color = if (isRepair) VelaColors.OledBlack else VelaColors.OnAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
 
-        Surface(
-            color = VelaColors.CircleButton,
-            shape = CircleShape,
-            border = BorderStroke(1.dp, VelaColors.Hairline),
-            modifier = Modifier
-                .size(56.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onConfigClick)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = VelaIcons.MoreHorizontal,
-                    contentDescription = "编辑主机配置",
-                    tint = VelaColors.TextPrimary,
-                    modifier = Modifier.size(22.dp)
-                )
+        if (isOffline || isRepair) {
+            Surface(
+                color = VelaColors.ElevatedSurface,
+                shape = RoundedCornerShape(28.dp),
+                border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                modifier = Modifier
+                    .heightIn(min = 56.dp)
+                    .clip(RoundedCornerShape(28.dp))
+                    .semantics {
+                        contentDescription = model.secondaryButtonLabel
+                        role = Role.Button
+                    }
+                    .clickable(onClick = onConfigClick)
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = model.secondaryButtonLabel,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+        } else {
+            Surface(
+                color = VelaColors.CircleButton,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, VelaColors.Hairline),
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .semantics {
+                        contentDescription = "编辑主机配置"
+                        role = Role.Button
+                    }
+                    .clickable(onClick = onConfigClick)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = VelaIcons.MoreHorizontal,
+                        contentDescription = null,
+                        tint = VelaColors.TextPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
         }
     }
@@ -1907,8 +2320,8 @@ private fun HostPrimaryActionsRow(
 
 /**
  * First-30-Seconds Onboarding Hero shown when no computers are paired yet:
- * puts primary "扫码配对" and 1-tap mDNS LAN discovery front-and-center while keeping
- * manual 6-field entry cleanly tucked behind a secondary button.
+ * highlights QR scan as the single primary action, while any mDNS-discovered LAN devices
+ * explicitly state "需要扫码配对" (never implying instant unauthenticated connection).
  */
 @Composable
 private fun FirstRunOnboardingHero(
@@ -1917,7 +2330,7 @@ private fun FirstRunOnboardingHero(
     onScanQrClick: () -> Unit,
     onPastePairingClick: () -> Unit,
     onManualAddClick: () -> Unit,
-    onDirectConnectDiscovered: (DiscoveredVelaHost) -> Unit,
+    onSelectDiscoveredNeedsQr: (DiscoveredVelaHost) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -1947,7 +2360,7 @@ private fun FirstRunOnboardingHero(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "打开电脑端 Vela，扫码 3 秒完成配对；下方列出同局域网设备，点击立即扫码配对。",
+                    text = "打开电脑端 Vela 显示配对二维码，扫码即可完成加密配对；同局域网设备也需扫码配对后方可连接。",
                     fontSize = 13.5.sp,
                     lineHeight = 20.sp,
                     color = VelaColors.TextSecondary,
@@ -1962,6 +2375,10 @@ private fun FirstRunOnboardingHero(
                         .fillMaxWidth()
                         .height(56.dp)
                         .clip(RoundedCornerShape(28.dp))
+                        .semantics {
+                            contentDescription = "扫码配对电脑"
+                            role = Role.Button
+                        }
                         .clickable(onClick = onScanQrClick)
                 ) {
                     Row(
@@ -1994,7 +2411,7 @@ private fun FirstRunOnboardingHero(
                         border = BorderStroke(1.dp, VelaColors.Hairline),
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .height(48.dp)
                             .clip(RoundedCornerShape(16.dp))
                             .clickable(onClick = onPastePairingClick)
                     ) {
@@ -2024,7 +2441,7 @@ private fun FirstRunOnboardingHero(
                         border = BorderStroke(1.dp, VelaColors.Hairline),
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .height(48.dp)
                             .clip(RoundedCornerShape(16.dp))
                             .clickable(onClick = onManualAddClick)
                     ) {
@@ -2055,9 +2472,9 @@ private fun FirstRunOnboardingHero(
         if (discoveredHosts.isNotEmpty()) {
             DiscoveredHostsSection(
                 hosts = discoveredHosts,
-                title = "局域网发现的新电脑 · 扫码配对",
-                showDirectConnectBadge = true,
-                onSelectHost = onDirectConnectDiscovered
+                title = "局域网发现的电脑 · 需要扫码配对",
+                showRequiresPairBadge = true,
+                onSelectHost = onSelectDiscoveredNeedsQr
             )
         }
     }
@@ -2070,34 +2487,42 @@ private fun CircularIconButton(
     showBadgeDot: Boolean = false,
     onClick: () -> Unit
 ) {
-    Box(modifier = Modifier.size(44.dp)) {
-        Surface(
-            color = VelaColors.CircleButton,
-            shape = CircleShape,
-            border = BorderStroke(1.dp, VelaColors.Hairline),
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(CircleShape)
-                .clickable(onClick = onClick)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = contentDescription,
-                    tint = VelaColors.TextPrimary,
-                    modifier = Modifier.size(20.dp)
+    Box(
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics {
+                this.contentDescription = contentDescription
+                role = Role.Button
+            }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(modifier = Modifier.size(42.dp)) {
+            Surface(
+                color = VelaColors.CircleButton,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, VelaColors.Hairline),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = VelaColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            if (showBadgeDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 1.dp, end = 1.dp)
+                        .size(9.dp)
+                        .background(VelaColors.AccentBlue, CircleShape)
+                        .border(1.5.dp, VelaColors.OledBlack, CircleShape)
                 )
             }
-        }
-        if (showBadgeDot) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 2.dp, end = 2.dp)
-                    .size(9.dp)
-                    .background(VelaColors.AccentBlue, CircleShape)
-                    .border(1.5.dp, VelaColors.OledBlack, CircleShape)
-            )
         }
     }
 }
@@ -2106,7 +2531,7 @@ private fun CircularIconButton(
 private fun DiscoveredHostsSection(
     hosts: List<DiscoveredVelaHost>,
     title: String = "局域网发现的电脑",
-    showDirectConnectBadge: Boolean = false,
+    showRequiresPairBadge: Boolean = false,
     onSelectHost: (DiscoveredVelaHost) -> Unit
 ) {
     Surface(
@@ -2128,7 +2553,7 @@ private fun DiscoveredHostsSection(
                 Box(
                     modifier = Modifier
                         .size(7.dp)
-                        .background(VelaColors.ConnectedGreen, CircleShape)
+                        .background(VelaColors.AccentCyan, CircleShape)
                 )
                 Text(
                     text = title,
@@ -2144,6 +2569,7 @@ private fun DiscoveredHostsSection(
                     border = BorderStroke(1.dp, VelaColors.Hairline),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 52.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable { onSelectHost(host) }
                 ) {
@@ -2167,7 +2593,11 @@ private fun DiscoveredHostsSection(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = host.lanIp,
+                                text = if (showRequiresPairBadge) {
+                                    "${host.lanIp} · ${HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL}"
+                                } else {
+                                    host.lanIp
+                                },
                                 fontSize = 12.sp,
                                 color = VelaColors.TextSecondary,
                                 maxLines = 1,
@@ -2193,16 +2623,17 @@ private fun DiscoveredHostsSection(
                                     )
                                 }
                             }
-                            if (showDirectConnectBadge) {
+                            if (showRequiresPairBadge) {
                                 Surface(
-                                    color = VelaColors.AccentCyan,
-                                    shape = CircleShape
+                                    color = VelaColors.WarningAmber.copy(alpha = 0.16f),
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
                                 ) {
                                     Text(
-                                        text = "扫码配对",
+                                        text = HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = VelaColors.OnAccent,
+                                        color = VelaColors.WarningAmber,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                     )
                                 }
