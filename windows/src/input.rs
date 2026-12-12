@@ -607,10 +607,161 @@ pub fn dispatch_winlogon_unlock_text(text: &str, wake_curtain_first: bool, press
     }
 }
 
+/// Win32 `VK_INSERT` (`0x2D`), an extended navigation/editing key used for universal
+/// `Shift+Insert` terminal paste.
+pub const VK_INSERT: u16 = 0x2D;
+
+/// Modern standalone terminal emulators where `Ctrl+Shift+V` is the canonical paste chord.
+const CTRL_SHIFT_V_TERMINAL_EXES: &[&str] = &[
+    "windowsterminal.exe",
+    "wt.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "kitty.exe",
+    "tabby.exe",
+    "hyper.exe",
+];
+
+/// Classic Windows consoles, shells, POSIX terminals, and IDEs with integrated terminals where
+/// `Shift+Insert` pastes cleanly without colliding with editor shortcuts (e.g. VS Code `Ctrl+Shift+V`).
+const SHIFT_INSERT_TERMINAL_EXES: &[&str] = &[
+    "conhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "mintty.exe",
+    "wsl.exe",
+    "putty.exe",
+    "code.exe",
+    "code - insiders.exe",
+    "cursor.exe",
+    "windsurf.exe",
+    "idea64.exe",
+    "clion64.exe",
+    "pycharm64.exe",
+    "devenv.exe",
+    "zed.exe",
+];
+
+fn normalized_exe_leaf(exe_name: &str) -> Option<String> {
+    let trimmed = exe_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leaf = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(leaf.to_ascii_lowercase())
+}
+
+/// Returns `true` when `exe_name` (either a bare filename like `"WindowsTerminal.exe"` or a full
+/// path like `"C:\\Windows\\System32\\cmd.exe"`) identifies a Windows terminal or IDE terminal host.
+pub fn is_terminal_process_name(exe_name: &str) -> bool {
+    let Some(lower) = normalized_exe_leaf(exe_name) else {
+        return false;
+    };
+    CTRL_SHIFT_V_TERMINAL_EXES.contains(&lower.as_str())
+        || SHIFT_INSERT_TERMINAL_EXES.contains(&lower.as_str())
+}
+
+/// Paste chord used by Windows transient-clipboard multiline terminal paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalPasteShortcut {
+    /// `Shift+Insert` — universal across conhost, cmd, PowerShell, mintty, PuTTY, and IDEs.
+    ShiftInsert,
+    /// `Ctrl+Shift+V` — standard paste chord for modern GPU/Electron terminal emulators.
+    CtrlShiftV,
+}
+
+impl TerminalPasteShortcut {
+    /// Returns the translated Win32 key chord for this paste shortcut.
+    pub fn paste_chord(self) -> TranslatedKeyChord {
+        match self {
+            Self::ShiftInsert => TranslatedKeyChord {
+                modifiers: vec![vk::LSHIFT],
+                key: VK_INSERT,
+                is_extended: true,
+            },
+            Self::CtrlShiftV => TranslatedKeyChord {
+                modifiers: vec![vk::LCONTROL, vk::LSHIFT],
+                key: b'V' as u16,
+                is_extended: false,
+            },
+        }
+    }
+}
+
+/// Pure routing decision produced by `plan_text_commit(...)` for `InputEvent::TextCommit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextCommitPlan {
+    /// Empty string — no-op.
+    Empty,
+    /// Direct UTF-16 `KEYEVENTF_UNICODE` injection (zero clipboard pollution).
+    UnicodeSendInput { text: String },
+    /// Atomic transient clipboard paste (`CF_UNICODETEXT` + history-exclusion markers + paste
+    /// shortcut + delayed restore when clipboard sequence is unchanged). Never injects raw
+    /// `\x1b[200~` escape bytes and never auto-appends Enter.
+    TransientClipboardPaste {
+        text: String,
+        shortcut: TerminalPasteShortcut,
+    },
+}
+
+/// Normalizes CRLF (`\r\n`) and standalone CR (`\r`) to LF (`\n`) without ever appending
+/// a trailing newline or Enter.
+pub fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Plans how `InputEvent::TextCommit` should be injected on Windows:
+/// - Multiline text (`\n` / `\r`) with `bracketed_paste_if_multiline == true` targeting a
+///   recognized terminal/IDE routes through `TransientClipboardPaste` (normalizing `\r\n`/`\r`
+///   to `\n`, never injecting raw `\x1b[200~` escape bytes and never auto-appending Enter).
+/// - Single-line text, `bracketed_paste_if_multiline == false`, and ordinary non-terminal editors
+///   stay on direct UTF-16 `KEYEVENTF_UNICODE` (`UnicodeSendInput`) with zero clipboard touch.
+pub fn plan_text_commit(
+    text: &str,
+    bracketed_paste_if_multiline: bool,
+    foreground_process_name: Option<&str>,
+) -> TextCommitPlan {
+    if text.is_empty() {
+        return TextCommitPlan::Empty;
+    }
+    let normalized = normalize_newlines(text);
+    let is_multiline = text.contains('\n') || text.contains('\r');
+    if bracketed_paste_if_multiline
+        && is_multiline
+        && let Some(proc_name) = foreground_process_name
+        && let Some(lower) = normalized_exe_leaf(proc_name)
+    {
+        if CTRL_SHIFT_V_TERMINAL_EXES.contains(&lower.as_str()) {
+            return TextCommitPlan::TransientClipboardPaste {
+                text: normalized,
+                shortcut: TerminalPasteShortcut::CtrlShiftV,
+            };
+        }
+        if SHIFT_INSERT_TERMINAL_EXES.contains(&lower.as_str()) {
+            return TextCommitPlan::TransientClipboardPaste {
+                text: normalized,
+                shortcut: TerminalPasteShortcut::ShiftInsert,
+            };
+        }
+    }
+    TextCommitPlan::UnicodeSendInput { text: normalized }
+}
+
+/// Pure guard ensuring saved clipboard contents are only restored if no external copy changed
+/// Win32 `GetClipboardSequenceNumber()` during the 180ms transient paste window.
+pub fn should_restore_clipboard_seq(current_seq: u32, expected_seq: u32) -> bool {
+    current_seq == expected_seq
+}
+
 /// Encodes a UTF-8 string into UTF-16 code units suitable for Win32 `KEYEVENTF_UNICODE`.
-/// Strips raw `\r` when paired with `\n` and never appends trailing newlines on its own.
+/// Normalizes `\r\n` and `\r` to `\n` and never appends trailing newlines on its own.
 pub fn encode_unicode_units(text: &str) -> Vec<u16> {
-    let normalized = text.replace("\r\n", "\n");
+    let normalized = normalize_newlines(text);
     normalized.encode_utf16().collect()
 }
 
@@ -758,15 +909,28 @@ pub fn translate_input_key(mac_keycode: u16, modifiers: u32) -> Option<Translate
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        KeyAction, KeyboardStateTracker, apply_clamped_delta_in_monitor, classify_unlock_char_vk,
-        encode_unicode_units, is_point_in_monitor, map_norm_to_virtual_desktop,
-        map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
+        KeyAction, KeyboardStateTracker, TerminalPasteShortcut, TextCommitPlan,
+        apply_clamped_delta_in_monitor, classify_unlock_char_vk, encode_unicode_units,
+        is_point_in_monitor, map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop,
+        map_stylus_to_pen_params, plan_text_commit, should_restore_clipboard_seq,
     };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, POINT};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
     use windows::Win32::UI::Controls::{
         CreateSyntheticPointerDevice, HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT,
         POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -785,10 +949,12 @@ mod windows_impl {
         POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
-        PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+        PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
+        PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+    use windows_core::{PCWSTR, PWSTR};
 
     struct SyntheticPenState {
         device_raw: isize,
@@ -1157,6 +1323,228 @@ mod windows_impl {
         send_inputs(&seq);
     }
 
+    struct SavedClipboardSnapshot {
+        entries: Vec<(u32, Vec<u8>)>,
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn reg_format(name: &str) -> u32 {
+        let w = to_wide_null(name);
+        unsafe { RegisterClipboardFormatW(PCWSTR::from_raw(w.as_ptr())) }
+    }
+
+    fn open_clipboard_with_retry() -> bool {
+        for attempt in 0..4 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return true;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        false
+    }
+
+    fn read_hglobal_format_bytes(format: u32) -> Option<Vec<u8>> {
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(format) }.ok()?;
+        let hmem = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hmem) };
+        if size == 0 || size > 32 * 1024 * 1024 {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            return None;
+        }
+        let mut out = vec![0u8; size];
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), size);
+            let _ = GlobalUnlock(hmem);
+        }
+        Some(out)
+    }
+
+    fn set_hglobal_format_bytes(format: u32, bytes: &[u8]) -> bool {
+        if format == 0 || bytes.is_empty() {
+            return false;
+        }
+        let Ok(hmem) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else {
+            return false;
+        };
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hmem);
+        }
+        if unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) }.is_err() {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn set_transient_clipboard_markers() {
+        let zero_dword = 0u32.to_le_bytes();
+        let _ = set_hglobal_format_bytes(
+            reg_format(crate::clipboard::FMT_EXCLUDE_FROM_MONITOR),
+            &zero_dword,
+        );
+        let _ = set_hglobal_format_bytes(
+            reg_format(crate::clipboard::FMT_CAN_INCLUDE_IN_HISTORY),
+            &zero_dword,
+        );
+        let _ = set_hglobal_format_bytes(
+            reg_format(crate::clipboard::FMT_CAN_UPLOAD_TO_CLOUD),
+            &zero_dword,
+        );
+    }
+
+    fn foreground_process_name() -> Option<String> {
+        ensure_input_desktop_if_system();
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR::from_raw(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if !ok || len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn swap_clipboard_with_transient_text(text: &str) -> Option<(SavedClipboardSnapshot, u32)> {
+        ensure_input_desktop_if_system();
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+        let snapshot = {
+            let _guard = ClipboardGuard;
+            let formats = [
+                u32::from(CF_UNICODETEXT.0),
+                u32::from(CF_DIB.0),
+                reg_format("PNG"),
+            ];
+            let mut entries = Vec::new();
+            for fmt in formats {
+                if let Some(bytes) = read_hglobal_format_bytes(fmt) {
+                    entries.push((fmt, bytes));
+                }
+            }
+            if unsafe { EmptyClipboard() }.is_err() {
+                return None;
+            }
+            let wide = to_wide_null(text);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    wide.as_ptr().cast::<u8>(),
+                    wide.len() * std::mem::size_of::<u16>(),
+                )
+            };
+            if !set_hglobal_format_bytes(u32::from(CF_UNICODETEXT.0), bytes) {
+                return None;
+            }
+            set_transient_clipboard_markers();
+            SavedClipboardSnapshot { entries }
+        };
+        let expected_seq = unsafe { GetClipboardSequenceNumber() };
+        Some((snapshot, expected_seq))
+    }
+
+    fn restore_clipboard_snapshot(snapshot: &SavedClipboardSnapshot) {
+        ensure_input_desktop_if_system();
+        if !open_clipboard_with_retry() {
+            return;
+        }
+        let _guard = ClipboardGuard;
+        if unsafe { EmptyClipboard() }.is_err() {
+            return;
+        }
+        for (fmt, bytes) in &snapshot.entries {
+            let _ = set_hglobal_format_bytes(*fmt, bytes);
+        }
+        if !snapshot.entries.is_empty() {
+            set_transient_clipboard_markers();
+        }
+    }
+
+    fn send_unicode_text(text: &str) {
+        let units = encode_unicode_units(text);
+        if units.is_empty() {
+            return;
+        }
+        let mut seq = Vec::with_capacity(units.len() * 2);
+        for u in units {
+            seq.push(unicode_input(u, false));
+            seq.push(unicode_input(u, true));
+        }
+        send_inputs(&seq);
+    }
+
+    fn paste_with_transient_clipboard_win32(text: &str, shortcut: TerminalPasteShortcut) {
+        let Some((snapshot, expected_seq)) = swap_clipboard_with_transient_text(text) else {
+            tracing::warn!(
+                "transient terminal paste skipped: atomic clipboard swap failed (refusing raw newline execution)"
+            );
+            return;
+        };
+        let chord = shortcut.paste_chord();
+        send_spaced_chord_tap(&chord, Duration::from_millis(8));
+
+        // Restore previous clipboard asynchronously (never blocking vela-win-input) ONLY if
+        // no external copy modified the clipboard during the 180ms paste window.
+        let _ = std::thread::Builder::new()
+            .name("vela-win-clip-restore".to_string())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(180));
+                let current_seq = unsafe { GetClipboardSequenceNumber() };
+                if should_restore_clipboard_seq(current_seq, expected_seq) {
+                    restore_clipboard_snapshot(&snapshot);
+                }
+            });
+    }
+
     pub fn dispatch_win32(event: &InputEvent, monitor_bounds: (i32, i32, i32, i32)) {
         match event {
             InputEvent::PointerMove { x_norm, y_norm } => {
@@ -1257,17 +1645,29 @@ mod windows_impl {
                     .unwrap_or_default();
                 send_key_actions(&actions);
             }
-            InputEvent::TextCommit { text, .. } => {
-                let units = encode_unicode_units(text);
-                if units.is_empty() {
-                    return;
+            InputEvent::TextCommit {
+                text,
+                bracketed_paste_if_multiline,
+            } => {
+                let fg_proc = if *bracketed_paste_if_multiline
+                    && (text.contains('\n') || text.contains('\r'))
+                {
+                    foreground_process_name()
+                } else {
+                    None
+                };
+                match plan_text_commit(text, *bracketed_paste_if_multiline, fg_proc.as_deref()) {
+                    TextCommitPlan::Empty => {}
+                    TextCommitPlan::UnicodeSendInput { text: payload } => {
+                        send_unicode_text(&payload);
+                    }
+                    TextCommitPlan::TransientClipboardPaste {
+                        text: payload,
+                        shortcut,
+                    } => {
+                        paste_with_transient_clipboard_win32(&payload, shortcut);
+                    }
                 }
-                let mut seq = Vec::with_capacity(units.len() * 2);
-                for u in units {
-                    seq.push(unicode_input(u, false));
-                    seq.push(unicode_input(u, true));
-                }
-                send_inputs(&seq);
             }
             InputEvent::SemanticTap { x_norm, y_norm } => {
                 let (vx, vy) = map_norm_to_virtual_desktop(
@@ -1557,5 +1957,159 @@ mod tests {
         let worker = Win32InputWorker::spawn();
         worker.release_all_keys();
         drop(worker);
+    }
+
+    #[test]
+    fn terminal_process_name_classifier_handles_bare_and_full_paths() {
+        for exe in [
+            "WindowsTerminal.exe",
+            "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal\\wt.exe",
+            "C:\\Windows\\System32\\conhost.exe",
+            "CMD.EXE",
+            "powershell.exe",
+            "pwsh.exe",
+            "C:/Program Files/Git/usr/bin/mintty.exe",
+            "alacritty.exe",
+            "wezterm-gui.exe",
+            "kitty.exe",
+            "Code.exe",
+            "C:\\Users\\dev\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+            "cursor.exe",
+            "idea64.exe",
+        ] {
+            assert!(
+                is_terminal_process_name(exe),
+                "expected '{exe}' to classify as terminal/IDE"
+            );
+        }
+
+        for non_term in [
+            "",
+            "   ",
+            "notepad.exe",
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "WINWORD.EXE",
+            "explorer.exe",
+            "WeChat.exe",
+        ] {
+            assert!(
+                !is_terminal_process_name(non_term),
+                "expected '{non_term}' to NOT classify as terminal/IDE"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_newlines_converts_crlf_and_cr_without_appending_enter() {
+        assert_eq!(
+            normalize_newlines("git status\r\necho hi\rls -la"),
+            "git status\necho hi\nls -la"
+        );
+        assert_eq!(normalize_newlines("你好世界"), "你好世界");
+        assert!(!normalize_newlines("echo 1").ends_with('\n'));
+        assert!(!normalize_newlines("echo 1").ends_with('\r'));
+    }
+
+    #[test]
+    fn plan_text_commit_routes_terminal_multiline_safely_and_keeps_editors_unicode() {
+        assert_eq!(
+            plan_text_commit("", true, Some("WindowsTerminal.exe")),
+            TextCommitPlan::Empty
+        );
+
+        // Modern Windows Terminal multiline -> TransientClipboardPaste with Ctrl+Shift+V
+        let wt_plan = plan_text_commit(
+            "git status\r\ngit diff\rls",
+            true,
+            Some("C:\\Program Files\\WindowsApps\\WindowsTerminal.exe"),
+        );
+        assert_eq!(
+            wt_plan,
+            TextCommitPlan::TransientClipboardPaste {
+                text: "git status\ngit diff\nls".into(),
+                shortcut: TerminalPasteShortcut::CtrlShiftV,
+            }
+        );
+        if let TextCommitPlan::TransientClipboardPaste { text, shortcut } = wt_plan {
+            assert!(!text.contains("\x1b[200~"));
+            assert!(!text.contains("\x1b[201~"));
+            assert!(!text.ends_with('\n'));
+            assert_eq!(
+                shortcut.paste_chord(),
+                TranslatedKeyChord {
+                    modifiers: vec![vk::LCONTROL, vk::LSHIFT],
+                    key: b'V' as u16,
+                    is_extended: false,
+                }
+            );
+        }
+
+        // Classic console / mintty / VS Code multiline -> Shift+Insert (avoids VS Code Ctrl+Shift+V conflict)
+        for proc_name in [
+            "conhost.exe",
+            "cmd.exe",
+            "pwsh.exe",
+            "mintty.exe",
+            "Code.exe",
+        ] {
+            let plan = plan_text_commit("line1\r\nline2", true, Some(proc_name));
+            assert_eq!(
+                plan,
+                TextCommitPlan::TransientClipboardPaste {
+                    text: "line1\nline2".into(),
+                    shortcut: TerminalPasteShortcut::ShiftInsert,
+                },
+                "expected ShiftInsert clipboard paste for {proc_name}"
+            );
+        }
+        assert_eq!(
+            TerminalPasteShortcut::ShiftInsert.paste_chord(),
+            TranslatedKeyChord {
+                modifiers: vec![vk::LSHIFT],
+                key: VK_INSERT,
+                is_extended: true,
+            }
+        );
+
+        // Single-line terminal commit stays on direct UTF-16 KEYEVENTF_UNICODE (zero clipboard touch)
+        assert_eq!(
+            plan_text_commit("ls -la", true, Some("WindowsTerminal.exe")),
+            TextCommitPlan::UnicodeSendInput {
+                text: "ls -la".into(),
+            }
+        );
+
+        // Multiline with bracketed_paste_if_multiline=false stays on UnicodeSendInput
+        assert_eq!(
+            plan_text_commit("echo 1\necho 2", false, Some("WindowsTerminal.exe")),
+            TextCommitPlan::UnicodeSendInput {
+                text: "echo 1\necho 2".into(),
+            }
+        );
+
+        // Ordinary non-terminal editor multiline stays on clean UnicodeSendInput with ZERO \x1b[200~ leakage
+        let notepad_plan = plan_text_commit("第一行\r\n第二行", true, Some("notepad.exe"));
+        assert_eq!(
+            notepad_plan,
+            TextCommitPlan::UnicodeSendInput {
+                text: "第一行\n第二行".into(),
+            }
+        );
+        if let TextCommitPlan::UnicodeSendInput { text } = notepad_plan {
+            assert!(!text.contains("\x1b[200~"));
+            assert!(!text.contains("\x1b[201~"));
+        }
+
+        // Unknown foreground process falls back safely to UnicodeSendInput
+        assert_eq!(
+            plan_text_commit("a\nb", true, None),
+            TextCommitPlan::UnicodeSendInput {
+                text: "a\nb".into(),
+            }
+        );
+
+        // Clipboard sequence restore guard
+        assert!(should_restore_clipboard_seq(99, 99));
+        assert!(!should_restore_clipboard_seq(100, 99));
     }
 }

@@ -2355,6 +2355,218 @@ final class VelaHostCoreTests: XCTestCase {
         // Clipboard restore guard verifies pb.changeCount == expectedChangeCount
         XCTAssertTrue(InputAndAXEngine.shouldRestoreClipboard(currentChangeCount: 42, expectedChangeCount: 42))
         XCTAssertFalse(InputAndAXEngine.shouldRestoreClipboard(currentChangeCount: 43, expectedChangeCount: 42))
+
+        // Ordinary editor (non-terminal) multiline text with bracketedPasteIfMultiline=true:
+        // must NEVER leak literal \x1b[200~ escape sequences; uses AX (when available) or CGEventUnicode (when <=100 UTF-16).
+        let editorAxRoute = InputAndAXEngine.planTextInjection(
+            text: "line 1\nline 2",
+            bundleId: "com.apple.TextEdit",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(editorAxRoute, .axSelectedText(text: "line 1\nline 2"))
+        if case let .axSelectedText(payload) = editorAxRoute {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+        }
+
+        let vscodeShortMultiline = InputAndAXEngine.planTextInjection(
+            text: "let a = 1\nlet b = 2",
+            bundleId: "com.microsoft.VSCode",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(vscodeShortMultiline, .cgEventUnicode(text: "let a = 1\nlet b = 2"))
+        if case let .cgEventUnicode(payload) = vscodeShortMultiline {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+        }
+
+        // Terminal with bracketedPasteIfMultiline=false stays on CGEventUnicode for short text
+        let unbracketedTerm = InputAndAXEngine.planTextInjection(
+            text: "echo a\necho b",
+            bundleId: "com.googlecode.iterm2",
+            bracketedPasteIfMultiline: false,
+            canUseAX: false
+        )
+        XCTAssertEqual(unbracketedTerm, .cgEventUnicode(text: "echo a\necho b"))
+    }
+
+    func testInjectUnicodeTextRespectsHidGateClipboardPurityAndPostAxOwnership() {
+        final class TestState: @unchecked Sendable {
+            private let lock = NSLock()
+            var idleSec: TimeInterval = 0.1
+            var frontmostPid: pid_t = 4001
+            var frontmostBundleId: String = "com.apple.Terminal"
+            var focusedPid: pid_t = 4001
+            var focusedBundleId: String = "com.apple.Terminal"
+            var canUseAX: Bool = false
+            var axInsertResult: Bool = false
+            var axQueryCount: Int = 0
+            var axInsertCalls: [String] = []
+            var cgEventCalls: [(text: String, targetPid: pid_t)] = []
+            var clipboardPasteCalls: [(text: String, targetPid: pid_t, forceBorrow: Bool, expectedPid: pid_t)] = []
+            var onAxQuery: (@Sendable () -> Void)?
+            var onAxInsert: (@Sendable () -> Void)?
+
+            func readIdle() -> TimeInterval { lock.withLock { idleSec } }
+            func setIdle(_ v: TimeInterval) { lock.withLock { idleSec = v } }
+            func readFrontmost() -> (pid: pid_t, bundleId: String) { lock.withLock { (frontmostPid, frontmostBundleId) } }
+            func setFrontmost(pid: pid_t, bundleId: String) {
+                lock.withLock {
+                    frontmostPid = pid
+                    frontmostBundleId = bundleId
+                }
+            }
+            func configureAx(focusedPid: pid_t, focusedBundleId: String, canUseAX: Bool, axInsertResult: Bool) {
+                lock.withLock {
+                    self.focusedPid = focusedPid
+                    self.focusedBundleId = focusedBundleId
+                    self.canUseAX = canUseAX
+                    self.axInsertResult = axInsertResult
+                }
+            }
+            func setHooks(onAxQuery: (@Sendable () -> Void)? = nil, onAxInsert: (@Sendable () -> Void)? = nil) {
+                lock.withLock {
+                    self.onAxQuery = onAxQuery
+                    self.onAxInsert = onAxInsert
+                }
+            }
+            func snapshotCounts() -> (axQuery: Int, axInsert: Int, cgEvent: Int, clipboard: Int) {
+                lock.withLock { (axQueryCount, axInsertCalls.count, cgEventCalls.count, clipboardPasteCalls.count) }
+            }
+            func resetCounts() {
+                lock.withLock {
+                    axQueryCount = 0
+                    axInsertCalls.removeAll()
+                    cgEventCalls.removeAll()
+                    clipboardPasteCalls.removeAll()
+                }
+            }
+            func runAxQuery() -> InputAndAXEngine.AXTextFocusSnapshot {
+                let hook: (@Sendable () -> Void)? = lock.withLock {
+                    axQueryCount += 1
+                    return onAxQuery
+                }
+                hook?()
+                let (fPid, fBid, canAx) = lock.withLock { (focusedPid, focusedBundleId, canUseAX) }
+                return InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: fPid,
+                    focusedBundleId: fBid,
+                    canUseAX: canAx,
+                    tryAXInsert: { [weak self] payload in
+                        guard let self else { return false }
+                        let (insertHook, ok): ((@Sendable () -> Void)?, Bool) = self.lock.withLock {
+                            self.axInsertCalls.append(payload)
+                            return (self.onAxInsert, self.axInsertResult)
+                        }
+                        insertHook?()
+                        return ok
+                    }
+                )
+            }
+            func recordCGEvent(_ text: String, _ targetPid: pid_t) {
+                lock.withLock { cgEventCalls.append((text, targetPid)) }
+            }
+            func recordClipboard(_ text: String, _ targetPid: pid_t, _ forceBorrow: Bool, _ expectedPid: pid_t) {
+                lock.withLock { clipboardPasteCalls.append((text, targetPid, forceBorrow, expectedPid)) }
+            }
+        }
+
+        let state = TestState()
+        let deps = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { state.readFrontmost() },
+            queryFocusedAX: { state.runAxQuery() },
+            dispatchCGEventUnicode: { text, pid in state.recordCGEvent(text, pid) },
+            dispatchTransientClipboardPaste: { text, pid, force, expPid in state.recordClipboard(text, pid, force, expPid) }
+        )
+        let engine = InputAndAXEngine(hidIdleProvider: { state.readIdle() }, textInjectionDeps: deps)
+
+        // 1. Empty text is ignored without notifying FocusRequiredNotice
+        let emptyRes = engine.injectUnicodeText("", bracketedPasteIfMultiline: true)
+        XCTAssertEqual(emptyRes, .ignoredEmpty)
+        XCTAssertFalse(emptyRes.didInject)
+        XCTAssertFalse(emptyRes.shouldNotifyFocusRequired)
+
+        // 2. Active Mac physical HID (<1.5s) with forceBorrow=false blocks immediately:
+        //    zero AX queries, zero CGEvent, zero clipboard mutation, never queued for later replay.
+        state.setIdle(0.2)
+        let blockedRes = engine.injectUnicodeText("echo secret\nls -la", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(blockedRes, .blockedByLocalHid)
+        XCTAssertFalse(blockedRes.didInject)
+        XCTAssertTrue(blockedRes.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().axQuery, 0)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 2b. Verify ZERO mutation to REAL NSPasteboard.general when blocked (even for >100-char Tier 3 payload)
+        let realHidBlockedEngine = InputAndAXEngine(hidIdleProvider: { 0.05 })
+        let pbBefore = NSPasteboard.general.changeCount
+        let bulkPayload = String(repeating: "你好世界\n", count: 40)
+        let realBlocked = realHidBlockedEngine.injectUnicodeText(bulkPayload, bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(realBlocked, .blockedByLocalHid)
+        XCTAssertEqual(NSPasteboard.general.changeCount, pbBefore, "Blocked TextCommit must never touch NSPasteboard.general")
+
+        // 3. forceBorrow=true overrides active HID gate cleanly
+        let forcedRes = engine.injectUnicodeText("git status\r\ngit diff", bracketedPasteIfMultiline: true, forceBorrow: true)
+        XCTAssertEqual(forcedRes, .injected(.transientClipboardPaste(text: "git status\ngit diff")))
+        XCTAssertTrue(forcedRes.didInject)
+        XCTAssertFalse(forcedRes.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 1)
+
+        // 4. HID idle (>=1.5s) allows injection (Tier 2 CGEventUnicode for single-line terminal)
+        state.resetCounts()
+        state.setIdle(2.0)
+        let idleRes = engine.injectUnicodeText("ls -la", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(idleRes, .injected(.cgEventUnicode(text: "ls -la")))
+        XCTAssertTrue(idleRes.didInject)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 1)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 5. Post-AX-wait HID re-check aborts fallback injection if Mac user starts typing during AX query!
+        state.resetCounts()
+        state.setIdle(3.0)
+        state.setFrontmost(pid: 5001, bundleId: "com.apple.Terminal")
+        state.configureAx(focusedPid: 5001, focusedBundleId: "com.apple.Terminal", canUseAX: false, axInsertResult: false)
+        state.setHooks(onAxQuery: { state.setIdle(0.1) })
+        let postAxHidAbort = engine.injectUnicodeText("rm -rf /tmp/test\necho done", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(postAxHidAbort, .blockedByLocalHid)
+        XCTAssertFalse(postAxHidAbort.didInject)
+        XCTAssertTrue(postAxHidAbort.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().axQuery, 1)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 6. Post-AX-set-failure HID re-check aborts Tier 2/3 fallback when AXSelectedText fails after HID becomes active
+        state.resetCounts()
+        state.setIdle(3.0)
+        state.setFrontmost(pid: 6001, bundleId: "com.apple.Notes")
+        state.configureAx(focusedPid: 6001, focusedBundleId: "com.apple.Notes", canUseAX: true, axInsertResult: false)
+        state.setHooks(onAxInsert: { state.setIdle(0.05) })
+        let postAxFailAbort = engine.injectUnicodeText("你好世界", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(postAxFailAbort, .blockedByLocalHid)
+        XCTAssertEqual(state.snapshotCounts().axInsert, 1)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 7. Target ownership verification aborts injection when frontmost app changes during AX wait
+        state.resetCounts()
+        state.setIdle(3.0)
+        state.setFrontmost(pid: 7001, bundleId: "com.apple.Terminal")
+        state.configureAx(focusedPid: 7001, focusedBundleId: "com.apple.Terminal", canUseAX: false, axInsertResult: false)
+        state.setHooks(onAxQuery: { state.setFrontmost(pid: 7002, bundleId: "com.apple.Safari") })
+        let focusChangedAbort = engine.injectUnicodeText("whoami", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(focusChangedAbort, .abortedFocusChanged)
+        XCTAssertFalse(focusChangedAbort.didInject)
+        XCTAssertTrue(focusChangedAbort.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // Pure ownership helper boundary checks
+        XCTAssertTrue(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 100, currentFrontmostPid: 100))
+        XCTAssertFalse(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 100, currentFrontmostPid: 200))
+        XCTAssertFalse(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 100, currentFrontmostPid: 0))
+        XCTAssertTrue(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 0, currentFrontmostPid: 200))
     }
 
     func testStylusProximityAndScrollPhaseMappingAndPingLatency() {

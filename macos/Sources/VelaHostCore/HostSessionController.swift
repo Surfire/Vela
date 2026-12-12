@@ -1129,9 +1129,23 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .textCommit(text, bracketed):
-            baselineKnownWindowsIfRemoteWasIdle()
-            inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
-            recordRemoteInput(scheduleAutoFollow: text.contains("\n") || text.contains("\r"))
+            guard !text.isEmpty else { return }
+            if !inputEngine.isMacPhysicalHidActive() {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
+            let injectionResult = inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
+            if injectionResult.didInject {
+                let hasNewline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+                recordRemoteInput(scheduleAutoFollow: hasNewline)
+            } else if injectionResult.shouldNotifyFocusRequired {
+                if let notice = ProtocolCodec.focusRequiredNotice(
+                    reason: "Mac 物理键鼠活跃中，远端文字已保留在草稿，未写入本机窗口",
+                    xNorm: -1.0,
+                    yNorm: -1.0
+                ) {
+                    sendControl(notice)
+                }
+            }
 
         case let .semanticTap(x, y):
             baselineKnownWindowsIfRemoteWasIdle()

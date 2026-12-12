@@ -29,6 +29,64 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case transientClipboardPaste(text: String)
     }
 
+    /// Structured outcome returned by `injectUnicodeText(_:bracketedPasteIfMultiline:forceBorrow:)`.
+    public enum TextInjectionResult: Equatable, Sendable {
+        case injected(TextInjectionRoute)
+        case blockedByLocalHid
+        case abortedFocusChanged
+        case ignoredEmpty
+
+        /// Returns `true` strictly when text was injected into the target window.
+        public var didInject: Bool {
+            if case .injected = self { return true }
+            return false
+        }
+
+        /// Returns `true` when injection was refused due to active local Mac HID or focus switch
+        /// and the caller should emit a `FocusRequiredNotice` without recording remote input.
+        public var shouldNotifyFocusRequired: Bool {
+            switch self {
+            case .blockedByLocalHid, .abortedFocusChanged:
+                return true
+            case .injected, .ignoredEmpty:
+                return false
+            }
+        }
+    }
+
+    internal struct AXTextFocusSnapshot: Sendable {
+        let focusedPid: pid_t
+        let focusedBundleId: String
+        let canUseAX: Bool
+        let tryAXInsert: (@Sendable (String) -> Bool)?
+
+        init(
+            focusedPid: pid_t,
+            focusedBundleId: String,
+            canUseAX: Bool,
+            tryAXInsert: (@Sendable (String) -> Bool)? = nil
+        ) {
+            self.focusedPid = focusedPid
+            self.focusedBundleId = focusedBundleId
+            self.canUseAX = canUseAX
+            self.tryAXInsert = tryAXInsert
+        }
+    }
+
+    internal struct TextInjectionDependencies: Sendable {
+        let frontmostApp: @Sendable () -> (pid: pid_t, bundleId: String)
+        let queryFocusedAX: @Sendable () -> AXTextFocusSnapshot
+        let dispatchCGEventUnicode: @Sendable (String, pid_t) -> Void
+        let dispatchTransientClipboardPaste: @Sendable (String, pid_t, Bool, pid_t) -> Void
+    }
+
+    private enum AXPhaseOutcome: Sendable {
+        case insertedViaAX(route: TextInjectionRoute, effectiveBundleId: String)
+        case needsFallback(focusedPid: pid_t, effectiveBundleId: String, route: TextInjectionRoute)
+        case blockedByLocalHid
+        case abortedFocusChanged
+    }
+
     /// Pure state transition describing tablet proximity enter/exit events around a stylus packet.
     public struct StylusProximityTransition: Equatable, Sendable {
         public let emitExitFirst: Bool
@@ -58,6 +116,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// mouse/keyboard events never reset kernel `.hidSystemState` physical idle telemetry.
     private let syntheticEventSource = CGEventSource(stateID: .privateState)
     private let hidIdleProvider: @Sendable () -> TimeInterval
+    private let textInjectionDeps: TextInjectionDependencies?
 
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
@@ -143,6 +202,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     public init(hidIdleProvider: (@Sendable () -> TimeInterval)? = nil) {
         self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+        self.textInjectionDeps = nil
+    }
+
+    internal init(
+        hidIdleProvider: (@Sendable () -> TimeInterval)? = nil,
+        textInjectionDeps: TextInjectionDependencies
+    ) {
+        self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+        self.textInjectionDeps = textInjectionDeps
     }
 
     /// Computes the minimum idle time in seconds across all physical Mac HID event types.
@@ -884,7 +952,9 @@ public final class InputAndAXEngine: @unchecked Sendable {
         canUseAX: Bool
     ) -> TextInjectionRoute {
         let isTerminal = isTerminalBundleId(bundleId)
-        let isMultiline = text.contains("\n") || text.contains("\r")
+        // Inspect Unicode scalars (not grapheme clusters) because Swift treats "\r\n" as a
+        // single Character that equals neither "\n" nor "\r".
+        let isMultiline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
         if isTerminal && bracketedPasteIfMultiline && isMultiline {
             let cleaned = text
                 .replacingOccurrences(of: "\r\n", with: "\n")
@@ -906,21 +976,83 @@ public final class InputAndAXEngine: @unchecked Sendable {
         currentChangeCount == expectedChangeCount
     }
 
-    /// Injects arbitrary UTF-8 (Chinese, English, Emoji, symbols) from Android IME or Voice Capsule.
-    /// Level 1: AXSelectedText on native AppKit/SwiftUI fields (zero clipboard, zero focus steal).
-    /// Level 2: Native `CGEventKeyboardSetUnicodeString` (chunked <=20 UTF-16 units, works in Terminal/VS Code/Chrome with ZERO clipboard pollution!).
-    /// Level 3: Atomic `NSPasteboard` with `org.nspasteboard.TransientType` + `Cmd+V` for multiline terminal pastes or bulk >100-char pastes.
-    public func injectUnicodeText(_ text: String, bracketedPasteIfMultiline: Bool) {
-        guard !text.isEmpty else { return }
+    /// Pure guard verifying that macOS frontmost application ownership did not switch to a
+    /// different local app while waiting for an AX query or before clipboard/CGEvent fallback.
+    public static func isTargetOwnershipPreserved(
+        initialFrontmostPid: pid_t,
+        currentFrontmostPid: pid_t
+    ) -> Bool {
+        if initialFrontmostPid > 0 && currentFrontmostPid != initialFrontmostPid {
+            return false
+        }
+        return true
+    }
 
+    private func currentFrontmostApp() -> (pid: pid_t, bundleId: String) {
+        if let deps = textInjectionDeps {
+            return deps.frontmostApp()
+        }
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontmostPid = frontApp?.processIdentifier ?? 0
-        let frontmostBundleId = frontApp?.bundleIdentifier ?? ""
+        return (frontApp?.processIdentifier ?? 0, frontApp?.bundleIdentifier ?? "")
+    }
+
+    /// Injects arbitrary UTF-8 (Chinese, English, Emoji, symbols) from Android IME or Voice Capsule.
+    /// Respects macOS single-seat HID idle telemetry: when `!forceBorrow && isMacPhysicalHidActive()`,
+    /// refuses injection immediately without touching `NSPasteboard.general` or queuing for replay.
+    /// Also re-verifies HID idle and frontmost app ownership after the 80ms-fused AX query wait
+    /// before performing Tier 1 AX set or falling back to Tier 2 (`CGEventKeyboardSetUnicodeString`)
+    /// or Tier 3 (`TransientType` clipboard + `Cmd+V`).
+    @discardableResult
+    public func injectUnicodeText(
+        _ text: String,
+        bracketedPasteIfMultiline: Bool,
+        forceBorrow: Bool = false
+    ) -> TextInjectionResult {
+        guard !text.isEmpty else { return .ignoredEmpty }
+        guard forceBorrow || !isMacPhysicalHidActive() else {
+            return .blockedByLocalHid
+        }
+
+        let initialFrontmost = currentFrontmostApp()
+        let frontmostPid = initialFrontmost.pid
+        let frontmostBundleId = initialFrontmost.bundleId
 
         // Query the actual focused AX element on the 80ms-fused serial queue so non-activating
         // LSUIElement floating panels (Spotlight, Raycast, Alfred) are identified by their
         // true focused PID rather than the underlying frontmostApplication.
-        let axOutcome: (focusedPid: pid_t, effectiveBundleId: String, route: TextInjectionRoute, insertedViaAX: Bool) = axQueue.sync {
+        let axOutcome: AXPhaseOutcome = axQueue.sync {
+            if let deps = textInjectionDeps {
+                let snap = deps.queryFocusedAX()
+                let effectiveBundleId = !snap.focusedBundleId.isEmpty ? snap.focusedBundleId : frontmostBundleId
+                let planned = Self.planTextInjection(
+                    text: text,
+                    bundleId: effectiveBundleId,
+                    bracketedPasteIfMultiline: bracketedPasteIfMultiline,
+                    canUseAX: snap.canUseAX
+                )
+
+                if !forceBorrow {
+                    if isMacPhysicalHidActive() {
+                        return .blockedByLocalHid
+                    }
+                    let postAxFrontmost = currentFrontmostApp()
+                    if !Self.isTargetOwnershipPreserved(
+                        initialFrontmostPid: frontmostPid,
+                        currentFrontmostPid: postAxFrontmost.pid
+                    ) {
+                        return .abortedFocusChanged
+                    }
+                }
+
+                if case let .axSelectedText(payload) = planned,
+                   let tryInsert = snap.tryAXInsert,
+                   tryInsert(payload) {
+                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
+                }
+
+                return .needsFallback(focusedPid: snap.focusedPid, effectiveBundleId: effectiveBundleId, route: planned)
+            }
+
             var focusedEl: AXUIElement?
             var focusedPid: pid_t = 0
             var focusedBundleId = ""
@@ -957,44 +1089,117 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 canUseAX: canUseAX
             )
 
-            var insertedViaAX = false
-            if case let .axSelectedText(payload) = planned, let el = focusedEl {
-                if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
-                    insertedViaAX = true
+            // Re-check local Mac physical HID & target ownership after AX IPC wait before mutating focus.
+            if !forceBorrow {
+                if isMacPhysicalHidActive() {
+                    return .blockedByLocalHid
+                }
+                let postAxFrontmost = currentFrontmostApp()
+                if !Self.isTargetOwnershipPreserved(
+                    initialFrontmostPid: frontmostPid,
+                    currentFrontmostPid: postAxFrontmost.pid
+                ) {
+                    return .abortedFocusChanged
                 }
             }
 
-            return (focusedPid, effectiveBundleId, planned, insertedViaAX)
+            if case let .axSelectedText(payload) = planned, let el = focusedEl {
+                if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
+                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
+                }
+            }
+
+            return .needsFallback(focusedPid: focusedPid, effectiveBundleId: effectiveBundleId, route: planned)
         }
 
-        let logBundleId = axOutcome.effectiveBundleId.isEmpty ? "unknown" : axOutcome.effectiveBundleId
-
-        if axOutcome.insertedViaAX {
+        switch axOutcome {
+        case .blockedByLocalHid:
+            return .blockedByLocalHid
+        case .abortedFocusChanged:
+            return .abortedFocusChanged
+        case let .insertedViaAX(route, effectiveBundleId):
+            let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
             print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(text.utf16.count) bundleId=\(logBundleId)")
-            return
-        }
+            return .injected(route)
+        case let .needsFallback(focusedPid, effectiveBundleId, route):
+            // Re-check HID & target ownership right before Tier 2 CGEvent or Tier 3 clipboard fallback
+            // (covers elapsed time during AX query or a failed AXSelectedText write).
+            if !forceBorrow {
+                if isMacPhysicalHidActive() {
+                    return .blockedByLocalHid
+                }
+                let postAxFrontmost = currentFrontmostApp()
+                if !Self.isTargetOwnershipPreserved(
+                    initialFrontmostPid: frontmostPid,
+                    currentFrontmostPid: postAxFrontmost.pid
+                ) {
+                    return .abortedFocusChanged
+                }
+            }
 
-        // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
-        // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
-        let directTargetPid: pid_t = (axOutcome.focusedPid > 0 && axOutcome.focusedPid != frontmostPid) ? axOutcome.focusedPid : 0
+            let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
+            // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
+            // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
+            let directTargetPid: pid_t = (focusedPid > 0 && focusedPid != frontmostPid) ? focusedPid : 0
 
-        switch axOutcome.route {
-        case let .transientClipboardPaste(payload):
-            print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-            pasteWithTransientClipboard(payload, targetPid: directTargetPid)
-        case let .cgEventUnicode(payload):
-            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-            postUnicodeCGEvents(payload, targetPid: directTargetPid)
-        case let .axSelectedText(payload):
-            // AX set failed after planning; fall back to Tier 2 or Tier 3 cleanly.
-            if payload.utf16.count <= 100 {
-                print("[vela-input] injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                postUnicodeCGEvents(payload, targetPid: directTargetPid)
-            } else {
-                print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                pasteWithTransientClipboard(payload, targetPid: directTargetPid)
+            switch route {
+            case let .transientClipboardPaste(payload):
+                print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                dispatchTransientClipboardPaste(
+                    payload,
+                    targetPid: directTargetPid,
+                    forceBorrow: forceBorrow,
+                    expectedFrontmostPid: frontmostPid
+                )
+                return .injected(.transientClipboardPaste(text: payload))
+            case let .cgEventUnicode(payload):
+                print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                dispatchCGEventUnicode(payload, targetPid: directTargetPid)
+                return .injected(.cgEventUnicode(text: payload))
+            case let .axSelectedText(payload):
+                // AX set failed after planning; fall back to Tier 2 or Tier 3 cleanly.
+                if payload.utf16.count <= 100 {
+                    print("[vela-input] injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                    dispatchCGEventUnicode(payload, targetPid: directTargetPid)
+                    return .injected(.cgEventUnicode(text: payload))
+                } else {
+                    print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                    dispatchTransientClipboardPaste(
+                        payload,
+                        targetPid: directTargetPid,
+                        forceBorrow: forceBorrow,
+                        expectedFrontmostPid: frontmostPid
+                    )
+                    return .injected(.transientClipboardPaste(text: payload))
+                }
             }
         }
+    }
+
+    private func dispatchCGEventUnicode(_ text: String, targetPid: pid_t) {
+        if let deps = textInjectionDeps {
+            deps.dispatchCGEventUnicode(text, targetPid)
+            return
+        }
+        postUnicodeCGEvents(text, targetPid: targetPid)
+    }
+
+    private func dispatchTransientClipboardPaste(
+        _ text: String,
+        targetPid: pid_t,
+        forceBorrow: Bool,
+        expectedFrontmostPid: pid_t
+    ) {
+        if let deps = textInjectionDeps {
+            deps.dispatchTransientClipboardPaste(text, targetPid, forceBorrow, expectedFrontmostPid)
+            return
+        }
+        pasteWithTransientClipboard(
+            text,
+            targetPid: targetPid,
+            forceBorrow: forceBorrow,
+            expectedFrontmostPid: expectedFrontmostPid
+        )
     }
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
@@ -1018,8 +1223,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func pasteWithTransientClipboard(_ text: String, targetPid: pid_t = 0) {
+    private func pasteWithTransientClipboard(
+        _ text: String,
+        targetPid: pid_t = 0,
+        forceBorrow: Bool = false,
+        expectedFrontmostPid: pid_t = 0
+    ) {
         DispatchQueue.main.async {
+            if !forceBorrow {
+                guard !self.isMacPhysicalHidActive() else { return }
+                let liveFrontPid = self.currentFrontmostApp().pid
+                guard Self.isTargetOwnershipPreserved(
+                    initialFrontmostPid: expectedFrontmostPid,
+                    currentFrontmostPid: liveFrontPid
+                ) else {
+                    return
+                }
+            }
+
             let pb = NSPasteboard.general
             let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
                 var dict: [NSPasteboard.PasteboardType: Data] = [:]
