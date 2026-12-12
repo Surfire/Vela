@@ -7,6 +7,7 @@
 //!    `HostDisplaysUpdate`).
 //! 3. PC-to-PC `"primary"` default display target + per-host `preferred_display_target` preservation.
 
+use crate::viewer::client_conn::DisconnectKind;
 use crate::viewer::display_planner::{ViewerDisplayMode, ViewerDisplayTarget};
 use crate::viewer::saved_hosts::SavedHost;
 use std::collections::HashMap;
@@ -24,7 +25,11 @@ pub struct ViewerHostSlotState {
     pub host_os: String,
     pub is_connecting: bool,
     pub is_connected: bool,
+    pub is_disconnected: bool,
     pub is_standby: bool,
+    pub has_received_first_frame: bool,
+    pub disconnect_kind: Option<DisconnectKind>,
+    pub disconnect_reason: String,
     pub status_text: String,
 
     // Display target & v0.6 capability gating
@@ -67,8 +72,12 @@ impl ViewerHostSlotState {
             saved_host,
             is_connecting: true,
             is_connected: false,
+            is_disconnected: false,
             is_standby: false,
-            status_text: "正在建立 mTLS 1.3 QUIC 连接…".to_string(),
+            has_received_first_frame: false,
+            disconnect_kind: None,
+            disconnect_reason: String::new(),
+            status_text: "正在建立连接并验证配对权限…".to_string(),
             supports_display_target_and_pause: false,
             displays: Vec::new(),
             active_display_id,
@@ -111,6 +120,7 @@ pub struct ViewerSlotCommand {
 pub struct OpenSlotResult {
     pub slot_id: String,
     pub did_switch_existing: bool,
+    pub did_reopen_disconnected: bool,
     pub at_capacity: bool,
     pub commands: Vec<ViewerSlotCommand>,
 }
@@ -210,8 +220,8 @@ impl ViewerSessionPool {
         }
     }
 
-    /// Atomically checks whether `slot_id` is active and marks it connected under a single
-    /// `Mutex` acquisition, avoiding any re-entrant lock between state inspection and mutation.
+    /// Atomically checks whether `slot_id` is active and marks it connected (after `HelloAck`
+    /// peer confirmation) under a single `Mutex` acquisition.
     pub fn mark_slot_connected(
         &self,
         slot_id: &str,
@@ -223,8 +233,12 @@ impl ViewerSessionPool {
         let entry = g.slots.get_mut(slot_id)?;
         entry.is_connecting = false;
         entry.is_connected = true;
+        entry.is_disconnected = false;
+        entry.disconnect_kind = None;
+        entry.disconnect_reason.clear();
+        entry.has_received_first_frame = false;
         entry.is_likely_wan_route = is_likely_wan;
-        entry.status_text = format!("已连接 · {remote_label}");
+        entry.status_text = format!("已确认连接 · 等待首帧 · {remote_label}");
         entry.is_standby = !is_active;
         Some(SlotConnectedOutcome {
             is_active,
@@ -232,13 +246,115 @@ impl ViewerSessionPool {
         })
     }
 
+    /// Marks the active slot as having received and rendered real video frames, updating live
+    /// resolution/FPS telemetry under one lock.
+    pub fn mark_slot_media_stats(
+        &self,
+        slot_id: &str,
+        fps: u32,
+        width: u32,
+        height: u32,
+        codec_label: &str,
+        hw_accel: bool,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.slots.get_mut(slot_id) {
+            entry.live_fps = fps;
+            if width > 0 && height > 0 {
+                entry.has_received_first_frame = true;
+                entry.remote_video_size = (width, height);
+                let hw = if hw_accel { "HW" } else { "SW" };
+                entry.remote_resolution_text = format!("{width}x{height} · {codec_label} {hw}");
+                if entry.is_connected {
+                    entry.status_text = format!("已连接 · {width}x{height}");
+                }
+            }
+        }
+    }
+
+    /// Atomically transitions a slot into a visible disconnected/error state (without deleting it
+    /// from the viewer tab bar) so pairing rejection or transient network drops stay visible and
+    /// actionable. Returns `Some(is_active)` if the slot existed.
+    pub fn mark_slot_disconnected(
+        &self,
+        slot_id: &str,
+        kind: DisconnectKind,
+        reason: String,
+    ) -> Option<bool> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_active = g.active_id.as_deref() == Some(slot_id);
+        let entry = g.slots.get_mut(slot_id)?;
+        entry.is_connecting = false;
+        entry.is_connected = false;
+        entry.is_disconnected = true;
+        entry.is_standby = false;
+        entry.has_received_first_frame = false;
+        entry.live_fps = 0;
+        entry.live_rtt_ms = None;
+        entry.disconnect_kind = Some(kind);
+        entry.status_text = match kind {
+            DisconnectKind::PairingRejected => {
+                "配对被拒绝（配对码无效或已过期），请重新配对".to_string()
+            }
+            DisconnectKind::NetworkLost => "网络已中断 · 点击「重新连接」恢复".to_string(),
+            DisconnectKind::RemoteClosed => "远程主机已断开连接 · 可点击「重新连接」".to_string(),
+            DisconnectKind::UserRequested => "已断开连接".to_string(),
+        };
+        entry.disconnect_reason = reason;
+        Some(is_active)
+    }
+
+    /// Prepares a disconnected slot for in-place reconnection, returning its `SavedHost`.
+    pub fn mark_slot_reconnecting(&self, slot_id: &str) -> Option<SavedHost> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.slots.get_mut(slot_id)?;
+        entry.is_connecting = true;
+        entry.is_connected = false;
+        entry.is_disconnected = false;
+        entry.is_standby = false;
+        entry.has_received_first_frame = false;
+        entry.live_fps = 0;
+        entry.live_rtt_ms = None;
+        entry.disconnect_kind = None;
+        entry.disconnect_reason.clear();
+        entry.did_apply_initial_display_target = false;
+        entry.did_auto_correct_dpi = false;
+        entry.status_text = "正在重新连接并验证配对权限…".to_string();
+        Some(entry.saved_host.clone())
+    }
+
     pub fn open_slot(&self, host: SavedHost) -> OpenSlotResult {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing_id) = find_existing_slot_id(&g, &host) {
+            let was_disconnected = g.slots.get(&existing_id).is_some_and(|s| s.is_disconnected);
             let sw = switch_to_slot_locked(&mut g, &existing_id);
+            if was_disconnected && let Some(entry) = g.slots.get_mut(&existing_id) {
+                entry.saved_host = host;
+                entry.host_name = entry.saved_host.name.clone();
+                entry.is_connecting = true;
+                entry.is_connected = false;
+                entry.is_disconnected = false;
+                entry.is_standby = false;
+                entry.has_received_first_frame = false;
+                entry.live_fps = 0;
+                entry.live_rtt_ms = None;
+                entry.disconnect_kind = None;
+                entry.disconnect_reason.clear();
+                entry.did_apply_initial_display_target = false;
+                entry.did_auto_correct_dpi = false;
+                entry.status_text = "正在建立连接并验证配对权限…".to_string();
+                return OpenSlotResult {
+                    slot_id: existing_id,
+                    did_switch_existing: false,
+                    did_reopen_disconnected: true,
+                    at_capacity: false,
+                    commands: sw.commands,
+                };
+            }
             return OpenSlotResult {
                 slot_id: existing_id,
                 did_switch_existing: true,
+                did_reopen_disconnected: false,
                 at_capacity: false,
                 commands: sw.commands,
             };
@@ -248,6 +364,7 @@ impl ViewerSessionPool {
             return OpenSlotResult {
                 slot_id: g.active_id.clone().unwrap_or_default(),
                 did_switch_existing: false,
+                did_reopen_disconnected: false,
                 at_capacity: true,
                 commands: Vec::new(),
             };
@@ -281,6 +398,7 @@ impl ViewerSessionPool {
         OpenSlotResult {
             slot_id: id,
             did_switch_existing: false,
+            did_reopen_disconnected: false,
             at_capacity: false,
             commands: cmds,
         }
@@ -370,6 +488,8 @@ impl ViewerSessionPool {
         cmds
     }
 
+    /// Updates `saved_host` metadata on `slot_id` without renaming the runtime `slot_id` key, so
+    /// background media/control callbacks carrying `slot_id` stay aligned with `active_id`.
     pub fn reconcile_persisted_host(
         &self,
         slot_id: &str,
@@ -379,39 +499,23 @@ impl ViewerSessionPool {
         if !g.slots.contains_key(slot_id) {
             return (slot_id.to_string(), None);
         }
-        if saved_host.id == slot_id {
-            if let Some(entry) = g.slots.get_mut(slot_id) {
-                entry.saved_host = saved_host.clone();
-                if entry.host_name.is_empty() {
-                    entry.host_name = saved_host.name;
-                }
-            }
-            return (slot_id.to_string(), None);
-        }
-        if g.slots.contains_key(&saved_host.id) {
-            if let Some(entry) = g.slots.get_mut(slot_id) {
-                entry.saved_host = saved_host.clone();
-            }
-            return (slot_id.to_string(), Some(saved_host.id));
-        }
-
-        if let Some(mut entry) = g.slots.remove(slot_id) {
-            let new_id = saved_host.id.clone();
-            entry.id = new_id.clone();
+        let dup_id = g
+            .order
+            .iter()
+            .find(|id| {
+                id.as_str() != slot_id
+                    && g.slots
+                        .get(id.as_str())
+                        .is_some_and(|s| s.saved_host.id == saved_host.id)
+            })
+            .cloned();
+        if let Some(entry) = g.slots.get_mut(slot_id) {
             if entry.host_name.is_empty() {
                 entry.host_name = saved_host.name.clone();
             }
             entry.saved_host = saved_host;
-            g.slots.insert(new_id.clone(), entry);
-            if let Some(pos) = g.order.iter().position(|id| id == slot_id) {
-                g.order[pos] = new_id.clone();
-            }
-            if g.active_id.as_deref() == Some(slot_id) {
-                g.active_id = Some(new_id.clone());
-            }
-            return (new_id, None);
         }
-        (slot_id.to_string(), None)
+        (slot_id.to_string(), dup_id)
     }
 
     pub fn remove_slot(&self, slot_id: &str) -> RemoveSlotResult {
@@ -694,7 +798,7 @@ mod tests {
             assert!(s1.is_connected);
             assert!(!s1.is_standby);
             assert!(!s1.is_likely_wan_route);
-            assert_eq!(s1.status_text, "已连接 · 192.168.1.62:47890");
+            assert_eq!(s1.status_text, "已确认连接 · 等待首帧 · 192.168.1.62:47890");
 
             // 2. Open 2nd host, then switch back to 1st BEFORE 2nd finishes connecting -> 2nd
             //    connects while standby, verifying both active and standby branches under 1 lock.
