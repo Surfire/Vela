@@ -636,7 +636,10 @@ public final class InputAndAXEngine: @unchecked Sendable {
            let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.post(tap: .cgSessionEventTap)
         }
-        if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
+        // Use wheelCount: 1 for vertical-only scrolling to support standard mice
+        // wheelCount: 2 is for trackpads with both horizontal and vertical scrolling
+        let wheelCount = abs(dx) < 0.5 ? 1 : 2
+        if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: wheelCount, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
             scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: phaseSpec.scrollPhase)
             scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: phaseSpec.momentumPhase)
