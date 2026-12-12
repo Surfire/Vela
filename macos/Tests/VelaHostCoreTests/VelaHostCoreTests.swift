@@ -4315,4 +4315,33 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertGreaterThan(summary.2, 0, "Expected >0 Apple Silicon VideoToolbox decoded frames")
         XCTAssertEqual(summary.3, 0, "Expected 0 VideoToolbox decode errors")
     }
+
+    func testHostSessionControllerVideoBackpressureRequestsDebouncedIdrOnlyForDroppedReferenceFrames() {
+        // OK / Disconnected / InvalidArg -> never request IDR
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_OK, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_DISCONNECTED, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_INVALID_ARG, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+
+        // QueueFull on disposable non-reference frame (0x02) -> never break GOP with IDR
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x02, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+
+        // QueueFull on reference P-frame / IDR -> requests IDR, debounced for 250ms
+        XCTAssertTrue(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x00, nowUptime: 10.10, lastIdrRequestUptime: 10.0
+        ))
+        XCTAssertTrue(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x01, nowUptime: 10.30, lastIdrRequestUptime: 10.0
+        ))
+    }
 }

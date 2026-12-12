@@ -116,7 +116,7 @@ internal interface VelaNativeBridge {
 }
 
 /**
- * JNI bridge to shared Rust `libvela_ffi.so` (QUIC Stream-per-Frame, 1120B MTU,
+ * JNI bridge to shared Rust `libvela_ffi.so` (QUIC Stream-per-Frame, RFC 9000 1200B floor / PMTUD off,
  * TLS 1.3 SHA-256 pinning, Happy Eyeballs LAN/Tailscale concurrent connect).
  *
  * Handle safety:

@@ -8,8 +8,16 @@ use thiserror::Error;
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const DEFAULT_PORT: u16 = 47890;
 
-/// Safe QUIC UDP payload cap below double-tunnel MTU (5G IPv6 + FlClash TUN + Tailscale 1280B).
-pub const SAFE_QUIC_MAX_UDP_PAYLOAD: u16 = 1120;
+/// RFC 9000 §14 minimum QUIC UDP payload floor (1200 B).
+///
+/// Both `quinn-proto` and `noq-proto` clamp `initial_mtu` and `min_mtu` up to `1200`.
+/// Vela disables PMTUD (`mtu_discovery_config(None)`) so QUIC stays pinned at this 1200 B floor
+/// without probing larger datagrams that blackhole on 1280 B IPv6/VPN tunnels. Double-encapsulated
+/// paths whose inner UDP budget drops below 1200 B cannot carry standard QUIC directly.
+pub const QUIC_RFC9000_MIN_UDP_PAYLOAD: u16 = 1200;
+
+/// Backward-compatible alias for [`QUIC_RFC9000_MIN_UDP_PAYLOAD`] (`1200` B).
+pub const SAFE_QUIC_MAX_UDP_PAYLOAD: u16 = QUIC_RFC9000_MIN_UDP_PAYLOAD;
 
 /// First byte on unidirectional QUIC streams.
 #[repr(u8)]

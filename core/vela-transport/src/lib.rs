@@ -1,5 +1,5 @@
 //! QUIC Stream-per-Frame transport with:
-//! - Hard 1120B UDP payload cap (safe over 5G IPv6 + FlClash TUN + Tailscale 1280B MTU)
+//! - QUIC RFC 9000 1200B minimum UDP payload floor with PMTUD disabled (prevents probing >1200B over 1280B IPv6/VPN paths)
 //! - TLS 1.3 certificate SHA-256 fingerprint pinning (with TOFU first-pair support)
 //! - Happy Eyeballs concurrent LAN / Tailscale / pure-Rust `iroh` P2P endpoint racing
 //! - GOP-epoch fenced Stream-per-Frame video sender/receiver (zero broken reference chains)
@@ -27,7 +27,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
-    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD,
+    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD,
     StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_control, encode_control,
 };
 
@@ -541,8 +541,8 @@ fn create_client_udp_socket(
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
-    cfg.initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
-    cfg.min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
+    cfg.initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
+    cfg.min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.mtu_discovery_config(None);
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     cfg.initial_rtt(Duration::from_millis(15));
@@ -1358,9 +1358,56 @@ struct InFlightStream {
 
 #[derive(Default)]
 struct SendVideoState {
-    active_gop: u32,
-    stall_notified_gop: u32,
+    active_gop: Option<u32>,
+    stall_notified_gop: Option<u32>,
     in_flight: Vec<InFlightStream>,
+}
+
+impl SendVideoState {
+    fn evaluate_before_send(&mut self, header: &VideoFrameHeader, now: Instant) -> bool {
+        if header.is_keyframe() && self.active_gop.is_none_or(|cur| header.gop_id > cur) {
+            self.active_gop = Some(header.gop_id);
+            for item in &self.in_flight {
+                if item.gop_id < header.gop_id {
+                    item.abort_handle.abort();
+                }
+            }
+            self.in_flight.retain(|item| item.gop_id >= header.gop_id);
+            return false;
+        }
+        if self.active_gop.is_none() {
+            self.active_gop = Some(header.gop_id);
+        }
+
+        // Prune finished or stalled streams with strict GOP reference discipline:
+        // disposable frames are cancelled after 80ms; stalled reference frames (>200ms)
+        // request at most ONE new IDR per GOP instead of cascading bitrate drops.
+        let mut saw_ref_stall = false;
+        self.in_flight.retain(|item| {
+            if item.abort_handle.is_finished() {
+                return false;
+            }
+            let age_ms = now.duration_since(item.started_at).as_millis() as u64;
+            if item.is_disposable && age_ms > DISPOSABLE_FRAME_STALL_MS {
+                item.abort_handle.abort();
+                return false;
+            }
+            if !item.is_disposable && age_ms > REF_FRAME_STALL_MS {
+                saw_ref_stall = true;
+            }
+            true
+        });
+        if saw_ref_stall
+            && let Some(active) = self.active_gop
+            && self
+                .stall_notified_gop
+                .is_none_or(|notified| notified < active)
+        {
+            self.stall_notified_gop = Some(active);
+            return true;
+        }
+        false
+    }
 }
 
 /// RAII guard guaranteeing that any aborted/cancelled video `QuicSendStream` explicitly emits
@@ -1404,7 +1451,8 @@ impl Drop for ResetOnDropStream {
 /// Small bounded GOP-aware reorder buffer that heals minor Wi-Fi/QUIC uni-stream reordering
 /// (e.g. a small P-frame arriving 0.5ms ahead of a larger preceding frame) while ensuring:
 /// - Dropped disposable frames skip with **0ms stall** when stream reset is observed.
-/// - Any other missing frame times out after `VIDEO_REORDER_TIMEOUT` (12ms) instead of stalling
+/// - Any other missing frame times out after `compute_video_reorder_timeout(rtt)` (`3 * RTT`,
+///   clamped to `[80ms, 200ms]`, default `VIDEO_REORDER_TIMEOUT = 80ms`) instead of stalling
 ///   for 16 frames.
 #[derive(Default)]
 struct VideoReorderBuffer {
@@ -1577,7 +1625,7 @@ impl VideoReorderBuffer {
 
         // Either an out-of-order P-frame in the current GOP or a delta from a newer GOP that beat
         // its IDR by a fraction of a millisecond. Buffer briefly up to MAX_VIDEO_REORDER_FRAMES
-        // (and at most VIDEO_REORDER_TIMEOUT = 12ms).
+        // (and at most `compute_video_reorder_timeout(rtt)` in `[80ms, 200ms]`).
         self.buffered
             .insert((header.gop_id, header.frame_id), (header, payload));
         self.refresh_gap_timer(now);
@@ -2039,44 +2087,11 @@ impl VelaSession {
         header: VideoFrameHeader,
         payload: Bytes,
     ) -> Result<bool, TransportError> {
-        let mut needs_idr = false;
         let now = Instant::now();
-        {
+        let needs_idr = {
             let mut state = self.send_video_state.lock().await;
-            if header.is_keyframe() && header.gop_id > state.active_gop {
-                state.active_gop = header.gop_id;
-                // Abort any obsolete streams from older GOPs so they never block bandwidth.
-                for item in &state.in_flight {
-                    if item.gop_id < header.gop_id {
-                        item.abort_handle.abort();
-                    }
-                }
-                state.in_flight.retain(|item| item.gop_id >= header.gop_id);
-            } else {
-                // Prune finished or stalled streams with strict GOP reference discipline:
-                // disposable frames are cancelled after 80ms; stalled reference frames (>200ms)
-                // request at most ONE new IDR per GOP instead of cascading bitrate drops.
-                let mut saw_ref_stall = false;
-                state.in_flight.retain(|item| {
-                    if item.abort_handle.is_finished() {
-                        return false;
-                    }
-                    let age_ms = now.duration_since(item.started_at).as_millis() as u64;
-                    if item.is_disposable && age_ms > DISPOSABLE_FRAME_STALL_MS {
-                        item.abort_handle.abort();
-                        return false;
-                    }
-                    if !item.is_disposable && age_ms > REF_FRAME_STALL_MS {
-                        saw_ref_stall = true;
-                    }
-                    true
-                });
-                if saw_ref_stall && state.stall_notified_gop < state.active_gop {
-                    state.stall_notified_gop = state.active_gop;
-                    needs_idr = true;
-                }
-            }
-        }
+            state.evaluate_before_send(&header, now)
+        };
 
         let mut head = BytesMut::with_capacity(1 + VideoFrameHeader::WIRE_LEN);
         header.encode(&mut head);
@@ -3975,7 +3990,7 @@ mod tests {
     }
 
     #[test]
-    fn video_reorder_buffer_skips_disposable_in_0ms_and_times_out_in_12ms() {
+    fn video_reorder_buffer_skips_disposable_in_0ms_and_times_out_within_dynamic_window() {
         let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
             gop_id,
             frame_id,
@@ -4021,7 +4036,7 @@ mod tests {
         assert!(buf.pop_timed_out(t0 + Duration::from_millis(5)).is_none());
         let f5 = buf
             .pop_timed_out(t0 + VIDEO_REORDER_TIMEOUT)
-            .expect("12ms reorder timeout must release frame 5 without waiting 16 frames");
+            .expect("80ms min reorder timeout must release frame 5 without waiting 16 frames");
         assert_eq!(f5.0.frame_id, 5);
     }
 
@@ -4429,7 +4444,7 @@ mod tests {
         );
 
         // Part 2: Deterministic 300-frame chaos schedule through VideoReorderBuffer:
-        // out-of-order arrivals, disposable resets (0ms skip), reference losses (12ms timeout),
+        // out-of-order arrivals, disposable resets (0ms skip), reference losses (80–200ms timeout),
         // and GOP IDR fences (obsolete GOP frames dropped cleanly).
         let mut reorder = VideoReorderBuffer::default();
         let mut sim_t = Instant::now();
@@ -4683,5 +4698,140 @@ mod tests {
 
         client.close();
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_video_state_fences_gop_zero_and_throttles_idr_once_per_gop() {
+        let mut state = SendVideoState::default();
+        let t0 = Instant::now();
+        let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: frame_id as u64 * 8_333,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+
+        // First GOP starting at gop_id = 0 MUST initialize active_gop = Some(0)
+        assert!(!state.evaluate_before_send(&make(0, 0, VIDEO_FLAG_KEYFRAME), t0));
+        assert_eq!(state.active_gop, Some(0));
+
+        let stalled_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let stalled_abort = stalled_task.abort_handle();
+        state.in_flight.push(InFlightStream {
+            gop_id: 0,
+            is_disposable: false,
+            started_at: t0,
+            abort_handle: stalled_abort.clone(),
+        });
+
+        // After REF_FRAME_STALL_MS on gop_id = 0, MUST emit needs_idr exactly ONCE
+        let t_stalled = t0 + Duration::from_millis(REF_FRAME_STALL_MS + 10);
+        assert!(
+            state.evaluate_before_send(&make(0, 1, 0), t_stalled),
+            "gop_id == 0 reference stall MUST trigger needs_idr"
+        );
+        assert!(
+            !state.evaluate_before_send(&make(0, 2, 0), t_stalled + Duration::from_millis(10)),
+            "second stalled check in the same GOP MUST NOT storm IDR requests"
+        );
+
+        // New IDR with gop_id = 1 aborts obsolete gop 0 stream and re-arms IDR signaling
+        assert!(!state.evaluate_before_send(
+            &make(1, 3, VIDEO_FLAG_KEYFRAME),
+            t_stalled + Duration::from_millis(20)
+        ));
+        assert_eq!(state.active_gop, Some(1));
+        assert!(state.in_flight.is_empty());
+        let _ = stalled_task.await;
+    }
+
+    #[tokio::test]
+    async fn direct_quic_loopback_respects_rfc9000_1200b_floor_without_pmtud_expansion() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let host = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let via = relay.local_addr().unwrap();
+        let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let forward = tokio::spawn(async move {
+            let mut buf = [0u8; 65536];
+            let mut client_addr = None;
+            loop {
+                let Ok((n, src)) = relay.recv_from(&mut buf).await else {
+                    break;
+                };
+                let dst = if src == host {
+                    match client_addr {
+                        Some(addr) => addr,
+                        None => continue,
+                    }
+                } else {
+                    client_addr.get_or_insert(src);
+                    host
+                };
+                let _ = size_tx.send(n);
+                let _ = relay.send_to(&buf[..n], dst).await;
+            }
+        });
+
+        let payload_len = 96 * 1024;
+        let srv_task = tokio::spawn(async move {
+            let s = server.accept().await.unwrap();
+            let _ = s.recv_control().await.unwrap();
+            s.send_video_frame(
+                VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id: 1,
+                    pts_us: 1000,
+                    width: 1280,
+                    height: 720,
+                    codec: VideoCodec::Hevc,
+                    flags: VIDEO_FLAG_KEYFRAME,
+                },
+                Bytes::from(vec![0x5Au8; payload_len]),
+            )
+            .await
+            .unwrap();
+            (server, s)
+        });
+
+        let (client, _, _) = connect_race(&[via], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 77 })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ReceivedMedia::Video { payload, .. } => assert_eq!(payload.len(), payload_len),
+            other => panic!("expected video frame, got {other:?}"),
+        }
+
+        let (server, _srv_sess) = srv_task.await.unwrap();
+        let mut max_udp = 0usize;
+        let mut count = 0usize;
+        while let Ok(sz) = size_rx.try_recv() {
+            max_udp = max_udp.max(sz);
+            count += 1;
+        }
+        assert!(count > 50, "expected multi-packet video transfer");
+        assert_eq!(
+            max_udp,
+            usize::from(QUIC_RFC9000_MIN_UDP_PAYLOAD),
+            "PMTUD-disabled QUIC must stay pinned at the RFC 9000 1200B floor without expanding"
+        );
+        forward.abort();
+        client.close();
+        server.close();
     }
 }
