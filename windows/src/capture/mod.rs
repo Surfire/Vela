@@ -255,6 +255,10 @@ pub struct CaptureControl {
     target_bitrate_kbps: AtomicU32,
     force_keyframe_gen: AtomicU64,
     hide_cursor: AtomicBool,
+    dropped_disposable: AtomicU64,
+    dropped_reference: AtomicU64,
+    queue_full_events: AtomicU64,
+    measured_fps_x100: AtomicU32,
 }
 
 impl CaptureControl {
@@ -266,6 +270,10 @@ impl CaptureControl {
             target_bitrate_kbps: AtomicU32::new(initial_bitrate_kbps.clamp(2_000, 50_000)),
             force_keyframe_gen: AtomicU64::new(1),
             hide_cursor: AtomicBool::new(hide_cursor),
+            dropped_disposable: AtomicU64::new(0),
+            dropped_reference: AtomicU64::new(0),
+            queue_full_events: AtomicU64::new(0),
+            measured_fps_x100: AtomicU32::new(0),
         })
     }
 
@@ -319,6 +327,37 @@ impl CaptureControl {
 
     pub fn hide_cursor(&self) -> bool {
         self.hide_cursor.load(Ordering::Relaxed)
+    }
+
+    pub fn record_dropped_disposable(&self) {
+        self.dropped_disposable.fetch_add(1, Ordering::Relaxed);
+        self.queue_full_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dropped_reference(&self) {
+        self.dropped_reference.fetch_add(1, Ordering::Relaxed);
+        self.queue_full_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn take_drop_counters(&self) -> (u64, u64, u64) {
+        (
+            self.dropped_disposable.swap(0, Ordering::Relaxed),
+            self.dropped_reference.swap(0, Ordering::Relaxed),
+            self.queue_full_events.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_measured_fps(&self, fps: f64) {
+        let centi = if fps.is_finite() && fps > 0.0 {
+            (fps.clamp(0.0, 1000.0) * 100.0).round() as u32
+        } else {
+            0
+        };
+        self.measured_fps_x100.store(centi, Ordering::Relaxed);
+    }
+
+    pub fn measured_fps_x100(&self) -> u32 {
+        self.measured_fps_x100.load(Ordering::Relaxed)
     }
 }
 
@@ -847,8 +886,11 @@ pub fn spawn_capture_loop_with_still(
                                 std::time::Duration::from_millis(16),
                             ) {
                                 CaptureEnqueueOutcome::Sent => {}
-                                CaptureEnqueueOutcome::DroppedDisposable => {}
+                                CaptureEnqueueOutcome::DroppedDisposable => {
+                                    control.record_dropped_disposable();
+                                }
                                 CaptureEnqueueOutcome::DroppedReferenceNeedsIdr => {
+                                    control.record_dropped_reference();
                                     resume_force_kf = true;
                                 }
                                 CaptureEnqueueOutcome::InterruptedByControl => {
@@ -924,9 +966,11 @@ pub fn spawn_capture_loop_with_still(
                     if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
                         if stats_frames > 0 {
                             let secs = stats_window_start.elapsed().as_secs_f64();
+                            let measured_fps = stats_frames as f64 / secs;
+                            control.set_measured_fps(measured_fps);
                             tracing::debug!(
                                 "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
-                                stats_frames as f64 / secs,
+                                measured_fps,
                                 target_fps,
                                 last_bitrate_kbps,
                                 sent_frames,

@@ -304,6 +304,31 @@ impl ViewerSessionPool {
         Some(is_active)
     }
 
+    /// Cancels an in-flight connecting slot cleanly without deleting the tab, transitioning it
+    /// into a ready-to-retry `UserRequested` disconnected state. Returns `Some(is_active)` if the
+    /// slot existed and was connecting.
+    pub fn cancel_connecting_slot(&self, slot_id: &str) -> Option<bool> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_active = g.active_id.as_deref() == Some(slot_id);
+        let entry = g.slots.get_mut(slot_id)?;
+        if !entry.is_connecting {
+            return None;
+        }
+        entry.is_connecting = false;
+        entry.is_connected = false;
+        entry.is_disconnected = true;
+        entry.is_standby = false;
+        entry.has_received_first_frame = false;
+        entry.live_fps = 0;
+        entry.live_rtt_ms = None;
+        entry.disconnect_kind = Some(DisconnectKind::UserRequested);
+        entry.disconnect_reason.clear();
+        entry.did_apply_initial_display_target = false;
+        entry.did_auto_correct_dpi = false;
+        entry.status_text = "已取消连接 · 可点击「重新连接」重试".to_string();
+        Some(is_active)
+    }
+
     /// Prepares a disconnected slot for in-place reconnection, returning its `SavedHost`.
     pub fn mark_slot_reconnecting(&self, slot_id: &str) -> Option<SavedHost> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());

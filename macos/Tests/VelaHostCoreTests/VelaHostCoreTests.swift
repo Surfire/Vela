@@ -3298,6 +3298,327 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(resetSnap.pingProcessingUs, .empty)
     }
 
+    func testSessionTelemetryEnvOptInAndRedactedDiagnosticJSONExport() throws {
+        // 1. Env var parser defaults strictly to false and activates on VELA_DIAGNOSTICS=1/true
+        XCTAssertFalse(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: [:]))
+        XCTAssertFalse(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "0"]))
+        XCTAssertFalse(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "false"]))
+        XCTAssertTrue(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "1"]))
+        XCTAssertTrue(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "true"]))
+
+        // 2. HostSessionController defaults to disabled (zero hot-path recording)
+        let defaultCtrl = HostSessionController(environment: [:])
+        XCTAssertFalse(defaultCtrl.telemetry.isEnabled)
+        defaultCtrl.telemetry.recordEncode(durationUs: 1_800, byteCount: 32_768, timestampNs: 1_000_000_000)
+        defaultCtrl.telemetry.recordPingProcessing(durationUs: 220)
+        defaultCtrl.telemetry.recordDroppedFrame()
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: false)
+        defaultCtrl.telemetry.recordEncodeError()
+
+        let disabledReport = defaultCtrl.telemetry.diagnosticReport()
+        XCTAssertFalse(disabledReport.enabled)
+        XCTAssertEqual(disabledReport.encodedFrames, 0)
+        XCTAssertEqual(disabledReport.encodeErrors, 0)
+        XCTAssertEqual(disabledReport.droppedFrames, 0)
+        XCTAssertEqual(disabledReport.queueFullCount, 0)
+        XCTAssertEqual(disabledReport.encodeLatencyUs, .empty)
+        XCTAssertEqual(disabledReport.encodeLatencyHistogram.totalCount, 0)
+        XCTAssertEqual(disabledReport.pingProcessingHistogram.totalCount, 0)
+
+        // 3. Env opt-in enables telemetry automatically without any UI setting toggle
+        let envCtrl = HostSessionController(environment: ["VELA_DIAGNOSTICS": "1"])
+        XCTAssertTrue(envCtrl.telemetry.isEnabled)
+
+        // 4. Programmatic enable + deterministic 61 frames at 60 Hz (1.000s span) + backpressure counters
+        defaultCtrl.setDiagnosticsEnabled(true)
+        defaultCtrl.telemetry.setTargetRefreshHz(60)
+        let baseNs: UInt64 = 10_000_000_000
+        let frameStepNs: UInt64 = 1_000_000_000 / 60
+        for i in 0..<61 {
+            // Latency sweep 1_000..4_000 us in 50us increments
+            let latencyUs = UInt32(1_000 + i * 50)
+            let tsNs = baseNs + UInt64(i) * frameStepNs
+            defaultCtrl.telemetry.recordEncode(durationUs: latencyUs, byteCount: 16_000, timestampNs: tsNs)
+        }
+        for pingUs: UInt32 in [80, 180, 420, 950, 2_500] {
+            defaultCtrl.telemetry.recordPingProcessing(durationUs: pingUs)
+        }
+        defaultCtrl.telemetry.recordEncodeError()
+        defaultCtrl.telemetry.recordDroppedFrame()
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: false)
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: false)
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: true)
+
+        let jsonData = try defaultCtrl.exportDiagnosticJSON(prettyPrinted: true)
+        let jsonStr = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        let decoded = try JSONDecoder().decode(SessionTelemetryReport.self, from: jsonData)
+
+        XCTAssertEqual(decoded.schemaVersion, SessionTelemetryReport.currentSchemaVersion)
+        XCTAssertEqual(decoded.platform, "macos")
+        XCTAssertTrue(decoded.redacted)
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertEqual(decoded.targetRefreshHz, 60)
+        XCTAssertEqual(decoded.actualHz, 60.0, accuracy: 0.05)
+        XCTAssertEqual(decoded.sampleWindowMs, 999)
+        XCTAssertEqual(decoded.encodedFrames, 61)
+        XCTAssertEqual(decoded.encodeErrors, 1)
+        XCTAssertEqual(decoded.totalEncodedBytes, 61 * 16_000)
+        XCTAssertEqual(decoded.droppedFrames, 4) // 1 direct drop + 3 queue-full drops
+        XCTAssertEqual(decoded.droppedReferenceFrames, 2)
+        XCTAssertEqual(decoded.droppedDisposableFrames, 1)
+        XCTAssertEqual(decoded.queueFullCount, 3)
+
+        // Verify exact nearest-rank percentiles over 61 samples (1000..4000 step 50)
+        XCTAssertEqual(decoded.encodeLatencyUs.count, 61)
+        XCTAssertEqual(decoded.encodeLatencyUs.minUs, 1_000)
+        XCTAssertEqual(decoded.encodeLatencyUs.p50Us, 2_500) // rank ceil(0.50*61)=31 -> idx 30 -> 1000+1500
+        XCTAssertEqual(decoded.encodeLatencyUs.p95Us, 3_850) // rank ceil(0.95*61)=58 -> idx 57 -> 1000+2850
+        XCTAssertEqual(decoded.encodeLatencyUs.p99Us, 4_000) // rank ceil(0.99*61)=61 -> idx 60 -> 4000
+        XCTAssertEqual(decoded.encodeLatencyUs.maxUs, 4_000)
+
+        // Verify histogram totals equal exact sample counts
+        XCTAssertEqual(decoded.encodeLatencyHistogram.totalCount, 61)
+        XCTAssertEqual(decoded.encodeLatencyHistogram.buckets.reduce(0) { $0 + $1.count }, 61)
+        XCTAssertEqual(decoded.pingProcessingHistogram.totalCount, 5)
+        XCTAssertEqual(decoded.pingProcessingHistogram.buckets.reduce(0) { $0 + $1.count }, 5)
+
+        // Strictly zero PII / sensitive fields in JSON output
+        let rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let allowedKeys: Set<String> = [
+            "schema_version", "platform", "redacted", "enabled",
+            "target_refresh_hz", "actual_hz", "sample_window_ms",
+            "encoded_frames", "encode_errors", "total_encoded_bytes",
+            "dropped_frames", "dropped_reference_frames", "dropped_disposable_frames", "queue_full_count",
+            "encode_latency_us", "encode_latency_histogram",
+            "ping_processing_us", "ping_processing_histogram"
+        ]
+        XCTAssertEqual(Set(rawObj.keys), allowedKeys)
+        for forbidden in ["ip", "hostname", "host_name", "client_name", "pairing", "token", "fingerprint", "clipboard", "192.168.", "100.64."] {
+            XCTAssertFalse(jsonStr.lowercased().contains(forbidden), "Redacted telemetry JSON leaked sensitive term '\(forbidden)'")
+        }
+    }
+
+    func testCapturePipelineAnnexBSingleCopyBenchmarkAndByteEquivalence() {
+        // Synthesize a realistic 64 KiB HVCC 4-byte length-prefixed access unit with 4 NALUs (16 KiB each)
+        let naluCount = 4
+        let naluBodyBytes = 16 * 1024
+        var lengthPrefixed = [UInt8]()
+        lengthPrefixed.reserveCapacity(naluCount * (4 + naluBodyBytes))
+        for naluIdx in 0..<naluCount {
+            let len = UInt32(naluBodyBytes)
+            lengthPrefixed.append(UInt8((len >> 24) & 0xFF))
+            lengthPrefixed.append(UInt8((len >> 16) & 0xFF))
+            lengthPrefixed.append(UInt8((len >> 8) & 0xFF))
+            lengthPrefixed.append(UInt8(len & 0xFF))
+            for b in 0..<naluBodyBytes {
+                lengthPrefixed.append(UInt8((naluIdx * 37 + b) & 0xFF))
+            }
+        }
+        let vps: [UInt8] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60]
+        let sps: [UInt8] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90]
+        let pps: [UInt8] = [0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40]
+
+        final class BenchSink: @unchecked Sendable {
+            var totalBytes: Int = 0
+            var fnvHash: UInt64 = 14695981039346656037
+            var firstKeyframeBytes = Data()
+            var firstPFrameBytes = Data()
+            var lastFlags: UInt8 = 0
+            // Simulated downstream Rust FFI `Bytes::copy_from_slice` destination
+            var rustCopyDest = [UInt8](repeating: 0, count: 128 * 1024)
+
+            func consume(flags: UInt8, ptr: UnsafePointer<UInt8>, count: Int, captureSample: Bool, isKeyframe: Bool) {
+                lastFlags = flags
+                totalBytes &+= count
+                // Perform the single downstream FFI copy (`Bytes::copy_from_slice` equivalent)
+                rustCopyDest.withUnsafeMutableBufferPointer { dst in
+                    _ = memcpy(dst.baseAddress!, ptr, count)
+                }
+                // Lightweight spot-check hash over head/mid/tail bytes so optimizer cannot elide copy
+                if count >= 16 {
+                    let s0 = UInt64(rustCopyDest[0])
+                    let s1 = UInt64(rustCopyDest[4])
+                    let s2 = UInt64(rustCopyDest[count / 2])
+                    let s3 = UInt64(rustCopyDest[count - 1])
+                    fnvHash = (fnvHash ^ (s0 | (s1 << 8) | (s2 << 16) | (s3 << 24))) &* 1099511628211
+                }
+                if captureSample {
+                    if isKeyframe && firstKeyframeBytes.isEmpty {
+                        firstKeyframeBytes = Data(bytes: ptr, count: count)
+                    } else if !isKeyframe && firstPFrameBytes.isEmpty {
+                        firstPFrameBytes = Data(bytes: ptr, count: count)
+                    }
+                }
+            }
+        }
+
+        let copySink = BenchSink()
+        let directSink = BenchSink()
+
+        let copyPipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, flags, data in
+                let isKf = (flags & CapturePipeline.videoFlagKeyframe) != 0
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    copySink.consume(flags: flags, ptr: base, count: raw.count, captureSample: true, isKeyframe: isKf)
+                }
+            },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+
+        let directPipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideoBuffer: { _, _, _, _, _, _, flags, buf in
+                let isKf = (flags & CapturePipeline.videoFlagKeyframe) != 0
+                guard let base = buf.baseAddress else { return }
+                directSink.consume(flags: flags, ptr: base, count: buf.count, captureSample: true, isKeyframe: isKf)
+            },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+
+        let frameCount = 2_000
+        let rounds = 3
+        var copyTimesMs: [Double] = []
+        var directTimesMs: [Double] = []
+
+        lengthPrefixed.withUnsafeBufferPointer { auBuf in
+            vps.withUnsafeBufferPointer { vpsBuf in
+                sps.withUnsafeBufferPointer { spsBuf in
+                    pps.withUnsafeBufferPointer { ppsBuf in
+                        let psList = [vpsBuf, spsBuf, ppsBuf]
+                        let emptyPs: [UnsafeBufferPointer<UInt8>] = []
+
+                        // Warm up reusable buffers
+                        for i in 0..<50 {
+                            let isKf = (i == 0)
+                            let flags = (isKf ? CapturePipeline.videoFlagKeyframe : 0) | CapturePipeline.videoFlagTenBit
+                            copyPipeline.packAndDispatchLengthPrefixedNALUs(
+                                basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                parameterSets: isKf ? psList : emptyPs,
+                                gopId: 1, frameId: UInt32(i), ptsUs: UInt64(i) * 8333,
+                                width: 1920, height: 1080, codec: .hevc, flags: flags
+                            )
+                            directPipeline.packAndDispatchLengthPrefixedNALUs(
+                                basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                parameterSets: isKf ? psList : emptyPs,
+                                gopId: 1, frameId: UInt32(i), ptsUs: UInt64(i) * 8333,
+                                width: 1920, height: 1080, codec: .hevc, flags: flags
+                            )
+                        }
+
+                        // Reset counters after warmup
+                        copySink.totalBytes = 0
+                        copySink.fnvHash = 14695981039346656037
+                        directSink.totalBytes = 0
+                        directSink.fnvHash = 14695981039346656037
+
+                        for round in 0..<rounds {
+                            let runCopyFirst = (round % 2 == 0)
+                            let runCopy: () -> Double = {
+                                let t0 = DispatchTime.now().uptimeNanoseconds
+                                for i in 0..<frameCount {
+                                    let isKf = (i % 60 == 0)
+                                    let flags = (isKf ? CapturePipeline.videoFlagKeyframe : 0) | CapturePipeline.videoFlagTenBit
+                                    copyPipeline.packAndDispatchLengthPrefixedNALUs(
+                                        basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                        parameterSets: isKf ? psList : emptyPs,
+                                        gopId: UInt32(i / 60 + 1), frameId: UInt32(i + 1), ptsUs: UInt64(i) * 8333,
+                                        width: 1920, height: 1080, codec: .hevc, flags: flags
+                                    )
+                                }
+                                let t1 = DispatchTime.now().uptimeNanoseconds
+                                return Double(t1 - t0) / 1_000_000.0
+                            }
+                            let runDirect: () -> Double = {
+                                let t0 = DispatchTime.now().uptimeNanoseconds
+                                for i in 0..<frameCount {
+                                    let isKf = (i % 60 == 0)
+                                    let flags = (isKf ? CapturePipeline.videoFlagKeyframe : 0) | CapturePipeline.videoFlagTenBit
+                                    directPipeline.packAndDispatchLengthPrefixedNALUs(
+                                        basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                        parameterSets: isKf ? psList : emptyPs,
+                                        gopId: UInt32(i / 60 + 1), frameId: UInt32(i + 1), ptsUs: UInt64(i) * 8333,
+                                        width: 1920, height: 1080, codec: .hevc, flags: flags
+                                    )
+                                }
+                                let t1 = DispatchTime.now().uptimeNanoseconds
+                                return Double(t1 - t0) / 1_000_000.0
+                            }
+                            if runCopyFirst {
+                                copyTimesMs.append(runCopy())
+                                directTimesMs.append(runDirect())
+                            } else {
+                                directTimesMs.append(runDirect())
+                                copyTimesMs.append(runCopy())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact byte-for-byte & flag equivalence between legacy Data copy and direct buffer handoff
+        XCTAssertEqual(directSink.firstKeyframeBytes, copySink.firstKeyframeBytes)
+        XCTAssertEqual(directSink.firstPFrameBytes, copySink.firstPFrameBytes)
+        XCTAssertEqual(directSink.totalBytes, copySink.totalBytes)
+        XCTAssertEqual(directSink.fnvHash, copySink.fnvHash)
+        XCTAssertEqual(directSink.lastFlags, copySink.lastFlags)
+        XCTAssertEqual(directSink.firstPFrameBytes.count, lengthPrefixed.count)
+        XCTAssertEqual(Array(directSink.firstKeyframeBytes.prefix(4)), [0x00, 0x00, 0x00, 0x01])
+
+        // Verify concurrency safety under annexBLock across two simultaneous callers
+        let expectedPFrame = directSink.firstPFrameBytes
+        final class MismatchCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let concMismatch = MismatchCounter()
+        let concPipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideoBuffer: { _, _, _, _, _, _, _, buf in
+                guard buf.count == expectedPFrame.count, let base = buf.baseAddress else {
+                    concMismatch.increment()
+                    return
+                }
+                let ok = expectedPFrame.withUnsafeBytes { exp in
+                    memcmp(exp.baseAddress!, base, buf.count) == 0
+                }
+                if !ok {
+                    concMismatch.increment()
+                }
+            },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        let group = DispatchGroup()
+        let auCopy = lengthPrefixed
+        for t in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                auCopy.withUnsafeBufferPointer { auBuf in
+                    for i in 0..<200 {
+                        concPipeline.packAndDispatchLengthPrefixedNALUs(
+                            basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                            gopId: UInt32(t + 1), frameId: UInt32(i + 1), ptsUs: UInt64(i) * 8333,
+                            width: 1920, height: 1080, codec: .hevc, flags: CapturePipeline.videoFlagChroma444
+                        )
+                    }
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(concMismatch.get(), 0)
+
+        let medianCopyMs = copyTimesMs.sorted()[rounds / 2]
+        let medianDirectMs = directTimesMs.sorted()[rounds / 2]
+        let speedup = medianDirectMs > 0 ? (medianCopyMs / medianDirectMs) : 1.0
+        let savedPct = medianCopyMs > 0 ? ((medianCopyMs - medianDirectMs) / medianCopyMs * 100.0) : 0.0
+        print(String(
+            format: "[vela-bench] Annex-B %dx64KiB frames: copyPath=%.2fms directBufferPath=%.2fms speedup=%.2fx saved=%.1f%%",
+            frameCount, medianCopyMs, medianDirectMs, speedup, savedPct
+        ))
+    }
+
     // MARK: - Wave 3 Integration: Pairing Token, Ed25519 Manifest, ClientMic 0x08, Golden Vectors & Loopback
 
     func testPairingInfoWithPairingTokenAndRoundtripParse() throws {
@@ -4342,6 +4663,58 @@ final class VelaHostCoreTests: XCTestCase {
         ))
         XCTAssertTrue(HostSessionController.shouldRequestKeyframeForVideoSend(
             status: VELA_SEND_QUEUE_FULL, flags: 0x01, nowUptime: 10.30, lastIdrRequestUptime: 10.0
+        ))
+    }
+
+    func testCursorVisibilityGraceAndQuantizedDeltaAndHotSwitchDimensionGate() {
+        // Out-of-bounds cursor is never visible even if system cursor is visible or remote just moved.
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: true,
+            cursorInBounds: false,
+            elapsedSinceRemoteMotionNs: 1_000_000
+        ))
+
+        // Typing hides macOS cursor (`systemCursorVisible == false`): active remote pointer motion
+        // within the 2s grace window MUST keep authoritative cursor coordinates flowing!
+        XCTAssertTrue(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: 50_000_000
+        ))
+        XCTAssertTrue(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: CursorOverlayTracker.remoteMotionVisibilityGraceNs
+        ))
+        // Once remote pointer is idle beyond grace (e.g. fullscreen video playback), respect OS hide.
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: CursorOverlayTracker.remoteMotionVisibilityGraceNs + 1
+        ))
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: nil
+        ))
+
+        // Fractional non-zero pointer deltas quantize to non-zero CGEvent delta fields so macOS
+        // cancels `NSCursor.setHiddenUntilMouseMoves(true)`.
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.0), 0)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.25), 1)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-0.25), -1)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(12.6), 13)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-7.4), -7)
+
+        // Hot-switch dimension guard rejects residual pre-switch buffers with stale dimensions.
+        XCTAssertTrue(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 1056, bufferHeight: 2240, expectedWidth: 1056, expectedHeight: 2240
+        ))
+        XCTAssertFalse(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 3600, bufferHeight: 2338, expectedWidth: 1056, expectedHeight: 2240
+        ))
+        XCTAssertFalse(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 0, bufferHeight: 0, expectedWidth: 1056, expectedHeight: 2240
         ))
     }
 }

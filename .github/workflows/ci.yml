@@ -38,7 +38,7 @@ jobs:
           cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
           cargo test --manifest-path core/Cargo.toml --locked --workspace
 
-      - name: Verify scripts, design tokens, FFI header parity, version sync, and privacy scan
+      - name: Verify scripts, design tokens, site/UI gates, FFI header parity, version sync, and privacy scan
         run: |
           diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           sh -n scripts/package-macos-release.sh
@@ -47,6 +47,8 @@ jobs:
           python3 -B scripts/publish-update-feed.py --self-test
           python3 -B scripts/check-version-sync.py
           python3 -B scripts/check-design-tokens.py
+          python3 -B scripts/check-site-and-ui.py --require-node
+          python3 -B scripts/collect-baseline.py --self-test
           scripts/privacy-scan.sh
 
   verify-macos:

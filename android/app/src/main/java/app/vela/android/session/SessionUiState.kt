@@ -147,7 +147,8 @@ data class SessionHostSummary(
     val isActive: Boolean,
     val rttMs: Float = 0f,
     val activeDisplayId: String = "",
-    val supportsV06Controls: Boolean = false
+    val supportsV06Controls: Boolean = false,
+    val displays: List<HostDisplayOption> = emptyList()
 )
 
 /**
@@ -173,6 +174,7 @@ data class SessionUiState(
     val authRejected: Boolean = false,
     val liveFps: Int = 0,
     val liveStillActive: Boolean = false,
+    val hasReceivedFpsSample: Boolean = false,
     val thermalThrottled: Boolean = false,
     val transientToast: String? = null,
     val ambientBadgeText: String? = null,

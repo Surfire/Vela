@@ -33,6 +33,7 @@ final class VelaMenuBarViewModel: ObservableObject {
     @Published var qrImage: NSImage?
     @Published var feedbackText: String?
     @Published var isQRExpanded: Bool
+    @Published var isConnectionDetailsExpanded: Bool = false
     @Published var isPermissionsExpanded: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var isSendingFile: Bool = false
@@ -125,6 +126,9 @@ final class VelaMenuBarViewModel: ObservableObject {
                 self.connectedClient = client
                 if let client, !client.isEmpty {
                     self.defaults.set(true, forKey: Self.hasEverPairedKey)
+                    self.isQRExpanded = false
+                    self.pollPermissionsOnce()
+                    self.startPermissionPolling()
                 }
             }
         }
@@ -251,6 +255,22 @@ final class VelaMenuBarViewModel: ObservableObject {
         )
     }
 
+    var isConnected: Bool {
+        connectedClient.map { !$0.isEmpty } ?? false
+    }
+
+    var isConnectedMissingAccessibility: Bool {
+        isConnected && !hasAccessibility
+    }
+
+    var corePermissionsGranted: Bool {
+        hasScreenRecording && hasAccessibility
+    }
+
+    var missingCorePermissionCount: Int {
+        (hasScreenRecording ? 0 : 1) + (hasAccessibility ? 0 : 1)
+    }
+
     var allPermissionsGranted: Bool {
         hasScreenRecording && hasAccessibility && hasScreenSharing
     }
@@ -266,10 +286,13 @@ final class VelaMenuBarViewModel: ObservableObject {
     }
 
     var statusSummary: String {
+        if isConnectedMissingAccessibility {
+            return "等待开启辅助功能"
+        }
         if let client = connectedClient, !client.isEmpty {
             return "已连接 · \(client)"
         }
-        return "监听 UDP :\(port)"
+        return "等待扫码连接"
     }
 
     func refreshStatus() {
@@ -437,21 +460,30 @@ final class VelaMenuBarViewModel: ObservableObject {
                 needsScreenRecordingRelaunch = true
             }
         }
+        startPermissionPolling()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
     }
 
     func openAccessibilitySettings() {
+        startPermissionPolling()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
     }
 
     func openScreenSharingSettings() {
+        startPermissionPolling()
         if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    func stopControlling() {
+        controller?.disconnectActiveClient()
+        connectedClient = nil
+        showFeedback("已停止远程控制")
     }
 
     func returnAllWindows() {
@@ -554,9 +586,13 @@ struct VelaMenuBarPopoverView: View {
                     inlineFeedbackBanner(feedback)
                 }
 
-                pairingCard
-
-                systemReadinessCard
+                if model.isConnected {
+                    connectedSessionCard
+                    collapsedPairingWhileConnectedCard
+                } else {
+                    pairingCard
+                    systemReadinessCard
+                }
 
                 quickControlsRow
             }
@@ -574,6 +610,8 @@ struct VelaMenuBarPopoverView: View {
         .animation(VelaTheme.springSmooth, value: model.feedbackText)
         .animation(VelaTheme.springSmooth, value: model.missingPermissionCount)
         .animation(VelaTheme.springSmooth, value: model.needsScreenRecordingRelaunch)
+        .animation(VelaTheme.springSmooth, value: model.isQRExpanded)
+        .animation(VelaTheme.springSmooth, value: model.isConnectionDetailsExpanded)
         .background(
             GeometryReader { proxy in
                 Color.clear
@@ -608,12 +646,12 @@ struct VelaMenuBarPopoverView: View {
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(model.connectedClient != nil ? palette.green : palette.accent)
+                        .fill(headerStatusDotColor)
                         .frame(width: 6, height: 6)
 
-                    Text(model.statusSummary)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(model.connectedClient != nil ? palette.green : palette.inkSecondary)
+                    Text(headerStatusText)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(headerStatusTextColor)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -642,6 +680,39 @@ struct VelaMenuBarPopoverView: View {
         .background(palette.sidebarBg)
     }
 
+    private var headerStatusDotColor: Color {
+        if model.isConnectedMissingAccessibility || (model.isConnected && !model.hasScreenRecording) {
+            return palette.amber
+        }
+        if model.isConnected {
+            return palette.green
+        }
+        return palette.accent
+    }
+
+    private var headerStatusTextColor: Color {
+        if model.isConnectedMissingAccessibility || (model.isConnected && !model.hasScreenRecording) {
+            return palette.amber
+        }
+        if model.isConnected {
+            return palette.green
+        }
+        return palette.inkSecondary
+    }
+
+    private var headerStatusText: String {
+        if model.isConnectedMissingAccessibility {
+            return "需开启辅助功能"
+        }
+        if model.isConnected && !model.hasScreenRecording {
+            return "需开启屏幕录制"
+        }
+        if model.isConnected {
+            return "远程控制中"
+        }
+        return "等待扫码连接"
+    }
+
     private func inlineFeedbackBanner(_ text: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
@@ -657,142 +728,388 @@ struct VelaMenuBarPopoverView: View {
         .background(palette.greenSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    // MARK: - Pairing Card
+    // MARK: - Connected Unified Status Card
 
-    private var pairingCard: some View {
-        VelaEditorialCard(
-            title: "连接与配对",
-            icon: "qrcode",
-            padding: 12,
-            trailing: {
-                HStack(spacing: 5) {
-                    if !model.lanIp.isEmpty {
-                        VelaStatusPill(text: "局域网", tone: .green, showDot: true)
-                    }
-                    if !model.tailscaleIp.isEmpty {
-                        VelaStatusPill(text: "Tailscale 异地就绪", tone: .accent, icon: "globe")
-                    } else {
-                        VelaStatusPill(text: "仅限局域网", tone: .neutral)
-                    }
-                }
-            }
-        ) {
-            VStack(alignment: .leading, spacing: 9) {
-                // Compact live address strip
-                VStack(spacing: 4) {
-                    addressLine(label: "LAN", value: model.lanIp.isEmpty ? "未检测到" : model.lanIp)
-                    if !model.tailscaleIp.isEmpty {
-                        addressLine(label: "TS", value: model.tailscaleIp)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6.5)
-                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    private var connectedSessionCard: some View {
+        let clientName = model.connectedClient ?? "已连接设备"
+        return VelaEditorialCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "iphone.gen3")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(model.corePermissionsGranted ? palette.green : palette.amber)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            model.corePermissionsGranted ? palette.greenSoft : palette.amberSoft,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
 
-                // Collapsible QR drawer
-                if model.isQRExpanded {
-                    VStack(spacing: 7) {
-                        if let qr = model.qrImage {
-                            Image(nsImage: qr)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 128, height: 128)
-                                .padding(7)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(palette.wellBorder, lineWidth: 1)
-                                )
-                        } else {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(palette.wellBg)
-                                .frame(width: 142, height: 142)
-                                .overlay(
-                                    Text("二维码不可用")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(palette.inkTertiary)
-                                )
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(clientName)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(palette.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(model.corePermissionsGranted ? "画面与键鼠控制已就绪" : "当前连接设备")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(palette.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        model.stopControlling()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("停止控制")
+                                .font(.system(size: 11, weight: .semibold))
                         }
+                        .foregroundStyle(palette.red)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(palette.redSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
 
-                        HStack(spacing: 5) {
-                            Text("指纹")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.inkTertiary)
-                            Text(model.shortFingerprint)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(palette.inkSecondary)
-                            if model.isBonjourPublished {
-                                Text("· mDNS")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(palette.accent)
+                if !model.hasAccessibility {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "hand.raised.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.amber)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("画面已连接，开启辅助功能后可控制")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.inkPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("授权后返回此窗口将自动检测并生效。")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(palette.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-
-                        Text("一次性配对凭证，配对后自动刷新；请勿截屏分享")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(palette.amber)
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.amberSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                         Button {
-                            model.rotatePairingToken()
+                            model.openAccessibilitySettings()
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                Text("刷新配对码（旧码立即失效）")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                            HStack(spacing: 5) {
+                                Image(systemName: "accessibility")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("开启辅助功能")
+                                    .font(.system(size: 12, weight: .semibold))
                             }
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
-                            .background(palette.accentSoft, in: Capsule())
+                            .foregroundStyle(palette.primaryCtaInk)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7.5)
+                            .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        if !model.hasScreenRecording {
+                            permissionRow(title: "同时需要开启「屏幕录制」", granted: false, action: model.openScreenRecordingSettings)
+                        }
+                    }
+                } else if !model.hasScreenRecording {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "rectangle.dashed.badge.record")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.amber)
+                                .padding(.top, 1)
+                            Text("设备已连接，开启屏幕录制后即可传输画面")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.amberSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        Button {
+                            model.openScreenRecordingSettings()
+                        } label: {
+                            Text("开启屏幕录制")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.primaryCtaInk)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7.5)
+                                .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 2)
-                }
-
-                // Action buttons: toggle QR + copy pairing code
-                HStack(spacing: 7) {
+                } else {
                     Button {
-                        withAnimation(VelaTheme.springSmooth) {
-                            model.isQRExpanded.toggle()
-                        }
+                        model.sendFileToPhone()
                     } label: {
-                        HStack(spacing: 4.5) {
-                            Image(systemName: model.isQRExpanded ? "chevron.up" : "qrcode")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(model.isQRExpanded ? "收起二维码" : "配对二维码")
-                                .font(.system(size: 11.5, weight: .medium))
+                        HStack(spacing: 6) {
+                            if model.isSendingFile {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                            }
+                            Text(model.isSendingFile ? "正在校验并发送…" : "发送文件到手机…")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
                         }
-                        .foregroundStyle(palette.inkPrimary)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .padding(.vertical, 7)
+                        .padding(.horizontal, 10)
+                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(palette.wellBorder, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
-
-                    Button {
-                        model.copyPairingJSON()
-                    } label: {
-                        HStack(spacing: 4.5) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("复制配对码")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundStyle(palette.primaryCtaInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+                    .disabled(model.isSendingFile)
                 }
+
+                if model.needsScreenRecordingRelaunch {
+                    VelaHairline()
+                    screenRecordingRelaunchBanner
+                }
+            }
+        }
+    }
+
+    private var collapsedPairingWhileConnectedCard: some View {
+        VelaEditorialCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 9) {
+                Button {
+                    withAnimation(VelaTheme.springSmooth) {
+                        model.isQRExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.inkSecondary)
+                        Text("配对新设备与连接详情")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                        Spacer(minLength: 4)
+                        Image(systemName: model.isQRExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if model.isQRExpanded {
+                    VelaHairline()
+                    qrScanRow
+                    pairingSecondaryActionsRow
+                    VelaHairline()
+                    connectionDetailsDisclosure
+                }
+            }
+        }
+    }
+
+    // MARK: - Pairing Card (First-Time / Idle)
+
+    private var pairingCard: some View {
+        VelaEditorialCard(
+            title: "配对设备",
+            icon: "qrcode",
+            padding: 12,
+            trailing: {
+                if !model.tailscaleIp.isEmpty {
+                    VelaStatusPill(text: "异地就绪", tone: .accent, icon: "globe")
+                } else if !model.lanIp.isEmpty {
+                    VelaStatusPill(text: "局域网就绪", tone: .green, showDot: true)
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                if model.isQRExpanded {
+                    qrScanRow
+                }
+
+                pairingSecondaryActionsRow
+
+                VelaHairline()
+
+                connectionDetailsDisclosure
+            }
+        }
+    }
+
+    private var qrScanRow: some View {
+        HStack(alignment: .center, spacing: 12) {
+            if let qr = model.qrImage {
+                Image(nsImage: qr)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 112, height: 112)
+                    .padding(6)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(palette.wellBorder, lineWidth: 1)
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(palette.wellBg)
+                    .frame(width: 124, height: 124)
+                    .overlay(
+                        Text("二维码不可用")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("用手机上的 Vela 扫码")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(palette.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("一次性配对凭证，配对后自动刷新；请勿截屏分享。")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    model.rotatePairingToken()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("刷新配对码")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(palette.accentSoft, in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("刷新配对码，旧二维码立即失效（已配对设备不受影响）")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var pairingSecondaryActionsRow: some View {
+        HStack(spacing: 7) {
+            Button {
+                withAnimation(VelaTheme.springSmooth) {
+                    model.isQRExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 4.5) {
+                    Image(systemName: model.isQRExpanded ? "chevron.up" : "qrcode")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(model.isQRExpanded ? "收起二维码" : "展开二维码")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(palette.inkPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(palette.wellBorder, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                model.copyPairingJSON()
+            } label: {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("复制配对码")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(palette.inkPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(palette.wellBorder, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var connectionDetailsDisclosure: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Button {
+                withAnimation(VelaTheme.springSmooth) {
+                    model.isConnectionDetailsExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "network")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.inkTertiary)
+                    Text("连接详情")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.inkSecondary)
+                    Spacer(minLength: 4)
+                    Text(model.isConnectionDetailsExpanded ? "收起" : "端口、IP 与指纹")
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.inkTertiary)
+                    Image(systemName: model.isConnectionDetailsExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.inkTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if model.isConnectionDetailsExpanded {
+                VStack(spacing: 4.5) {
+                    addressLine(label: "UDP", value: ":\(model.port)\(model.isBonjourPublished ? " · mDNS 已广播" : "")")
+                    addressLine(label: "LAN", value: model.lanIp.isEmpty ? "未检测到" : model.lanIp)
+                    if !model.tailscaleIp.isEmpty {
+                        addressLine(label: "TS", value: model.tailscaleIp)
+                    }
+                    HStack(spacing: 6) {
+                        Text("指纹")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.inkTertiary)
+                            .frame(width: 28, alignment: .leading)
+                        Text(model.shortFingerprint)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(palette.inkPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            model.copyFingerprint()
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10))
+                                .foregroundStyle(palette.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("复制完整 SHA-256 证书指纹")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
@@ -802,20 +1119,21 @@ struct VelaMenuBarPopoverView: View {
             Text(label)
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(palette.inkTertiary)
-                .frame(width: 26, alignment: .leading)
+                .frame(width: 28, alignment: .leading)
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(palette.inkPrimary)
                 .lineLimit(1)
+                .truncationMode(.middle)
             Spacer(minLength: 0)
         }
     }
 
-    // MARK: - System Readiness Card
+    // MARK: - System Readiness Card (Unconnected)
 
     private var systemReadinessCard: some View {
         VelaEditorialCard(padding: 12) {
-            if model.allPermissionsGranted {
+            if model.corePermissionsGranted {
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
                         withAnimation(VelaTheme.springSmooth) {
@@ -826,11 +1144,11 @@ struct VelaMenuBarPopoverView: View {
                             Image(systemName: "checkmark.shield.fill")
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.green)
-                            Text("系统权限全部就绪")
+                            Text("系统权限已就绪")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
                             Spacer(minLength: 4)
-                            Text("3/3")
+                            Text("2/2")
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(palette.green)
                                 .padding(.horizontal, 6.5)
@@ -848,7 +1166,8 @@ struct VelaMenuBarPopoverView: View {
                         VelaHairline()
                         permissionRow(title: "屏幕录制", granted: true, action: model.openScreenRecordingSettings)
                         permissionRow(title: "辅助功能", granted: true, action: model.openAccessibilitySettings)
-                        permissionRow(title: "屏幕共享（远程解锁）", granted: true, action: model.openScreenSharingSettings)
+                        VelaHairline()
+                        contextualScreenSharingRow
                     }
                     if model.needsScreenRecordingRelaunch {
                         VelaHairline()
@@ -861,12 +1180,12 @@ struct VelaMenuBarPopoverView: View {
                         Image(systemName: "exclamationmark.shield.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.amber)
-                        Text("系统权限待开启")
+                        Text("核心权限待开启")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.inkPrimary)
                         Spacer(minLength: 4)
                         VelaStatusPill(
-                            text: "缺 \(model.missingPermissionCount) 项",
+                            text: "缺 \(model.missingCorePermissionCount) 项",
                             tone: .amber
                         )
                     }
@@ -879,14 +1198,43 @@ struct VelaMenuBarPopoverView: View {
                     if !model.hasAccessibility {
                         permissionRow(title: "辅助功能", granted: false, action: model.openAccessibilitySettings)
                     }
-                    if !model.hasScreenSharing {
-                        permissionRow(title: "屏幕共享（远程解锁）", granted: false, action: model.openScreenSharingSettings)
-                    }
                     if model.needsScreenRecordingRelaunch {
                         VelaHairline()
                         screenRecordingRelaunchBanner
                     }
                 }
+            }
+        }
+    }
+
+    private var contextualScreenSharingRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "lock.open.display")
+                .font(.system(size: 10.5))
+                .foregroundStyle(model.hasScreenSharing ? palette.green : palette.inkTertiary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("屏幕共享（按需）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                Text("仅锁屏后远程解锁时需要")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(palette.inkTertiary)
+            }
+            Spacer(minLength: 4)
+            if model.hasScreenSharing {
+                Text("已开启")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.green)
+            } else {
+                Button("设置") {
+                    model.openScreenSharingSettings()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
     }
@@ -948,44 +1296,11 @@ struct VelaMenuBarPopoverView: View {
 
     private var quickControlsRow: some View {
         VStack(spacing: 8) {
-            if model.connectedClient != nil {
-                Button {
-                    model.sendFileToPhone()
-                } label: {
-                    HStack(spacing: 6) {
-                        if model.isSendingFile {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "paperplane.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                        }
-                        Text(model.isSendingFile ? "正在计算校验并发送…" : "发送文件到手机…")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.inkPrimary)
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(palette.inkTertiary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7.5)
-                    .padding(.horizontal, 10)
-                    .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(palette.cardBorder, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(model.isSendingFile)
-            }
-
             HStack(spacing: 8) {
                 quickActionButton(title: "归位已拉入窗口", icon: "macwindow.on.rectangle") {
                     model.returnAllWindows()
                 }
-                quickActionButton(title: "回收虚拟副屏", icon: "display.trianglebadge.exclamationmark") {
+                quickActionButton(title: "回收虚拟副屏", icon: "rectangle.on.rectangle.slash") {
                     model.teardownVirtualDisplay()
                 }
             }
@@ -1162,10 +1477,19 @@ final class VelaMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDe
         popover.contentSize = NSSize(width: 340, height: 470)
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.pollPermissionsOnce()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         model.stopPermissionPolling()
         bonjour.stop()
         controller.stop()
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        model.pollPermissionsOnce()
+        model.startPermissionPolling()
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -1272,18 +1596,18 @@ enum VelaUIPreviewRenderer {
             outputURL: outputDir.appendingPathComponent("popover_dark.png")
         )
 
-        // 3. About Light (640x480 Settings window on "关于 Vela" tab with 72pt emblem + colophon)
-        let aboutNav = VelaSettingsNavigationState(selectedTab: .about)
+        // 3. Settings Light (660x516 Settings window on "通用" tab with warm paper sidebar + cards)
+        let settingsLightNav = VelaSettingsNavigationState(selectedTab: .general)
         try renderSnapshot(
-            view: VelaSettingsRootView(model: popoverLightModel, navigation: aboutNav, embedInScrollView: false)
+            view: VelaSettingsRootView(model: popoverLightModel, navigation: settingsLightNav, embedInScrollView: false)
                 .environment(\.colorScheme, .light),
-            outputURL: outputDir.appendingPathComponent("about_light.png")
+            outputURL: outputDir.appendingPathComponent("settings_light.png")
         )
 
-        // 4. Settings Dark (640x480 Settings window on "通用" tab with dark sidebar + cards)
-        let settingsNav = VelaSettingsNavigationState(selectedTab: .general)
+        // 4. Settings Dark (660x516 Settings window on "通用" tab with dark sidebar + cards)
+        let settingsDarkNav = VelaSettingsNavigationState(selectedTab: .general)
         try renderSnapshot(
-            view: VelaSettingsRootView(model: popoverDarkModel, navigation: settingsNav, embedInScrollView: false)
+            view: VelaSettingsRootView(model: popoverDarkModel, navigation: settingsDarkNav, embedInScrollView: false)
                 .environment(\.colorScheme, .dark),
             outputURL: outputDir.appendingPathComponent("settings_dark.png")
         )

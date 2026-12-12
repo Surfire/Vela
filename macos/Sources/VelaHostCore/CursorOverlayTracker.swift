@@ -208,6 +208,24 @@ public final class CursorOverlayTracker: @unchecked Sendable {
     private static let activePollIntervalNs: UInt64 = 8_333_333 // ~120Hz (8.33ms)
     private static let idlePollIntervalNs: UInt64 = 100_000_000 // 10Hz idle backoff
     private static let idleBackoffThresholdTicks: Int = 30 // ~250ms without motion
+    /// Keep publishing authoritative cursor coordinates for 2s after active remote pointer motion
+    /// even if macOS temporarily keeps `CGCursorIsVisible() == 0` after keyboard input (`setHiddenUntilMouseMoves`).
+    public static let remoteMotionVisibilityGraceNs: UInt64 = 2_000_000_000
+
+    /// Pure visibility resolver preventing post-typing `CGCursorIsVisible() == 0` stalls from cutting off
+    /// authoritative cursor coordinates while the remote user is actively moving the pointer.
+    public static func resolveCursorVisibility(
+        systemCursorVisible: Bool,
+        cursorInBounds: Bool,
+        elapsedSinceRemoteMotionNs: UInt64?
+    ) -> Bool {
+        guard cursorInBounds else { return false }
+        if systemCursorVisible { return true }
+        if let elapsed = elapsedSinceRemoteMotionNs, elapsed <= remoteMotionVisibilityGraceNs {
+            return true
+        }
+        return false
+    }
 
     private let pollQueue = DispatchQueue(label: "app.vela.cursor.tracker", qos: .userInteractive)
     private let lock = NSLock()
@@ -225,6 +243,7 @@ public final class CursorOverlayTracker: @unchecked Sendable {
     private var tickCount: UInt64 = 0
     private var consecutiveIdleTicks: Int = 0
     private var isBackedOff: Bool = false
+    private var lastRemotePointerMotionNs: UInt64 = 0
 
     // Latest shape snapshot sampled safely on MainActor
     private var latestShape: CachedCursorShape?
@@ -333,6 +352,7 @@ public final class CursorOverlayTracker: @unchecked Sendable {
             self.tickCount = 0
             self.consecutiveIdleTicks = 0
             self.isBackedOff = false
+            self.lastRemotePointerMotionNs = 0
             let initialSeed = _velaCGSCurrentCursorSeed()
             self.lastObservedCursorSeed = initialSeed
             self.requestShapeRefreshIfNeeded(seed: initialSeed)
@@ -376,8 +396,11 @@ public final class CursorOverlayTracker: @unchecked Sendable {
     public func notifyPointerMoved() {
         let running = lock.withLock { isRunning }
         guard running else { return }
+        let motionNs = DispatchTime.now().uptimeNanoseconds
         pollQueue.async { [weak self] in
-            self?.pollTick(forceActiveCadence: true)
+            guard let self else { return }
+            self.lastRemotePointerMotionNs = motionNs
+            self.pollTick(forceActiveCadence: true)
         }
     }
 
@@ -439,7 +462,16 @@ public final class CursorOverlayTracker: @unchecked Sendable {
 
         let bounds = boundsProvider()
         let systemCursorVisible = _velaCGCursorIsVisible() != 0
-        let visible = systemCursorVisible && bounds.width > 0 && bounds.height > 0 && bounds.contains(loc)
+        let inBounds = bounds.width > 0 && bounds.height > 0 && bounds.contains(loc)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let elapsedRemoteNs: UInt64? = (lastRemotePointerMotionNs > 0 && nowNs >= lastRemotePointerMotionNs)
+            ? (nowNs - lastRemotePointerMotionNs)
+            : nil
+        let visible = Self.resolveCursorVisibility(
+            systemCursorVisible: systemCursorVisible,
+            cursorInBounds: inBounds,
+            elapsedSinceRemoteMotionNs: elapsedRemoteNs
+        )
         let xNorm: Float
         let yNorm: Float
         if visible {

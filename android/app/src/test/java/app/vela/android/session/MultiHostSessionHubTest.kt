@@ -625,6 +625,95 @@ class MultiHostSessionHubTest {
         assertNull(tr.attachedSurface)
     }
 
+    @Test
+    fun summariesCarryStandbyV06DisplaysAndCrossHostDisplayJumpOrdersWireBeforeResume() {
+        val (hub, transports) = createHub()
+        val surface = "surface-main"
+        val portrait = VirtualDisplayOrientationSpec(isPortrait = true, pixelWidth = 1260, pixelHeight = 2800, scale = 3)
+        val landscape = VirtualDisplayOrientationSpec(isPortrait = false, pixelWidth = 2800, pixelHeight = 1260, scale = 3)
+
+        // 1. Connect Mac v0.6 on "primary" (with portrait virtual spec synced earlier)
+        hub.openOrGetSlot(
+            HostSessionSpec("mac-1", "MacBook Pro", "macos", preferredDisplayTarget = "primary"),
+            initialAudioEnabled = true,
+            makeActive = true
+        )
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-1")
+        hub.recordSyncedVirtualSpec("mac-1", portrait)
+        hub.onHostCapabilities("mac-1", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "primary"))
+
+        // 2. Connect legacy v0.5 Windows and switch to it -> Mac enters WARM_STANDBY
+        hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = true)
+        hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-1")
+        hub.onHostCapabilities("win-1", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = false)
+
+        // Summaries MUST keep Mac's 3 live displays while Windows is active
+        val summaries = hub.buildHostSummaries(emptyList())
+        assertEquals(2, summaries.size)
+        assertEquals("win-1", summaries[0].hostId)
+        assertTrue(summaries[0].displays.isEmpty())
+        assertEquals("mac-1", summaries[1].hostId)
+        assertEquals(HostSlotStatus.WARM_STANDBY, summaries[1].status)
+        assertTrue(summaries[1].supportsV06Controls)
+        assertEquals(listOf("virtual", "primary", "physical:2"), summaries[1].displays.map { it.id })
+
+        // 3. 1-step cross-host jump from Windows directly to Mac's "virtual" while phone is Landscape:
+        //    MUST attach surface -> SetOrientation(landscape) -> DisplayTargetControl(virtual) -> VideoStreamControl(false) -> AudioControl(true)
+        val macTr = transports["mac-1"]!!
+        macTr.events.clear()
+        val jumpToVirtual = hub.switchToHost(
+            targetHostId = "mac-1",
+            currentSurface = surface,
+            targetDisplayId = "virtual",
+            desiredVirtualSpec = landscape,
+            orientationLocked = false
+        )
+        assertNotNull(jumpToVirtual)
+        assertTrue(jumpToVirtual!!.switched)
+        assertEquals("virtual", jumpToVirtual.switchedDisplayTarget)
+        assertEquals("virtual", hub.getSlot("mac-1")!!.activeDisplayId)
+        assertEquals(
+            listOf(
+                "attach:$surface",
+                "orientation:landscape:2800x1260@3x",
+                "display_target:virtual",
+                "video_paused:false",
+                "audio:true"
+            ),
+            macTr.events
+        )
+
+        // 4. Switch to Windows and jump back to Mac's SAME display ("virtual"):
+        //    MUST take warm-resume IDR fast path with ZERO redundant DisplayTargetControl
+        hub.switchToHost("win-1", currentSurface = surface)
+        macTr.events.clear()
+        val jumpSameDisplay = hub.switchToHost(
+            targetHostId = "mac-1",
+            currentSurface = surface,
+            targetDisplayId = "virtual",
+            desiredVirtualSpec = landscape,
+            orientationLocked = false
+        )
+        assertNotNull(jumpSameDisplay)
+        assertTrue(jumpSameDisplay!!.switched)
+        assertNull(jumpSameDisplay.switchedDisplayTarget)
+        assertEquals(
+            listOf("attach:$surface", "video_paused:false", "audio:true"),
+            macTr.events
+        )
+
+        // 5. Disconnect standby Mac -> summaries must immediately clear stale displays
+        hub.switchToHost("win-1", currentSurface = surface)
+        hub.onSlotDisconnected("mac-1")
+        val afterDisconnect = hub.buildHostSummaries(emptyList())
+        val macSummary = afterDisconnect.first { it.hostId == "mac-1" }
+        assertEquals(HostSlotStatus.DISCONNECTED, macSummary.status)
+        assertTrue(macSummary.displays.isEmpty())
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
         override fun getAll(): MutableMap<String, *> = HashMap(data)

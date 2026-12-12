@@ -22,6 +22,7 @@
   <a href="README.en.md">English</a> ·
   <a href="https://surfire.github.io/Vela/">官网主页与概念短片</a> ·
   <a href="docs/ARCHITECTURE.md">架构设计</a> ·
+  <a href="docs/VERIFICATION_MATRIX.md">验证矩阵</a> ·
   <a href="docs/RELEASING.md">发布指南</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
@@ -38,16 +39,24 @@
 
 ---
 
-## 30 秒快速上手
+## 30 秒按场景上手（先选角色，再装对应端）
 
-| 场景 | Vela 立刻为你搞定 |
+| 使用场景 | 控制端 → 被控端 | 核心能力与适用条件 | 推荐版本通道 |
+| :--- | :--- | :--- | :--- |
+| **手机控电脑** | Android 10+ 手机 → macOS / Windows | 默认按手机比例生成不黑屏虚拟副屏、横竖屏原位切换、国产中文输入法直注与刷指纹远程解锁；Windows 虚拟屏需搭配 MTT VDD / SudoVDA，锁屏解锁需按需开启 macOS 屏幕共享或 Windows `VelaHostService` | Stable `v0.6.0` GA 或 `v0.6.1-rc.2` |
+| **平板当副屏** | Android 10+ 平板/折叠屏 → macOS / Windows | 实体主屏全程亮屏，平板作为 60/90/120Hz 无线扩展副屏（实际帧率视屏幕与链路而定），支持触控板、硬件键鼠、手写笔压感倾角与 USB-C 有线直连（`adb reverse`） | Stable `v0.6.0` GA 或 `v0.6.1-rc.2` |
+| **电脑控电脑** | macOS / Windows → macOS / Windows | 内置原生 **Desktop-to-Desktop Viewer**，支持最多 4 台热待机主机秒切、硬件解码零拷贝渲染、低延迟音频、双向剪贴板与虚拟屏 ↔ 实体屏热切换 | macOS：`v0.6.0`+；**Windows 桌面客户端：`v0.6.1-rc.2`+** |
+
+- **发布通道说明**：[**Stable 正式版（`v0.6.0` GA）**](https://github.com/Surfire/Vela/releases/latest) 提供完整三端宿主/客户端与 macOS Desktop Viewer；[**Prerelease 候选版（`v0.6.1-rc.2`）**](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2) 新增 **Windows 原生桌面客户端**、一次性配对码自动轮换与隐私遮罩、单席位输入与背压 IDR 加固及全端 WCAG AA 视觉升级。
+
+| 常用工作流 | Vela 立刻为你搞定 |
 | :--- | :--- |
-| **同 Wi-Fi / 扫码秒连** | mDNS（`_vela._udp`）自动发现局域网内的 Mac 与 Windows，支持扫码配对与首页多主机一键切换 |
-| **插上 USB-C 极限低延迟** | 支持 `adb reverse tcp:47891 tcp:47890` 有线直连，无需复杂网络配置即可跑满 120Hz |
+| **同 Wi-Fi / 扫码秒连** | mDNS（`_vela._udp`）自动发现局域网内的 Mac 与 Windows，支持隐私遮蔽一次性二维码配对与首页多主机一键切换 |
+| **插上 USB-C 极限低延迟** | 支持 `adb reverse tcp:47891 tcp:47890` 有线直连，无需复杂网络配置即可跑满高帧率低延迟 |
 | **外出远程连回家** | 自动透明复用你已有的 **Tailscale / FlClash TUN**，并内置 **iroh P2P** 公网打洞与 Happy Eyeballs 并发竞速 |
 | **当无线副屏 & 旋转秒切** | Mac（`CGVirtualDisplay`）与 Windows（`MTT VDD` / `SudoVDA`）实体屏不黑屏，横竖屏原位无缝切换，新开窗口智能跟随 |
 | **锁屏状态刷指纹解锁** | Mac 走纯 Rust Apple RFB 3.889 4096-bit DH，Windows 走 `VelaHostService` 原生 `SendSAS` + Winlogon 硬件扫描码直输 |
-| **手机/平板中文输入与外设** | 哨兵缓冲原生输入法 + UTF-16 Unicode 直注不污染剪贴板；支持 120Hz 独立本地光标、手写笔压感倾角、语音预览胶囊 |
+| **手机/平板中文输入与外设** | 哨兵缓冲原生输入法 + UTF-16 Unicode 直注不污染剪贴板；支持 120Hz 独立本地光标、手写笔压感倾角、终端安全语音预览胶囊 |
 
 ---
 
@@ -76,8 +85,8 @@
 - 基于共享 Rust `quinn` **QUIC Stream-per-Frame** + **不可靠数据报（`0x05 FastInput` / `0x06 CursorPosition`）** 传输核，启用 **ABR 2.0（滑动窗口 `min-RTT` + 直连/`iroh` P2P BBR3）** 与 `gop_id` 纪元围栏（绝不静默丢弃参考 P 帧），锁定 RFC 9000 `1200 B` 最小 UDP 载荷并关闭 PMTUD（避免在 1280B IPv6/VPN 隧道上探测大包黑洞；对可用载荷低于 1200 B 的双层隧道可通过 USB 或 `iroh` 中继绕行）。
 - 支持同 Wi-Fi mDNS、USB-C `adb reverse`、Tailscale 与 `iroh` P2P 公网打洞自动 Happy Eyeballs 并发竞速，**绝不内嵌 VPN 抢占 Android 唯一的 `VpnService` 通道**。
 
-### 06 · 多主机管理 & 完整生产力闭环
-- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略），macOS 同步提供 **Desktop-to-Desktop Viewer** 与按设备记忆布局的 `WorkspaceProfileStore`。
+### 06 · 多主机管理 & 桌面互控完整生产力闭环
+- 首页 `VelaHostStore` 支持同时保存并秒切多台 Mac 与 Windows 主机（自动区分 OS 图标与锁屏策略）；**macOS 与 Windows（`v0.6.1-rc.2`+）均内置原生 Desktop-to-Desktop Viewer**（macOS 走 `VTDecompressionSession + IOSurface`，Windows 走 Media Foundation `DXVA/D3D11` 零拷贝硬解 + `WASAPI` Opus/PCM16 + 1:1 `WindowsNative` 键位直通，均支持最多 4 台热待机秒切）以及按设备记忆布局的 `WorkspaceProfileStore`。
 - 完整支持低延迟系统音频回传（macOS SCK / Windows WASAPI → Android 原生 AAudio）、按需双向虚拟麦克风（`0x08`）、防回环双向剪贴板同步、SHA-256 校验文件互传、三端 Ed25519 验签国内加速更新（直连 GitHub → jsDelivr CDN → 镜像代理，Stable / RC 双通道）、macOS 本地持久签名（更新免重授 TCC 权限）与 Vela Design Language 2.0 四端 Abyssal Teal 统一视觉。
 
 ---
@@ -108,9 +117,10 @@
 - **持久保留系统权限（可选）**：运行一次 `./scripts/setup-local-signing.sh` 创建本机持久代码签名证书，后续应用内一键更新将自动重签并保留「屏幕录制」与「辅助功能」授权。
 - 点击菜单栏 Vela 帆船图标，按引导开启「屏幕录制」与「辅助功能」（如需锁屏远程解锁，按需开启系统「屏幕共享」）。
 
-### 2. Windows 宿主（Windows 11 / 10 2004+ · x64）
-- **安装版（推荐）**：下载 **`Vela-0.6.0-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
+### 2. Windows 宿主与桌面客户端（Windows 11 / 10 2004+ · x64）
+- **安装版（推荐）**：前往 [GitHub Releases](https://github.com/Surfire/Vela/releases/latest)（或体验含 Windows 桌面客户端的 [`v0.6.1-rc.2`](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2)）下载 **`Vela-0.6.1-win64-setup.exe`** —— 默认免管理员安装，安装向导支持勾选安装 **`VelaHostService` 系统服务**（用于远程锁屏解锁与 UAC 管理员窗口控制）以及一键打开虚拟显示器驱动下载页。
 - **便携版**：下载 **`Vela-windows-x64-portable.zip`** —— 解压即用，零注册表残留。
+- **桌面互控客户端（`v0.6.1-rc.2`+）**：安装后可在主界面侧边栏点击「控制其他电脑」或通过托盘菜单 / `--viewer` 启动 Windows 原生桌面客户端，直连其他 Windows 或 Mac 主机（最多 4 台热待机）。
 - **启用自适应虚拟副屏（推荐）**：安装开源虚拟显示器驱动（如 [Virtual Display Driver / MTT VDD](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) 或 SudoVDA）后，Vela 会自动检测并启用与 Mac 同款的动态虚拟副屏与旋转秒切。
 
 ### 3. Android 客户端（Android 10+ · `arm64-v8a`）
@@ -144,8 +154,11 @@ cargo test --manifest-path windows/Cargo.toml --locked
 ./scripts/build-rust-android.sh
 (cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)
 
-# 5. 版本一致性与隐私扫描门禁
+# 5. 版本一致性、设计 Token、官网/UI 静态门禁、性能探针自检与隐私扫描
 python3 -B scripts/check-version-sync.py
+python3 -B scripts/check-design-tokens.py
+python3 -B scripts/check-site-and-ui.py --require-node
+python3 -B scripts/collect-baseline.py --self-test
 ./scripts/privacy-scan.sh
 ```
 
@@ -163,7 +176,7 @@ Vela/
 └── scripts/               # 跨平台 Rust 构建、打包、版本同步与隐私扫描脚本
 ```
 
-- **更多文档**：[Vela 官网主页](https://surfire.github.io/Vela/) · [架构设计文档](docs/ARCHITECTURE.md) · [发布与打包指南](docs/RELEASING.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可](THIRD_PARTY.md) · [更新日志](CHANGELOG.md)
+- **更多文档**：[Vela 官网主页](https://surfire.github.io/Vela/) · [架构设计文档](docs/ARCHITECTURE.md) · [验收与性能验证矩阵](docs/VERIFICATION_MATRIX.md) · [发布与打包指南](docs/RELEASING.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可](THIRD_PARTY.md) · [更新日志](CHANGELOG.md)
 
 ## 开源协议与商标声明
 

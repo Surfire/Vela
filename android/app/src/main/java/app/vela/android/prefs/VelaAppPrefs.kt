@@ -4,6 +4,28 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
+ * Immutable snapshot of all Home-visible preferences loaded in a single off-main-thread read
+ * (and reloaded on resume whenever `refreshNonce` increments so changes made inside
+ * `SessionActivity`, such as `swapCtrlCmdEnabled`, stay strictly in sync).
+ */
+data class HomePreferencesSnapshot(
+    val zoomPreset: DisplayZoomPreset = DisplayZoomPreset.STANDARD,
+    val defaultDirectTouch: Boolean = false,
+    val autoShowKeyboard: Boolean = true,
+    val remoteAudioEnabled: Boolean = VelaAppPrefs.DEFAULT_REMOTE_AUDIO_ENABLED,
+    val clipboardSyncEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIPBOARD_SYNC_ENABLED,
+    val swapCtrlCmdEnabled: Boolean = VelaAppPrefs.DEFAULT_SWAP_CTRL_CMD,
+    val autoAcceptFilesEnabled: Boolean = VelaAppPrefs.DEFAULT_AUTO_ACCEPT_FILES,
+    val p2pEnabled: Boolean = VelaAppPrefs.DEFAULT_P2P_ENABLED,
+    val customRelayUrl: String = VelaAppPrefs.DEFAULT_CUSTOM_RELAY_URL,
+    val updateChannelKey: String = "stable",
+    val preferredRefreshHz: Int = VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ,
+    val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
+    val clientCursorEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED,
+    val telemetryHudEnabled: Boolean = VelaAppPrefs.DEFAULT_TELEMETRY_HUD_ENABLED
+)
+
+/**
  * Persistent user preferences stored in `"vela_settings"` SharedPreferences.
  */
 object VelaAppPrefs {
@@ -314,4 +336,27 @@ object VelaAppPrefs {
             edgeKeyName,
             ratio
         )
+
+    internal fun loadHomeSnapshot(prefs: SharedPreferences): HomePreferencesSnapshot =
+        HomePreferencesSnapshot(
+            zoomPreset = DisplayZoomPreset.fromKey(
+                prefs.getString(KEY_DISPLAY_ZOOM_PRESET, DisplayZoomPreset.STANDARD.key)
+            ),
+            defaultDirectTouch = prefs.getBoolean(KEY_DEFAULT_DIRECT_TOUCH, false),
+            autoShowKeyboard = prefs.getBoolean(KEY_AUTO_SHOW_KEYBOARD, true),
+            remoteAudioEnabled = isRemoteAudioEnabled(prefs),
+            clipboardSyncEnabled = isClipboardSyncEnabled(prefs),
+            swapCtrlCmdEnabled = isSwapCtrlCmdEnabled(prefs),
+            autoAcceptFilesEnabled = isAutoAcceptFilesEnabled(prefs),
+            p2pEnabled = isP2pEnabled(prefs),
+            customRelayUrl = getCustomRelayUrl(prefs),
+            updateChannelKey = prefs.getString(KEY_UPDATE_CHANNEL, "stable") ?: "stable",
+            preferredRefreshHz = getPreferredRefreshHz(prefs),
+            videoColorMode = getVideoColorMode(prefs),
+            clientCursorEnabled = isClientCursorEnabled(prefs),
+            telemetryHudEnabled = isTelemetryHudEnabled(prefs)
+        )
+
+    fun loadHomeSnapshot(context: Context): HomePreferencesSnapshot =
+        loadHomeSnapshot(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
 }

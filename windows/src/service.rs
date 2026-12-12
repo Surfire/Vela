@@ -121,6 +121,12 @@ pub fn session_agent_revoke_peers_event_name(session_id: u32) -> String {
     format!(r"Global\VelaSessionAgentRevokePeers_{session_id}")
 }
 
+/// Returns the named Win32 event signaled by Service Companion UI to disconnect ONLY the active
+/// session (non-destructive; keeps all authorized devices paired).
+pub fn session_agent_disconnect_event_name(session_id: u32) -> String {
+    format!(r"Global\VelaSessionAgentDisconnect_{session_id}")
+}
+
 /// Returns the current process's Windows Terminal Services session ID (`None` on non-Windows).
 pub fn current_windows_session_id() -> Option<u32> {
     #[cfg(windows)]
@@ -150,12 +156,32 @@ pub fn create_current_session_security_events() -> Option<(
     windows_impl::create_current_session_security_events_win32()
 }
 
+/// Creates an ACL-hardened auto-reset event allowing the interactive user's Service Companion UI
+/// to disconnect ONLY the active session without revoking paired devices.
+#[cfg(windows)]
+pub fn create_current_session_disconnect_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    windows_impl::create_current_session_disconnect_event_win32()
+}
+
 /// Signals the running `VelaHostService` `--session-agent` in the current Windows session to
 /// immediately rotate its pairing token (returns `true` if signaled).
 pub fn signal_service_rotate_token() -> bool {
     #[cfg(windows)]
     {
         windows_impl::signal_session_security_event_win32(session_agent_rotate_token_event_name)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Signals the running `VelaHostService` `--session-agent` in the current Windows session to
+/// immediately disconnect ONLY the currently active remote session (keeping paired devices intact).
+pub fn signal_service_disconnect_session() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::signal_session_security_event_win32(session_agent_disconnect_event_name)
     }
     #[cfg(not(windows))]
     {
@@ -567,6 +593,14 @@ mod windows_impl {
             return None;
         };
         Some((rot, rev))
+    }
+
+    pub fn create_current_session_disconnect_event_win32() -> Option<HANDLE> {
+        let sid = current_session_id_win32()?;
+        let user_sid = config::active_interactive_user_sid();
+        let sddl = config::service_command_event_sddl(user_sid.as_deref());
+        let name = super::session_agent_disconnect_event_name(sid);
+        create_acl_auto_reset_event(&name, &sddl)
     }
 
     pub fn signal_session_security_event_win32(name_fn: fn(u32) -> String) -> bool {
@@ -1434,6 +1468,10 @@ mod tests {
         assert_eq!(
             session_agent_stop_event_name(2),
             r"Global\VelaSessionAgentStop_2"
+        );
+        assert_eq!(
+            session_agent_disconnect_event_name(2),
+            r"Global\VelaSessionAgentDisconnect_2"
         );
         let netsh = system32_executable_path("netsh.exe");
         assert!(

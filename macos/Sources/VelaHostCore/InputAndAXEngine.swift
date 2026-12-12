@@ -8,6 +8,9 @@ import UniformTypeIdentifiers
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowId: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+@_silgen_name("CGCursorIsVisible")
+private func _velaInputCGCursorIsVisible() -> Int32
+
 /// Non-intrusive Input, 3-Tier Unicode Injection, Window Pull/Return, and 80ms-Fused On-Demand AX Engine.
 /// Strictly obeys macOS Single-Seat reality via Kernel HID Idle Gate (`secondsSinceLastEventType`).
 public final class InputAndAXEngine: @unchecked Sendable {
@@ -138,6 +141,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var isStylusEraser: Bool = false
     private var isScrollInMomentum: Bool = false
     private var lastPinchZoomUptime: TimeInterval = 0
+    private var lastCursorUnhideUptime: TimeInterval = 0
     private let spaceSwitcher = MacOSSpaceSwitcher()
     public static let pinchZoomDebounceIntervalSec: TimeInterval = 0.12
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
@@ -349,9 +353,36 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Quantizes a fractional pointer delta into a non-zero integer `CGEventField.mouseEventDeltaX/Y`
+    /// whenever movement is non-zero, so macOS WindowServer recognizes synthetic pointer motion and
+    /// cancels `NSCursor.setHiddenUntilMouseMoves(true)` after keyboard input.
+    public static func quantizedMouseEventDelta(_ delta: Double) -> Int64 {
+        guard delta.isFinite, abs(delta) >= 0.01 else { return 0 }
+        let rounded = Int64(delta.rounded())
+        if rounded != 0 { return rounded }
+        return delta > 0 ? 1 : -1
+    }
+
+    /// Un-hides macOS's typing-hidden cursor (`NSCursor.setHiddenUntilMouseMoves(true)`) when remote
+    /// pointer motion arrives while `CGCursorIsVisible() == 0`. Zero overhead on the steady visible path.
+    private func ensureSystemCursorVisibleOnRemoteMotion() {
+        guard _velaInputCGCursorIsVisible() == 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldDispatch: Bool = stateLock.withLock {
+            guard (now - lastCursorUnhideUptime) >= 0.08 else { return false }
+            lastCursorUnhideUptime = now
+            return true
+        }
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async {
+            NSCursor.setHiddenUntilMouseMoves(false)
+        }
+    }
+
     public func movePointerAbsolute(xNorm: Double, yNorm: Double, displayBounds: CGRect) {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         stateLock.lock()
+        let prev = virtualCursorPos
         virtualCursorPos = pt
         let pressed = pressedMouseButton
         stateLock.unlock()
@@ -360,8 +391,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+            let dx = Self.quantizedMouseEventDelta(pt.x - prev.x)
+            let dy = Self.quantizedMouseEventDelta(pt.y - prev.y)
+            if dx != 0 || dy != 0 {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            }
             ev.post(tap: .cgSessionEventTap)
         }
+        ensureSystemCursorVisibleOnRemoteMotion()
     }
 
     public func movePointerDelta(dx: Double, dy: Double, displayBounds: CGRect) {
@@ -370,6 +408,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if !displayBounds.contains(pt) {
             pt = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
         }
+        let prev = pt
         pt.x = max(displayBounds.minX, min(displayBounds.maxX - 1, pt.x + dx))
         pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
         virtualCursorPos = pt
@@ -379,8 +418,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+            let qdx = Self.quantizedMouseEventDelta(dx != 0 ? dx : (pt.x - prev.x))
+            let qdy = Self.quantizedMouseEventDelta(dy != 0 ? dy : (pt.y - prev.y))
+            if qdx != 0 || qdy != 0 {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: qdx)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: qdy)
+            }
             ev.post(tap: .cgSessionEventTap)
         }
+        ensureSystemCursorVisibleOnRemoteMotion()
     }
 
     /// Handles a mouse click; returns `false` if Mac physical HID is currently active (<1.5s) and

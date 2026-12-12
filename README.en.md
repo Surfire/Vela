@@ -22,6 +22,7 @@
   <strong>English</strong> ·
   <a href="https://surfire.github.io/Vela/?lang=en">Website &amp; Teaser Film</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/VERIFICATION_MATRIX.md">Verification Matrix</a> ·
   <a href="docs/RELEASING.md">Releasing</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -38,12 +39,20 @@
 
 ---
 
-## 30-Second Quick Tour
+## 30-Second Role-First Start (Choose Your Scenario First)
+
+| Scenario | Controller → Host | Capabilities & Operating Conditions | Recommended Channel |
+| :--- | :--- | :--- | :--- |
+| **Phone → PC** | Android 10+ Phone → macOS / Windows | Non-intrusive adaptive virtual display, instant portrait/landscape switching, direct CJK Unicode IME, and biometric lock-screen unlock (Windows virtual display requires MTT VDD / SudoVDA; unlock requires macOS Screen Sharing or Windows `VelaHostService`) | Stable `v0.6.0` GA or `v0.6.1-rc.2` |
+| **Tablet as Wireless Display** | Android 10+ Tablet / Foldable → macOS / Windows | Keeps physical monitors bright while extending at 60/90/120Hz (subject to screen & link bandwidth), with trackpad/mouse capture, stylus pressure/tilt, and optional wired USB-C (`adb reverse`) | Stable `v0.6.0` GA or `v0.6.1-rc.2` |
+| **Desktop → Desktop Viewer** | macOS / Windows → macOS / Windows | Native **Desktop-to-Desktop Viewer** with up to 4 hot-standby hosts, zero-copy hardware decode, low-latency audio, bidirectional clipboard, and live virtual ↔ physical display switching | macOS: `v0.6.0`+; **Windows Viewer: `v0.6.1-rc.2`+** |
+
+- **Release Channels**: [**Stable (`v0.6.0` GA)**](https://github.com/Surfire/Vela/releases/latest) ships macOS/Windows Hosts, Android Client, multi-host hot switching, and the macOS Desktop Viewer; [**Prerelease (`v0.6.1-rc.2`)**](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2) adds the **native Windows Desktop Viewer**, one-time rotating QR pairing tokens with privacy mask, single-seat input & backpressure IDR hardening, and cross-platform WCAG AA contrast compliance.
 
 | Workflow | What Vela Does Immediately |
 | :--- | :--- |
-| **1-Tap LAN Discovery & QR Pairing** | Automatic mDNS (`_vela._udp`) host discovery + QR pairing, with instant multi-host switching across Macs and Windows PCs |
-| **Wired USB-C Ultra-Low Latency** | Optional `adb reverse tcp:47891 tcp:47890` wired tunnel saturates 120Hz with zero Wi-Fi jitter |
+| **1-Tap LAN Discovery & QR Pairing** | Automatic mDNS (`_vela._udp`) host discovery + privacy-masked one-time QR pairing, with instant multi-host switching across Macs and Windows PCs |
+| **Wired USB-C Ultra-Low Latency** | Optional `adb reverse tcp:47891 tcp:47890` wired tunnel saturates high-framerate low-latency streaming with zero Wi-Fi jitter |
 | **Off-LAN Access Without VPN Conflict** | Transparently reuses existing **Tailscale / FlClash TUN** setups and races built-in **iroh P2P** NAT traversal via Happy Eyeballs |
 | **Non-Intrusive Virtual Display** | Dynamic virtual monitor on Mac (`CGVirtualDisplay`) and Windows (`MTT VDD` / `SudoVDA`); physical screens stay bright, rotation resizes in place, and new windows follow your active display |
 | **Biometric Remote Unlock** | Unlocks sleeping Macs via pure-Rust Apple RFB 3.889 4096-bit DH and locked Windows PCs via `VelaHostService` `SendSAS` + Winlogon hardware scancodes |
@@ -76,8 +85,8 @@
 - Shared Rust `quinn` **QUIC Stream-per-Frame** + **Unreliable Datagrams (`0x05 FastInput` / `0x06 CursorPosition`)** transport with **ABR 2.0 (sliding-window `min-RTT` + BBR3 across direct & `iroh` P2P)**, `gop_id` epoch fencing (never silently resetting mid-GOP reference P-frames), and RFC 9000 `1200`-byte minimum UDP payload floor with PMTUD disabled (avoiding blackholes on 1280B IPv6/VPN tunnels; paths whose inner UDP budget drops below 1200B fall back to USB or `iroh` relay).
 - Races LAN mDNS, USB-C `adb reverse`, Tailscale, and `iroh` P2P automatically via Happy Eyeballs—**never embedding a conflicting VPN that steals Android's single `VpnService` slot**.
 
-### 06 · Multi-Host Management & Complete Productivity Loop
-- Manage and switch between multiple paired Macs and Windows PCs (`VelaHostStore`), with macOS **Desktop-to-Desktop Viewer** and per-device `WorkspaceProfileStore`.
+### 06 · Multi-Host Management & Desktop-to-Desktop Productivity Loop
+- Manage and switch between up to 4 paired Macs and Windows PCs (`VelaHostStore`) with **native Desktop-to-Desktop Viewers on both macOS and Windows (`v0.6.1-rc.2`+)** — macOS via `VTDecompressionSession + IOSurface`, Windows via Media Foundation `DXVA/D3D11` zero-copy decode + WASAPI Opus/PCM16 + 1:1 `WindowsNative` keymap — plus per-device `WorkspaceProfileStore`.
 - Includes low-latency system audio (macOS SCK / Windows WASAPI → native Android AAudio), opt-in bidirectional Virtual Mic (`0x08`), anti-loop clipboard sync, SHA-256-verified file transfer, Ed25519-signed Stable/RC updates with 3-tier CDN/mirror fallback, macOS persistent local signing (`setup-local-signing.sh` to preserve TCC permissions across updates), and unified Vela Design Language 2.0 (Abyssal Teal).
 
 ---
@@ -108,9 +117,10 @@ Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https:
 - **Keep macOS Permissions Across Updates (Optional)**: Run `./scripts/setup-local-signing.sh` once to create a persistent local signing certificate so in-app updates automatically re-sign and preserve **Screen Recording** and **Accessibility** grants.
 - Open Vela from the menu bar and grant **Screen Recording** and **Accessibility** (optionally enable macOS **Screen Sharing** for biometric lock-screen unlock).
 
-### 2. Windows Host (Windows 11 / 10 2004+ · x64)
-- **Installer (Recommended)**: **`Vela-0.6.0-win64-setup.exe`** — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
+### 2. Windows Host & Desktop Viewer (Windows 11 / 10 2004+ · x64)
+- **Installer (Recommended)**: Download **`Vela-0.6.1-win64-setup.exe`** from [GitHub Releases](https://github.com/Surfire/Vela/releases/latest) (or [`v0.6.1-rc.2`](https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2) for the built-in Windows Desktop Viewer) — per-user by default, with optional **`VelaHostService`** installation (for Winlogon unlock & UAC control) and a link to install the Virtual Display Driver.
 - **Portable ZIP**: **`Vela-windows-x64-portable.zip`** — unzip and run with zero registry footprint.
+- **Desktop-to-Desktop Viewer (`v0.6.1-rc.2`+)**: Open "Control Other PCs" in the sidebar, use the tray menu, or launch with `--viewer` to control up to 4 hot-standby Windows or macOS hosts.
 - **Adaptive Virtual Display (Recommended)**: Install an open-source driver such as [Virtual Display Driver (MTT VDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) or SudoVDA; Vela auto-detects it for dynamic Mac-like virtual screens.
 
 ### 3. Android Client (Android 10+ · `arm64-v8a`)
@@ -122,7 +132,7 @@ Download verified binaries (with `SHA256SUMS.txt`) from [GitHub Releases](https:
 ## Build from Source & Docs
 
 - **Verification Commands**: See [CONTRIBUTING.md](CONTRIBUTING.md) for full `core`, `macos`, `windows`, and `android` test & packaging commands.
-- **Documentation**: [Website](https://surfire.github.io/Vela/?lang=en) · [Architecture](docs/ARCHITECTURE.md) · [Releasing Guide](docs/RELEASING.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY.md) · [Changelog](CHANGELOG.md)
+- **Documentation**: [Website](https://surfire.github.io/Vela/?lang=en) · [Architecture](docs/ARCHITECTURE.md) · [Verification Matrix](docs/VERIFICATION_MATRIX.md) · [Releasing Guide](docs/RELEASING.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY.md) · [Changelog](CHANGELOG.md)
 
 ## License & Trademark Notice
 

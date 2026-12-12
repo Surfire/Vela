@@ -73,7 +73,7 @@
           <span id="update-pill-text"></span>
         </button>
         <div id="service-mode-pill" class="service-meta" data-zh="桌面模式" data-en="Desktop Mode">桌面模式</div>
-        <div id="version-meta" class="version-meta">v0.6.0 · MIT</div>
+        <div id="version-meta" class="version-meta">v0.6.1 · MIT</div>
       </div>
     </aside>
 
@@ -82,97 +82,145 @@
       <!-- Panel 1: Pairing & Virtual Display -->
       <section id="panel-pair" class="panel">
         <header class="section-header">
-          <div class="section-kicker" data-zh="ANDROID → WINDOWS 远程桌面" data-en="ANDROID → WINDOWS REMOTE DESKTOP">ANDROID → WINDOWS 远程桌面</div>
-          <h1 data-zh="扫码配对这台 Windows" data-en="Pair this Windows PC">扫码配对这台 Windows</h1>
-          <p data-zh="使用 Android 端 Vela 扫描二维码，通过 QUIC 加密直连或 Tailscale 秒级接入。" data-en="Scan with Vela on Android to connect over encrypted QUIC on LAN or Tailscale.">使用 Android 端 Vela 扫描二维码，通过 QUIC 加密直连或 Tailscale 秒级接入。</p>
+          <div class="section-kicker" data-zh="ANDROID / PC → WINDOWS 远程桌面" data-en="ANDROID / PC → WINDOWS REMOTE DESKTOP">ANDROID / PC → WINDOWS 远程桌面</div>
+          <h1 id="pair-page-title" data-zh="连接状态与配对" data-en="Connection &amp; Pairing">连接状态与配对</h1>
+          <p id="pair-page-sub" data-zh="通过加密 QUIC 局域网直连或 Tailscale 接入这台 Windows。" data-en="Connect to this Windows PC over encrypted QUIC on LAN or Tailscale.">通过加密 QUIC 局域网直连或 Tailscale 接入这台 Windows。</p>
         </header>
 
-        <div class="pair-grid">
-          <article class="card qr-card">
-            <div class="card-head">
-              <span class="card-title" data-zh="一次性配对二维码" data-en="ONE-TIME PAIRING QR">一次性配对二维码</span>
-              <span id="host-name-badge" class="badge">Windows PC</span>
+        <!-- First-Screen Session Hero: Who is connected, control authority, and how to stop -->
+        <article id="session-hero-card" class="card session-hero">
+          <div class="card-head">
+            <div class="hero-badges">
+              <span id="hero-state-badge" class="badge subtle" data-zh="等待连接" data-en="Ready">等待连接</span>
+              <span id="hero-serving-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
+              <span id="host-name-badge" class="badge subtle">Windows PC</span>
             </div>
-            <div class="qr-stage">
-              <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
-              <div id="qr-privacy-shield" class="qr-privacy-shield" hidden>
-                <div class="qr-shield-title" data-zh="配对二维码已自动保护" data-en="Pairing QR Shielded">配对二维码已自动保护</div>
-                <div id="qr-shield-sub" class="qr-shield-sub" data-zh="防止截屏意外泄露登录凭证" data-en="Protected against accidental screenshots">防止截屏意外泄露登录凭证</div>
-                <button id="btn-reveal-qr" class="btn primary" type="button" data-zh="显示一次性配对码" data-en="Reveal Pairing QR">显示一次性配对码</button>
-              </div>
+            <span id="live-rtt-badge" class="badge subtle">-- ms</span>
+          </div>
+          <div class="hero-main">
+            <div class="hero-copy">
+              <div id="hero-peer-title" class="hero-peer-title" data-zh="等待设备连接" data-en="Ready for Connection">等待设备连接</div>
+              <p id="hero-control-sentence" class="hero-control-sentence" data-zh="本机已就绪 · 连接后将提供完整键鼠控制，当前服务：主显示器。" data-en="Host ready · Full mouse &amp; keyboard control once connected · Serving: Primary Display.">本机已就绪 · 连接后将提供完整键鼠控制，当前服务：主显示器。</p>
             </div>
-            <div class="qr-security-hint" data-zh="配对码仅一次有效，配对成功后自动刷新；请勿截屏分享" data-en="One-time pairing secret auto-rotates after pairing; do not share screenshots.">配对码仅一次有效，配对成功后自动刷新；请勿截屏分享</div>
-            <div class="qr-actions">
-              <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对 JSON" data-en="Copy Pairing JSON">复制配对 JSON</button>
-              <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新配对码" data-en="Refresh Code">刷新配对码</button>
-              <button id="btn-hide-qr" class="btn ghost" type="button" hidden data-zh="隐藏二维码" data-en="Hide QR">隐藏二维码</button>
+            <div id="session-actions" class="hero-actions" hidden>
+              <button id="btn-disconnect-session" class="btn primary" type="button" data-zh="停止控制 · 断开当前连接" data-en="Stop Control · Disconnect">停止控制 · 断开当前连接</button>
+              <button id="btn-return-windows" class="btn secondary" type="button" hidden data-zh="归还所有窗口" data-en="Return All Windows">归还所有窗口</button>
             </div>
-          </article>
+          </div>
+          <div id="session-stop-note" class="hero-foot-note" hidden data-zh="仅结束当前会话，不会撤销设备授权；下次可直接重连。" data-en="Ends only this session; paired devices remain authorized for next time.">仅结束当前会话，不会撤销设备授权；下次可直接重连。</div>
+        </article>
 
-          <div class="pair-stack">
-            <article class="card">
-              <div class="card-head">
-                <span class="card-title" data-zh="连接与网络" data-en="NETWORK & TLS">连接与网络</span>
-                <span id="live-rtt-badge" class="badge subtle">-- ms</span>
-              </div>
-              <div class="kv-list">
-                <div class="kv-row">
-                  <span class="kv-key" data-zh="局域网 IPv4" data-en="LAN IPv4">局域网 IPv4</span>
-                  <code id="kv-lan" class="kv-val">--</code>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key">Tailscale IPv4</span>
-                  <code id="kv-ts" class="kv-val">--</code>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key" data-zh="QUIC 端口" data-en="QUIC Port">QUIC 端口</span>
-                  <code id="kv-port" class="kv-val">47890</code>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key" data-zh="TLS 指纹" data-en="TLS Fingerprint">TLS 指纹</span>
-                  <code id="kv-fp" class="kv-val mono-truncate">--</code>
-                </div>
-                <div id="kv-token-row" class="kv-row" hidden>
-                  <span class="kv-key" data-zh="配对码" data-en="Pairing Token">配对码</span>
-                  <code id="kv-token" class="kv-val mono-truncate">--</code>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key" data-zh="已授权设备" data-en="Paired Devices">已授权设备</span>
-                  <div class="inline-kv-end">
-                    <span id="kv-peer-count" class="badge subtle">0 台</span>
-                    <button id="btn-revoke-all" class="btn danger btn-xs" type="button" hidden data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
+        <!-- Collapsible New-Pairing QR Section (auto-collapses while connected) -->
+        <details id="qr-pairing-disclosure" class="card disclosure-card pair-section" open>
+          <summary class="disclosure-summary">
+            <div class="disclosure-summary-left">
+              <span class="disclosure-chevron" aria-hidden="true"></span>
+              <span id="qr-disclosure-title" class="disclosure-title" data-zh="扫码配对新设备" data-en="Pair a New Device">扫码配对新设备</span>
+            </div>
+            <span id="qr-disclosure-meta" class="badge subtle" data-zh="一次性二维码" data-en="One-Time QR">一次性二维码</span>
+          </summary>
+
+          <div class="disclosure-body">
+            <div class="pair-grid">
+              <div class="qr-card">
+                <div class="qr-stage">
+                  <div id="qr-container" class="qr-box" aria-label="Vela Pairing QR"></div>
+                  <div id="qr-privacy-shield" class="qr-privacy-shield" hidden>
+                    <div class="qr-shield-title" data-zh="配对二维码已自动保护" data-en="Pairing QR Shielded">配对二维码已自动保护</div>
+                    <div id="qr-shield-sub" class="qr-shield-sub" data-zh="防止截屏意外泄露登录凭证" data-en="Protected against accidental screenshots">防止截屏意外泄露登录凭证</div>
+                    <button id="btn-reveal-qr" class="btn primary" type="button" data-zh="显示一次性配对码" data-en="Reveal Pairing QR">显示一次性配对码</button>
                   </div>
                 </div>
-              </div>
-              <div id="session-actions" class="session-actions" hidden>
-                <div class="hairline"></div>
-                <div class="inline-actions">
-                  <button id="btn-return-windows" class="btn secondary" type="button" data-zh="归还所有窗口" data-en="Return All Windows">归还所有窗口</button>
-                  <button id="btn-disconnect-session" class="btn danger" type="button" data-zh="断开连接" data-en="Disconnect">断开连接</button>
+                <div class="qr-security-hint" data-zh="配对码仅一次有效，配对成功后自动刷新；请勿截屏分享" data-en="One-time pairing secret auto-rotates after pairing; do not share screenshots.">配对码仅一次有效，配对成功后自动刷新；请勿截屏分享</div>
+                <div class="qr-actions">
+                  <button id="btn-copy-qr" class="btn primary" type="button" data-zh="复制配对 JSON" data-en="Copy Pairing JSON">复制配对 JSON</button>
+                  <button id="btn-rotate-token" class="btn secondary" type="button" data-zh="刷新配对码" data-en="Refresh Code">刷新配对码</button>
+                  <button id="btn-hide-qr" class="btn ghost" type="button" hidden data-zh="隐藏二维码" data-en="Hide QR">隐藏二维码</button>
                 </div>
               </div>
-            </article>
 
-            <article class="card">
-              <div class="card-head">
-                <span class="card-title" data-zh="显示器模式" data-en="DISPLAY MODE">显示器模式</span>
-                <span id="vdd-badge" class="badge amber" data-zh="物理显示器" data-en="Physical Monitor">物理显示器</span>
-              </div>
-              <div class="display-summary">
-                <div id="display-name" class="display-name">Primary Display</div>
-                <div class="display-meta-row">
-                  <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
-                  <span id="display-driver" class="badge subtle" data-zh="未安装（镜像屏幕）" data-en="Not Installed (Mirror)">未安装（镜像屏幕）</span>
+              <div class="pair-stack">
+                <div class="pair-guide-well">
+                  <div class="row-title" data-zh="如何配对这台电脑" data-en="How to pair this PC">如何配对这台电脑</div>
+                  <p class="card-desc compact-desc" data-zh="打开 Android 或另一台电脑上的 Vela，扫描左侧二维码或粘贴「配对 JSON」即可建立 mTLS 1.3 加密连接。" data-en="Open Vela on Android or another PC, scan the QR code or paste the Pairing JSON to establish an mTLS 1.3 encrypted connection.">打开 Android 或另一台电脑上的 Vela，扫描左侧二维码或粘贴「配对 JSON」即可建立 mTLS 1.3 加密连接。</p>
                 </div>
+
+                <!-- Collapsible Technical Connection Details (collapsed by default) -->
+                <details id="connection-details-disclosure" class="sub-disclosure">
+                  <summary class="disclosure-summary compact">
+                    <div class="disclosure-summary-left">
+                      <span class="disclosure-chevron" aria-hidden="true"></span>
+                      <span class="disclosure-title" data-zh="连接详情" data-en="Connection Details">连接详情</span>
+                    </div>
+                    <code id="conn-details-preview" class="kv-val">:47890</code>
+                  </summary>
+                  <div class="sub-disclosure-body">
+                    <div class="kv-list">
+                      <div class="kv-row">
+                        <span class="kv-key" data-zh="局域网 IPv4" data-en="LAN IPv4">局域网 IPv4</span>
+                        <code id="kv-lan" class="kv-val">--</code>
+                      </div>
+                      <div class="kv-row">
+                        <span class="kv-key">Tailscale IPv4</span>
+                        <code id="kv-ts" class="kv-val">--</code>
+                      </div>
+                      <div class="kv-row">
+                        <span class="kv-key" data-zh="QUIC UDP 端口" data-en="QUIC UDP Port">QUIC UDP 端口</span>
+                        <code id="kv-port" class="kv-val">47890</code>
+                      </div>
+                      <div class="kv-row">
+                        <span class="kv-key" data-zh="TLS 指纹" data-en="TLS Fingerprint">TLS 指纹</span>
+                        <code id="kv-fp" class="kv-val mono-truncate">--</code>
+                      </div>
+                      <div id="kv-token-row" class="kv-row" hidden>
+                        <span class="kv-key" data-zh="配对码" data-en="Pairing Token">配对码</span>
+                        <code id="kv-token" class="kv-val mono-truncate">--</code>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
-              <p id="vdd-hint" class="card-desc" data-zh="当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。" data-en="Streaming your active physical monitor. Install a virtual display driver for a dedicated phone/tablet canvas with automatic resolution and rotation.">当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。</p>
-              <div class="inline-actions">
-                <button id="btn-vdd-guide" class="btn secondary" type="button" data-zh="查看虚拟显示器驱动指南" data-en="Virtual Display Driver Guide">查看虚拟显示器驱动指南</button>
-                <button id="btn-refresh-display" class="btn ghost" type="button" data-zh="重新检测" data-en="Re-scan">重新检测</button>
-              </div>
-            </article>
+            </div>
           </div>
-        </div>
+        </details>
+
+        <!-- Display Mode Clarity Card -->
+        <article class="card pair-section">
+          <div class="card-head">
+            <span class="card-title" data-zh="当前服务显示器" data-en="SERVING DISPLAY">当前服务显示器</span>
+            <span id="vdd-badge" class="badge" data-zh="主显示器" data-en="Primary Display">主显示器</span>
+          </div>
+          <div class="display-summary">
+            <div id="display-name" class="display-name">Primary Display</div>
+            <div class="display-meta-row">
+              <span id="display-res" class="display-res">1920 × 1080 · 1×</span>
+              <span id="display-driver" class="badge subtle" data-zh="虚拟副屏驱动：未安装（可选）" data-en="Virtual Driver: Not Installed (Optional)">虚拟副屏驱动：未安装（可选）</span>
+            </div>
+          </div>
+          <p id="vdd-hint" class="card-desc" data-zh="当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。" data-en="Available now: ready to mirror and control your primary display without any extra driver. A virtual display driver is optional for an isolated phone/tablet canvas.">当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。</p>
+          <div class="inline-actions">
+            <button id="btn-refresh-display" class="btn secondary" type="button" data-zh="重新检测显示器" data-en="Re-scan Displays">重新检测显示器</button>
+            <button id="btn-vdd-guide" class="btn ghost" type="button" data-zh="了解虚拟副屏驱动（可选）" data-en="Virtual Display Driver Guide (Optional)">了解虚拟副屏驱动（可选）</button>
+          </div>
+        </article>
+
+        <!-- Action Safety Separation: Destructive Revoke-All Danger Zone -->
+        <article id="danger-zone-card" class="card danger-zone pair-section" hidden>
+          <div class="card-head">
+            <span class="card-title danger-title" data-zh="高风险操作 · 设备授权管理" data-en="DANGER ZONE · DEVICE AUTHORIZATION">高风险操作 · 设备授权管理</span>
+            <span id="kv-peer-count" class="badge subtle">0 台</span>
+          </div>
+          <div class="danger-zone-row">
+            <div class="danger-zone-copy">
+              <div class="row-title" data-zh="撤销全部已授权设备" data-en="Revoke All Authorized Devices">撤销全部已授权设备</div>
+              <p class="card-desc compact-desc" data-zh="此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。" data-en="Immediately disconnects any active session, clears all paired devices, and rotates the pairing code. All devices must pair again.">此操作会立即断开当前连接、清空所有已配对设备并刷新配对码，所有设备均需重新扫码配对。</p>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-revoke-cancel" class="btn ghost btn-xs" type="button" hidden data-zh="取消" data-en="Cancel">取消</button>
+              <button id="btn-revoke-all" class="btn danger" type="button" data-zh="撤销全部授权" data-en="Revoke All">撤销全部授权</button>
+            </div>
+          </div>
+        </article>
       </section>
 
       <!-- Panel 1.5: Remote Desktop Viewer (PC -> Windows / Mac) -->
@@ -181,7 +229,7 @@
           <div>
             <div class="section-kicker" data-zh="WINDOWS → WINDOWS / MAC 桌面控制" data-en="WINDOWS → WINDOWS / MAC REMOTE DESKTOP">WINDOWS → WINDOWS / MAC 桌面控制</div>
             <h1 data-zh="控制其他电脑" data-en="Control Remote Computers">控制其他电脑</h1>
-            <p data-zh="原生硬件低延迟解码 · 支持原生全屏 (F11) · 最多同时温备 4 台主机瞬切。" data-en="Native hardware video decode · Full screen (F11) · Up to 4 warm-standby hosts.">原生硬件低延迟解码 · 支持原生全屏 (F11) · 最多同时温备 4 台主机瞬切。</p>
+            <p data-zh="原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。" data-en="Native hardware video decode · Full screen (F11 / Ctrl+Alt+F) · Up to 4 warm-standby hosts.">原生硬件低延迟解码 · 支持原生全屏 (F11 / Ctrl+Alt+F) · 最多同时温备 4 台主机瞬切。</p>
           </div>
           <div class="viewer-header-actions">
             <button id="btn-viewer-open-win" class="btn secondary" type="button" hidden data-zh="打开远程窗口" data-en="Open Viewer Window">打开远程窗口</button>
@@ -343,7 +391,7 @@
         <article class="card">
           <div class="card-head">
             <span class="card-title" data-zh="检查更新" data-en="SOFTWARE UPDATES">检查更新</span>
-            <span id="about-version-pill" class="badge">v0.6.0</span>
+            <span id="about-version-pill" class="badge">v0.6.1</span>
           </div>
           <div class="field-row split">
             <div>

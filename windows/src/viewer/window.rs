@@ -3,7 +3,10 @@
 //! top-edge auto-hide HUD, child D3D11 SwapChain canvas, hardware remote `HCURSOR`, and
 //! bidirectional Win32 clipboard sync.
 
+use crate::viewer::input_map::{ViewerShortcut, match_viewer_shortcut};
 use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
+use crate::viewer::session_pool::{ViewerSessionPool, ViewerSlotCommand};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Summary of an active Viewer session slot surfaced back to the main WebView2 hub UI.
@@ -28,6 +31,7 @@ pub struct ViewerActiveSlotSummary {
 pub enum ViewerControlMsg {
     ConnectHost(Box<SavedHost>),
     SwitchSlot(String),
+    CancelConnectingSlot(String),
     ReconnectSlot(String),
     DisconnectSlot(String),
     DisconnectAll,
@@ -95,6 +99,10 @@ impl ViewerWindowController {
 
     pub fn reconnect_slot(&self, slot_id: String) {
         self.send_if_running(ViewerControlMsg::ReconnectSlot(slot_id));
+    }
+
+    pub fn cancel_connecting_slot(&self, slot_id: String) {
+        self.send_if_running(ViewerControlMsg::CancelConnectingSlot(slot_id));
     }
 
     pub fn disconnect_slot(&self, slot_id: String) {
@@ -230,9 +238,203 @@ impl ViewerWindowController {
     }
 }
 
+/// Result of evaluating a Viewer keyboard shortcut on key-down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutDispatch {
+    /// Not a Viewer local shortcut — forward normally to the remote host (e.g. bare `Esc`).
+    NotHandled,
+    /// Recognized Viewer shortcut suppressed on auto-repeat so holding `F11` / `Ctrl+Alt+F`
+    /// never bounces fullscreen on/off or leaks to the remote host.
+    ConsumedNoOp,
+    /// Execute this local Viewer shortcut after releasing any locally held remote modifiers.
+    Execute(ViewerShortcut),
+}
+
+/// Output of preparing an in-place retry for a failed/cancelled Viewer tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InPlaceRetryPlan {
+    pub host: SavedHost,
+    pub conn_gen: u64,
+    pub is_active: bool,
+    pub switch_commands: Vec<ViewerSlotCommand>,
+}
+
+/// Cross-platform pure-Rust Viewer session lifecycle coordinator (generation gating, connecting-tab
+/// cancellation, in-place retry focus tracking, and fullscreen/HUD state transitions).
+#[derive(Debug, Default)]
+pub struct ViewerSessionCoordinator {
+    next_conn_gen: u64,
+    slot_generations: HashMap<String, u64>,
+    is_fullscreen: bool,
+    hud_visible: bool,
+    focus_restore_slot_id: Option<String>,
+}
+
+impl ViewerSessionCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn bump_gen(&mut self) -> u64 {
+        let mut next = self.next_conn_gen.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.next_conn_gen = next;
+        next
+    }
+
+    /// Allocates and registers a fresh non-zero generation token for `slot_id`.
+    pub fn allocate_generation(&mut self, slot_id: &str) -> u64 {
+        let conn_gen = self.bump_gen();
+        self.slot_generations.insert(slot_id.to_string(), conn_gen);
+        conn_gen
+    }
+
+    /// Moves a slot's registered generation (and pending focus-restore marker) if `slot_id` is
+    /// reconciled under a new persisted ID.
+    pub fn rename_slot(&mut self, old_id: &str, new_id: &str) {
+        if let Some(moved_gen) = self.slot_generations.remove(old_id) {
+            self.slot_generations.insert(new_id.to_string(), moved_gen);
+        }
+        if self.focus_restore_slot_id.as_deref() == Some(old_id) {
+            self.focus_restore_slot_id = Some(new_id.to_string());
+        }
+    }
+
+    /// Monotonically bumps the generation counter and invalidates any in-flight events for
+    /// `slot_id` so stale callbacks from a cancelled or closed connection are strictly ignored.
+    pub fn invalidate_slot(&mut self, slot_id: &str) -> u64 {
+        self.slot_generations.remove(slot_id);
+        if self.focus_restore_slot_id.as_deref() == Some(slot_id) {
+            self.focus_restore_slot_id = None;
+        }
+        self.bump_gen()
+    }
+
+    /// Invalidates all active slot generations (e.g. on `disconnect_all`).
+    pub fn clear_all_generations(&mut self) {
+        self.slot_generations.clear();
+        self.focus_restore_slot_id = None;
+        let _ = self.bump_gen();
+    }
+
+    /// Returns the currently valid generation for `active_slot_id` (or `0` if none).
+    pub fn active_generation(&self, active_slot_id: Option<&str>) -> u64 {
+        active_slot_id
+            .and_then(|id| self.slot_generations.get(id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` strictly when `(slot_id, conn_gen)` matches the live connection attempt.
+    pub fn accepts_event(&self, slot_id: &str, conn_gen: u64) -> bool {
+        self.slot_generations.get(slot_id).copied() == Some(conn_gen)
+    }
+
+    /// Immediately cancels an in-flight connecting tab: bumps generation to reject late callbacks
+    /// and resets the slot into an idle cancelled state ready for in-place retry or tab close.
+    pub fn cancel_connecting_slot(
+        &mut self,
+        pool: &ViewerSessionPool,
+        slot_id: &str,
+    ) -> Option<bool> {
+        let is_active = pool.cancel_connecting_slot(slot_id)?;
+        self.invalidate_slot(slot_id);
+        Some(is_active)
+    }
+
+    /// Prepares a failed/cancelled tab for in-place retry: invalidates any prior generation,
+    /// switches back to the original tab if needed, records `focus_restore_slot_id` so window and
+    /// keyboard focus return to that tab, and allocates a fresh generation.
+    pub fn begin_in_place_retry(
+        &mut self,
+        pool: &ViewerSessionPool,
+        slot_id: &str,
+    ) -> Option<InPlaceRetryPlan> {
+        self.invalidate_slot(slot_id);
+        let sw = pool.switch_to_slot(slot_id);
+        let host = pool.mark_slot_reconnecting(slot_id)?;
+        let conn_gen = self.allocate_generation(slot_id);
+        self.focus_restore_slot_id = Some(slot_id.to_string());
+        Some(InPlaceRetryPlan {
+            host,
+            conn_gen,
+            is_active: pool.is_slot_active(slot_id),
+            switch_commands: sw.commands,
+        })
+    }
+
+    /// Checks whether keyboard/window focus should be restored to `slot_id` upon connection
+    /// completion, consuming any pending in-place retry focus target for `slot_id`.
+    pub fn take_focus_restore_for_slot(
+        &mut self,
+        slot_id: &str,
+        active_slot_id: Option<&str>,
+    ) -> bool {
+        let matched_pending = self.focus_restore_slot_id.as_deref() == Some(slot_id);
+        if matched_pending {
+            self.focus_restore_slot_id = None;
+        }
+        active_slot_id == Some(slot_id)
+    }
+
+    pub fn pending_focus_restore_slot(&self) -> Option<&str> {
+        self.focus_restore_slot_id.as_deref()
+    }
+
+    /// Transitions fullscreen state, resetting HUD visibility cleanly. Returns `true` if changed.
+    pub fn set_fullscreen(&mut self, enable: bool) -> bool {
+        if self.is_fullscreen == enable {
+            return false;
+        }
+        self.is_fullscreen = enable;
+        self.hud_visible = enable;
+        true
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.is_fullscreen
+    }
+
+    pub fn hud_visible(&self) -> bool {
+        self.hud_visible
+    }
+
+    pub fn set_hud_visible(&mut self, visible: bool) {
+        self.hud_visible = visible && self.is_fullscreen;
+    }
+
+    /// Evaluates a keyboard key-down event for local Viewer shortcuts (`F11`, `Ctrl+Alt+F`,
+    /// `Ctrl+Alt+1..4`, `Ctrl+Alt+Tab`), suppressing auto-repeat fullscreen bounces while NEVER
+    /// eating bare `Esc` (so `Esc` always reaches the remote host).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_shortcut_keydown(
+        &self,
+        vk_code: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        is_repeat: bool,
+        connected_slot_count: usize,
+    ) -> ShortcutDispatch {
+        let Some(shortcut) =
+            match_viewer_shortcut(vk_code, ctrl, alt, shift, win, connected_slot_count)
+        else {
+            return ShortcutDispatch::NotHandled;
+        };
+        if is_repeat && matches!(shortcut, ViewerShortcut::ToggleFullScreen) {
+            return ShortcutDispatch::ConsumedNoOp;
+        }
+        ShortcutDispatch::Execute(shortcut)
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
-    use super::{ViewerActiveSlotSummary, ViewerControlMsg};
+    use super::{
+        ShortcutDispatch, ViewerActiveSlotSummary, ViewerControlMsg, ViewerSessionCoordinator,
+    };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
     use crate::viewer::client_conn::{
@@ -244,7 +446,7 @@ mod win32 {
     };
     use crate::viewer::input_map::{
         PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
-        match_viewer_shortcut, normalize_wheel_delta, vk_to_mac_keycode,
+        normalize_wheel_delta, vk_to_mac_keycode,
     };
     use crate::viewer::renderer::win32::{
         D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
@@ -255,7 +457,7 @@ mod win32 {
     };
     use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
     use bytes::Bytes;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
     use std::sync::{
@@ -302,9 +504,9 @@ mod win32 {
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
         WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -360,6 +562,7 @@ mod win32 {
     enum ToolbarHitAction {
         SwitchSlot(String),
         CloseSlot(String),
+        CancelConnectingSlot(String),
         ReconnectSlot(String),
         ReconnectLast,
         AddHost,
@@ -652,8 +855,7 @@ mod win32 {
 
         pool: Arc<ViewerSessionPool>,
         slots: RefCell<HashMap<String, ViewerSlotHandle>>,
-        next_conn_gen: Cell<u64>,
-        slot_generations: RefCell<HashMap<String, u64>>,
+        coordinator: RefCell<ViewerSessionCoordinator>,
         active_conn_gen: Arc<AtomicU64>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
@@ -665,8 +867,6 @@ mod win32 {
         clipboard_sync_enabled: RefCell<bool>,
         clipboard_dedup: RefCell<ClipboardDedupRing>,
 
-        is_fullscreen: RefCell<bool>,
-        hud_visible: RefCell<bool>,
         saved_window_style: RefCell<i32>,
         saved_window_ex_style: RefCell<i32>,
         saved_window_rect: RefCell<RECT>,
@@ -679,14 +879,22 @@ mod win32 {
             self.is_zh.load(Ordering::Relaxed)
         }
 
+        fn is_fullscreen(&self) -> bool {
+            self.coordinator.borrow().is_fullscreen()
+        }
+
         fn dpi(&self) -> u32 {
             let d = unsafe { GetDpiForWindow(self.root_hwnd) };
             if d == 0 { 96 } else { d }
         }
 
         fn toolbar_height(&self) -> i32 {
-            if *self.is_fullscreen.borrow() {
-                if *self.hud_visible.borrow() {
+            let (is_fs, hud_vis) = {
+                let c = self.coordinator.borrow();
+                (c.is_fullscreen(), c.hud_visible())
+            };
+            if is_fs {
+                if hud_vis {
                     scale_px(TOOLBAR_BASE_H, self.dpi())
                 } else {
                     0
@@ -702,11 +910,11 @@ mod win32 {
         }
 
         fn sync_active_conn_gen(&self) {
+            let active_id = self.pool.active_slot_id();
             let active_gen = self
-                .pool
-                .active_slot_id()
-                .and_then(|id| self.slot_generations.borrow().get(&id).copied())
-                .unwrap_or(0);
+                .coordinator
+                .borrow()
+                .active_generation(active_id.as_deref());
             self.active_conn_gen.store(active_gen, Ordering::Release);
         }
 
@@ -766,11 +974,7 @@ mod win32 {
             let total_w = (rc.right - rc.left).max(2);
             let total_h = (rc.bottom - rc.top).max(2);
             let tb_h = self.toolbar_height();
-            let canvas_y = if *self.is_fullscreen.borrow() {
-                0
-            } else {
-                tb_h
-            };
+            let canvas_y = if self.is_fullscreen() { 0 } else { tb_h };
             let canvas_h = (total_h - canvas_y).max(2);
 
             unsafe {
@@ -805,6 +1009,21 @@ mod win32 {
             }
         }
 
+        fn restore_focus_for_active_tab(&self) {
+            let show_video = self
+                .pool
+                .active_slot()
+                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+            let target = if show_video {
+                self.canvas_hwnd
+            } else {
+                self.root_hwnd
+            };
+            unsafe {
+                let _ = SetFocus(Some(target));
+            }
+        }
+
         fn bring_to_front(&self) {
             unsafe {
                 if IsIconic(self.root_hwnd).as_bool() {
@@ -813,8 +1032,8 @@ mod win32 {
                     let _ = ShowWindow(self.root_hwnd, SW_SHOW);
                 }
                 let _ = SetForegroundWindow(self.root_hwnd);
-                let _ = SetFocus(Some(self.canvas_hwnd));
             }
+            self.restore_focus_for_active_tab();
         }
 
         fn reset_shared_pipeline(&self) {
@@ -911,7 +1130,7 @@ mod win32 {
             is_wan: bool,
         ) -> ViewerDisplayTarget {
             let (mw, mh, scale, _) = self.current_monitor_info();
-            let is_fs = *self.is_fullscreen.borrow();
+            let is_fs = self.is_fullscreen();
             let mut rc = RECT::default();
             unsafe {
                 let _ = GetClientRect(self.canvas_hwnd, &mut rc);
@@ -951,7 +1170,7 @@ mod win32 {
             }
 
             if open.did_reopen_disconnected {
-                self.slot_generations.borrow_mut().remove(&open.slot_id);
+                self.coordinator.borrow_mut().invalidate_slot(&open.slot_id);
                 if let Some(prev) = self.slots.borrow_mut().remove(&open.slot_id) {
                     prev.disconnect();
                 }
@@ -961,33 +1180,60 @@ mod win32 {
             self.execute_slot_commands(&open.commands);
             self.reset_shared_pipeline();
             *self.last_disconnected_host.borrow_mut() = None;
-            self.spawn_slot_connection(open.slot_id, host);
+            let conn_gen = self
+                .coordinator
+                .borrow_mut()
+                .allocate_generation(&open.slot_id);
+            self.spawn_slot_connection_with_gen(open.slot_id, host, conn_gen);
         }
 
-        fn reconnect_slot(&self, slot_id: &str) {
-            self.slot_generations.borrow_mut().remove(slot_id);
+        fn cancel_connecting_slot(&self, slot_id: &str) {
+            let Some(was_active) = self
+                .coordinator
+                .borrow_mut()
+                .cancel_connecting_slot(&self.pool, slot_id)
+            else {
+                return;
+            };
             self.sync_active_conn_gen();
             if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
                 prev.disconnect();
             }
-            let Some(host) = self.pool.mark_slot_reconnecting(slot_id) else {
-                return;
-            };
-            if self.pool.is_slot_active(slot_id) {
+            self.sync_active_kf_handle();
+            if was_active {
                 self.reset_shared_pipeline();
+                self.audio.stop();
+                if self.is_fullscreen() {
+                    self.set_fullscreen(false);
+                }
             }
-            self.spawn_slot_connection(slot_id.to_string(), host);
+            self.sync_canvas_visibility();
+            self.restore_focus_for_active_tab();
+            self.repaint_toolbar();
+            self.notify_slots_changed();
         }
 
-        fn spawn_slot_connection(&self, slot_id: String, host: SavedHost) {
-            let mut conn_gen = self.next_conn_gen.get().wrapping_add(1);
-            if conn_gen == 0 {
-                conn_gen = 1;
+        fn reconnect_slot(&self, slot_id: &str) {
+            if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
+                prev.disconnect();
             }
-            self.next_conn_gen.set(conn_gen);
-            self.slot_generations
+            let Some(plan) = self
+                .coordinator
                 .borrow_mut()
-                .insert(slot_id.clone(), conn_gen);
+                .begin_in_place_retry(&self.pool, slot_id)
+            else {
+                return;
+            };
+            self.active_conn_gen.store(0, Ordering::Release);
+            self.execute_slot_commands(&plan.switch_commands);
+            if plan.is_active {
+                self.reset_shared_pipeline();
+            }
+            self.spawn_slot_connection_with_gen(slot_id.to_string(), plan.host, plan.conn_gen);
+            self.bring_to_front();
+        }
+
+        fn spawn_slot_connection_with_gen(&self, slot_id: String, host: SavedHost, conn_gen: u64) {
             self.sync_active_conn_gen();
 
             let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
@@ -1187,15 +1433,7 @@ mod win32 {
             self.sync_canvas_visibility();
             self.repaint_toolbar();
             self.notify_slots_changed();
-            if self
-                .pool
-                .active_slot()
-                .is_some_and(|s| s.is_connected && s.has_received_first_frame)
-            {
-                unsafe {
-                    let _ = SetFocus(Some(self.canvas_hwnd));
-                }
-            }
+            self.restore_focus_for_active_tab();
         }
 
         fn switch_slot(&self, target_id: &str) {
@@ -1207,7 +1445,7 @@ mod win32 {
 
         fn disconnect_slot(&self, slot_id: &str) {
             let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
-            self.slot_generations.borrow_mut().remove(slot_id);
+            self.coordinator.borrow_mut().invalidate_slot(slot_id);
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
                 h.disconnect();
             }
@@ -1219,13 +1457,14 @@ mod win32 {
                 }
                 self.reset_shared_pipeline();
                 self.audio.stop();
-                if *self.is_fullscreen.borrow() {
+                if self.is_fullscreen() {
                     self.set_fullscreen(false);
                 }
                 // Keep the Viewer window visible when the last slot is closed so users see a
                 // clear disconnected state with 1-click Reconnect / Add Host actions instead of
                 // the window vanishing silently (closing via window X still hides via WM_CLOSE).
                 self.sync_canvas_visibility();
+                self.restore_focus_for_active_tab();
             } else {
                 self.activate_switched_slot(&rem.commands);
             }
@@ -1235,7 +1474,7 @@ mod win32 {
 
         fn disconnect_all(&self) {
             let ids = self.pool.clear_all();
-            self.slot_generations.borrow_mut().clear();
+            self.coordinator.borrow_mut().clear_all_generations();
             let mut slots = self.slots.borrow_mut();
             for id in ids {
                 if let Some(h) = slots.remove(&id) {
@@ -1249,7 +1488,7 @@ mod win32 {
             self.sync_active_kf_handle();
             self.reset_shared_pipeline();
             self.audio.stop();
-            if *self.is_fullscreen.borrow() {
+            if self.is_fullscreen() {
                 self.set_fullscreen(false);
             }
             unsafe {
@@ -1267,7 +1506,7 @@ mod win32 {
                         remote_label,
                         fingerprint,
                     } => {
-                        if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
                             continue;
                         }
                         // Only reached AFTER the remote host confirmed authentication via HelloAck.
@@ -1289,7 +1528,15 @@ mod win32 {
                                 h.send_control(ControlMessage::AudioControl { enabled: false });
                             }
                         }
+                        let active_id = self.pool.active_slot_id();
+                        let should_restore_focus = self
+                            .coordinator
+                            .borrow_mut()
+                            .take_focus_restore_for_slot(&final_id, active_id.as_deref());
                         self.sync_canvas_visibility();
+                        if should_restore_focus {
+                            self.restore_focus_for_active_tab();
+                        }
                         self.repaint_toolbar();
                         self.notify_slots_changed();
                     }
@@ -1299,10 +1546,10 @@ mod win32 {
                         kind,
                         reason,
                     } => {
-                        if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
                             continue;
                         }
-                        self.slot_generations.borrow_mut().remove(&slot_id);
+                        self.coordinator.borrow_mut().invalidate_slot(&slot_id);
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
                         }
@@ -1314,7 +1561,7 @@ mod win32 {
                                 if rem.next_active_slot_id.is_none() {
                                     self.reset_shared_pipeline();
                                     self.audio.stop();
-                                    if *self.is_fullscreen.borrow() {
+                                    if self.is_fullscreen() {
                                         self.set_fullscreen(false);
                                     }
                                 } else {
@@ -1337,12 +1584,13 @@ mod win32 {
                             if was_active {
                                 self.reset_shared_pipeline();
                                 self.audio.stop();
-                                if *self.is_fullscreen.borrow() {
+                                if self.is_fullscreen() {
                                     self.set_fullscreen(false);
                                 }
                             }
                         }
                         self.sync_canvas_visibility();
+                        self.restore_focus_for_active_tab();
                         self.repaint_toolbar();
                         self.notify_slots_changed();
                     }
@@ -1351,7 +1599,7 @@ mod win32 {
                         conn_gen,
                         msg,
                     } => {
-                        if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
+                        if !self.coordinator.borrow().accepts_event(&slot_id, conn_gen) {
                             continue;
                         }
                         self.handle_host_control(&slot_id, msg);
@@ -1395,16 +1643,14 @@ mod win32 {
                 if let Some(moved) = self.slots.borrow_mut().remove(slot_id) {
                     self.slots.borrow_mut().insert(final_id.clone(), moved);
                 }
-                if let Some(moved_gen) = self.slot_generations.borrow_mut().remove(slot_id) {
-                    self.slot_generations
-                        .borrow_mut()
-                        .insert(final_id.clone(), moved_gen);
-                }
+                self.coordinator
+                    .borrow_mut()
+                    .rename_slot(slot_id, &final_id);
             }
             if let Some(dup) = dup_id
                 && dup != final_id
             {
-                self.slot_generations.borrow_mut().remove(&dup);
+                self.coordinator.borrow_mut().invalidate_slot(&dup);
                 if let Some(h) = self.slots.borrow_mut().remove(&dup) {
                     h.disconnect();
                 }
@@ -1679,11 +1925,9 @@ mod win32 {
         }
 
         fn set_fullscreen(&self, enable: bool) {
-            let cur = *self.is_fullscreen.borrow();
-            if cur == enable {
+            if !self.coordinator.borrow_mut().set_fullscreen(enable) {
                 return;
             }
-            *self.is_fullscreen.borrow_mut() = enable;
             if enable {
                 let style = unsafe { GetWindowLongW(self.root_hwnd, GWL_STYLE) };
                 let ex_style = unsafe { GetWindowLongW(self.root_hwnd, GWL_EXSTYLE) };
@@ -1718,14 +1962,10 @@ mod win32 {
                         mon.bottom - mon.top,
                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                     );
-                }
-                *self.hud_visible.borrow_mut() = true;
-                unsafe {
                     let _ = SetTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE, 2400, None);
                 }
             } else {
                 let _ = unsafe { KillTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE) };
-                *self.hud_visible.borrow_mut() = false;
                 let style = *self.saved_window_style.borrow();
                 let ex_style = *self.saved_window_ex_style.borrow();
                 let rc = *self.saved_window_rect.borrow();
@@ -1746,23 +1986,60 @@ mod win32 {
             self.layout_children();
             unsafe {
                 let _ = SetTimer(Some(self.root_hwnd), TIMER_RESIZE_DEBOUNCE, 420, None);
-                let _ = SetFocus(Some(self.canvas_hwnd));
             }
+            self.restore_focus_for_active_tab();
         }
 
         fn handle_fullscreen_top_hover(&self, y_in_root: i32) {
-            if !*self.is_fullscreen.borrow() {
+            let (is_fs, currently_shown) = {
+                let c = self.coordinator.borrow();
+                (c.is_fullscreen(), c.hud_visible())
+            };
+            if !is_fs {
                 return;
             }
             let tb_h = scale_px(TOOLBAR_BASE_H, self.dpi());
-            let currently_shown = *self.hud_visible.borrow();
             if y_in_root <= 6 && !currently_shown {
-                *self.hud_visible.borrow_mut() = true;
+                self.coordinator.borrow_mut().set_hud_visible(true);
                 let _ = unsafe { KillTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE) };
                 self.layout_children();
             } else if y_in_root > tb_h + 16 && currently_shown {
                 unsafe {
                     let _ = SetTimer(Some(self.root_hwnd), TIMER_HUD_AUTOHIDE, 900, None);
+                }
+            }
+        }
+
+        fn try_handle_shortcut_keydown(&self, vk_code: u16, is_repeat: bool) -> bool {
+            let (shift, ctrl, alt, win) = current_modifiers();
+            let slot_count = self.pool.slot_order().len();
+            let dispatch = self
+                .coordinator
+                .borrow()
+                .dispatch_shortcut_keydown(vk_code, ctrl, alt, shift, win, is_repeat, slot_count);
+            match dispatch {
+                ShortcutDispatch::NotHandled => false,
+                ShortcutDispatch::ConsumedNoOp => true,
+                ShortcutDispatch::Execute(shortcut) => {
+                    self.release_locally_held_keys();
+                    match shortcut {
+                        ViewerShortcut::ToggleFullScreen => {
+                            let next = !self.is_fullscreen();
+                            self.set_fullscreen(next);
+                        }
+                        ViewerShortcut::SwitchHostTab(num) => {
+                            if let Some(target) = self.pool.slot_id_at_shortcut(num) {
+                                self.switch_slot(&target);
+                            }
+                        }
+                        ViewerShortcut::CycleHostTab { forward } => {
+                            let sw = self.pool.cycle_slot(forward);
+                            if sw.switched {
+                                self.activate_switched_slot(&sw.commands);
+                            }
+                        }
+                    }
+                    true
                 }
             }
         }
@@ -2259,10 +2536,14 @@ mod win32 {
                 ToolbarHitAction::DisconnectActive,
             );
 
-            let is_fs = *self.is_fullscreen.borrow();
+            let is_fs = self.is_fullscreen();
             add_right_btn(
                 if is_fs {
-                    if zh { "退出全屏" } else { "Exit FS" }
+                    if zh {
+                        "退出全屏 F11"
+                    } else {
+                        "Exit FS F11"
+                    }
                 } else if zh {
                     "全屏 F11"
                 } else {
@@ -2527,6 +2808,24 @@ mod win32 {
                                 ToolbarHitAction::ReconnectSlot(slot.id.clone()),
                             )),
                         ),
+                        Some(DisconnectKind::UserRequested) => (
+                            if zh {
+                                format!("已取消连接 {}", slot.host_name)
+                            } else {
+                                format!("Cancelled Connection to {}", slot.host_name)
+                            },
+                            if zh {
+                                "已中止本次连接，可随时点击下方按钮原地重试。".to_string()
+                            } else {
+                                "Connection attempt cancelled. Click Reconnect to retry in place."
+                                    .to_string()
+                            },
+                            rgb(0x64, 0x74, 0x8B),
+                            Some((
+                                if zh { "重新连接" } else { "Reconnect" }.to_string(),
+                                ToolbarHitAction::ReconnectSlot(slot.id.clone()),
+                            )),
+                        ),
                         _ => (
                             if zh {
                                 format!("与 {} 的网络连接中断", slot.host_name)
@@ -2559,7 +2858,10 @@ mod win32 {
                             "Establishing mTLS 1.3 QUIC tunnel and awaiting HelloAck…".to_string()
                         },
                         rgb(0x17, 0xC2, 0xD6),
-                        None,
+                        Some((
+                            if zh { "取消连接" } else { "Cancel" }.to_string(),
+                            ToolbarHitAction::CancelConnectingSlot(slot.id.clone()),
+                        )),
                     ),
                     Some(ref slot) => (
                         if zh {
@@ -2707,6 +3009,7 @@ mod win32 {
             match action {
                 ToolbarHitAction::SwitchSlot(id) => self.switch_slot(&id),
                 ToolbarHitAction::CloseSlot(id) => self.disconnect_slot(&id),
+                ToolbarHitAction::CancelConnectingSlot(id) => self.cancel_connecting_slot(&id),
                 ToolbarHitAction::ReconnectSlot(id) => self.reconnect_slot(&id),
                 ToolbarHitAction::ReconnectLast => {
                     let host = self.last_disconnected_host.borrow_mut().take();
@@ -2748,7 +3051,7 @@ mod win32 {
                     self.repaint_toolbar();
                 }
                 ToolbarHitAction::ToggleFullScreen => {
-                    let next = !*self.is_fullscreen.borrow();
+                    let next = !self.is_fullscreen();
                     self.set_fullscreen(next);
                 }
                 ToolbarHitAction::DisconnectActive => {
@@ -2978,8 +3281,7 @@ mod win32 {
             cursor_queue,
             pool: Arc::new(ViewerSessionPool::new()),
             slots: RefCell::new(HashMap::new()),
-            next_conn_gen: Cell::new(0),
-            slot_generations: RefCell::new(HashMap::new()),
+            coordinator: RefCell::new(ViewerSessionCoordinator::new()),
             active_conn_gen,
             active_kf_slot,
             media: RefCell::new(Some(media)),
@@ -2989,8 +3291,6 @@ mod win32 {
             held_remote_keys: RefCell::new(HashSet::new()),
             clipboard_sync_enabled: RefCell::new(true),
             clipboard_dedup: RefCell::new(ClipboardDedupRing::new(16)),
-            is_fullscreen: RefCell::new(false),
-            hud_visible: RefCell::new(false),
             saved_window_style: RefCell::new(0),
             saved_window_ex_style: RefCell::new(0),
             saved_window_rect: RefCell::new(RECT::default()),
@@ -3047,6 +3347,9 @@ mod win32 {
                     match cmd {
                         ViewerControlMsg::ConnectHost(h) => state.connect_host(*h),
                         ViewerControlMsg::SwitchSlot(id) => state.switch_slot(&id),
+                        ViewerControlMsg::CancelConnectingSlot(id) => {
+                            state.cancel_connecting_slot(&id);
+                        }
                         ViewerControlMsg::ReconnectSlot(id) => state.reconnect_slot(&id),
                         ViewerControlMsg::DisconnectSlot(id) => state.disconnect_slot(&id),
                         ViewerControlMsg::DisconnectAll => state.disconnect_all(),
@@ -3085,9 +3388,7 @@ mod win32 {
                     );
                     if was_first {
                         state.sync_canvas_visibility();
-                        unsafe {
-                            let _ = SetFocus(Some(state.canvas_hwnd));
-                        }
+                        state.restore_focus_for_active_tab();
                     }
                     state.repaint_toolbar();
                     state.notify_slots_changed();
@@ -3167,8 +3468,8 @@ mod win32 {
                     }
                     TIMER_HUD_AUTOHIDE => {
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_HUD_AUTOHIDE) };
-                        if *state.is_fullscreen.borrow() {
-                            *state.hud_visible.borrow_mut() = false;
+                        if state.is_fullscreen() {
+                            state.coordinator.borrow_mut().set_hud_visible(false);
                             state.layout_children();
                         }
                     }
@@ -3201,6 +3502,26 @@ mod win32 {
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 state.handle_fullscreen_top_hover(y);
                 LRESULT(0)
+            }
+            WM_SETFOCUS => {
+                let show_video = state
+                    .pool
+                    .active_slot()
+                    .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+                if show_video {
+                    unsafe {
+                        let _ = SetFocus(Some(state.canvas_hwnd));
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk_code = (wparam.0 & 0xFFFF) as u16;
+                let is_repeat = ((lparam.0 >> 30) & 1) != 0;
+                if state.try_handle_shortcut_keydown(vk_code, is_repeat) {
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
@@ -3254,7 +3575,7 @@ mod win32 {
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if *state.is_fullscreen.borrow() {
+                if state.is_fullscreen() {
                     state.handle_fullscreen_top_hover(py);
                 }
                 let dest = state.canvas_dest_rect();
@@ -3343,32 +3664,11 @@ mod win32 {
                 let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let vk_code = (wparam.0 & 0xFFFF) as u16;
                 let is_extended = ((lparam.0 >> 24) & 1) != 0;
+                let is_repeat = ((lparam.0 >> 30) & 1) != 0;
                 let (shift, ctrl, alt, win) = current_modifiers();
 
-                if down {
-                    let slot_count = state.pool.slot_order().len();
-                    if let Some(shortcut) =
-                        match_viewer_shortcut(vk_code, ctrl, alt, shift, win, slot_count)
-                    {
-                        match shortcut {
-                            ViewerShortcut::ToggleFullScreen => {
-                                let next = !*state.is_fullscreen.borrow();
-                                state.set_fullscreen(next);
-                            }
-                            ViewerShortcut::SwitchHostTab(num) => {
-                                if let Some(target) = state.pool.slot_id_at_shortcut(num) {
-                                    state.switch_slot(&target);
-                                }
-                            }
-                            ViewerShortcut::CycleHostTab { forward } => {
-                                let sw = state.pool.cycle_slot(forward);
-                                if sw.switched {
-                                    state.activate_switched_slot(&sw.commands);
-                                }
-                            }
-                        }
-                        return LRESULT(0);
-                    }
+                if down && state.try_handle_shortcut_keydown(vk_code, is_repeat) {
+                    return LRESULT(0);
                 }
 
                 if let Some(mac_code) = vk_to_mac_keycode(vk_code, is_extended) {
@@ -3394,6 +3694,151 @@ mod win32 {
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use crate::keymap::vk;
+    use crate::viewer::client_conn::DisconnectKind;
+    use crate::viewer::display_planner::ViewerDisplayMode;
+
+    fn sample_host(id: &str, name: &str) -> SavedHost {
+        SavedHost {
+            id: id.into(),
+            name: name.into(),
+            host_os: "windows".into(),
+            lan_ip: "192.168.1.50".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: String::new(),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        }
+    }
+
+    #[test]
+    fn connecting_tab_cancellation_bumps_generation_and_resets_slot_cleanly() {
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+
+        let open = pool.open_slot(sample_host("slot-a", "Workstation"));
+        let gen1 = coord.allocate_generation(&open.slot_id);
+        assert!(gen1 > 0);
+        assert_eq!(coord.active_generation(Some("slot-a")), gen1);
+        assert!(coord.accepts_event("slot-a", gen1));
+        assert!(pool.slot("slot-a").unwrap().is_connecting);
+
+        // Immediately cancel the connecting tab.
+        let was_active = coord
+            .cancel_connecting_slot(&pool, "slot-a")
+            .expect("connecting slot should cancel");
+        assert!(was_active);
+
+        // Slot resets cleanly to cancelled/disconnected without removing the tab,
+        // and stale events carrying the cancelled generation are strictly rejected.
+        let slot = pool.slot("slot-a").expect("slot remains in tab bar");
+        assert!(!slot.is_connecting);
+        assert!(!slot.is_connected);
+        assert!(slot.is_disconnected);
+        assert_eq!(slot.disconnect_kind, Some(DisconnectKind::UserRequested));
+        assert_eq!(coord.active_generation(Some("slot-a")), 0);
+        assert!(!coord.accepts_event("slot-a", gen1));
+
+        // Cancelling an already-cancelled slot is a clean no-op.
+        assert!(coord.cancel_connecting_slot(&pool, "slot-a").is_none());
+    }
+
+    #[test]
+    fn in_place_retry_preserves_tab_order_gates_generations_and_restores_focus() {
+        let pool = ViewerSessionPool::new();
+        let mut coord = ViewerSessionCoordinator::new();
+
+        let o1 = pool.open_slot(sample_host("slot-1", "Host-1"));
+        let gen1 = coord.allocate_generation(&o1.slot_id);
+        let o2 = pool.open_slot(sample_host("slot-2", "Host-2"));
+        let gen2 = coord.allocate_generation(&o2.slot_id);
+        assert_eq!(pool.slot_order(), vec!["slot-1", "slot-2"]);
+        assert_eq!(pool.active_slot_id().as_deref(), Some("slot-2"));
+
+        // Mark slot-1 failed while user is viewing slot-2.
+        pool.mark_slot_disconnected("slot-1", DisconnectKind::NetworkLost, "timeout".into());
+        assert!(pool.slot("slot-1").unwrap().is_disconnected);
+
+        // Retry slot-1 in place: tab order stays ["slot-1", "slot-2"], focus returns to slot-1,
+        // generation monotonically advances, and stale events from gen1 are strictly rejected.
+        let plan = coord
+            .begin_in_place_retry(&pool, "slot-1")
+            .expect("retry plan");
+        assert!(plan.is_active);
+        assert!(plan.conn_gen > gen1);
+        assert!(plan.conn_gen > gen2);
+        assert_eq!(pool.slot_order(), vec!["slot-1", "slot-2"]);
+        assert_eq!(pool.active_slot_id().as_deref(), Some("slot-1"));
+        assert!(pool.slot("slot-1").unwrap().is_connecting);
+        assert!(!pool.slot("slot-1").unwrap().is_disconnected);
+        assert!(!coord.accepts_event("slot-1", gen1));
+        assert!(coord.accepts_event("slot-1", plan.conn_gen));
+        assert_eq!(coord.pending_focus_restore_slot(), Some("slot-1"));
+
+        // When HelloAck completes for the new generation, focus restoration fires for slot-1
+        // and clears the pending focus-restore marker.
+        assert!(coord.take_focus_restore_for_slot("slot-1", pool.active_slot_id().as_deref()));
+        assert_eq!(coord.pending_focus_restore_slot(), None);
+        // Meanwhile slot-2's existing generation stays valid.
+        assert!(coord.accepts_event("slot-2", gen2));
+    }
+
+    #[test]
+    fn fullscreen_toggle_and_keyboard_exit_preserve_remote_escape() {
+        let mut coord = ViewerSessionCoordinator::new();
+        assert!(!coord.is_fullscreen());
+        assert!(!coord.hud_visible());
+
+        // Enter fullscreen via F11.
+        assert_eq!(
+            coord.dispatch_shortcut_keydown(vk::F11, false, false, false, false, false, 1),
+            ShortcutDispatch::Execute(ViewerShortcut::ToggleFullScreen)
+        );
+        assert!(coord.set_fullscreen(true));
+        assert!(coord.is_fullscreen());
+        assert!(coord.hud_visible());
+        // Redundant enable is a no-op.
+        assert!(!coord.set_fullscreen(true));
+
+        // Auto-repeat F11 or Ctrl+Alt+F must be consumed without bouncing fullscreen.
+        assert_eq!(
+            coord.dispatch_shortcut_keydown(vk::F11, false, false, false, false, true, 1),
+            ShortcutDispatch::ConsumedNoOp
+        );
+        assert_eq!(
+            coord.dispatch_shortcut_keydown(b'F' as u16, true, true, false, false, true, 1),
+            ShortcutDispatch::ConsumedNoOp
+        );
+        assert!(coord.is_fullscreen());
+
+        // Bare Esc MUST NEVER be eaten by Viewer fullscreen mode (must reach remote app).
+        assert_eq!(
+            coord.dispatch_shortcut_keydown(vk::ESCAPE, false, false, false, false, false, 1),
+            ShortcutDispatch::NotHandled
+        );
+
+        // Reliable keyboard-only exit via Ctrl+Alt+F (even after HUD auto-hides).
+        coord.set_hud_visible(false);
+        assert!(!coord.hud_visible());
+        assert_eq!(
+            coord.dispatch_shortcut_keydown(b'F' as u16, true, true, false, false, false, 1),
+            ShortcutDispatch::Execute(ViewerShortcut::ToggleFullScreen)
+        );
+        assert!(coord.set_fullscreen(false));
+        assert!(!coord.is_fullscreen());
+        assert!(!coord.hud_visible());
     }
 }
 

@@ -24,7 +24,7 @@ flowchart LR
     subgraph Android["Android 客户端 (Kotlin + Compose + libvela_ffi.so)"]
         UX["OLED 沉浸会话 & 可折叠底部交互坞\n多主机切换 / 窗口全览 / 120Hz 光标 / 生物识别保险库"]
         IME["VelaImeBridge\n哨兵缓冲 InputConnection + 语音安全胶囊"]
-        Presenter["FrameSurfacePresenter\nNDK Zero-GC AMediaCodec → SurfaceView (120Hz)\nBitmapOverlay (250ms 4:4:4 静止帧 & RFB)\nOpus 低延迟 AudioTrack"]
+        Presenter["FrameSurfacePresenter\nNDK Zero-GC AMediaCodec → SurfaceView (120Hz HEVC)\nBitmapOverlay (锁屏 / RFB / 兼容 4:4:4 叠层)\nOpus 低延迟 AudioTrack / AAudio"]
         RustA["Rust vela-transport\nHappy Eyeballs / mTLS 1.3 / iroh P2P\nABR 2.0 + Datagram 0x05/0x06"]
         UX --> RustA
         IME --> RustA
@@ -38,7 +38,7 @@ flowchart LR
     subgraph Mac["macOS Host (Swift 6 + libvela_ffi.a)"]
         RustM["Rust vela-transport\nAuthorizedClientsStore / ABR 2.0 / vela-rfb (128-4096-bit DH)"]
         MacDisp["VirtualDisplayManager + WorkspaceProfileStore\n2x HiDPI CGVirtualDisplay 原位旋转"]
-        MacCap["CapturePipeline + SessionTelemetry\nSCK 120fps + VideoToolbox HEVC + 250ms Still"]
+        MacCap["CapturePipeline + SessionTelemetry\nSCK 120fps + VideoToolbox 高码率 HEVC"]
         MacCtrl["InputAndAXEngine\n1.5s HID 仲裁 + 80ms AX + 三级 Unicode"]
         RustM <--> MacDisp
         RustM <--> MacCap
@@ -47,7 +47,7 @@ flowchart LR
 
     subgraph Win["Windows Host (Pure Rust Win32 + WebView2)"]
         RustW["Rust vela-transport\nAuthorizedClientsStore / ABR 2.0 / iroh P2P"]
-        WinCap["WGC → DXGI Duplication → GDI\nNVENC / MF 3-Slot Ring (8/10-bit HEVC) + 250ms PNG"]
+        WinCap["WGC → DXGI Duplication → GDI\nNVENC / MF 3-Slot Ring (8/10-bit HEVC) + Winlogon 4:4:4"]
         WinDisp["MTT VDD / SudoVDA 虚拟屏 + WASAPI 音频"]
         WinSvc["Hardened VelaHostService (LocalSystem)\n--session-agent / SendSAS 锁屏解锁 / UAC"]
         RustW <--> WinCap
@@ -100,3 +100,9 @@ flowchart LR
 - **静止高清图单向流**：`StillFrameHeader { gop_id, frame_id, width, height, format (WebP | PNG) } + encoded bytes`。
 - **音频单向流（`UniStreamKind::Audio = 0x03`）**：`AudioPacket { seq, pts_us, sample_rate, channels, opus_bytes }`。
 - **低延迟不可靠数据报（QUIC Datagrams）**：`0x05`（`FastInputDatagram`，28B 高频指针/滚轮/手写笔事件）、`0x06`（`CursorPositionDatagram`，14B 120Hz 光标位置）。
+
+---
+
+## 5. 验证与验收基线
+
+- 端到端单变量性能基线规程与 M5 6 场景真机验收矩阵详见 [`docs/VERIFICATION_MATRIX.md`](VERIFICATION_MATRIX.md)，配套可复现本地环境与脱敏遥测汇总脚本为 [`scripts/collect-baseline.py`](../scripts/collect-baseline.py)。

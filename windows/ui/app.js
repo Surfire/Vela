@@ -9,6 +9,7 @@
   let lastAuthorizedPeerCount = 0;
   let revokeArmTimer = null;
   let revokeArmed = false;
+  let lastConnectedState = null;
   let editingSavedHostId = null;
 
   function armQrAutoShield() {
@@ -61,12 +62,25 @@
 
   function humanizeDriverLabel(raw, zh) {
     if (!raw || raw === "None (Mirror Mode)") {
-      return zh ? "未安装（镜像屏幕）" : "Not Installed (Mirror)";
+      return zh ? "虚拟副屏驱动：未安装（可选）" : "Virtual Driver: Not Installed (Optional)";
     }
     if (raw === "Indirect Display (IddCx)") {
       return zh ? "虚拟显示器驱动" : "Virtual Display Driver";
     }
     return raw;
+  }
+
+  function disarmRevoke(zh) {
+    revokeArmed = false;
+    clearTimeout(revokeArmTimer);
+    const btnRevokeAll = document.getElementById("btn-revoke-all");
+    if (btnRevokeAll) {
+      btnRevokeAll.textContent = zh ? "撤销全部授权" : "Revoke All";
+    }
+    const btnRevokeCancel = document.getElementById("btn-revoke-cancel");
+    if (btnRevokeCancel) {
+      btnRevokeCancel.hidden = true;
+    }
   }
 
   function isZh() {
@@ -141,14 +155,22 @@
 
     const kvPeerCount = document.getElementById("kv-peer-count");
     if (kvPeerCount) {
-      kvPeerCount.textContent = zh ? `${peerCount} 台` : `${peerCount}`;
+      kvPeerCount.textContent = zh ? `${peerCount} 台已授权` : `${peerCount} paired`;
       kvPeerCount.className = peerCount > 0 ? "badge green" : "badge subtle";
     }
+    const dangerZoneCard = document.getElementById("danger-zone-card");
+    const showDangerZone = !!(s.can_revoke_authorized_peers && peerCount > 0);
+    if (dangerZoneCard) {
+      dangerZoneCard.hidden = !showDangerZone;
+    }
     const btnRevokeAll = document.getElementById("btn-revoke-all");
+    const btnRevokeCancel = document.getElementById("btn-revoke-cancel");
     if (btnRevokeAll) {
-      btnRevokeAll.hidden = !(s.can_revoke_authorized_peers && peerCount > 0);
-      if (!revokeArmed) {
+      if (!showDangerZone) {
+        disarmRevoke(zh);
+      } else if (!revokeArmed) {
         btnRevokeAll.textContent = zh ? "撤销全部授权" : "Revoke All";
+        if (btnRevokeCancel) btnRevokeCancel.hidden = true;
       }
     }
 
@@ -158,6 +180,11 @@
     if (kvTs) kvTs.textContent = s.tailscale_ip || (zh ? "未启用" : "Unavailable");
     const kvPort = document.getElementById("kv-port");
     if (kvPort) kvPort.textContent = String(s.config.port);
+    const connPreview = document.getElementById("conn-details-preview");
+    if (connPreview) {
+      const hostHint = s.lan_ip || s.tailscale_ip || "UDP";
+      connPreview.textContent = `${hostHint}:${s.config.port}`;
+    }
     const kvFp = document.getElementById("kv-fp");
     if (kvFp) kvFp.textContent = s.fingerprint ? `${s.fingerprint.slice(0, 16)}…` : "--";
     const kvTokenRow = document.getElementById("kv-token-row");
@@ -180,21 +207,110 @@
     const pill = document.getElementById("status-pill");
     const pillText = document.getElementById("status-pill-text");
     const rttBadge = document.getElementById("live-rtt-badge");
+    const sessionHeroCard = document.getElementById("session-hero-card");
+    const heroStateBadge = document.getElementById("hero-state-badge");
+    const heroServingBadge = document.getElementById("hero-serving-badge");
+    const heroPeerTitle = document.getElementById("hero-peer-title");
+    const heroControlSentence = document.getElementById("hero-control-sentence");
     const sessionActions = document.getElementById("session-actions");
+    const sessionStopNote = document.getElementById("session-stop-note");
+    const btnReturnWindows = document.getElementById("btn-return-windows");
+    const qrDisclosure = document.getElementById("qr-pairing-disclosure");
+    const qrDisclosureTitle = document.getElementById("qr-disclosure-title");
+    const qrDisclosureMeta = document.getElementById("qr-disclosure-meta");
+
     const isConnected = !!(s.session && s.session.connected);
+    const isVirtualServing = s.serving_display_mode === "virtual"
+      || !!(s.display && s.display.has_virtual_display);
+    const servingLabel = isVirtualServing
+      ? (zh ? "虚拟副屏" : "Virtual Secondary Display")
+      : (zh ? "主显示器" : "Primary Display");
+    const isViewOnly = s.control_mode === "view_only";
+    const peerDisplayName = (s.session && s.session.client_name)
+      || (zh ? "已连接设备" : "Connected Device");
+
+    if (heroServingBadge) {
+      heroServingBadge.className = isVirtualServing ? "badge green" : "badge";
+      heroServingBadge.textContent = servingLabel;
+    }
+
+    if (sessionHeroCard) {
+      sessionHeroCard.classList.toggle("is-connected", isConnected);
+    }
+
     if (isConnected) {
       pill.className = "status-pill green";
       pillText.textContent = zh
-        ? `已连接 · ${s.session.client_name || "Android"}`
-        : `Connected · ${s.session.client_name || "Android"}`;
+        ? `已连接 · ${peerDisplayName}`
+        : `Connected · ${peerDisplayName}`;
       if (rttBadge) rttBadge.textContent = `${s.session.rtt_ms || 1} ms`;
+      if (heroStateBadge) {
+        heroStateBadge.className = "badge green";
+        heroStateBadge.textContent = zh ? "远程会话进行中" : "Session Active";
+      }
+      if (heroPeerTitle) {
+        heroPeerTitle.textContent = isViewOnly
+          ? (zh ? `${peerDisplayName} 正在查看画面` : `${peerDisplayName} is viewing`)
+          : (zh ? `${peerDisplayName} 正在控制这台电脑` : `${peerDisplayName} is controlling this PC`);
+      }
+      if (heroControlSentence) {
+        heroControlSentence.textContent = isViewOnly
+          ? (zh
+            ? `当前为仅查看模式（禁止远程键鼠输入） · 当前服务：${servingLabel}`
+            : `View-only mode (remote input disabled) · Serving: ${servingLabel}`)
+          : (zh
+            ? `当前为完整控制模式（支持键鼠与剪贴板） · 当前服务：${servingLabel}`
+            : `Full control active (mouse, keyboard & clipboard) · Serving: ${servingLabel}`);
+      }
     } else {
       pill.className = "status-pill neutral";
       pillText.textContent = zh ? "等待连接" : "Ready to Pair";
       if (rttBadge) rttBadge.textContent = "-- ms";
+      if (heroStateBadge) {
+        heroStateBadge.className = "badge subtle";
+        heroStateBadge.textContent = zh ? "等待连接" : "Ready";
+      }
+      if (heroPeerTitle) {
+        heroPeerTitle.textContent = zh ? "等待设备连接" : "Ready for Connection";
+      }
+      if (heroControlSentence) {
+        if (peerCount > 0) {
+          heroControlSentence.textContent = zh
+            ? `本机已就绪 · 已授权 ${peerCount} 台设备可直接重连，连接后提供完整键鼠控制 · 当前服务：${servingLabel}`
+            : `Host ready · ${peerCount} paired device(s) can reconnect directly with full control · Serving: ${servingLabel}`;
+        } else {
+          heroControlSentence.textContent = zh
+            ? `本机已就绪 · 配对连接后将提供完整键鼠控制 · 当前服务：${servingLabel}`
+            : `Host ready · Full mouse & keyboard control once connected · Serving: ${servingLabel}`;
+        }
+      }
     }
+
+    const canStopSession = !!(isConnected && s.session_controls_available);
     if (sessionActions) {
-      sessionActions.hidden = !(isConnected && s.session_controls_available);
+      sessionActions.hidden = !canStopSession;
+    }
+    if (sessionStopNote) {
+      sessionStopNote.hidden = !canStopSession;
+    }
+    if (btnReturnWindows) {
+      btnReturnWindows.hidden = !(canStopSession && s.can_return_windows);
+    }
+
+    // Auto-collapse new-pairing QR while connected so the active session & Stop Control stay front-and-center.
+    if (qrDisclosure && lastConnectedState !== isConnected) {
+      qrDisclosure.open = !isConnected;
+      lastConnectedState = isConnected;
+    }
+    if (qrDisclosureTitle) {
+      qrDisclosureTitle.textContent = isConnected
+        ? (zh ? "配对新设备（展开二维码）" : "Pair Another Device (Show QR)")
+        : (zh ? "扫码配对新设备" : "Pair a New Device");
+    }
+    if (qrDisclosureMeta) {
+      qrDisclosureMeta.textContent = isConnected
+        ? (zh ? "连接中自动收起" : "Collapsed while connected")
+        : (zh ? "一次性二维码" : "One-Time QR");
     }
 
     const updatePill = document.getElementById("update-pill");
@@ -249,35 +365,31 @@
       if (s.display.has_virtual_display) {
         if (vddBadge) {
           vddBadge.className = "badge green";
-          vddBadge.textContent = zh
-            ? `虚拟显示器 · ${driverLabel}`
-            : `Virtual Display · ${driverLabel}`;
+          vddBadge.textContent = zh ? "虚拟副屏" : "Virtual Secondary Display";
         }
         if (vddHint) {
           vddHint.textContent = zh
-            ? `已启用 ${driverLabel} 独立画布，Android 连接后会自动匹配分辨率并跟随横竖屏切换。`
-            : `${driverLabel} isolated canvas is active; Android automatically matches resolution and orientation.`;
+            ? `当前正在服务独立虚拟副屏（${driverLabel}），连接后会自动匹配手机或平板的分辨率与横竖屏切换。`
+            : `Currently serving an isolated virtual secondary display (${driverLabel}) with automatic client resolution and rotation.`;
         }
       } else {
         const isRdpAdapter = /remote display|rdp/i.test(s.display.active_monitor_name || "");
         if (vddBadge) {
-          vddBadge.className = hasDriver ? "badge green" : "badge amber";
-          vddBadge.textContent = hasDriver
-            ? (zh ? `已安装 · ${driverLabel}` : `Installed · ${driverLabel}`)
-            : (zh ? "物理显示器" : "Physical Monitor");
+          vddBadge.className = "badge";
+          vddBadge.textContent = zh ? "主显示器" : "Primary Display";
         }
         if (vddHint) {
           vddHint.textContent = hasDriver
             ? (isRdpAdapter
               ? (zh
-                ? `已检测到 ${driverLabel}。当前处于 Windows 远程桌面 (RDP) 会话，暂用镜像画面；退出 RDP 后将自动启用独立虚拟副屏。`
-                : `${driverLabel} is installed. Windows RDP temporarily hides console virtual displays; disconnect RDP to enable the isolated virtual canvas.`)
+                ? `当前正在服务主显示器。已检测到 ${driverLabel}，但 Windows 远程桌面 (RDP) 会话会暂时隐藏虚拟副屏；退出 RDP 后将自动恢复虚拟副屏。`
+                : `Serving your primary display. ${driverLabel} is installed, but Windows RDP temporarily hides console virtual displays; disconnect RDP to use the virtual display.`)
               : (zh
-                ? `已检测到 ${driverLabel}，连接 Android 后将按偏好自动启用独立虚拟副屏。`
-                : `${driverLabel} is installed and ready to activate an isolated virtual display upon connection.`))
+                ? `当前正在服务主显示器。已检测到 ${driverLabel}，连接设备后将按偏好自动启用独立虚拟副屏。`
+                : `Serving your primary display. ${driverLabel} is installed and ready to activate an isolated virtual display when a client connects.`))
             : (zh
-              ? "当前直接串流你的主物理显示器。安装虚拟显示器驱动后，可为手机和平板提供独立分辨率与横竖屏画布。"
-              : "Streaming your active physical monitor. Install a virtual display driver for a dedicated phone/tablet canvas with automatic resolution and rotation.");
+              ? "当前可用：已就绪，可直接镜像并完整控制你的主显示器（无需安装驱动）。虚拟副屏驱动为可选项，仅在需要手机/平板独立分辨率与横竖屏画布时安装。"
+              : "Available now: ready to mirror and fully control your primary display — no extra driver required. A virtual display driver is optional if you want an isolated phone/tablet canvas.");
         }
       }
     }
@@ -399,7 +511,7 @@
         btnDisc.className = "btn danger btn-xs";
         btnDisc.textContent = slot.is_disconnected
           ? (zh ? "移除" : "Remove")
-          : (zh ? "断开" : "End");
+          : (slot.is_connecting ? (zh ? "取消" : "Cancel") : (zh ? "断开" : "End"));
         btnDisc.addEventListener("click", () => {
           postToHost({ type: "viewer_disconnect_slot", slot_id: slot.id });
         });
@@ -616,21 +728,26 @@
     });
   }
   const btnRevokeAll = document.getElementById("btn-revoke-all");
+  const btnRevokeCancel = document.getElementById("btn-revoke-cancel");
+  if (btnRevokeCancel) {
+    btnRevokeCancel.addEventListener("click", () => {
+      disarmRevoke(isZh());
+    });
+  }
   if (btnRevokeAll) {
     btnRevokeAll.addEventListener("click", () => {
       const zh = isZh();
       if (!revokeArmed) {
         revokeArmed = true;
         btnRevokeAll.textContent = zh ? "再次点击确认撤销" : "Click again to confirm";
+        if (btnRevokeCancel) btnRevokeCancel.hidden = false;
         clearTimeout(revokeArmTimer);
         revokeArmTimer = setTimeout(() => {
-          revokeArmed = false;
-          if (currentState) renderState(currentState);
+          disarmRevoke(isZh());
         }, 4000);
         return;
       }
-      revokeArmed = false;
-      clearTimeout(revokeArmTimer);
+      disarmRevoke(zh);
       postToHost({ type: "revoke_all_authorized_peers" });
     });
   }

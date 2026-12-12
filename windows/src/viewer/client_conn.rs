@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use vela_protocol::{
     AudioFrameHeader, ControlMessage, CursorUpdateHeader, FastInputPacket, PROTOCOL_VERSION,
     StillFrameHeader, VideoFrameHeader,
@@ -121,6 +121,7 @@ enum OutboundCmd {
 pub struct ViewerSlotHandle {
     tx: mpsc::Sender<OutboundCmd>,
     closed: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl ViewerSlotHandle {
@@ -140,7 +141,22 @@ impl ViewerSlotHandle {
 
     pub fn disconnect(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
         let _ = self.tx.try_send(OutboundCmd::Disconnect);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+async fn wait_for_cancel(closed: &AtomicBool, cancel_notify: &Notify) {
+    loop {
+        let notified = cancel_notify.notified();
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -216,6 +232,8 @@ where
     let (tx, mut rx) = mpsc::channel::<OutboundCmd>(256);
     let closed = Arc::new(AtomicBool::new(false));
     let closed_bg = Arc::clone(&closed);
+    let cancel_notify = Arc::new(Notify::new());
+    let cancel_bg = Arc::clone(&cancel_notify);
     let cb = Arc::new(on_event);
 
     rt_handle.spawn(async move {
@@ -229,21 +247,36 @@ where
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let connect_res = vela_transport::connect_race_with_p2p_and_usb(
-            &addrs,
-            fp_opt.as_deref(),
-            p2p_opt.as_deref(),
-            p2p_opt.is_some(),
-            relay_opt.as_deref(),
-            None,
-            Duration::from_secs(10),
-        )
-        .await;
+        let connect_res = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&closed_bg, &cancel_bg) => {
+                cb(ClientSlotEvent::Disconnected {
+                    slot_id,
+                    kind: DisconnectKind::UserRequested,
+                    reason: String::new(),
+                });
+                return;
+            }
+            res = vela_transport::connect_race_with_p2p_and_usb(
+                &addrs,
+                fp_opt.as_deref(),
+                p2p_opt.as_deref(),
+                p2p_opt.is_some(),
+                relay_opt.as_deref(),
+                None,
+                Duration::from_secs(10),
+            ) => res,
+        };
 
         if closed_bg.load(Ordering::SeqCst) {
             if let Ok((sess, _, _)) = connect_res {
                 sess.close();
             }
+            cb(ClientSlotEvent::Disconnected {
+                slot_id,
+                kind: DisconnectKind::UserRequested,
+                reason: String::new(),
+            });
             return;
         }
 
@@ -278,7 +311,20 @@ where
             pairing_token: token,
             client_id: Some(client_id),
         };
-        if let Err(err) = session.send_control(&hello).await {
+        let hello_send_res = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&closed_bg, &cancel_bg) => {
+                session.close();
+                cb(ClientSlotEvent::Disconnected {
+                    slot_id,
+                    kind: DisconnectKind::UserRequested,
+                    reason: String::new(),
+                });
+                return;
+            }
+            res = session.send_control(&hello) => res,
+        };
+        if let Err(err) = hello_send_res {
             session.close();
             let reason = format!("Hello failed: {err}");
             let kind = classify_disconnect_reason(&reason, closed_bg.load(Ordering::Relaxed));
@@ -299,6 +345,11 @@ where
         let hello_ack = loop {
             if closed_bg.load(Ordering::SeqCst) {
                 session.close();
+                cb(ClientSlotEvent::Disconnected {
+                    slot_id,
+                    kind: DisconnectKind::UserRequested,
+                    reason: String::new(),
+                });
                 return;
             }
             let wait_res = {
@@ -307,12 +358,26 @@ where
                 loop {
                     tokio::select! {
                         biased;
+                        _ = wait_for_cancel(&closed_bg, &cancel_bg) => {
+                            session.close();
+                            cb(ClientSlotEvent::Disconnected {
+                                slot_id,
+                                kind: DisconnectKind::UserRequested,
+                                reason: String::new(),
+                            });
+                            return;
+                        }
                         ctrl = &mut recv_fut => break Ok(ctrl),
                         _ = &mut handshake_sleep => break Err(()),
                         cmd = rx.recv() => {
                             if matches!(cmd, Some(OutboundCmd::Disconnect) | None) {
                                 closed_bg.store(true, Ordering::SeqCst);
                                 session.close();
+                                cb(ClientSlotEvent::Disconnected {
+                                    slot_id,
+                                    kind: DisconnectKind::UserRequested,
+                                    reason: String::new(),
+                                });
                                 return;
                             }
                             // Ignore pre-HelloAck non-disconnect commands without dropping `recv_fut`.
@@ -362,6 +427,11 @@ where
 
         if closed_bg.load(Ordering::SeqCst) {
             session.close();
+            cb(ClientSlotEvent::Disconnected {
+                slot_id,
+                kind: DisconnectKind::UserRequested,
+                reason: String::new(),
+            });
             return;
         }
 
@@ -398,7 +468,7 @@ where
         let _ = session.send_control(&caps).await;
 
         let (disconnect_kind, disconnect_reason) =
-            run_session_pumps(session, slot_id.clone(), &mut rx, closed_bg, &cb).await;
+            run_session_pumps(session, slot_id.clone(), &mut rx, closed_bg, cancel_bg, &cb).await;
         cb(ClientSlotEvent::Disconnected {
             slot_id,
             kind: disconnect_kind,
@@ -406,7 +476,11 @@ where
         });
     });
 
-    ViewerSlotHandle { tx, closed }
+    ViewerSlotHandle {
+        tx,
+        closed,
+        cancel_notify,
+    }
 }
 
 async fn run_session_pumps<F>(
@@ -414,6 +488,7 @@ async fn run_session_pumps<F>(
     slot_id: String,
     rx: &mut mpsc::Receiver<OutboundCmd>,
     closed: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     cb: &Arc<F>,
 ) -> (DisconnectKind, String)
 where
@@ -471,6 +546,15 @@ where
         tokio::pin!(recv_fut);
         loop {
             tokio::select! {
+                biased;
+                _ = wait_for_cancel(&closed, &cancel_notify) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        session.send_control(&ControlMessage::Disconnect),
+                    )
+                    .await;
+                    break 'pump (DisconnectKind::UserRequested, String::new());
+                }
                 ctrl_res = &mut recv_fut => {
                     match ctrl_res {
                         Ok(msg) => {
@@ -737,5 +821,81 @@ mod tests {
         srv_task.abort();
         server.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_viewer_slot_cancels_in_flight_connect_immediately_without_hanging() {
+        use vela_protocol::Orientation;
+
+        // Bind a silent local UDP socket that never speaks QUIC; without immediate cancellation,
+        // `connect_race_with_p2p_and_usb` would wait the full 10-second dial timeout.
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_port = blackhole.local_addr().unwrap().port();
+
+        let target = ViewerDisplayTarget {
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            orientation: Orientation::Landscape,
+        };
+        let host = SavedHost {
+            id: "cancel-slot".into(),
+            name: "SilentHost".into(),
+            host_os: "windows".into(),
+            lan_ip: "127.0.0.1".into(),
+            tailscale_ip: String::new(),
+            port: blackhole_port,
+            fingerprint: String::new(),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        };
+
+        let saw_connected = Arc::new(AtomicBool::new(false));
+        let saw_connected_cb = Arc::clone(&saw_connected);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<DisconnectKind>();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+
+        let handle = spawn_viewer_slot(
+            &tokio::runtime::Handle::current(),
+            "cancel-slot".into(),
+            host,
+            target,
+            60,
+            None,
+            move |ev| match ev {
+                ClientSlotEvent::Connected { .. } => {
+                    saw_connected_cb.store(true, Ordering::SeqCst);
+                }
+                ClientSlotEvent::Disconnected { kind, .. } => {
+                    if let Some(tx) = done_tx.lock().unwrap().take() {
+                        let _ = tx.send(kind);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let cancel_started = tokio::time::Instant::now();
+        handle.disconnect();
+        assert!(handle.is_closed());
+
+        let kind = tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("in-flight connect must cancel well before the 10s dial timeout")
+            .unwrap();
+        assert_eq!(kind, DisconnectKind::UserRequested);
+        assert!(
+            cancel_started.elapsed() < Duration::from_millis(500),
+            "cancellation took too long: {:?}",
+            cancel_started.elapsed()
+        );
+        assert!(!saw_connected.load(Ordering::SeqCst));
+        drop(blackhole);
     }
 }

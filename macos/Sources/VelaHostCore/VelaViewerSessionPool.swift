@@ -12,6 +12,47 @@ public struct VelaNormalizedPoint: Sendable, Equatable {
     }
 }
 
+/// Pure, testable classifier for macOS Desktop Viewer local keyboard shortcuts.
+/// Ensures `Ctrl+Cmd+F` reliably toggles/exits fullscreen regardless of IME/CapsLock/focus,
+/// while plain `Esc` (keyCode 53) is NEVER swallowed and always forwards to the remote host.
+public enum VelaViewerKeyboardShortcut: Sendable, Equatable {
+    case toggleFullScreen
+    case switchHostTab(Int)
+    case cycleHostTab(forward: Bool)
+    case forwardToRemote
+
+    public static func classify(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String? = nil,
+        hasControl: Bool,
+        hasCommand: Bool,
+        hasOption: Bool,
+        hasShift: Bool
+    ) -> VelaViewerKeyboardShortcut {
+        // Ctrl+Cmd+F (physical ANSI F keyCode 3, or 'f' on remapped layouts) reliably toggles fullscreen
+        // without conflicting with Option chords or swallowing remote Esc (keyCode 53).
+        let isFKey = (keyCode == 3) || (charactersIgnoringModifiers?.lowercased() == "f")
+        if hasControl && hasCommand && !hasOption && isFKey {
+            return .toggleFullScreen
+        }
+        // Cmd+1..Cmd+4 switches tabs directly
+        if hasCommand && !hasControl && !hasOption && !hasShift {
+            switch keyCode {
+            case 18: return .switchHostTab(1)
+            case 19: return .switchHostTab(2)
+            case 20: return .switchHostTab(3)
+            case 21: return .switchHostTab(4)
+            default: break
+            }
+        }
+        // Ctrl+Tab / Ctrl+Shift+Tab cycles open tabs
+        if hasControl && !hasCommand && !hasOption && keyCode == 48 {
+            return .cycleHostTab(forward: !hasShift)
+        }
+        return .forwardToRemote
+    }
+}
+
 /// Per-host session state stored inside `VelaViewerSessionPool` for multi-host warm standby.
 public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public let id: String
@@ -23,9 +64,14 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
     public var isTransportConnected: Bool
     public var isConnected: Bool
     public var isStandby: Bool
+    public var failureMessage: String?
     public var statusText: String
     public var remoteAddress: String
     public var verifiedFingerprint: String
+
+    public var isFailed: Bool {
+        !isConnecting && !isConnected && failureMessage != nil
+    }
 
     // Display target & v0.6 capability gating
     public var supportsDisplayTargetAndPause: Bool
@@ -63,6 +109,7 @@ public struct VelaViewerHostSlotState: Sendable, Equatable, Identifiable {
         self.isTransportConnected = false
         self.isConnected = false
         self.isStandby = false
+        self.failureMessage = nil
         self.statusText = "正在建立 mTLS 1.3 QUIC 连接…"
         self.remoteAddress = ""
         self.verifiedFingerprint = ""
@@ -205,6 +252,52 @@ public struct VelaViewerSwitchResult: Sendable, Equatable {
     }
 }
 
+/// Outcome of transitioning a failed connection slot into in-place retryable state.
+public struct VelaViewerSlotFailureOutcome: Sendable, Equatable {
+    public let slotId: String
+    public let hostName: String
+    public let wasActive: Bool
+    public let wasConnected: Bool
+    public let bumpedEpoch: UInt64
+    public let slot: VelaViewerHostSlotState
+
+    public init(
+        slotId: String,
+        hostName: String,
+        wasActive: Bool,
+        wasConnected: Bool,
+        bumpedEpoch: UInt64,
+        slot: VelaViewerHostSlotState
+    ) {
+        self.slotId = slotId
+        self.hostName = hostName
+        self.wasActive = wasActive
+        self.wasConnected = wasConnected
+        self.bumpedEpoch = bumpedEpoch
+        self.slot = slot
+    }
+}
+
+/// Outcome of retrying a failed slot in place with a freshly bumped connection epoch.
+public struct VelaViewerRetrySlotResult: Sendable, Equatable {
+    public let slotId: String
+    public let connectionEpoch: UInt64
+    public let slot: VelaViewerHostSlotState
+    public let commands: [VelaViewerSlotCommand]
+
+    public init(
+        slotId: String,
+        connectionEpoch: UInt64,
+        slot: VelaViewerHostSlotState,
+        commands: [VelaViewerSlotCommand]
+    ) {
+        self.slotId = slotId
+        self.connectionEpoch = connectionEpoch
+        self.slot = slot
+        self.commands = commands
+    }
+}
+
 /// Result of removing/disconnecting a host slot.
 public struct VelaViewerRemoveSlotResult: Sendable, Equatable {
     public let removedSlotId: String
@@ -244,10 +337,16 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     private var slotsStorage: [String: VelaViewerHostSlotState] = [:]
     private var slotOrderStorage: [String] = []
     private var activeSlotIdStorage: String?
+    private var activeHistoryStorage: [String] = []
     private var nextEpochStorage: UInt64 = 0
     private var epochToSlotIdStorage: [UInt64: String] = [:]
 
     public init() {}
+
+    /// Current monotonically increasing epoch watermark (useful for verifying epoch bumps on cancel/retry).
+    public var currentEpochCounter: UInt64 {
+        lock.withLock { nextEpochStorage }
+    }
 
     /// Pure, lock-free refresh-rate calculation safe to invoke from both inside and outside the pool lock.
     public static func computeTargetRefreshHz(
@@ -319,6 +418,13 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         lock.withLock {
             guard let id = activeSlotIdStorage else { return nil }
             return slotsStorage[id]
+        }
+    }
+
+    /// Authoritative single-source-of-truth check for whether any slot is currently `isConnected`.
+    public var hasAnyConnectedSlot: Bool {
+        lock.withLock {
+            slotsStorage.values.contains { $0.isConnected }
         }
     }
 
@@ -428,6 +534,7 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             entry.isTransportConnected = true
             entry.isConnected = true
             entry.isStandby = !isActive
+            entry.failureMessage = nil
             if !hostName.isEmpty {
                 entry.hostName = hostName
                 entry.savedHost.name = hostName
@@ -511,10 +618,23 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     }
 
     /// Opens a new slot (or activates an existing matching slot) while placing any previously active
-    /// connected host into warm standby.
+    /// connected host into warm standby. If a matching slot is currently in failed state, restarts it
+    /// in place with a freshly bumped epoch (`didSwitchExisting == false`).
     public func openSlot(for host: VelaSavedHost) -> VelaViewerOpenSlotResult {
         lock.withLock {
-            if let existingId = findExistingSlotIdLocked(for: host) {
+            if let existingId = findExistingSlotIdLocked(for: host),
+               let existing = slotsStorage[existingId] {
+                if existing.isFailed {
+                    if let retryRes = retrySlotLocked(existingId, updatedHost: host) {
+                        return VelaViewerOpenSlotResult(
+                            slotId: retryRes.slotId,
+                            connectionEpoch: retryRes.connectionEpoch,
+                            didSwitchExisting: false,
+                            atCapacity: false,
+                            commands: retryRes.commands
+                        )
+                    }
+                }
                 let switchRes = switchToSlotLocked(existingId)
                 let existingEpoch = slotsStorage[existingId]?.connectionEpoch ?? 0
                 return VelaViewerOpenSlotResult(
@@ -540,6 +660,7 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
 
             var cmds: [VelaViewerSlotCommand] = []
             if let prevId = activeSlotIdStorage, var prev = slotsStorage[prevId] {
+                recordActiveHistoryLocked(prevId)
                 prev.isStandby = true
                 slotsStorage[prevId] = prev
                 if prev.isConnected {
@@ -565,6 +686,65 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
                 atCapacity: false,
                 commands: cmds
             )
+        }
+    }
+
+    /// Immediately cancels an in-flight connecting tab: invalidates its epoch, bumps the epoch counter,
+    /// removes the tab, and restores the previously active tab (emitting resume + keyframe commands).
+    public func cancelConnectingSlot(_ slotId: String) -> VelaViewerRemoveSlotResult? {
+        lock.withLock {
+            guard let entry = slotsStorage[slotId],
+                  entry.isConnecting && !entry.isConnected else {
+                return nil
+            }
+            return removeSlotLocked(slotId, preferPreviousActive: true)
+        }
+    }
+
+    /// Marks an active or background connecting attempt as failed IN PLACE (preserving its tab position
+    /// and host settings for one-click retry) while invalidating and bumping the connection epoch so
+    /// late callbacks from the failed transport are strictly ignored.
+    public func markSlotFailed(forEpoch epoch: UInt64, message: String) -> VelaViewerSlotFailureOutcome? {
+        lock.withLock {
+            guard let slotId = resolveSlotIdLocked(forEpoch: epoch),
+                  var entry = slotsStorage[slotId] else {
+                return nil
+            }
+            if epochToSlotIdStorage[epoch] == slotId {
+                epochToSlotIdStorage.removeValue(forKey: epoch)
+            }
+            nextEpochStorage &+= 1
+            let bumped = nextEpochStorage
+
+            let wasActive = (activeSlotIdStorage == slotId)
+            let wasConnected = entry.isConnected
+            entry.connectionEpoch = 0
+            entry.isConnecting = false
+            entry.isTransportConnected = false
+            entry.isConnected = false
+            entry.isStandby = !wasActive
+            entry.failureMessage = message
+            entry.statusText = message
+            entry.liveFps = 0
+            entry.liveRttMs = nil
+            slotsStorage[slotId] = entry
+
+            return VelaViewerSlotFailureOutcome(
+                slotId: slotId,
+                hostName: entry.hostName,
+                wasActive: wasActive,
+                wasConnected: wasConnected,
+                bumpedEpoch: bumped,
+                slot: entry
+            )
+        }
+    }
+
+    /// Retries a failed slot IN PLACE at its original tab index, allocating a freshly bumped connection
+    /// epoch and focusing the tab while placing any previously active connected tab into warm standby.
+    public func retrySlot(_ slotId: String) -> VelaViewerRetrySlotResult? {
+        lock.withLock {
+            retrySlotLocked(slotId, updatedHost: nil)
         }
     }
 
@@ -663,6 +843,7 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             if let idx = slotOrderStorage.firstIndex(of: slotId) {
                 slotOrderStorage[idx] = savedHost.id
             }
+            activeHistoryStorage = activeHistoryStorage.map { $0 == slotId ? savedHost.id : $0 }
             if activeSlotIdStorage == slotId {
                 activeSlotIdStorage = savedHost.id
             }
@@ -691,8 +872,12 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     public func clearAll() -> [String] {
         lock.withLock {
             let ids = slotOrderStorage
+            if !ids.isEmpty {
+                nextEpochStorage &+= 1
+            }
             slotsStorage.removeAll()
             slotOrderStorage.removeAll()
+            activeHistoryStorage.removeAll()
             epochToSlotIdStorage.removeAll()
             activeSlotIdStorage = nil
             return ids
@@ -700,6 +885,69 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
     }
 
     // MARK: - Private Locked Helpers
+
+    private func recordActiveHistoryLocked(_ slotId: String) {
+        activeHistoryStorage.removeAll { $0 == slotId }
+        activeHistoryStorage.append(slotId)
+    }
+
+    private func retrySlotLocked(_ slotId: String, updatedHost: VelaSavedHost?) -> VelaViewerRetrySlotResult? {
+        guard var entry = slotsStorage[slotId],
+              !entry.isConnected && !entry.isConnecting else {
+            return nil
+        }
+
+        var cmds: [VelaViewerSlotCommand] = []
+        if let prevId = activeSlotIdStorage, prevId != slotId, var prev = slotsStorage[prevId] {
+            recordActiveHistoryLocked(prevId)
+            prev.isStandby = true
+            slotsStorage[prevId] = prev
+            if prev.isConnected {
+                if prev.supportsDisplayTargetAndPause {
+                    cmds.append(VelaViewerSlotCommand(slotId: prevId, kind: .videoStreamPaused(true)))
+                }
+                cmds.append(VelaViewerSlotCommand(slotId: prevId, kind: .audioEnabled(false)))
+            }
+        }
+
+        if entry.connectionEpoch != 0, epochToSlotIdStorage[entry.connectionEpoch] == slotId {
+            epochToSlotIdStorage.removeValue(forKey: entry.connectionEpoch)
+        }
+
+        nextEpochStorage &+= 1
+        let newEpoch = nextEpochStorage
+        if let updatedHost {
+            entry.savedHost = updatedHost
+            if !updatedHost.name.isEmpty {
+                entry.hostName = updatedHost.name
+            }
+            entry.displayMode = updatedHost.displayMode
+            entry.preferredRefreshHz = updatedHost.preferredRefreshHz
+            entry.audioEnabled = updatedHost.audioEnabled
+        }
+        entry.connectionEpoch = newEpoch
+        entry.isConnecting = true
+        entry.isTransportConnected = false
+        entry.isConnected = false
+        entry.isStandby = false
+        entry.failureMessage = nil
+        entry.statusText = "正在重新建立 mTLS 1.3 QUIC 连接…"
+        entry.didApplyInitialDisplayTarget = false
+        entry.didAutoCorrectDpiForSession = false
+        entry.liveFps = 0
+        entry.liveRttMs = nil
+
+        slotsStorage[slotId] = entry
+        epochToSlotIdStorage[newEpoch] = slotId
+        activeSlotIdStorage = slotId
+
+        return VelaViewerRetrySlotResult(
+            slotId: slotId,
+            connectionEpoch: newEpoch,
+            slot: entry,
+            commands: cmds
+        )
+    }
 
     private func resolveSlotIdLocked(forEpoch epoch: UInt64) -> String? {
         guard epoch != 0,
@@ -711,14 +959,16 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         return slotId
     }
 
-    private func removeSlotLocked(_ slotId: String) -> VelaViewerRemoveSlotResult {
+    private func removeSlotLocked(_ slotId: String, preferPreviousActive: Bool = false) -> VelaViewerRemoveSlotResult {
         let removed = slotsStorage.removeValue(forKey: slotId)
         if let removed {
-            if epochToSlotIdStorage[removed.connectionEpoch] == slotId {
+            if removed.connectionEpoch != 0, epochToSlotIdStorage[removed.connectionEpoch] == slotId {
                 epochToSlotIdStorage.removeValue(forKey: removed.connectionEpoch)
             }
+            nextEpochStorage &+= 1
         }
         slotOrderStorage.removeAll { $0 == slotId }
+        activeHistoryStorage.removeAll { $0 == slotId }
 
         let wasActive = (activeSlotIdStorage == slotId)
         let wasConnected = removed?.isConnected ?? false
@@ -735,7 +985,10 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             )
         }
 
-        guard let nextId = slotOrderStorage.first, var next = slotsStorage[nextId] else {
+        let fallbackNextId: String? = preferPreviousActive
+            ? (activeHistoryStorage.last(where: { slotsStorage[$0] != nil }) ?? slotOrderStorage.first)
+            : slotOrderStorage.first
+        guard let nextId = fallbackNextId, var next = slotsStorage[nextId] else {
             activeSlotIdStorage = nil
             return VelaViewerRemoveSlotResult(
                 removedSlotId: slotId,
@@ -747,6 +1000,7 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
             )
         }
 
+        activeHistoryStorage.removeAll { $0 == nextId }
         activeSlotIdStorage = nextId
         next.isStandby = false
         slotsStorage[nextId] = next
@@ -797,6 +1051,7 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
 
         var cmds: [VelaViewerSlotCommand] = []
         if let prevId = activeSlotIdStorage, var prev = slotsStorage[prevId] {
+            recordActiveHistoryLocked(prevId)
             prev.isStandby = true
             slotsStorage[prevId] = prev
             if prev.isConnected {
@@ -835,6 +1090,7 @@ private extension VelaViewerHostSlotState {
         self.isTransportConnected = source.isTransportConnected
         self.isConnected = source.isConnected
         self.isStandby = source.isStandby
+        self.failureMessage = source.failureMessage
         self.statusText = source.statusText
         self.remoteAddress = source.remoteAddress
         self.verifiedFingerprint = source.verifiedFingerprint

@@ -25,8 +25,9 @@ pub use input_worker::{
     should_wake_lock_curtain,
 };
 pub use telemetry::{
-    LATENCY_RING_CAPACITY, LatencyPercentiles, SessionTelemetry, TelemetrySnapshot,
-    ZeroAllocLatencyRing,
+    DIAGNOSTICS_ENV_VAR, LATENCY_RING_CAPACITY, LatencyPercentiles, SessionTelemetry,
+    TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryReport, TelemetrySnapshot, ZeroAllocLatencyRing,
+    diagnostics_enabled_from_env, parse_diagnostics_env,
 };
 pub use workspace_profile::{
     MAX_WORKSPACE_PROFILES, WorkspaceProfile, WorkspaceProfileStore,
@@ -781,8 +782,19 @@ impl ActiveVideoHandles {
                     }
                     frame.header.gop_id = frame.header.gop_id.saturating_add(base_gop);
                     frame.header.frame_id = frame.header.frame_id.saturating_add(base_frame);
-                    if let Some(ref t) = telemetry {
+                    if let Some(ref t) = telemetry
+                        && t.is_enabled()
+                    {
                         t.record_encode_us(frame.encode_us);
+                        t.set_target_hz(ctrl_v.target_fps() as u16);
+                        let (disp, ref_drop, qfull) = ctrl_v.take_drop_counters();
+                        if disp > 0 || ref_drop > 0 || qfull > 0 {
+                            t.add_drop_counters(disp, ref_drop, qfull);
+                        }
+                        let measured = ctrl_v.measured_fps_x100();
+                        if measured > 0 {
+                            t.set_actual_hz_x100(measured);
+                        }
                     }
                     ids_v.store(
                         pack_video_ids(frame.header.gop_id, frame.header.frame_id),
@@ -2730,7 +2742,10 @@ async fn handle_session_with_grace(
                             },
                         })
                         .await?;
-                    if let Some(ref t) = telemetry {
+                    if let Some(ref t) = telemetry
+                        && t.is_enabled()
+                    {
+                        t.set_target_hz(u16::from(action.target_fps));
                         t.record_rtt_us(u64::from(rtt_us));
                         t.record_ping_processing_us(
                             ping_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
@@ -2782,7 +2797,23 @@ async fn handle_session_with_grace(
     if let Some(task) = cursor_pump_task {
         task.abort();
     }
+    if let Some(ctrl) = video_handles.control()
+        && let Some(ref t) = telemetry
+        && t.is_enabled()
+    {
+        let (disp, ref_drop, qfull) = ctrl.take_drop_counters();
+        t.add_drop_counters(disp, ref_drop, qfull);
+        let measured = ctrl.measured_fps_x100();
+        if measured > 0 {
+            t.set_actual_hz_x100(measured);
+        }
+    }
     video_handles.stop().await;
+    if let Some(ref t) = telemetry
+        && t.is_enabled()
+    {
+        info!("[vela-diagnostics] {}", t.export_diagnostic_json());
+    }
 
     platform.release_all_keys();
     platform.set_windows_native_keys(false);

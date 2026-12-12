@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,11 +71,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
+import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.session.AxInspectSnapshot
 import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionHostSummary
+import app.vela.android.session.SessionStreamHealthClassifier
 import app.vela.android.session.SessionUiState
+import app.vela.android.session.StreamHealthKind
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.VelaFileTransferUtils
@@ -162,11 +167,13 @@ fun BoxScope.SessionLaunchContinuityOverlay(
 @Composable
 fun BoxScope.SessionStatusAndNoticesOverlay(
     uiState: SessionUiState,
+    targetRefreshHz: Int = 60,
     isMacLocked: Boolean,
     macScreenSharingAvailable: Boolean,
     showRfbUnlockUi: Boolean,
     hasRfbCandidates: Boolean,
     onRetryManualReconnect: () -> Unit,
+    onRequestKeyframe: () -> Unit = {},
     onReturnToHome: () -> Unit = {},
     onOpenManualRfbUnlock: () -> Unit,
     onConfirmFocusBorrow: (xNorm: Float, yNorm: Float) -> Unit,
@@ -335,7 +342,10 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
     SessionTelemetryHudOverlay(
         visible = uiState.telemetryHudEnabled && uiState.isConnected && !showRfbUnlockUi,
         uiState = uiState,
-        topPadding = topInset
+        targetRefreshHz = targetRefreshHz,
+        topPadding = topInset,
+        onRequestKeyframe = onRequestKeyframe,
+        onRetryReconnect = onRetryManualReconnect
     )
 
     // Focus-Borrow Notice (when Mac physical HID is active <1.5s)
@@ -383,7 +393,10 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
 fun BoxScope.SessionTelemetryHudOverlay(
     visible: Boolean,
     uiState: SessionUiState,
-    topPadding: Dp
+    targetRefreshHz: Int = 60,
+    topPadding: Dp,
+    onRequestKeyframe: () -> Unit = {},
+    onRetryReconnect: () -> Unit = {}
 ) {
     val pathKind = remember(uiState.connectedAddr) {
         ConnectionPathClassifier.classify(uiState.connectedAddr)
@@ -407,56 +420,123 @@ fun BoxScope.SessionTelemetryHudOverlay(
         } else {
             null
         }
-        val fpsLabel = when {
-            t.stillActive -> "4:4:4"
-            t.effectiveFps in 1..9 && t.clientFps in 1..9 -> "静止 (${t.effectiveFps}fps)"
-            t.effectiveFps == 0 -> "静止"
-            else -> "${t.effectiveFps}fps"
+        val health = SessionStreamHealthClassifier.classify(
+            isConnected = uiState.isConnected,
+            hasFirstFrame = uiState.hasFirstFrame,
+            waitingForFrameRecovery = uiState.waitingForFrameRecovery,
+            actualFps = t.effectiveFps,
+            targetRefreshHz = targetRefreshHz,
+            stillActive = t.stillActive || uiState.liveStillActive,
+            staticIdleSignal = false,
+            thermalThrottled = t.thermalThrottled || uiState.thermalThrottled,
+            hasReceivedFpsSample = uiState.hasReceivedFpsSample,
+            disconnectedStatusText = uiState.statusText
+        )
+        val pathDotColor = when {
+            health.kind == StreamHealthKind.STALLED -> VelaColors.DestructiveRed
+            health.kind == StreamHealthKind.LOW_FPS -> VelaColors.WarningAmber
+            pathKind.isDirect -> VelaColors.ConnectedGreen
+            else -> VelaColors.WarningAmber
         }
-        val pathDotColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
 
-        Surface(
-            color = VelaColors.GlassPill,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(0.75.dp, VelaColors.HairlineStrong)
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            Surface(
+                color = VelaColors.GlassPill,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    0.75.dp,
+                    if (health.needsRecoveryAction) VelaColors.WarningAmber.copy(alpha = 0.55f) else VelaColors.HairlineStrong
+                )
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .background(pathDotColor, CircleShape)
-                )
-                Text(
-                    text = buildString {
-                        append(pathKind.label)
-                        append(" · ")
-                        append(rttLabel)
-                        if (p95Label != null) {
-                            append(" (")
-                            append(p95Label)
-                            append(")")
-                        }
-                        append(" · ")
-                        append(fpsLabel)
-                        if (t.bitrateKbps > 0) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(pathDotColor, CircleShape)
+                    )
+                    Text(
+                        text = buildString {
+                            append(pathKind.label)
                             append(" · ")
-                            append(t.formattedBitrate)
+                            append(rttLabel)
+                            if (p95Label != null) {
+                                append(" (")
+                                append(p95Label)
+                                append(")")
+                            }
+                            append(" · ")
+                            append(health.hudFpsLabel)
+                            if (t.bitrateKbps > 0) {
+                                append(" · ")
+                                append(t.formattedBitrate)
+                            }
+                            if (t.thermalThrottled && health.kind != StreamHealthKind.LOW_FPS) {
+                                append(" · 温控")
+                            }
+                        },
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (health.needsRecoveryAction) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(onClick = onRequestKeyframe),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            color = VelaColors.GlassPillHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.75.dp, VelaColors.AccentCyan.copy(alpha = 0.50f))
+                        ) {
+                            Text(
+                                text = "刷新画面",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.AccentCyan,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
                         }
-                        if (t.thermalThrottled) {
-                            append(" · 温控")
+                    }
+                    Box(
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(onClick = onRetryReconnect),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            color = VelaColors.GlassPillHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.75.dp, VelaColors.HairlineStrong)
+                        ) {
+                            Text(
+                                text = "重连",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
                         }
-                    },
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                    color = VelaColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                    }
+                }
             }
         }
     }
@@ -794,7 +874,14 @@ fun SessionMoreSheetContent(
     uiState: SessionUiState,
     windowsList: List<MacWindowItem>,
     maxPanelRefreshHz: Int,
+    onRequestKeyframe: () -> Unit = {},
+    onRetryReconnect: () -> Unit = {},
+    onOpenQuickSwitcher: () -> Unit = {},
+    onToggleVoice: () -> Unit = {},
+    onOpenWindowsOverview: () -> Unit = {},
+    onToggleShortcutStrip: () -> Unit = {},
     onSwitchHost: (hostId: String) -> Unit = {},
+    onSelectHostDisplay: (hostId: String, displayId: String) -> Unit = { _, _ -> },
     onDisconnectHost: (hostId: String) -> Unit = {},
     onConnectOtherHost: () -> Unit = {},
     onSelectDisplayTarget: (targetId: String) -> Unit = {},
@@ -815,16 +902,30 @@ fun SessionMoreSheetContent(
     val hasPulledWindows = windowsList.any { it.onVirtual }
     val showMultiHostCard = shouldShowMultiHostSwitcherCard(uiState.connectedHosts)
     val showDisplayPlacement = shouldShowDisplayPlacementInMoreSheet(uiState)
+    val hasSwitcherTargets = buildQuickSwitcherItems(uiState).size > 1
+    val isNarrowScreen = LocalConfiguration.current.screenWidthDp < 380
+    val resolvedTargetHz = VelaAppPrefs.resolveTargetRefreshHz(uiState.preferredRefreshHz, maxPanelRefreshHz).let {
+        if (uiState.thermalThrottled) minOf(it, 60) else it
+    }
     val pathKind = remember(uiState.connectedAddr) { ConnectionPathClassifier.classify(uiState.connectedAddr) }
-    val primaryStatusLine = if (uiState.isConnected) {
-        when {
-            uiState.liveStillActive -> "已连接 · 4:4:4"
-            uiState.liveFps >= 10 -> "已连接 · ${uiState.liveFps}fps"
-            uiState.liveFps > 0 -> "已连接 · 静止省电"
-            else -> "已连接"
-        }
-    } else {
-        uiState.statusText
+    val streamHealth = SessionStreamHealthClassifier.classify(
+        isConnected = uiState.isConnected,
+        hasFirstFrame = uiState.hasFirstFrame,
+        waitingForFrameRecovery = uiState.waitingForFrameRecovery,
+        actualFps = uiState.liveFps,
+        targetRefreshHz = resolvedTargetHz,
+        stillActive = uiState.liveStillActive,
+        staticIdleSignal = false,
+        thermalThrottled = uiState.thermalThrottled,
+        hasReceivedFpsSample = uiState.hasReceivedFpsSample,
+        disconnectedStatusText = uiState.statusText
+    )
+    val primaryStatusLine = streamHealth.moreStatusLine
+    val statusDotColor = when {
+        !uiState.isConnected -> VelaColors.DestructiveRed
+        streamHealth.kind == StreamHealthKind.STALLED -> VelaColors.DestructiveRed
+        streamHealth.kind == StreamHealthKind.LOW_FPS -> VelaColors.WarningAmber
+        else -> VelaColors.ConnectedGreen
     }
     var advancedExpanded by remember { mutableStateOf(false) }
     val chevronRotation by animateFloatAsState(
@@ -850,80 +951,159 @@ fun SessionMoreSheetContent(
             .padding(bottom = 22.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. Compact connection status card (+ quick "+ 连接主机" when single-host)
+        // 1. Compact connection status card (+ honest low-FPS recovery actions & 1-tap switcher trigger)
         Surface(
             color = VelaColors.CardSurface,
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, VelaColors.Hairline),
+            border = BorderStroke(
+                1.dp,
+                if (streamHealth.needsRecoveryAction) VelaColors.WarningAmber.copy(alpha = 0.45f) else VelaColors.Hairline
+            ),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.5.dp)
-                        .background(
-                            if (uiState.isConnected) VelaColors.ConnectedGreen else VelaColors.DestructiveRed,
-                            CircleShape
-                        )
-                )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.5.dp)
+                            .background(statusDotColor, CircleShape)
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = primaryStatusLine,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (uiState.isConnected) {
+                                val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+                                Surface(
+                                    color = badgeColor.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.36f))
+                                ) {
+                                    Text(
+                                        text = pathKind.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = badgeColor,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                         Text(
-                            text = primaryStatusLine,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = VelaColors.TextPrimary,
+                            text = "${uiState.hostName} · ${if (uiState.isPortrait) "竖屏" else "横屏"}",
+                            fontSize = 12.sp,
+                            color = VelaColors.TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (uiState.isConnected) {
-                            val badgeColor = if (pathKind.isDirect) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+                    }
+                    if (hasSwitcherTargets) {
+                        Surface(
+                            color = VelaColors.AccentCyan.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.42f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onOpenQuickSwitcher)
+                        ) {
+                            Text(
+                                text = "切换屏幕",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.AccentCyan,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
+                        }
+                    } else if (!showMultiHostCard) {
+                        Surface(
+                            color = VelaColors.AccentCyan.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.42f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onConnectOtherHost)
+                        ) {
+                            Text(
+                                text = "+ 多主机",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = VelaColors.AccentCyan,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (streamHealth.needsRecoveryAction) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = streamHealth.recoveryHint ?: "当前画面帧率异常",
+                            fontSize = 11.5.sp,
+                            color = VelaColors.WarningAmber,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clickable(onClick = onRequestKeyframe),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Surface(
-                                color = badgeColor.copy(alpha = 0.14f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.36f))
+                                color = VelaColors.AccentCyan.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = pathKind.label,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = badgeColor,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    text = "刷新画面",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.AccentCyan,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }
                         }
-                    }
-                    Text(
-                        text = "${uiState.hostName} · ${if (uiState.isPortrait) "竖屏" else "横屏"}",
-                        fontSize = 12.sp,
-                        color = VelaColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (!showMultiHostCard) {
-                    Surface(
-                        color = VelaColors.AccentCyan.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.42f)),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onConnectOtherHost)
-                    ) {
-                        Text(
-                            text = "+ 多主机",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = VelaColors.AccentCyan,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clickable(onClick = onRetryReconnect),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                color = VelaColors.ElevatedSurface,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VelaColors.HairlineStrong)
+                            ) {
+                                Text(
+                                    text = "重连",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = VelaColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -934,6 +1114,7 @@ fun SessionMoreSheetContent(
             SessionMultiHostSwitcherCard(
                 hosts = uiState.connectedHosts,
                 onSelectHost = onSwitchHost,
+                onSelectHostDisplay = onSelectHostDisplay,
                 onDisconnectHost = onDisconnectHost,
                 onConnectOtherHost = onConnectOtherHost
             )
@@ -947,13 +1128,23 @@ fun SessionMoreSheetContent(
                 border = BorderStroke(1.dp, VelaColors.Hairline),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     SessionMoreOptionPillRow(
                         label = "显示目标",
                         options = uiState.hostDisplays.map { it.id to it.displayLabel },
                         selectedKey = uiState.activeDisplayId,
                         onSelect = onSelectDisplayTarget
                     )
+                    if (!uiState.hostVirtualDisplaySupported && uiState.hostDisplays.none { it.isVirtual }) {
+                        Text(
+                            text = "虚拟副屏不可用：请在主机安装虚拟屏驱动（如 MTT VDD / SudoVDA）",
+                            color = VelaColors.TextTertiary,
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             }
         }
@@ -991,6 +1182,38 @@ fun SessionMoreSheetContent(
                     label = "窗口归位",
                     active = false,
                     onClick = onReturnAllWindows,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Narrow-screen / compact-dock overflow row so Voice, Windows, and Shortcuts remain 1 tap away
+        if (isNarrowScreen || hasSwitcherTargets) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isNarrowScreen) {
+                    SessionQuickActionTile(
+                        icon = VelaIcons.Waveform,
+                        label = if (uiState.isListeningVoice) "停止语音" else "语音输入",
+                        active = uiState.isListeningVoice,
+                        onClick = onToggleVoice,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SessionQuickActionTile(
+                        icon = VelaIcons.WindowStack,
+                        label = "窗口全览",
+                        active = false,
+                        onClick = onOpenWindowsOverview,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                SessionQuickActionTile(
+                    icon = VelaIcons.CommandKey,
+                    label = if (uiState.showShortcutStrip) "收起快捷键" else "快捷键栏",
+                    active = uiState.showShortcutStrip,
+                    onClick = onToggleShortcutStrip,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1229,6 +1452,7 @@ private fun SessionQuickActionTile(
 private fun SessionMultiHostSwitcherCard(
     hosts: List<SessionHostSummary>,
     onSelectHost: (String) -> Unit,
+    onSelectHostDisplay: (hostId: String, displayId: String) -> Unit = { _, _ -> },
     onDisconnectHost: (String) -> Unit,
     onConnectOtherHost: () -> Unit
 ) {
@@ -1281,8 +1505,19 @@ private fun SessionMultiHostSwitcherCard(
                             VelaColors.WarningAmber
                         else -> VelaColors.TextTertiary
                     }
+                    val standbyDisplays = if (!host.isActive &&
+                        host.status == HostSlotStatus.WARM_STANDBY &&
+                        host.supportsV06Controls &&
+                        host.displays.size > 1
+                    ) {
+                        host.displays
+                    } else {
+                        emptyList()
+                    }
                     val statusLabel = when {
                         host.isActive -> "当前"
+                        host.status == HostSlotStatus.WARM_STANDBY && standbyDisplays.isNotEmpty() ->
+                            "待机 · 秒切 · ${standbyDisplays.size} 屏"
                         host.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切"
                         host.status == HostSlotStatus.CONNECTING -> "连接中…"
                         host.status == HostSlotStatus.RECONNECTING -> "重连中…"
@@ -1310,64 +1545,113 @@ private fun SessionMultiHostSwitcherCard(
                             .clip(RoundedCornerShape(12.dp))
                             .clickable { onSelectHost(host.hostId) }
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(9.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.5.dp)
-                                    .background(dotColor, CircleShape)
-                            )
-                            Surface(
-                                color = VelaColors.ElevatedSurface,
-                                shape = RoundedCornerShape(6.dp),
-                                border = BorderStroke(0.75.dp, VelaColors.Hairline)
+                        Column {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp)
                             ) {
-                                Text(
-                                    text = osTag,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = VelaColors.TextSecondary,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                )
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = host.hostName,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = statusLabel,
-                                    fontSize = 11.sp,
-                                    color = if (host.isActive || host.status == HostSlotStatus.WARM_STANDBY) {
-                                        VelaColors.AccentCyan
-                                    } else {
-                                        VelaColors.TextSecondary
-                                    },
-                                    maxLines = 1
-                                )
-                            }
-                            if (host.status != HostSlotStatus.SAVED) {
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .background(VelaColors.ElevatedSurface)
-                                        .clickable { onDisconnectHost(host.hostId) },
-                                    contentAlignment = Alignment.Center
+                                        .size(7.5.dp)
+                                        .background(dotColor, CircleShape)
+                                )
+                                Surface(
+                                    color = VelaColors.ElevatedSurface,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(0.75.dp, VelaColors.Hairline)
                                 ) {
-                                    Icon(
-                                        imageVector = VelaIcons.CloseX,
-                                        contentDescription = "断开 ${host.hostName}",
-                                        tint = VelaColors.TextSecondary,
-                                        modifier = Modifier.size(13.dp)
+                                    Text(
+                                        text = osTag,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VelaColors.TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                     )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = host.hostName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = VelaColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = statusLabel,
+                                        fontSize = 11.sp,
+                                        color = if (host.isActive || host.status == HostSlotStatus.WARM_STANDBY) {
+                                            VelaColors.AccentCyan
+                                        } else {
+                                            VelaColors.TextSecondary
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                                if (host.status != HostSlotStatus.SAVED) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clickable { onDisconnectHost(host.hostId) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(VelaColors.ElevatedSurface),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = VelaIcons.CloseX,
+                                                contentDescription = "断开 ${host.hostName}",
+                                                tint = VelaColors.TextSecondary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (standbyDisplays.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(start = 11.dp, end = 11.dp, bottom = 9.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    standbyDisplays.forEach { display ->
+                                        val isLastActiveOnHost = display.id == host.activeDisplayId
+                                        Surface(
+                                            color = if (isLastActiveOnHost) {
+                                                VelaColors.AccentCyan.copy(alpha = 0.16f)
+                                            } else {
+                                                VelaColors.ElevatedSurface.copy(alpha = 0.85f)
+                                            },
+                                            shape = RoundedCornerShape(9.dp),
+                                            border = BorderStroke(
+                                                width = 0.75.dp,
+                                                color = if (isLastActiveOnHost) {
+                                                    VelaColors.AccentCyan.copy(alpha = 0.45f)
+                                                } else {
+                                                    VelaColors.Hairline
+                                                }
+                                            ),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .clickable { onSelectHostDisplay(host.hostId, display.id) }
+                                        ) {
+                                            Text(
+                                                text = display.displayLabel,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isLastActiveOnHost) VelaColors.AccentCyan else VelaColors.TextPrimary,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

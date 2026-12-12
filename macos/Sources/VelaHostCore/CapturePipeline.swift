@@ -9,17 +9,55 @@ import os
 import UniformTypeIdentifiers
 import VideoToolbox
 
+public typealias EncodedVideoHandler = @Sendable (
+    _ gopId: UInt32,
+    _ frameId: UInt32,
+    _ ptsUs: UInt64,
+    _ width: UInt16,
+    _ height: UInt16,
+    _ codec: VelaVideoCodec,
+    _ flags: UInt8,
+    _ annexB: Data
+) -> Void
+
+public typealias EncodedVideoBufferHandler = @Sendable (
+    _ gopId: UInt32,
+    _ frameId: UInt32,
+    _ ptsUs: UInt64,
+    _ width: UInt16,
+    _ height: UInt16,
+    _ codec: VelaVideoCodec,
+    _ flags: UInt8,
+    _ annexB: UnsafeBufferPointer<UInt8>
+) -> Void
+
 public struct EncodedVideoCallback: Sendable {
-    public let onVideo: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void
+    public let onVideo: EncodedVideoHandler?
+    public let onVideoBuffer: EncodedVideoBufferHandler?
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
 
     public init(
-        onVideo: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void,
+        onVideo: @escaping EncodedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
         onAudio: EncodedAudioHandler? = nil
     ) {
         self.onVideo = onVideo
+        self.onVideoBuffer = nil
+        self.onStill = onStill
+        self.onAudio = onAudio
+    }
+
+    /// Direct single-copy video callback receiving a borrowed Annex-B byte view held under
+    /// `CapturePipeline.annexBLock`. Callers MUST perform only non-blocking, non-reentrant handoff
+    /// (such as `vela_server_send_video_ex`) and must not retain the buffer pointer after return.
+    public init(
+        onVideoBuffer: @escaping EncodedVideoBufferHandler,
+        onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
+        onAudio: EncodedAudioHandler? = nil
+    ) {
+        self.onVideo = nil
+        self.onVideoBuffer = onVideoBuffer
         self.onStill = onStill
         self.onAudio = onAudio
     }
@@ -122,6 +160,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    private static let annexBStartCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
     private let callbacks: EncodedVideoCallback
     public let telemetry: SessionTelemetry?
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
@@ -130,11 +170,17 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private let stateLock = NSLock()
     private let warmPausedLock = OSAllocatedUnfairLock(initialState: false)
     private let annexBLock = NSLock()
-    private var reusableAnnexB = Data(capacity: 256 * 1024)
+    private var reusableAnnexB: [UInt8] = {
+        var buf: [UInt8] = []
+        buf.reserveCapacity(256 * 1024)
+        return buf
+    }()
 
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
     private var activeDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
+    private var switchingInFlight: Bool = false
     private var compressionSession: VTCompressionSession?
     private var lifecycleGeneration: UInt64 = 0
     private var lifecycleTailTask: Task<Void, Never>?
@@ -293,6 +339,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             stream = nil
             activeFilter = nil
             activeDisplayID = kCGNullDirectDisplay
+            switchingInFlight = false
             motionGeneration &+= 1
             encoderRecoveryInFlight = false
             return s
@@ -359,6 +406,283 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    /// Pure dimension-match check ensuring residual pre-switch `CVPixelBuffer` frames from an old
+    /// display are dropped instead of being fed into a freshly reconfigured `VTCompressionSession`.
+    public static func doesPixelBufferMatchExpectedSize(
+        bufferWidth: Int,
+        bufferHeight: Int,
+        expectedWidth: UInt16,
+        expectedHeight: UInt16
+    ) -> Bool {
+        bufferWidth > 0 && bufferHeight > 0
+            && bufferWidth == Int(expectedWidth)
+            && bufferHeight == Int(expectedHeight)
+    }
+
+    private func buildStreamConfiguration(
+        width: UInt16,
+        height: UInt16,
+        clampedFps: Int,
+        resolvedMode: VelaVideoColorMode,
+        codec: VelaVideoCodec,
+        hideCursor: Bool
+    ) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = Int(width)
+        config.height = Int(height)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+        config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
+        config.showsCursor = !hideCursor
+        config.queueDepth = (clampedFps > 60) ? 6 : 4
+        // Use Display P3 for 10-bit / 4:4:4 wide-gamut modes, sRGB for standard 8-bit 4:2:0
+        config.colorSpaceName = Self.colorSpaceName(for: resolvedMode, codec: codec)
+        // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
+        config.capturesAudio = true
+        config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
+        config.channelCount = Int(AudioCaptureEncoder.targetChannels)
+        config.excludesCurrentProcessAudio = true
+        return config
+    }
+
+    private func resolveSCDisplay(
+        displayID: CGDirectDisplayID,
+        allowCache: Bool,
+        isCurrent: @escaping @Sendable () -> Bool
+    ) async throws -> SCDisplay? {
+        if allowCache, let cached = stateLock.withLock({ cachedDisplays[displayID] }) {
+            return cached
+        }
+        // Retry briefly so newly created CGVirtualDisplay has time to register in replayd
+        // instead of silently falling back to the physical primary monitor on first race.
+        var matchedDisplay: SCDisplay?
+        var fallbackDisplay: SCDisplay?
+        for attempt in 0..<4 {
+            guard isCurrent() else { return nil }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard isCurrent() else { return nil }
+            var map: [CGDirectDisplayID: SCDisplay] = [:]
+            map.reserveCapacity(content.displays.count)
+            for d in content.displays {
+                map[d.displayID] = d
+            }
+            stateLock.withLock {
+                cachedDisplays = map
+            }
+            fallbackDisplay = content.displays.first
+            if let exact = map[displayID] {
+                matchedDisplay = exact
+                break
+            }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+        return matchedDisplay ?? fallbackDisplay
+    }
+
+    /// Synchronously enqueues an in-place `SCStream` hot-switch (`updateContentFilter` + `updateConfiguration`)
+    /// when a live stream is already running, avoiding `stopCapture`/`startCapture` teardown lag and
+    /// preserving uninterrupted system audio. Automatically falls back to a full cold start if no stream
+    /// is running or if ScreenCaptureKit rejects the live filter update.
+    @discardableResult
+    public func enqueueSwitchDisplay(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        targetFps: Int = 60,
+        colorMode: VelaVideoColorMode = .sdr8Bit420,
+        hideCursor: Bool = false
+    ) -> Task<Bool, Error> {
+        let clampedFps = max(30, min(120, targetFps))
+        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+        setWarmPaused(false)
+
+        return stateLock.withLock {
+            lifecycleGeneration &+= 1
+            let myGen = lifecycleGeneration
+            let prevTask = lifecycleTailTask
+            let runner = Task<Bool, Error> { [weak self] in
+                await prevTask?.value
+                guard let self, self.isGenerationCurrent(myGen) else {
+                    return false
+                }
+
+                let liveSnap: (stream: SCStream, width: UInt16, height: UInt16, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hasEncoder: Bool)? = self.stateLock.withLock {
+                    guard let s = self.stream else { return nil }
+                    return (s, self.width, self.height, self.codec, self.activeColorModeStorage, self.compressionSession != nil)
+                }
+
+                if let live = liveSnap {
+                    do {
+                        guard let scDisplay = try await self.resolveSCDisplay(
+                            displayID: displayID,
+                            allowCache: true,
+                            isCurrent: { [weak self] in self?.isGenerationCurrent(myGen) ?? false }
+                        ) else {
+                            return false
+                        }
+                        guard self.isGenerationCurrent(myGen) else { return false }
+
+                        self.stateLock.withLock {
+                            self.switchingInFlight = true
+                            self.motionGeneration &+= 1
+                        }
+
+                        let encoderNeedsRebuild = !live.hasEncoder
+                            || live.width != width
+                            || live.height != height
+                            || live.codec != codec
+                            || live.colorMode != requestedMode
+
+                        let resolvedMode: VelaVideoColorMode
+                        if encoderNeedsRebuild {
+                            resolvedMode = try self.configureEncoder(
+                                width: Int32(width),
+                                height: Int32(height),
+                                codec: codec,
+                                colorMode: requestedMode
+                            )
+                        } else {
+                            resolvedMode = live.colorMode
+                        }
+                        guard self.isGenerationCurrent(myGen) else {
+                            self.stateLock.withLock { self.switchingInFlight = false }
+                            return false
+                        }
+
+                        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                        let config = self.buildStreamConfiguration(
+                            width: width,
+                            height: height,
+                            clampedFps: clampedFps,
+                            resolvedMode: resolvedMode,
+                            codec: codec,
+                            hideCursor: hideCursor
+                        )
+
+                        try await live.stream.updateContentFilter(filter)
+                        try await live.stream.updateConfiguration(config)
+
+                        guard self.isGenerationCurrent(myGen) else {
+                            self.stateLock.withLock { self.switchingInFlight = false }
+                            return false
+                        }
+
+                        self.stateLock.withLock {
+                            self.activeFilter = filter
+                            self.activeDisplayID = displayID
+                            self.codec = codec
+                            self.width = width
+                            self.height = height
+                            self.targetFps = clampedFps
+                            self.hideCursorStorage = hideCursor
+                            self.activeColorModeStorage = resolvedMode
+                            self.gopId &+= 1
+                            self.frameId = 0
+                            self.forceNextKeyframe = true
+                            self.loggedFirstKeyframe = false
+                            self.lastEncodedFrameNs = 0
+                            self.switchingInFlight = false
+                        }
+                        return true
+                    } catch {
+                        self.stateLock.withLock {
+                            self.switchingInFlight = false
+                            self.cachedDisplays.removeValue(forKey: displayID)
+                        }
+                        guard self.isGenerationCurrent(myGen) else { return false }
+                        print("[vela-capture] In-place SCStream hot-switch failed (\(error.localizedDescription)); falling back to cold start")
+                    }
+                }
+
+                // Cold-start fallback inside the same serialized generation (preserves strict FIFO ordering).
+                await self.stopActiveResources()
+                guard self.isGenerationCurrent(myGen) else { return false }
+
+                guard let scDisplay = try await self.resolveSCDisplay(
+                    displayID: displayID,
+                    allowCache: false,
+                    isCurrent: { [weak self] in self?.isGenerationCurrent(myGen) ?? false }
+                ) else {
+                    return false
+                }
+
+                self.stateLock.withLock {
+                    self.codec = codec
+                    self.width = width
+                    self.height = height
+                    self.bitrateKbps = Self.initialBitrateKbps
+                    self.targetFps = clampedFps
+                    self.hideCursorStorage = hideCursor
+                    self.gopId &+= 1
+                    self.frameId = 0
+                    self.forceNextKeyframe = true
+                    self.loggedFirstKeyframe = false
+                    self.lastEncodedFrameNs = 0
+                }
+
+                let resolvedMode = try self.configureEncoder(
+                    width: Int32(width),
+                    height: Int32(height),
+                    codec: codec,
+                    colorMode: requestedMode
+                )
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let config = self.buildStreamConfiguration(
+                    width: width,
+                    height: height,
+                    clampedFps: clampedFps,
+                    resolvedMode: resolvedMode,
+                    codec: codec,
+                    hideCursor: hideCursor
+                )
+                self.audioEncoder.reset()
+                let scStream = SCStream(filter: filter, configuration: config, delegate: self)
+                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
+                try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
+
+                guard self.isGenerationCurrent(myGen) else {
+                    self.teardownEncoder()
+                    return false
+                }
+
+                self.stateLock.withLock {
+                    self.stream = scStream
+                    self.activeFilter = filter
+                    self.activeDisplayID = displayID
+                    self.activeColorModeStorage = resolvedMode
+                }
+
+                do {
+                    try await scStream.startCapture()
+                } catch {
+                    self.stateLock.withLock {
+                        if self.stream === scStream {
+                            self.stream = nil
+                            self.activeFilter = nil
+                            self.activeDisplayID = kCGNullDirectDisplay
+                        }
+                    }
+                    try? await scStream.stopCapture()
+                    self.audioEncoder.reset()
+                    self.teardownEncoder()
+                    throw error
+                }
+                guard self.isGenerationCurrent(myGen) else {
+                    try? await scStream.stopCapture()
+                    await self.stopActiveResources()
+                    return false
+                }
+                return true
+            }
+            lifecycleTailTask = Task<Void, Never> {
+                _ = try? await runner.value
+            }
+            return runner
+        }
+    }
+
     /// Synchronously enqueues a serialized capture start so callers on a serial dispatch queue
     /// preserve exact FIFO ordering and automatically supersede any older in-flight start.
     @discardableResult
@@ -384,24 +708,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return enqueueSerializedLifecycleStart(
             prepare: { [weak self] isCurrent -> PreparedCapture? in
                 guard let self, isCurrent() else { return nil }
-                // Retry briefly so newly created CGVirtualDisplay has time to register in replayd
-                // instead of silently falling back to the physical primary monitor on first race.
-                var matchedDisplay: SCDisplay?
-                var fallbackDisplay: SCDisplay?
-                for attempt in 0..<4 {
+                guard let scDisplay = try await self.resolveSCDisplay(
+                    displayID: displayID,
+                    allowCache: false,
+                    isCurrent: isCurrent
+                ) else {
                     guard isCurrent() else { return nil }
-                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                    guard isCurrent() else { return nil }
-                    fallbackDisplay = content.displays.first
-                    if let exact = content.displays.first(where: { $0.displayID == displayID }) {
-                        matchedDisplay = exact
-                        break
-                    }
-                    if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: 50_000_000)
-                    }
-                }
-                guard let scDisplay = matchedDisplay ?? fallbackDisplay else {
                     throw NSError(domain: "VelaCapture", code: -1, userInfo: [NSLocalizedDescriptionKey: "Display \(displayID) not found in SCShareableContent"])
                 }
 
@@ -430,20 +742,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
 
                 let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-                let config = SCStreamConfiguration()
-                config.width = Int(width)
-                config.height = Int(height)
-                config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-                config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
-                config.showsCursor = !hideCursor
-                config.queueDepth = (clampedFps > 60) ? 6 : 4
-                // Use Display P3 for 10-bit / 4:4:4 wide-gamut modes, sRGB for standard 8-bit 4:2:0
-                config.colorSpaceName = Self.colorSpaceName(for: resolvedMode, codec: codec)
-                // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
-                config.capturesAudio = true
-                config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
-                config.channelCount = Int(AudioCaptureEncoder.targetChannels)
-                config.excludesCurrentProcessAudio = true
+                let config = self.buildStreamConfiguration(
+                    width: width,
+                    height: height,
+                    clampedFps: clampedFps,
+                    resolvedMode: resolvedMode,
+                    codec: codec,
+                    hideCursor: hideCursor
+                )
 
                 self.audioEncoder.reset()
                 let scStream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -797,8 +1103,19 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
         stateLock.lock()
-        guard self.stream === stream, let session = compressionSession else {
+        guard !switchingInFlight,
+              self.stream === stream,
+              let session = compressionSession,
+              Self.doesPixelBufferMatchExpectedSize(
+                bufferWidth: pbWidth,
+                bufferHeight: pbHeight,
+                expectedWidth: self.width,
+                expectedHeight: self.height
+              )
+        else {
             stateLock.unlock()
             return
         }
@@ -844,6 +1161,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         )
         if encodeStatus != noErr {
             telemetry?.recordEncodeError()
+            telemetry?.recordDroppedFrame()
             recoverCompressionSession(reason: "VTCompressionSessionEncodeFrame", status: encodeStatus)
             return
         }
@@ -1090,6 +1408,77 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
+    /// Converts 4-byte length-prefixed AVCC/HVCC NALUs (plus optional keyframe parameter sets) into
+    /// Annex-B in `reusableAnnexB` and dispatches via either the direct single-copy `onVideoBuffer`
+    /// callback (holding `annexBLock` across the non-blocking, non-reentrant handoff) or the legacy
+    /// owned-`Data` `onVideo` callback.
+    @discardableResult
+    public func packAndDispatchLengthPrefixedNALUs(
+        basePtr: UnsafePointer<UInt8>,
+        totalLen: Int,
+        parameterSets: [UnsafeBufferPointer<UInt8>] = [],
+        gopId: UInt32,
+        frameId: UInt32,
+        ptsUs: UInt64,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        flags: UInt8
+    ) -> Int {
+        annexBLock.lock()
+        reusableAnnexB.removeAll(keepingCapacity: true)
+        let requiredCapacity = max(256 * 1024, totalLen + 256)
+        if reusableAnnexB.capacity < requiredCapacity {
+            reusableAnnexB.reserveCapacity(requiredCapacity)
+        }
+
+        for ps in parameterSets {
+            if ps.baseAddress != nil, ps.count > 0 {
+                reusableAnnexB.append(contentsOf: Self.annexBStartCode)
+                reusableAnnexB.append(contentsOf: ps)
+            }
+        }
+
+        var offset = 0
+        while offset + 4 <= totalLen {
+            let b0 = UInt32(basePtr[offset])
+            let b1 = UInt32(basePtr[offset + 1])
+            let b2 = UInt32(basePtr[offset + 2])
+            let b3 = UInt32(basePtr[offset + 3])
+            let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            offset += 4
+            guard nalLen > 0, offset + nalLen <= totalLen else { break }
+            reusableAnnexB.append(contentsOf: Self.annexBStartCode)
+            reusableAnnexB.append(contentsOf: UnsafeBufferPointer(start: basePtr.advanced(by: offset), count: nalLen))
+            offset += nalLen
+        }
+
+        let payloadCount = reusableAnnexB.count
+        if let onVideoBuffer = callbacks.onVideoBuffer {
+            reusableAnnexB.withUnsafeBufferPointer { buf in
+                onVideoBuffer(gopId, frameId, ptsUs, width, height, codec, flags, buf)
+            }
+            annexBLock.unlock()
+        } else if let onVideo = callbacks.onVideo {
+            // Make an independent byte snapshot before unlocking so `reusableAnnexB` keeps unique CoW
+            // ownership and cannot race with concurrent VT callbacks or consumers reading `payload`.
+            let payload: Data
+            if reusableAnnexB.isEmpty {
+                payload = Data()
+            } else {
+                payload = reusableAnnexB.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return Data() }
+                    return Data(bytes: base, count: raw.count)
+                }
+            }
+            annexBLock.unlock()
+            onVideo(gopId, frameId, ptsUs, width, height, codec, flags, payload)
+        } else {
+            annexBLock.unlock()
+        }
+        return payloadCount
+    }
+
     fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
@@ -1127,15 +1516,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == noErr,
               let basePtr = rawPtr else { return }
 
-        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUs = UInt64(max(0, CMTimeGetSeconds(pts) * 1_000_000.0))
         let flags: UInt8 = (isKeyframe ? Self.videoFlagKeyframe : 0x00) | Self.videoColorFlags(for: curColorMode, codec: curCodec)
 
-        annexBLock.lock()
-        reusableAnnexB.removeAll(keepingCapacity: true)
-        reusableAnnexB.reserveCapacity(max(256 * 1024, totalLen + 256))
-
+        var paramSets: [UnsafeBufferPointer<UInt8>] = []
         // Prepend VPS/SPS/PPS in Annex-B format on every keyframe so MediaCodec can recover immediately.
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
             if curCodec == .hevc {
@@ -1145,9 +1530,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
                     if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
-                       let ptr {
-                        reusableAnnexB.append(contentsOf: startCode)
-                        reusableAnnexB.append(ptr, count: size)
+                       let ptr, size > 0 {
+                        paramSets.append(UnsafeBufferPointer(start: ptr, count: size))
                     }
                 }
             } else {
@@ -1157,50 +1541,35 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
                     if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
-                       let ptr {
-                        reusableAnnexB.append(contentsOf: startCode)
-                        reusableAnnexB.append(ptr, count: size)
+                       let ptr, size > 0 {
+                        paramSets.append(UnsafeBufferPointer(start: ptr, count: size))
                     }
                 }
             }
         }
 
-        var offset = 0
-        while offset + 4 <= totalLen {
-            let b0 = UInt32(UInt8(bitPattern: basePtr[offset]))
-            let b1 = UInt32(UInt8(bitPattern: basePtr[offset + 1]))
-            let b2 = UInt32(UInt8(bitPattern: basePtr[offset + 2]))
-            let b3 = UInt32(UInt8(bitPattern: basePtr[offset + 3]))
-            let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
-            offset += 4
-            guard nalLen > 0, offset + nalLen <= totalLen else { break }
-            reusableAnnexB.append(contentsOf: startCode)
-            reusableAnnexB.append(UnsafeRawPointer(basePtr.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: nalLen)
-            offset += nalLen
-        }
-
-        // Make an independent byte snapshot before unlocking so `reusableAnnexB` keeps unique CoW
-        // ownership and cannot race with concurrent VT callbacks or consumers reading `payload`.
-        let payload: Data
-        if reusableAnnexB.isEmpty {
-            payload = Data()
-        } else {
-            payload = reusableAnnexB.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return Data() }
-                return Data(bytes: base, count: raw.count)
-            }
-        }
-        let payloadCount = payload.count
-        annexBLock.unlock()
+        let u8BasePtr = UnsafeRawPointer(basePtr).assumingMemoryBound(to: UInt8.self)
+        let payloadCount = packAndDispatchLengthPrefixedNALUs(
+            basePtr: u8BasePtr,
+            totalLen: totalLen,
+            parameterSets: paramSets,
+            gopId: curGop,
+            frameId: curFrame,
+            ptsUs: ptsUs,
+            width: curW,
+            height: curH,
+            codec: curCodec,
+            flags: flags
+        )
 
         if let telemetry, telemetry.isEnabled, let refcon = sourceFrameRefcon {
-            let nowUs = DispatchTime.now().uptimeNanoseconds / 1_000
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let nowUs = nowNs / 1_000
             let startUs = UInt64(UInt(bitPattern: refcon))
             let durationUs = UInt32(min(UInt64(UInt32.max), nowUs >= startUs ? (nowUs - startUs) : 0))
-            telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount)
+            telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount, timestampNs: nowNs)
         }
 
-        callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
         if shouldLogFirstKeyframe {
             print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) mode=\(curColorMode.rawValue) bytes=\(payloadCount)")
         }
@@ -1229,6 +1598,7 @@ private func vtOutputCallback(
     let pipeline = Unmanaged<CapturePipeline>.fromOpaque(refcon).takeUnretainedValue()
     if status != noErr {
         pipeline.telemetry?.recordEncodeError()
+        pipeline.telemetry?.recordDroppedFrame()
         pipeline.recoverCompressionSession(reason: "vtOutputCallback", status: status)
         return
     }

@@ -22,7 +22,9 @@ data class SavedVelaHost(
     val rfbUsername: String = "",
     val lastConnectedMs: Long = 0L,
     val pairingToken: String = "",
-    val preferredDisplayTarget: String? = null
+    val preferredDisplayTarget: String? = null,
+    val lastDisplayName: String = "",
+    val lastSessionOutcome: String = ""
 ) {
     val effectivePreferredDisplayTarget: String
         get() = preferredDisplayTarget?.trim()?.takeIf { it.isNotEmpty() }
@@ -72,6 +74,14 @@ data class SavedVelaHost(
         if (!cleanDisplayTarget.isNullOrEmpty()) {
             put("preferred_display_target", cleanDisplayTarget)
         }
+        val cleanLastDisplayName = lastDisplayName.trim()
+        if (cleanLastDisplayName.isNotEmpty()) {
+            put("last_display_name", cleanLastDisplayName)
+        }
+        val cleanLastOutcome = lastSessionOutcome.trim()
+        if (cleanLastOutcome.isNotEmpty()) {
+            put("last_session_outcome", cleanLastOutcome)
+        }
     }
 
     companion object {
@@ -98,7 +108,9 @@ data class SavedVelaHost(
                 rfbUsername = obj.optString("rfb_username").trim(),
                 lastConnectedMs = obj.optLong("last_connected_ms", 0L),
                 pairingToken = obj.optString("pairing_token").trim(),
-                preferredDisplayTarget = preferredTarget
+                preferredDisplayTarget = preferredTarget,
+                lastDisplayName = obj.optString("last_display_name").trim(),
+                lastSessionOutcome = obj.optString("last_session_outcome").trim().lowercase()
             )
         }
     }
@@ -239,7 +251,8 @@ object VelaHostStore {
                 hostOs = cleanOs.ifBlank { prev.hostOs },
                 rfbUsername = rfbUsername?.trim() ?: prev.rfbUsername,
                 lastConnectedMs = if (now > 0L) now else prev.lastConnectedMs,
-                pairingToken = cleanToken ?: prev.pairingToken
+                pairingToken = cleanToken ?: prev.pairingToken,
+                lastSessionOutcome = if (cleanToken != null && cleanToken.isNotEmpty()) "" else prev.lastSessionOutcome
             )
             current[matchIdx] = merged
             merged
@@ -276,7 +289,10 @@ object VelaHostStore {
         pairingToken: String? = null,
         clearPairingToken: Boolean = false,
         preferredDisplayTarget: String? = null,
-        clearPreferredDisplayTarget: Boolean = false
+        clearPreferredDisplayTarget: Boolean = false,
+        lastDisplayName: String? = null,
+        lastSessionOutcome: String? = null,
+        markConnectedNow: Boolean = false
     ): Snapshot = updateHostMetadata(
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         hostId = hostId,
@@ -288,7 +304,10 @@ object VelaHostStore {
         pairingToken = pairingToken,
         clearPairingToken = clearPairingToken,
         preferredDisplayTarget = preferredDisplayTarget,
-        clearPreferredDisplayTarget = clearPreferredDisplayTarget
+        clearPreferredDisplayTarget = clearPreferredDisplayTarget,
+        lastDisplayName = lastDisplayName,
+        lastSessionOutcome = lastSessionOutcome,
+        markConnectedNow = markConnectedNow
     )
 
     internal fun updateHostMetadata(
@@ -302,10 +321,14 @@ object VelaHostStore {
         pairingToken: String? = null,
         clearPairingToken: Boolean = false,
         preferredDisplayTarget: String? = null,
-        clearPreferredDisplayTarget: Boolean = false
+        clearPreferredDisplayTarget: Boolean = false,
+        lastDisplayName: String? = null,
+        lastSessionOutcome: String? = null,
+        markConnectedNow: Boolean = false
     ): Snapshot {
         val snap = load(prefs)
         val targetId = hostId?.takeIf { it.isNotBlank() } ?: snap.selectedHostId ?: return snap
+        val nowMs = if (markConnectedNow) System.currentTimeMillis() else 0L
         val updated = snap.hosts.map { host ->
             if (host.id != targetId) {
                 host
@@ -320,19 +343,30 @@ object VelaHostStore {
                     preferredDisplayTarget != null -> preferredDisplayTarget.trim().takeIf { it.isNotEmpty() }
                     else -> host.preferredDisplayTarget
                 }
+                val resolvedLastDisplayName = lastDisplayName?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: host.lastDisplayName
+                val resolvedOutcome = if (lastSessionOutcome != null) {
+                    lastSessionOutcome.trim().lowercase()
+                } else {
+                    host.lastSessionOutcome
+                }
                 host.copy(
                     fingerprint = fingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.fingerprint,
                     p2pEndpointId = p2pEndpointId?.trim()?.takeIf { it.isNotEmpty() } ?: host.p2pEndpointId,
                     hostOs = hostOs?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: host.hostOs,
                     lanIp = lanIp?.trim()?.takeIf { it.isNotEmpty() } ?: host.lanIp,
                     rfbUsername = rfbUsername?.trim()?.takeIf { it.isNotEmpty() } ?: host.rfbUsername,
+                    lastConnectedMs = if (nowMs > 0L) nowMs else host.lastConnectedMs,
                     pairingToken = resolvedToken,
-                    preferredDisplayTarget = resolvedDisplayTarget
+                    preferredDisplayTarget = resolvedDisplayTarget,
+                    lastDisplayName = resolvedLastDisplayName,
+                    lastSessionOutcome = resolvedOutcome
                 )
             }
         }
-        persist(prefs, updated, snap.selectedHostId)
-        return Snapshot(updated, snap.selectedHostId)
+        val nextSelected = if (markConnectedNow) targetId else snap.selectedHostId
+        persist(prefs, updated, nextSelected)
+        return Snapshot(updated, nextSelected)
     }
 
     fun deleteHost(context: Context, hostId: String): Snapshot {
