@@ -5,6 +5,29 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1-rc.3] - 2026-12-12
+
+> **M3–M5 全端性能、信息层级重构、多主机跨屏秒切与输入/切屏手感全面打磨（预发布候选版）**——落地 macOS 单拷贝 Annex-B 硬件编码与无感热切屏、Android 主线程卸载/一键续接/全主机跨屏一步直达、Windows 虚拟屏驱动（MTT VDD / SudoVDA / OrayIddDriver）识别与主界面分层重构、桌面客户端取消建连与键盘退出全屏，以及真实能力官网与端到端基线遥测采集工具。
+
+### Added & Changed
+
+- **全端性能热路径优化与可选脱敏遥测导出（macOS · Android · Windows）**：
+  - macOS `VideoEncoder` 切换为单拷贝 Annex-B 封装（Release 基准 `6.37ms → 2.76ms`，提升 `2.31x`），新增可选脱敏 JSON 遥测导出（`VELA_DIAGNOSTICS=1`）。
+  - Android 抽离 `HeavyControlMessageRouter` 与 `ThumbnailBudgetAndCache`，将大体积控制 JSON（窗口/缩略图/图标）卸载出主线程并施加有界 LRU 预算；首页存储/预览/偏好加载全面移入 `Dispatchers.IO`。
+  - Windows Host 新增 `VELA_DIAGNOSTICS=1` 脱敏遥测导出，配套跨平台采集脚本 `scripts/collect-baseline.py` 与 `docs/VERIFICATION_MATRIX.md`。
+- **切屏速度、多主机跨屏直达与键入后光标手感修复（macOS · Android · Windows）**：
+  - **macOS 无感热切屏**：活跃会话期间保持 `CGVirtualDisplay` 暖待命（断连与手动销毁仍完整还窗销毁），`CapturePipeline.enqueueSwitchDisplay` 通过 `SCStream` 原地热更新 `ContentFilter` / `Configuration` 且不中断音频；Android 切屏保持即时输入冻结但将遮罩转圈延后 `280ms` 并推迟 `DisplayChanged` 重排至首帧落地，消除闪黑与重排抖动。
+  - **修复键入后鼠标漂移与减速**：修复 macOS 键入文本后 `NSCursor` 自动隐身未恢复、`CGEvent(.mouseMoved)` 零增量导致 `CursorOverlayTracker` 停更，以及 Android 触控板增量错误按像素而非 macOS 逻辑点缩放的问题。
+  - **Android 多主机跨屏一步直达**：`SessionHostSummary` 与 `buildQuickSwitcherItems` 展开所有在线/暖待机 `v0.6` 主机的全部实体屏与虚拟屏卡片（含更多面板快捷药丸），从 Windows 可直接一步跳至 Mac 任意虚拟屏或实体屏（按 `SetOrientation → DisplayTargetControl → VideoStreamControl(false)` 严序下发，零旧屏闪帧）。
+  - **Windows VDD 识别与桌面端一致提示**：`windows/src/{display,vdd}.rs` 新增对 `OrayIddDriver` / `MTT Virtual` 虚拟屏设备的识别，macOS Viewer 与 Android 更多面板对无 VDD 主机展示明确的不可用提示。
+- **四端信息层级与交互体验升级**：
+  - **Android**：首页新增已配对主机一键续接卡片，底部工具栏与快切面板全面满足 `>=48dp` 触控热区，状态栏如实区分「静态省电」与低帧率异常。
+  - **macOS & Windows Host / Viewer**：macOS 菜单栏二维码优先、合并已连/缺权限主 CTA、优化设置窗口排版防截断；Windows Host 重构主界面层级并将「断开连接」与二次确认「撤销全部授权」彻底分离；macOS / Windows Viewer 补齐建连中即时取消、原位重试焦点恢复与纯键盘退出全屏（`⌃⌘F` / `F11` / `Ctrl+Alt+F`）。
+- **官网与 CI 诚实门禁**：
+  - 重构 `docs/` 官网与 `README.md` 角色分流引导与如实架构文案（HEVC + 锁屏/兜底 4:4:4 与 RFC 9000 `1200 B` 载荷地板），接入 `scripts/check-site-and-ui.py` 至 `.github/workflows/{ci,pages}.yml`。
+
+---
+
 ## [0.6.1-rc.2] - 2026-12-12
 
 > **全端稳定性、单席位输入安全、真首帧呈现门控与 WCAG AA 视觉对比度全面加固（预发布候选版）**——修复 macOS / Windows 桌面客户端首连与心跳死锁、QUIC 控制流取消失步、远端文字输入越权写入本机焦点、Android 待机重连越序与假首帧/IME 偏移、视频发送背压静默丢参考帧、Windows VDD 关机与多屏恢复缺口，厘清 RFC 9000 `1200 B` QUIC 载荷地板并上线全端 WCAG AA 对比度与 CI 自动门禁。
