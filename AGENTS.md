@@ -11,10 +11,10 @@ Vela is a MIT-licensed, non-intrusive Android → macOS remote desktop built wit
    - Never claim or hack global dual-cursor/dual-focus. Anchor focus arbitration strictly to `CGEventSourceSecondsSinceLastEventType(.hidSystemState, ...)`: Mac HID active (`<1.5s`) defaults to Mode A semantic-only; idle (`>=1.5s`) allows direct control without pointless focus ping-pong.
    - Never run permanent full-tree `AXObserver` sync or force `AXManualAccessibility` on Electron/Chromium. All AX calls run on a dedicated background serial queue with `AXUIElementSetMessagingTimeout(..., 0.08)` (80ms circuit breaker).
 2. **Protect Video & Tunnel Stability**:
-   - Never send multi-packet 60fps video over QUIC Unreliable Datagrams. Use `QUIC Stream-per-Frame` with `max_udp_payload_size <= 1120` bytes (safe over 5G IPv6 + FlClash TUN + Tailscale 1280B MTU).
+   - Never send multi-packet 60fps video over QUIC Unreliable Datagrams. Use `QUIC Stream-per-Frame` pinned to the RFC 9000 minimum `1200`-byte UDP payload floor (`QUIC_RFC9000_MIN_UDP_PAYLOAD = 1200`, `mtu_discovery_config(None)` so QUIC never probes larger packets over 1280B IPv6/VPN tunnels). Never fake a sub-1200B QUIC wire cap (RFC 9000 §14 and `quinn-proto`/`noq-proto` enforce `>= 1200` B); paths whose double-encapsulated inner UDP budget drops below 1200 B must be documented honestly or routed via an alternate verified path (direct IPv6 / USB / `iroh` relay).
    - Never `stream.reset()` an ordinary mid-GOP reference P-frame silently. Only reset disposable non-reference frames, or fence on `gop_id` and emit a new IDR while resetting the obsolete GOP.
 3. **Zero-Bloat Rendering & Input**:
-   - Do not introduce FFmpeg software decode or hand-rolled YUV OpenGL shaders for MVP; use `MediaCodec -> SurfaceView` (HWC zero-copy) + `BitmapOverlay` (250ms idle crisp lossless WebP 4:4:4; also shared by M3 RFB).
+   - Do not introduce FFmpeg software decode or hand-rolled YUV OpenGL shaders for MVP; use `MediaCodec -> SurfaceView` (HWC zero-copy) with high-bitrate hardware HEVC on unlocked sessions, plus `BitmapOverlay` (lossless 4:4:4 still frames for lock-screen/RFB previews and fallback decode paths).
    - Never auto-append `\r`/`\n` for voice input in terminal/IDE apps; always route through the Android voice preview capsule and Bracketed Paste (`\x1b[200~...\x1b[201~`) for multi-line terminal pastes.
    - Keep Android gestures conflict-free with Android 10+ edge back gestures and Chinese ROM 3-finger screenshot/split-screen gestures.
 4. **MIT Axiomatic Design Gate**:

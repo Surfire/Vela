@@ -55,6 +55,13 @@ pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
 
+/// Status codes returned by `vela_server_send_video_ex` so hosts distinguish transient
+/// queue backpressure from disconnect without copying payloads into a full queue.
+pub const VELA_SEND_OK: i32 = 0;
+pub const VELA_SEND_QUEUE_FULL: i32 = 1;
+pub const VELA_SEND_DISCONNECTED: i32 = 2;
+pub const VELA_SEND_INVALID_ARG: i32 = 3;
+
 pub type VelaHostEventCallback =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
 
@@ -1093,7 +1100,69 @@ pub unsafe extern "C" fn vela_server_send_control_json(
     })
 }
 
+/// Enqueues a single encoded video frame on a unidirectional QUIC stream in strict FIFO call order,
+/// returning a granular `VELA_SEND_*` status code (`0=OK`, `1=QUEUE_FULL`, `2=DISCONNECTED`,
+/// `3=INVALID_ARG`). Reserves queue capacity BEFORE copying `payload` so backpressure incurs zero
+/// wasted allocations and callers can request an IDR when a reference frame cannot be enqueued.
+///
+/// # Safety
+/// `handle` must be null or a live server handle; `payload` must be readable for `payload_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vela_server_send_video_ex(
+    handle: *const VelaServerHandle,
+    gop_id: u32,
+    frame_id: u32,
+    pts_us: u64,
+    width: u16,
+    height: u16,
+    codec: u8,
+    flags: u8,
+    payload: *const u8,
+    payload_len: usize,
+) -> i32 {
+    ffi_guard(VELA_SEND_INVALID_ARG, || {
+        if payload.is_null() || payload_len == 0 {
+            return VELA_SEND_INVALID_ARG;
+        }
+        let Ok(codec) = VideoCodec::try_from(codec) else {
+            return VELA_SEND_INVALID_ARG;
+        };
+        let Some(h) = lookup_server_handle(handle) else {
+            return VELA_SEND_DISCONNECTED;
+        };
+        let Some(video_tx) = h
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.video_tx.clone())
+        else {
+            return VELA_SEND_DISCONNECTED;
+        };
+        match video_tx.try_reserve() {
+            Ok(permit) => {
+                let data =
+                    Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, payload_len) });
+                let header = VideoFrameHeader {
+                    gop_id,
+                    frame_id,
+                    pts_us,
+                    width,
+                    height,
+                    codec,
+                    flags,
+                };
+                permit.send((header, data));
+                VELA_SEND_OK
+            }
+            Err(mpsc::error::TrySendError::Full(())) => VELA_SEND_QUEUE_FULL,
+            Err(mpsc::error::TrySendError::Closed(())) => VELA_SEND_DISCONNECTED,
+        }
+    })
+}
+
 /// Enqueues a single encoded video frame on a unidirectional QUIC stream in strict FIFO call order.
+/// Preserves legacy `bool` ABI; delegates to [`vela_server_send_video_ex`].
 ///
 /// # Safety
 /// `handle` must be null or a live server handle; `payload` must be readable for `payload_len` bytes.
@@ -1110,27 +1179,9 @@ pub unsafe extern "C" fn vela_server_send_video(
     payload: *const u8,
     payload_len: usize,
 ) -> bool {
-    ffi_guard(false, || {
-        if payload.is_null() || payload_len == 0 {
-            return false;
-        }
-        let Ok(codec) = VideoCodec::try_from(codec) else {
-            return false;
-        };
-        let Some(h) = lookup_server_handle(handle) else {
-            return false;
-        };
-        let Some(video_tx) = h
-            .active_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|s| s.video_tx.clone())
-        else {
-            return false;
-        };
-        let data = Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, payload_len) });
-        let header = VideoFrameHeader {
+    unsafe {
+        vela_server_send_video_ex(
+            handle,
             gop_id,
             frame_id,
             pts_us,
@@ -1138,9 +1189,10 @@ pub unsafe extern "C" fn vela_server_send_video(
             height,
             codec,
             flags,
-        };
-        video_tx.try_send((header, data)).is_ok()
-    })
+            payload,
+            payload_len,
+        ) == VELA_SEND_OK
+    }
 }
 
 /// Enqueues a crisp still-sharpness frame asynchronously at lower priority than live video.
@@ -3687,5 +3739,168 @@ mod tests {
         unsafe { vela_server_stop(srv_handle) };
         assert!(unsafe { vela_client_set_identity_dir(std::ptr::null()) });
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn send_video_ex_distinguishes_invalid_arg_disconnected_ok_and_queue_full() {
+        let sample = [0u8, 0, 0, 1, 0x26];
+        // Invalid args
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    std::ptr::null(),
+                    1,
+                    1,
+                    0,
+                    1280,
+                    720,
+                    2,
+                    1,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            VELA_SEND_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    std::ptr::null(),
+                    1,
+                    1,
+                    0,
+                    1280,
+                    720,
+                    99, // unknown codec
+                    1,
+                    sample.as_ptr(),
+                    sample.len(),
+                )
+            },
+            VELA_SEND_INVALID_ARG
+        );
+        // Null/unknown server handle -> disconnected
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    std::ptr::null(),
+                    1,
+                    1,
+                    0,
+                    1280,
+                    720,
+                    2,
+                    1,
+                    sample.as_ptr(),
+                    sample.len(),
+                )
+            },
+            VELA_SEND_DISCONNECTED
+        );
+
+        // Live server with no client -> disconnected
+        extern "C" fn noop_cb(_: *mut c_void, _: u32, _: *const u8, _: usize) {}
+        let bind_c = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind_c.as_ptr(),
+                std::ptr::null(),
+                noop_cb,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!srv_handle.is_null());
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    srv_handle,
+                    1,
+                    1,
+                    0,
+                    1280,
+                    720,
+                    2,
+                    1,
+                    sample.as_ptr(),
+                    sample.len(),
+                )
+            },
+            VELA_SEND_DISCONNECTED
+        );
+
+        // Connect a real loopback client so `active_session` is populated, then swap in a 1-slot
+        // bounded `video_tx` with a held receiver to verify `VELA_SEND_OK` -> `VELA_SEND_QUEUE_FULL`.
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0i8; 128];
+        let fp_len =
+            unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = String::from_utf8(
+            fp_buf[..fp_len]
+                .iter()
+                .map(|&b| b as u8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let h = lookup_server_handle(srv_handle).unwrap();
+        let rt = Runtime::new().unwrap();
+        let _client = rt.block_on(async {
+            let (c, _, _) =
+                vela_transport::connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                    .await
+                    .unwrap();
+            c.send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .unwrap();
+            c
+        });
+        for _ in 0..200 {
+            if h.active_session.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (v_tx, _v_rx) = mpsc::channel::<(VideoFrameHeader, Bytes)>(1);
+        {
+            let mut guard = h.active_session.lock().unwrap();
+            let slot = guard.as_mut().expect("active loopback session");
+            slot.video_tx = v_tx;
+        }
+
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    srv_handle,
+                    1,
+                    1,
+                    1000,
+                    1280,
+                    720,
+                    2,
+                    1,
+                    sample.as_ptr(),
+                    sample.len(),
+                )
+            },
+            VELA_SEND_OK
+        );
+        assert_eq!(
+            unsafe {
+                vela_server_send_video_ex(
+                    srv_handle,
+                    1,
+                    2,
+                    2000,
+                    1280,
+                    720,
+                    2,
+                    0,
+                    sample.as_ptr(),
+                    sample.len(),
+                )
+            },
+            VELA_SEND_QUEUE_FULL
+        );
+        unsafe { vela_server_stop(srv_handle) };
     }
 }

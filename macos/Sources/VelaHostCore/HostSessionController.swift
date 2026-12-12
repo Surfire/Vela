@@ -104,6 +104,10 @@ public final class HostSessionController: @unchecked Sendable {
     private var incomingFiles: [UInt64: (filename: String, sizeBytes: UInt64, sha256Hex: String)] = [:]
     private var outgoingFiles: [UInt64: URL] = [:]
     private let statusLock = NSLock()
+    private let videoBackpressureLock = NSLock()
+    private var lastVideoBackpressureIdrUptime: TimeInterval = 0
+    private var videoBackpressureDroppedRefFrames: UInt64 = 0
+    private var videoBackpressureDroppedDisposableFrames: UInt64 = 0
     private var _onStatusChange: (@Sendable (_ connectedClient: String?) -> Void)?
     private var _onFileTransferNotice: (@Sendable (_ message: String) -> Void)?
     private var _autoReturnPulledWindows: Bool = true
@@ -1129,9 +1133,23 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .textCommit(text, bracketed):
-            baselineKnownWindowsIfRemoteWasIdle()
-            inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
-            recordRemoteInput(scheduleAutoFollow: text.contains("\n") || text.contains("\r"))
+            guard !text.isEmpty else { return }
+            if !inputEngine.isMacPhysicalHidActive() {
+                baselineKnownWindowsIfRemoteWasIdle()
+            }
+            let injectionResult = inputEngine.injectUnicodeText(text, bracketedPasteIfMultiline: bracketed)
+            if injectionResult.didInject {
+                let hasNewline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+                recordRemoteInput(scheduleAutoFollow: hasNewline)
+            } else if injectionResult.shouldNotifyFocusRequired {
+                if let notice = ProtocolCodec.focusRequiredNotice(
+                    reason: "Mac 物理键鼠活跃中，远端文字已保留在草稿，未写入本机窗口",
+                    xNorm: -1.0,
+                    yNorm: -1.0
+                ) {
+                    sendControl(notice)
+                }
+            }
 
         case let .semanticTap(x, y):
             baselineKnownWindowsIfRemoteWasIdle()
@@ -2418,11 +2436,53 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Pure decision helper determining whether a video send backpressure status requires
+    /// requesting a fresh IDR keyframe (debounced to prevent IDR storms under sustained congestion).
+    internal static func shouldRequestKeyframeForVideoSend(
+        status: Int32,
+        flags: UInt8,
+        nowUptime: TimeInterval,
+        lastIdrRequestUptime: TimeInterval,
+        minIntervalSec: TimeInterval = 0.25
+    ) -> Bool {
+        guard status == VELA_SEND_QUEUE_FULL else { return false }
+        let isDisposable = (flags & 0x02) != 0
+        guard !isDisposable else { return false }
+        return (nowUptime - lastIdrRequestUptime) >= minIntervalSec
+    }
+
     private func sendVideo(gopId: UInt32, frameId: UInt32, ptsUs: UInt64, width: UInt16, height: UInt16, codec: VelaVideoCodec, flags: UInt8, data: Data) {
         guard let h = currentServerHandle() else { return }
-        data.withUnsafeBytes { buf in
-            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            _ = vela_server_send_video(h, gopId, frameId, ptsUs, width, height, codec.wireId, flags, base, data.count)
+        let status: Int32 = data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return VELA_SEND_INVALID_ARG
+            }
+            return vela_server_send_video_ex(h, gopId, frameId, ptsUs, width, height, codec.wireId, flags, base, data.count)
+        }
+        guard status == VELA_SEND_QUEUE_FULL else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldRequestIdr: Bool = videoBackpressureLock.withLock {
+            if (flags & 0x02) != 0 {
+                videoBackpressureDroppedDisposableFrames &+= 1
+                return false
+            }
+            videoBackpressureDroppedRefFrames &+= 1
+            if Self.shouldRequestKeyframeForVideoSend(
+                status: status,
+                flags: flags,
+                nowUptime: now,
+                lastIdrRequestUptime: lastVideoBackpressureIdrUptime
+            ) {
+                lastVideoBackpressureIdrUptime = now
+                return true
+            }
+            return false
+        }
+        if shouldRequestIdr {
+            workQueue.async { [weak self] in
+                self?.capturePipeline?.requestKeyframe()
+            }
         }
     }
 

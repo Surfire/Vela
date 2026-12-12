@@ -294,21 +294,30 @@ where
         // `ClientSlotEvent::Connected` so rejected pairing tokens (`401: unauthorized`) or broken
         // handshakes NEVER flash "Connected" or persist unauthorized hosts.
         let mut pre_ack_controls = Vec::new();
-        let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let handshake_sleep = tokio::time::sleep(Duration::from_secs(8));
+        tokio::pin!(handshake_sleep);
         let hello_ack = loop {
             if closed_bg.load(Ordering::SeqCst) {
                 session.close();
                 return;
             }
-            let wait_res = tokio::select! {
-                ctrl = tokio::time::timeout_at(handshake_deadline, session.recv_control()) => ctrl,
-                cmd = rx.recv() => {
-                    if matches!(cmd, Some(OutboundCmd::Disconnect) | None) {
-                        closed_bg.store(true, Ordering::SeqCst);
-                        session.close();
-                        return;
+            let wait_res = {
+                let recv_fut = session.recv_control();
+                tokio::pin!(recv_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        ctrl = &mut recv_fut => break Ok(ctrl),
+                        _ = &mut handshake_sleep => break Err(()),
+                        cmd = rx.recv() => {
+                            if matches!(cmd, Some(OutboundCmd::Disconnect) | None) {
+                                closed_bg.store(true, Ordering::SeqCst);
+                                session.close();
+                                return;
+                            }
+                            // Ignore pre-HelloAck non-disconnect commands without dropping `recv_fut`.
+                        }
                     }
-                    continue;
                 }
             };
             match wait_res {
@@ -457,54 +466,63 @@ where
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let (kind, reason) = loop {
-        tokio::select! {
-            ctrl_res = session.recv_control() => {
-                match ctrl_res {
-                    Ok(msg) => {
-                        let is_bye = matches!(msg, ControlMessage::Disconnect);
-                        cb(ClientSlotEvent::Control {
-                            slot_id: slot_id.clone(),
-                            msg,
-                        });
-                        if is_bye {
-                            break (DisconnectKind::RemoteClosed, "远程主机主动断开".to_string());
+    let (kind, reason) = 'pump: loop {
+        let recv_fut = session.recv_control();
+        tokio::pin!(recv_fut);
+        loop {
+            tokio::select! {
+                ctrl_res = &mut recv_fut => {
+                    match ctrl_res {
+                        Ok(msg) => {
+                            let is_bye = matches!(msg, ControlMessage::Disconnect);
+                            cb(ClientSlotEvent::Control {
+                                slot_id: slot_id.clone(),
+                                msg,
+                            });
+                            if is_bye {
+                                break 'pump (DisconnectKind::RemoteClosed, "远程主机主动断开".to_string());
+                            }
+                            break;
                         }
-                    }
-                    Err(err) => {
-                        if closed.load(Ordering::Relaxed) {
-                            break (DisconnectKind::UserRequested, String::new());
-                        }
-                        let reason = format!("{err}");
-                        let kind = classify_disconnect_reason(&reason, false);
-                        break (kind, reason);
-                    }
-                }
-            }
-            cmd = rx.recv() => {
-                match cmd {
-                    Some(OutboundCmd::Control(msg)) => {
-                        if let Err(err) = session.send_control(&msg).await {
+                        Err(err) => {
+                            if closed.load(Ordering::Relaxed) {
+                                break 'pump (DisconnectKind::UserRequested, String::new());
+                            }
                             let reason = format!("{err}");
-                            let kind = classify_disconnect_reason(&reason, closed.load(Ordering::Relaxed));
-                            break (kind, reason);
+                            let kind = classify_disconnect_reason(&reason, false);
+                            break 'pump (kind, reason);
                         }
-                    }
-                    Some(OutboundCmd::FastInput(pkt)) => {
-                        if session.send_fast_input(pkt).await.is_err() {
-                            break (DisconnectKind::NetworkLost, "输入通道已关闭".to_string());
-                        }
-                    }
-                    Some(OutboundCmd::Disconnect) | None => {
-                        let _ = session.send_control(&ControlMessage::Disconnect).await;
-                        break (DisconnectKind::UserRequested, String::new());
                     }
                 }
-            }
-            _ = ping_ticker.tick() => {
-                let _ = session
-                    .send_control(&ControlMessage::Ping { ts_us: now_unix_us() })
-                    .await;
+                cmd = rx.recv() => {
+                    match cmd {
+                        Some(OutboundCmd::Control(msg)) => {
+                            if let Err(err) = session.send_control(&msg).await {
+                                let reason = format!("{err}");
+                                let kind = classify_disconnect_reason(&reason, closed.load(Ordering::Relaxed));
+                                break 'pump (kind, reason);
+                            }
+                        }
+                        Some(OutboundCmd::FastInput(pkt)) => {
+                            if session.send_fast_input(pkt).await.is_err() {
+                                break 'pump (DisconnectKind::NetworkLost, "输入通道已关闭".to_string());
+                            }
+                        }
+                        Some(OutboundCmd::Disconnect) | None => {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                session.send_control(&ControlMessage::Disconnect),
+                            )
+                            .await;
+                            break 'pump (DisconnectKind::UserRequested, String::new());
+                        }
+                    }
+                }
+                _ = ping_ticker.tick() => {
+                    let _ = session
+                        .send_control(&ControlMessage::Ping { ts_us: now_unix_us() })
+                        .await;
+                }
             }
         }
     };

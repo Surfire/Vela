@@ -49,20 +49,21 @@ struct VelaPalette {
     var navActiveTitle: Color { Color.white }
     var navActiveSubtitle: Color { Color.white.opacity(0.72) }
 
-    // Brand Accent (Abyssal Teal / Cyan)
-    var accent: Color { isDark ? Color(hex: 0x2AD1E3) : Color(hex: 0x0F91AB) }
-    var accentSoft: Color { isDark ? Color(hex: 0x2AD1E3, opacity: 0.16) : Color(hex: 0x0F91AB, opacity: 0.12) }
+    // Brand Accent (Abyssal Teal / Cyan) — synced with docs/brand/design-tokens.json (WCAG AA >= 4.5:1)
+    var accent: Color { isDark ? Color(hex: 0x2AD1E3) : Color(hex: 0x08667B) }
+    var accentSoft: Color { isDark ? Color(hex: 0x2AD1E3, opacity: 0.16) : Color(hex: 0x08667B, opacity: 0.12) }
     var primaryCtaFill: Color { isDark ? Color(hex: 0x149EB8) : Color(hex: 0x0C7C94) }
+    var primaryCtaInk: Color { isDark ? Color(hex: 0x04161B) : Color.white }
 
-    // Semantic Status
-    var green: Color { isDark ? Color(hex: 0x52C47B) : Color(hex: 0x2D8A4E) }
-    var greenSoft: Color { isDark ? Color(hex: 0x52C47B, opacity: 0.16) : Color(hex: 0x2D8A4E, opacity: 0.12) }
+    // Semantic Status — synced with docs/brand/design-tokens.json (WCAG AA >= 4.5:1 on card & soft pills)
+    var green: Color { isDark ? Color(hex: 0x52C47B) : Color(hex: 0x1B733A) }
+    var greenSoft: Color { isDark ? Color(hex: 0x52C47B, opacity: 0.16) : Color(hex: 0x1B733A, opacity: 0.12) }
 
-    var amber: Color { isDark ? Color(hex: 0xE09843) : Color(hex: 0xC47B29) }
-    var amberSoft: Color { isDark ? Color(hex: 0xE09843, opacity: 0.17) : Color(hex: 0xC47B29, opacity: 0.13) }
+    var amber: Color { isDark ? Color(hex: 0xF2B645) : Color(hex: 0x945600) }
+    var amberSoft: Color { isDark ? Color(hex: 0xF2B645, opacity: 0.17) : Color(hex: 0x945600, opacity: 0.12) }
 
-    var red: Color { isDark ? Color(hex: 0xEA6A60) : Color(hex: 0xC93B32) }
-    var redSoft: Color { isDark ? Color(hex: 0xEA6A60, opacity: 0.16) : Color(hex: 0xC93B32, opacity: 0.12) }
+    var red: Color { isDark ? Color(hex: 0xFF7A7A) : Color(hex: 0xC42B2B) }
+    var redSoft: Color { isDark ? Color(hex: 0xFF7A7A, opacity: 0.16) : Color(hex: 0xC42B2B, opacity: 0.12) }
 }
 
 /// Static dynamic Light/Dark `VelaTheme` tokens backed by `NSColor(dynamicProvider:)` for AppKit & SwiftUI.
@@ -98,16 +99,17 @@ enum VelaTheme {
     static let inkSecondary = dynamic(light: 0x57534E, dark: 0xA9A9B4)
     static let inkTertiary = dynamic(light: 0x6B655F, dark: 0x92929E)
 
-    // Accents & Semantic
-    static let accent = dynamic(light: 0x0F91AB, dark: 0x2AD1E3)
-    static let accentSoft = dynamic(light: 0x0F91AB, lightAlpha: 0.12, dark: 0x2AD1E3, darkAlpha: 0.16)
+    // Accents & Semantic — synced with docs/brand/design-tokens.json
+    static let accent = dynamic(light: 0x08667B, dark: 0x2AD1E3)
+    static let accentSoft = dynamic(light: 0x08667B, lightAlpha: 0.12, dark: 0x2AD1E3, darkAlpha: 0.16)
     static let primaryCtaFill = dynamic(light: 0x0C7C94, dark: 0x149EB8)
-    static let green = dynamic(light: 0x2D8A4E, dark: 0x52C47B)
-    static let greenSoft = dynamic(light: 0x2D8A4E, lightAlpha: 0.12, dark: 0x52C47B, darkAlpha: 0.16)
-    static let amber = dynamic(light: 0xC47B29, dark: 0xE09843)
-    static let amberSoft = dynamic(light: 0xC47B29, lightAlpha: 0.13, dark: 0xE09843, darkAlpha: 0.17)
-    static let red = dynamic(light: 0xC93B32, dark: 0xEA6A60)
-    static let redSoft = dynamic(light: 0xC93B32, lightAlpha: 0.12, dark: 0xEA6A60, darkAlpha: 0.16)
+    static let primaryCtaInk = dynamic(light: 0xFFFFFF, dark: 0x04161B)
+    static let green = dynamic(light: 0x1B733A, dark: 0x52C47B)
+    static let greenSoft = dynamic(light: 0x1B733A, lightAlpha: 0.12, dark: 0x52C47B, darkAlpha: 0.16)
+    static let amber = dynamic(light: 0x945600, dark: 0xF2B645)
+    static let amberSoft = dynamic(light: 0x945600, lightAlpha: 0.12, dark: 0xF2B645, darkAlpha: 0.17)
+    static let red = dynamic(light: 0xC42B2B, dark: 0xFF7A7A)
+    static let redSoft = dynamic(light: 0xC42B2B, lightAlpha: 0.12, dark: 0xFF7A7A, darkAlpha: 0.16)
 
     // Window NSColors
     static var sidebarNSColor: NSColor { dynamicNSColor(light: 0xF5F2ED, dark: 0x161618) }

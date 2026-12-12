@@ -115,7 +115,9 @@ class HostSessionSlot<S : Any>(
     initialAudioEnabled: Boolean = true
 ) {
     var status: HostSlotStatus = HostSlotStatus.CONNECTING
+    var isTransportConnected: Boolean = false
     var connectedAddr: String = ""
+    var pendingConnectedLabel: String = ""
     var statusText: String = "正在连接…"
     var lastError: String = ""
     var hasConnectedOnce: Boolean = false
@@ -144,6 +146,7 @@ class HostSessionSlot<S : Any>(
     var activeAppIsTerminal: Boolean = false
     var windowsList: List<MacWindowItem> = emptyList()
     var audioEnabled: Boolean = initialAudioEnabled
+    @Volatile
     var connectGeneration: Int = 0
     val reconnectBackoff: ReconnectBackoff = ReconnectBackoff(
         jitterFraction = ReconnectBackoff.DEFAULT_JITTER_FRACTION
@@ -156,19 +159,37 @@ class HostSessionSlot<S : Any>(
     var lastSyncedVirtualSpec: VirtualDisplayOrientationSpec? = null
 
     val isConnected: Boolean
-        get() = status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY
+        get() = helloAcked && (status == HostSlotStatus.ACTIVE || status == HostSlotStatus.WARM_STANDBY)
+
+    val canAttachSurface: Boolean
+        get() = isTransportConnected && (status == HostSlotStatus.ACTIVE || status == HostSlotStatus.HANDSHAKING)
 
     fun toSummary(activeHostId: String?): SessionHostSummary = SessionHostSummary(
         hostId = hostId,
         hostName = spec.hostName,
         hostOs = spec.hostOs,
-        status = status,
+        status = if (status == HostSlotStatus.HANDSHAKING) {
+            if (hasConnectedOnce) HostSlotStatus.RECONNECTING else HostSlotStatus.CONNECTING
+        } else {
+            status
+        },
         isActive = hostId == activeHostId,
         rttMs = rttMs,
         activeDisplayId = activeDisplayId,
         supportsV06Controls = supportsV06Controls
     )
 }
+
+/**
+ * Result of completing `ControlMessage::HelloAck` on a host slot.
+ */
+data class HelloAckResult<S : Any>(
+    val slot: HostSessionSlot<S>,
+    val isActiveSlot: Boolean,
+    val connectedLabel: String,
+    val attachedNdkSurface: Boolean,
+    val pausedForStandby: Boolean
+)
 
 /**
  * Result of switching the single active host slot.
@@ -295,32 +316,49 @@ class MultiHostSessionHub<S : Any>(
     }
 
     /**
-     * Marks a slot connected after mTLS/QUIC handshake succeeds.
+     * Marks a slot transport-connected (`HANDSHAKING`) after mTLS/QUIC handshake succeeds,
+     * strictly BEFORE `ControlMessage::Hello` / `HelloAck` completes.
      *
-     * Enforces single-owner video surface: ONLY the active slot may attach [currentSurface];
-     * a background slot enters [HostSlotStatus.WARM_STANDBY] immediately with no surface attached.
+     * Protocol & single-owner invariants:
+     * - Keeps `slot.helloAcked = false` and `slot.isConnected = false` until [onSlotHelloAcked].
+     * - Allows pre-attaching [currentSurface] for the active slot ONLY so frame #0 IDR is never
+     *   dropped on fast LAN/USB links.
+     * - NEVER emits `VideoStreamControl`, `AudioControl`, or `RequestKeyframe` before `HelloAck`,
+     *   guaranteeing `ControlMessage::Hello` is strictly Stream 0 message #1 even on standby reconnect.
      */
     fun onSlotConnected(
         hostId: String,
         remoteAddr: String,
         connectedLabel: String,
         currentSurface: S? = null,
-        attachSurfaceIfActive: Boolean = true
+        attachSurfaceIfActive: Boolean = true,
+        connectGeneration: Int? = null
     ): Boolean {
         val slot = slots[hostId] ?: return false
+        if (connectGeneration != null && connectGeneration != slot.connectGeneration) {
+            return false
+        }
+        slot.isTransportConnected = true
         slot.connectedAddr = remoteAddr
-        slot.statusText = connectedLabel
+        slot.pendingConnectedLabel = connectedLabel
+        slot.statusText = "正在握手认证…"
         slot.lastError = ""
         slot.reconnectExhausted = false
         slot.authRejected = false
         slot.helloAcked = false
+        slot.hasFirstFrame = false
+        slot.supportsV06Controls = false
+        slot.videoPausedByStandby = false
+        slot.hostAudioSupported = false
+        slot.hostFileTransferSupported = false
         slot.negotiatedColorPrimaries = null
         slot.negotiatedColorTransfer = null
         slot.preferredDisplayTargetApplied = false
+        slot.lastSyncedVirtualSpec = null
+        slot.lastDisplayThumbnailRequestMs = -1L
+        slot.status = HostSlotStatus.HANDSHAKING
 
         return if (hostId == activeHostId) {
-            slot.status = HostSlotStatus.ACTIVE
-            slot.videoPausedByStandby = false
             if (attachSurfaceIfActive && currentSurface != null && isSurfaceValid(currentSurface)) {
                 val attached = slot.transport.attachVideoSurface(currentSurface)
                 slot.surfaceAttached = attached
@@ -329,22 +367,91 @@ class MultiHostSessionHub<S : Any>(
                 false
             }
         } else {
-            slot.status = HostSlotStatus.WARM_STANDBY
             if (slot.surfaceAttached) {
                 slot.transport.detachVideoSurface()
                 slot.surfaceAttached = false
-            }
-            if (slot.supportsV06Controls) {
-                slot.transport.sendVideoStreamControl(paused = true)
-                slot.videoPausedByStandby = true
             }
             false
         }
     }
 
     /**
+     * Single unified post-`HelloAck` transition promoting a handshaking slot into `ACTIVE`
+     * (if active) or `WARM_STANDBY` (if background).
+     *
+     * Standby video pause (`VideoStreamControl(paused = true)`) is deferred until BOTH
+     * `helloAcked == true` AND `supportsV06Controls == true`.
+     */
+    fun onSlotHelloAcked(
+        hostId: String,
+        connectGeneration: Int? = null,
+        connectedLabel: String? = null,
+        currentSurface: S? = null,
+        attachSurfaceIfActive: Boolean = false
+    ): HelloAckResult<S>? {
+        val slot = slots[hostId] ?: return null
+        if (connectGeneration != null && connectGeneration != slot.connectGeneration) {
+            return null
+        }
+        if (!slot.isTransportConnected) {
+            return null
+        }
+        slot.helloAcked = true
+        slot.hasConnectedOnce = true
+        val resolvedLabel = connectedLabel?.takeIf { it.isNotBlank() }
+            ?: slot.pendingConnectedLabel.ifBlank { "已连接" }
+        slot.statusText = resolvedLabel
+        slot.lastError = ""
+        slot.reconnectExhausted = false
+        slot.authRejected = false
+
+        val isActive = (hostId == activeHostId)
+        if (isActive) {
+            slot.status = HostSlotStatus.ACTIVE
+            slot.videoPausedByStandby = false
+            if (attachSurfaceIfActive && !slot.surfaceAttached && currentSurface != null && isSurfaceValid(currentSurface)) {
+                slot.surfaceAttached = slot.transport.attachVideoSurface(currentSurface)
+            }
+            if (slot.hostAudioSupported) {
+                slot.transport.sendAudioControl(slot.audioEnabled)
+            }
+            return HelloAckResult(
+                slot = slot,
+                isActiveSlot = true,
+                connectedLabel = resolvedLabel,
+                attachedNdkSurface = slot.surfaceAttached,
+                pausedForStandby = false
+            )
+        }
+
+        slot.status = HostSlotStatus.WARM_STANDBY
+        if (slot.surfaceAttached) {
+            slot.transport.detachVideoSurface()
+            slot.surfaceAttached = false
+        }
+        var pausedForStandby = false
+        if (slot.supportsV06Controls && !slot.videoPausedByStandby) {
+            if (slot.transport.sendVideoStreamControl(paused = true)) {
+                slot.videoPausedByStandby = true
+                pausedForStandby = true
+            }
+        }
+        if (slot.hostAudioSupported) {
+            slot.transport.sendAudioControl(false)
+        }
+        return HelloAckResult(
+            slot = slot,
+            isActiveSlot = false,
+            connectedLabel = resolvedLabel,
+            attachedNdkSurface = false,
+            pausedForStandby = pausedForStandby
+        )
+    }
+
+    /**
      * Handles `ControlMessage::HostCapabilities` on a slot. Background slots immediately
-     * mute host audio so warm-standby hosts never stream audio over the wire.
+     * mute host audio so warm-standby hosts never stream audio over the wire (strictly gated
+     * on `helloAcked`).
      */
     fun onHostCapabilities(
         hostId: String,
@@ -364,7 +471,7 @@ class MultiHostSessionHub<S : Any>(
         }
         slot.hostFileTransferSupported = fileTransferSupported
 
-        if (audioSupported) {
+        if (audioSupported && slot.helloAcked) {
             if (hostId == activeHostId) {
                 slot.transport.sendAudioControl(slot.audioEnabled)
             } else {
@@ -377,11 +484,12 @@ class MultiHostSessionHub<S : Any>(
     /**
      * Handles `ControlMessage::HostDisplaysUpdate` (which also advertises v0.6 capability).
      *
-     * - On initial connect, automatically sends `DisplayTargetControl(preferred)` when the
-     *   host's saved `preferredDisplayTarget` (defaulting to `"virtual"` on mobile) differs from
-     *   [HostDisplaysUpdatePayload.activeDisplayId] AND exists in [HostDisplaysUpdatePayload.displays].
-     * - If the slot is currently in Warm Standby and was not yet paused (e.g. capability arrived
-     *   after backgrounding), immediately sends `VideoStreamControl(paused = true)`.
+     * - On initial connect (strictly after `HelloAck`), automatically sends
+     *   `DisplayTargetControl(preferred)` when the host's saved `preferredDisplayTarget`
+     *   (defaulting to `"virtual"` on mobile) differs from [HostDisplaysUpdatePayload.activeDisplayId]
+     *   AND exists in [HostDisplaysUpdatePayload.displays].
+     * - If the slot is currently in Warm Standby (`helloAcked == true`) and was not yet paused,
+     *   immediately sends `VideoStreamControl(paused = true)`.
      */
     fun onHostDisplaysUpdate(
         hostId: String,
@@ -394,7 +502,7 @@ class MultiHostSessionHub<S : Any>(
         slot.virtualDisplaySupported = payload.virtualSupported
 
         var autoSwitched: String? = null
-        if (!slot.preferredDisplayTargetApplied) {
+        if (slot.helloAcked && !slot.preferredDisplayTargetApplied) {
             slot.preferredDisplayTargetApplied = true
             val preferred = slot.spec.effectivePreferredDisplayTarget
             val targetAvailable = payload.displays.any { it.id == preferred }
@@ -406,7 +514,11 @@ class MultiHostSessionHub<S : Any>(
         }
 
         var pausedForStandby = false
-        if (hostId != activeHostId && slot.status == HostSlotStatus.WARM_STANDBY && !slot.videoPausedByStandby) {
+        if (slot.helloAcked &&
+            hostId != activeHostId &&
+            slot.status == HostSlotStatus.WARM_STANDBY &&
+            !slot.videoPausedByStandby
+        ) {
             if (slot.transport.sendVideoStreamControl(paused = true)) {
                 slot.videoPausedByStandby = true
                 pausedForStandby = true
@@ -599,6 +711,11 @@ class MultiHostSessionHub<S : Any>(
             if (target.hostAudioSupported) {
                 target.transport.sendAudioControl(target.audioEnabled)
             }
+        } else if (target.canAttachSurface && currentSurface != null && isSurfaceValid(currentSurface)) {
+            // Transport is up and handshaking: pre-attach surface so frame #0 IDR is never
+            // dropped, while sending zero control packets before `HelloAck`.
+            attached = target.transport.attachVideoSurface(currentSurface)
+            target.surfaceAttached = attached
         }
 
         return HostSwitchResult(
@@ -611,11 +728,12 @@ class MultiHostSessionHub<S : Any>(
     }
 
     /**
-     * Attaches [surface] ONLY to the active slot if it is connected.
+     * Attaches [surface] ONLY to the active slot if its transport is connected
+     * (either `HANDSHAKING` for frame #0 pre-attach or `ACTIVE`).
      */
     fun attachSurfaceToActive(surface: S): Boolean {
         val slot = activeSlot ?: return false
-        if (!slot.isConnected || !isSurfaceValid(surface)) return false
+        if (!slot.canAttachSurface || !isSurfaceValid(surface)) return false
         val attached = slot.transport.attachVideoSurface(surface)
         slot.surfaceAttached = attached
         return attached
@@ -634,15 +752,33 @@ class MultiHostSessionHub<S : Any>(
     }
 
     /**
-     * Records a transport disconnect on [hostId]. Detaches surface if held.
+     * Records a transport disconnect on [hostId]. Resets all per-connection negotiated
+     * capabilities (`supportsV06Controls`, `helloAcked`, `videoPausedByStandby`, etc.)
+     * while preserving persistent user host preferences (`spec`, `audioEnabled`, `hasConnectedOnce`).
      */
-    fun onSlotDisconnected(hostId: String, authRejected: Boolean = false, statusText: String = "连接已断开"): HostSessionSlot<S>? {
+    fun onSlotDisconnected(
+        hostId: String,
+        authRejected: Boolean = false,
+        statusText: String = "连接已断开",
+        connectGeneration: Int? = null
+    ): HostSessionSlot<S>? {
         val slot = slots[hostId] ?: return null
+        if (connectGeneration != null && connectGeneration != slot.connectGeneration) {
+            return null
+        }
+        slot.isTransportConnected = false
         slot.helloAcked = false
         slot.hasFirstFrame = false
+        slot.supportsV06Controls = false
+        slot.videoPausedByStandby = false
+        slot.hostAudioSupported = false
+        slot.hostFileTransferSupported = false
+        slot.preferredDisplayTargetApplied = false
+        slot.pendingConnectedLabel = ""
         slot.negotiatedColorPrimaries = null
         slot.negotiatedColorTransfer = null
-        slot.videoPausedByStandby = false
+        slot.lastSyncedVirtualSpec = null
+        slot.lastDisplayThumbnailRequestMs = -1L
         if (slot.surfaceAttached) {
             slot.transport.detachVideoSurface()
             slot.surfaceAttached = false
@@ -691,6 +827,7 @@ class MultiHostSessionHub<S : Any>(
         activeHostId = null
         val fallback = slots.values.firstOrNull { it.status == HostSlotStatus.WARM_STANDBY }
             ?: slots.values.firstOrNull { it.isConnected }
+            ?: slots.values.firstOrNull { it.status == HostSlotStatus.HANDSHAKING }
             ?: slots.values.firstOrNull()
 
         if (fallback == null) {
@@ -766,10 +903,11 @@ class MultiHostSessionHub<S : Any>(
                     when (it.status) {
                         HostSlotStatus.ACTIVE -> 0
                         HostSlotStatus.WARM_STANDBY -> 1
-                        HostSlotStatus.CONNECTING -> 2
-                        HostSlotStatus.RECONNECTING -> 3
-                        HostSlotStatus.DISCONNECTED -> 4
-                        HostSlotStatus.SAVED -> 5
+                        HostSlotStatus.HANDSHAKING -> 2
+                        HostSlotStatus.CONNECTING -> 3
+                        HostSlotStatus.RECONNECTING -> 4
+                        HostSlotStatus.DISCONNECTED -> 5
+                        HostSlotStatus.SAVED -> 6
                     }
                 }
             )

@@ -1508,7 +1508,7 @@ private fun VelaHomeScreen(
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
-                                            Text("安装更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                            Text("安装更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = VelaColors.OnConnectedGreen)
                                         }
                                     }
                                     release != null -> {

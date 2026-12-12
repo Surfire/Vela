@@ -128,6 +128,7 @@ data class DisplayThumbnailPayload(
 enum class HostSlotStatus {
     ACTIVE,
     WARM_STANDBY,
+    HANDSHAKING,
     CONNECTING,
     RECONNECTING,
     DISCONNECTED,
@@ -164,7 +165,9 @@ data class SessionUiState(
     val lastError: String = "",
     val connectedAddr: String = "",
     val isConnected: Boolean = false,
+    val isHandshaking: Boolean = false,
     val hasFirstFrame: Boolean = false,
+    val waitingForFrameRecovery: Boolean = false,
     val isReconnecting: Boolean = false,
     val reconnectExhausted: Boolean = false,
     val authRejected: Boolean = false,

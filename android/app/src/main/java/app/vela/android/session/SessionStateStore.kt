@@ -98,6 +98,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     fun onInitialConnectAttempt() {
         _state.update {
             it.copy(
+                isConnected = false,
+                isHandshaking = false,
+                hasFirstFrame = false,
+                waitingForFrameRecovery = false,
                 lastError = "",
                 reconnectExhausted = false,
                 authRejected = false
@@ -109,6 +113,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                isHandshaking = false,
+                hasFirstFrame = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = false,
                 reconnectExhausted = true,
                 statusText = if (it.lastError.isEmpty()) {
@@ -120,11 +127,35 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
+    /**
+     * Records that QUIC/mTLS transport connected and `Hello` is in flight, before `HelloAck`
+     * confirms authentication and session readiness. Keeps `isConnected = false` and
+     * `isHandshaking = true` so pre-HelloAck connections never show "已连接" or unlock input.
+     */
+    fun onTransportConnected(remoteAddr: String, statusText: String = "正在握手认证…") {
+        _state.update {
+            it.copy(
+                isConnected = false,
+                isHandshaking = true,
+                hasFirstFrame = false,
+                waitingForFrameRecovery = false,
+                isReconnecting = false,
+                reconnectExhausted = false,
+                authRejected = false,
+                lastError = "",
+                connectedAddr = remoteAddr,
+                statusText = statusText
+            )
+        }
+    }
+
     fun onConnected(remoteAddr: String, connectedLabel: String) {
         rttWindow.reset()
         _state.update {
             it.copy(
                 isConnected = true,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = false,
                 reconnectExhausted = false,
                 authRejected = false,
@@ -149,15 +180,45 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
-    fun onFirstFrameRendered() {
+    fun onFirstFrameRendered(): Boolean {
+        var applied = false
         _state.update {
-            if (it.hasFirstFrame) it else it.copy(hasFirstFrame = true)
+            if (!it.isConnected) {
+                it
+            } else {
+                applied = true
+                if (it.hasFirstFrame && !it.waitingForFrameRecovery) {
+                    it
+                } else {
+                    it.copy(
+                        hasFirstFrame = true,
+                        waitingForFrameRecovery = false
+                    )
+                }
+            }
+        }
+        return applied
+    }
+
+    fun onFrameWaitTimedOut() {
+        _state.update {
+            if (it.waitingForFrameRecovery) it else it.copy(waitingForFrameRecovery = true)
+        }
+    }
+
+    fun clearFrameWaitRecovery() {
+        _state.update {
+            if (!it.waitingForFrameRecovery) it else it.copy(waitingForFrameRecovery = false)
         }
     }
 
     fun resetFirstFrame() {
         _state.update {
-            if (!it.hasFirstFrame) it else it.copy(hasFirstFrame = false)
+            if (!it.hasFirstFrame && !it.waitingForFrameRecovery) {
+                it
+            } else {
+                it.copy(hasFirstFrame = false, waitingForFrameRecovery = false)
+            }
         }
     }
 
@@ -165,7 +226,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                isHandshaking = false,
                 hasFirstFrame = false,
+                waitingForFrameRecovery = false,
                 micStreamingEnabled = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
@@ -179,6 +242,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
                 micStreamingEnabled = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
@@ -193,7 +258,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                isHandshaking = false,
                 hasFirstFrame = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = false,
                 reconnectExhausted = true,
                 authRejected = true,
@@ -212,6 +279,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = true,
                 reconnectExhausted = false,
                 statusText = "连接中断，正在自动重连 ($attempt/$maxAttempts)…"
@@ -223,6 +292,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             it.copy(
                 isConnected = false,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = false,
                 reconnectExhausted = true,
                 statusText = "连接中断，自动重连失败"
@@ -233,6 +304,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     fun onManualReconnectStarted() {
         _state.update {
             it.copy(
+                isConnected = false,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = true,
                 reconnectExhausted = false,
                 authRejected = false,
@@ -245,6 +319,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
     fun onNetworkRoamingReconnect(label: String, clearError: Boolean) {
         _state.update {
             it.copy(
+                isConnected = false,
+                isHandshaking = false,
+                waitingForFrameRecovery = false,
                 isReconnecting = true,
                 reconnectExhausted = false,
                 authRejected = false,
@@ -527,7 +604,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         lastError: String,
         connectedAddr: String,
         isConnected: Boolean,
+        isHandshaking: Boolean = false,
         hasFirstFrame: Boolean,
+        waitingForFrameRecovery: Boolean = false,
         isReconnecting: Boolean,
         reconnectExhausted: Boolean,
         authRejected: Boolean,
@@ -559,7 +638,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 lastError = lastError,
                 connectedAddr = connectedAddr,
                 isConnected = isConnected,
+                isHandshaking = isHandshaking,
                 hasFirstFrame = hasFirstFrame,
+                waitingForFrameRecovery = waitingForFrameRecovery,
                 isReconnecting = isReconnecting,
                 reconnectExhausted = reconnectExhausted,
                 authRejected = authRejected,
@@ -597,5 +678,185 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         _state.update {
             if (it.imeVisible == visible) it else it.copy(imeVisible = visible)
         }
+    }
+}
+
+enum class SwitchTransitionKind {
+    HOST_SWITCH,
+    DISPLAY_SWITCH
+}
+
+data class SwitchTransitionSnapshot(
+    val token: Long,
+    val targetHostId: String,
+    val targetConnectGeneration: Int,
+    val kind: SwitchTransitionKind,
+    val armedAtMs: Long,
+    val baselineGopId: Int,
+    val baselineFrameId: Int,
+    val baselineWidth: Int,
+    val baselineHeight: Int,
+    val active: Boolean,
+    val timedOut: Boolean
+) {
+    val blocksRemoteInput: Boolean
+        get() = active || timedOut
+}
+
+/**
+ * Pure JVM-testable monotonic token coordinator for host/display switch transition overlays
+ * and frame-wait recovery timeouts.
+ *
+ * Guarantees:
+ * - Every switch transition receives a strictly monotonic `token`.
+ * - A rendered-frame callback clears the transition ONLY when `helloAcked == true`,
+ *   `hostId == targetHostId`, `connectGeneration == targetConnectGeneration`, AND
+ *   `(callbackToken == null || callbackToken == activeToken)`.
+ * - On timeout, transitions into an explicit `timedOut = true` recovery state while keeping
+ *   remote input blocked (never auto-clearing to operable or faking first-frame rendered).
+ */
+class SwitchTransitionCoordinator {
+    private var nextToken: Long = 0L
+
+    @Volatile
+    private var current: SwitchTransitionSnapshot? = null
+
+    val currentToken: Long
+        get() = current?.token ?: nextToken
+
+    val activeSnapshot: SwitchTransitionSnapshot?
+        get() = current
+
+    val isBlockingInput: Boolean
+        get() = current?.blocksRemoteInput == true
+
+    val isActive: Boolean
+        get() = current?.active == true
+
+    val isTimedOut: Boolean
+        get() = current?.timedOut == true
+
+    @Synchronized
+    fun arm(
+        targetHostId: String,
+        targetConnectGeneration: Int,
+        kind: SwitchTransitionKind,
+        nowMs: Long,
+        baselineGopId: Int = -1,
+        baselineFrameId: Int = -1,
+        baselineWidth: Int = 0,
+        baselineHeight: Int = 0
+    ): SwitchTransitionSnapshot {
+        val token = ++nextToken
+        val snap = SwitchTransitionSnapshot(
+            token = token,
+            targetHostId = targetHostId,
+            targetConnectGeneration = targetConnectGeneration,
+            kind = kind,
+            armedAtMs = nowMs,
+            baselineGopId = baselineGopId,
+            baselineFrameId = baselineFrameId,
+            baselineWidth = baselineWidth,
+            baselineHeight = baselineHeight,
+            active = true,
+            timedOut = false
+        )
+        current = snap
+        return snap
+    }
+
+    /**
+     * Rebinds the expected `targetConnectGeneration` when a host switch triggers a fresh
+     * connect attempt that increments `slot.connectGeneration` immediately after arming.
+     */
+    @Synchronized
+    fun bindTargetGeneration(token: Long, targetHostId: String, newGeneration: Int): Boolean {
+        val snap = current ?: return false
+        if (snap.token != token || snap.targetHostId != targetHostId) return false
+        current = snap.copy(targetConnectGeneration = newGeneration)
+        return true
+    }
+
+    /**
+     * Evaluates whether a real rendered output frame clears the active switch transition.
+     * Returns `true` ONLY when the frame matches the active `(hostId, connectGeneration, token)`
+     * AND `helloAcked == true` AND (for same-host display switches) represents post-switch output.
+     */
+    @Synchronized
+    fun onRenderedFrame(
+        hostId: String,
+        connectGeneration: Int,
+        helloAcked: Boolean,
+        nowMs: Long,
+        gopId: Int = -1,
+        frameId: Int = -1,
+        width: Int = 0,
+        height: Int = 0,
+        isFirstFrameEvent: Boolean = false,
+        isKeyframe: Boolean = false,
+        callbackToken: Long? = null
+    ): Boolean {
+        val snap = current ?: return false
+        if (!snap.active && !snap.timedOut) return false
+        if (!helloAcked) return false
+        if (hostId != snap.targetHostId) return false
+        if (connectGeneration != snap.targetConnectGeneration) return false
+        if (callbackToken != null && callbackToken != snap.token) return false
+
+        val qualifies = when (snap.kind) {
+            SwitchTransitionKind.HOST_SWITCH -> true
+            SwitchTransitionKind.DISPLAY_SWITCH -> {
+                val elapsedMs = nowMs - snap.armedAtMs
+                val gopOrSizeChanged =
+                    (gopId > 0 && gopId != snap.baselineGopId) ||
+                        (width > 0 && height > 0 && (width != snap.baselineWidth || height != snap.baselineHeight))
+                val progressedFrame = frameId >= 0 && frameId != snap.baselineFrameId && elapsedMs >= 80L
+                isFirstFrameEvent || isKeyframe || gopOrSizeChanged || progressedFrame
+            }
+        }
+        if (!qualifies) return false
+        current = null
+        return true
+    }
+
+    /**
+     * Transitions the matching `(hostId, connectGeneration, token)` into explicit waiting-for-frame
+     * recovery state while keeping remote input frozen.
+     */
+    @Synchronized
+    fun onTimeout(hostId: String, connectGeneration: Int, token: Long): Boolean {
+        val snap = current ?: return false
+        if (!snap.active || snap.token != token) return false
+        if (snap.targetHostId != hostId || snap.targetConnectGeneration != connectGeneration) return false
+        current = snap.copy(timedOut = true)
+        return true
+    }
+
+    /**
+     * Mints a fresh monotonic token for a user-initiated retry while keeping input frozen.
+     */
+    @Synchronized
+    fun onRetry(nowMs: Long): SwitchTransitionSnapshot? {
+        val snap = current ?: return null
+        val retried = snap.copy(
+            token = ++nextToken,
+            armedAtMs = nowMs,
+            active = true,
+            timedOut = false
+        )
+        current = retried
+        return retried
+    }
+
+    /**
+     * Clears the active transition (e.g. on disconnect, error, or destroy).
+     * When [expectedToken] is provided, clears ONLY if it matches the active token.
+     */
+    @Synchronized
+    fun clear(expectedToken: Long? = null): Boolean {
+        val snap = current ?: return false
+        if (expectedToken != null && snap.token != expectedToken) return false
+        current = null
+        return true
     }
 }

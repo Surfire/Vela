@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Turn your Android phone or tablet into a 120Hz native wireless display &amp; remote desktop for Mac and Windows.</strong><br>
-  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 10+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming &amp; true 10-bit HDR PQ on Windows, 250ms 4:4:4 still-frame sharpness, native AAudio, mutual Ed25519 mTLS 1.3, macOS Desktop-to-Desktop Viewer, and biometric remote unlock.
+  One shared Rust QUIC / iroh core wrapped in pure native OS shells for Apple Silicon macOS, Windows 11/10, and Android 10+—no black screen, no lock-out, instant portrait/landscape adaptation, 120Hz hardware streaming &amp; true 10-bit HDR PQ on Windows, flicker-free high-bitrate HEVC (with lossless 4:4:4 lock-screen/fallback overlays), native AAudio, mutual Ed25519 mTLS 1.3, macOS/Windows Desktop-to-Desktop Viewer, and biometric remote unlock.
 </p>
 
 <p align="center">
@@ -32,9 +32,9 @@
   </a>
 </p>
 
-| **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1120 B** · Double-TUN safe MTU | **$0 · MIT** · 100% open source |
+| **120 Hz** · End-to-end hardware pipeline | **1.20 ms** · Measured LAN QUIC RTT | **1200 B** · RFC 9000 floor · PMTUD off | **$0 · MIT** · 100% open source |
 | :---: | :---: | :---: | :---: |
-| Zero-GC NDK decode + native AAudio | Windows 10-bit HDR PQ + flicker-free HEVC | Clears 5G IPv6 / Tailscale / FlClash TUNs | Mutual Ed25519 mTLS 1.3 + signed CDN updates |
+| Zero-GC NDK decode + native AAudio | Windows 10-bit HDR PQ + flicker-free HEVC | LAN / USB / 5G IPv6 / Tailscale / iroh P2P | Mutual Ed25519 mTLS 1.3 + signed CDN updates |
 
 ---
 
@@ -73,7 +73,7 @@
 - **Hardware Credential Vault**: Optional saved passwords stay strictly inside `AndroidKeyStore` AES-256-GCM bound to `BiometricPrompt`, decrypted on demand and wiped from memory immediately after use.
 
 ### 05 · Multi-Path Transport: LAN / USB / Tailscale / iroh P2P
-- Shared Rust `quinn` **QUIC Stream-per-Frame** + **Unreliable Datagrams (`0x05 FastInput` / `0x06 CursorPosition`)** transport with **ABR 2.0 (sliding-window `min-RTT` + BBR3 across direct & `iroh` P2P)**, `gop_id` epoch fencing (never silently resetting mid-GOP reference P-frames), and `max_udp_payload_size <= 1120` bytes for double-encapsulated 5G IPv6 + FlClash + Tailscale MTUs.
+- Shared Rust `quinn` **QUIC Stream-per-Frame** + **Unreliable Datagrams (`0x05 FastInput` / `0x06 CursorPosition`)** transport with **ABR 2.0 (sliding-window `min-RTT` + BBR3 across direct & `iroh` P2P)**, `gop_id` epoch fencing (never silently resetting mid-GOP reference P-frames), and RFC 9000 `1200`-byte minimum UDP payload floor with PMTUD disabled (avoiding blackholes on 1280B IPv6/VPN tunnels; paths whose inner UDP budget drops below 1200B fall back to USB or `iroh` relay).
 - Races LAN mDNS, USB-C `adb reverse`, Tailscale, and `iroh` P2P automatically via Happy Eyeballs—**never embedding a conflicting VPN that steals Android's single `VpnService` slot**.
 
 ### 06 · Multi-Host Management & Complete Productivity Loop

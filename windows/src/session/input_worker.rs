@@ -7,6 +7,7 @@ use crate::input::{apply_clamped_delta_in_monitor, is_point_in_monitor};
 use crate::lock_screen::is_sas_key_chord;
 use crate::windows_mgr::interaction::FocusDecision;
 use anyhow::Result;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -98,6 +99,8 @@ pub(crate) struct SessionInputState {
     unlock_typing_active: Arc<AtomicBool>,
     left_down_px: Option<(i32, i32)>,
     suppressed_button_mask: u8,
+    suppressed_keycodes: HashSet<u16>,
+    active_keycodes: HashSet<u16>,
 }
 
 impl SessionInputState {
@@ -108,6 +111,8 @@ impl SessionInputState {
             unlock_typing_active: Arc::new(AtomicBool::new(false)),
             left_down_px: None,
             suppressed_button_mask: 0,
+            suppressed_keycodes: HashSet::new(),
+            active_keycodes: HashSet::new(),
         }
     }
 
@@ -286,8 +291,37 @@ impl SessionInputState {
                 {
                     return Ok(false);
                 }
-                let now_ms = elapsed_ms(self.session_start).max(1);
+                let is_locked = is_locked_flag.load(Ordering::Relaxed);
                 let sas = is_sas_key_chord(mac_keycode, modifiers);
+                if !is_locked && !sas {
+                    if down {
+                        if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                            if self.suppressed_keycodes.insert(mac_keycode) {
+                                session
+                                    .send_control(&ControlMessage::FocusRequiredNotice {
+                                        reason: "Windows 物理键鼠活跃中，点此临时借用焦点".into(),
+                                        x_norm: -1.0,
+                                        y_norm: -1.0,
+                                    })
+                                    .await?;
+                            }
+                            return Ok(false);
+                        }
+                        self.suppressed_keycodes.remove(&mac_keycode);
+                        self.active_keycodes.insert(mac_keycode);
+                    } else {
+                        if self.suppressed_keycodes.remove(&mac_keycode) {
+                            return Ok(false);
+                        }
+                        let was_active = self.active_keycodes.remove(&mac_keycode);
+                        if !was_active
+                            && platform.check_focus_click(false) == FocusDecision::RequireBorrow
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+                let now_ms = elapsed_ms(self.session_start).max(1);
                 if sas && down {
                     self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
                 }
@@ -298,7 +332,7 @@ impl SessionInputState {
                     modifiers,
                     down,
                 });
-                if down && !sas && !is_locked_flag.load(Ordering::Relaxed) {
+                if down && !sas && !is_locked {
                     trigger_auto_follow = true;
                 }
             }
@@ -306,9 +340,9 @@ impl SessionInputState {
                 text,
                 bracketed_paste_if_multiline,
             } => {
-                let now_ms = elapsed_ms(self.session_start).max(1);
-                last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                 if is_locked_flag.load(Ordering::Relaxed) {
+                    let now_ms = elapsed_ms(self.session_start).max(1);
+                    last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                     if !text.is_empty() && !self.unlock_typing_active.swap(true, Ordering::SeqCst) {
                         let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
                         let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
@@ -332,6 +366,23 @@ impl SessionInputState {
                         }
                     }
                 } else {
+                    if text.is_empty() {
+                        return Ok(false);
+                    }
+                    if platform.check_focus_click(false) == FocusDecision::RequireBorrow {
+                        session
+                            .send_control(&ControlMessage::FocusRequiredNotice {
+                                reason:
+                                    "Windows 物理键鼠活跃中，远端文字已保留在草稿，未写入本机窗口"
+                                        .into(),
+                                x_norm: -1.0,
+                                y_norm: -1.0,
+                            })
+                            .await?;
+                        return Ok(false);
+                    }
+                    let now_ms = elapsed_ms(self.session_start).max(1);
+                    last_remote_input_ms.store(now_ms, Ordering::Relaxed);
                     platform.record_remote_input();
                     platform.inject_input(&InputEvent::TextCommit {
                         text,
@@ -397,5 +448,257 @@ mod tests {
         assert!(!is_remote_input_recent(0, 500));
         assert!(is_remote_input_recent(100, 4_099));
         assert!(!is_remote_input_recent(100, 4_100));
+    }
+
+    struct StubInputPlatform {
+        require_borrow: AtomicBool,
+        record_remote_calls: AtomicU64,
+        injected: std::sync::Mutex<Vec<InputEvent>>,
+        unlock_texts: std::sync::Mutex<Vec<(String, bool, bool)>>,
+    }
+
+    impl StubInputPlatform {
+        fn new(require_borrow: bool) -> Self {
+            Self {
+                require_borrow: AtomicBool::new(require_borrow),
+                record_remote_calls: AtomicU64::new(0),
+                injected: std::sync::Mutex::new(Vec::new()),
+                unlock_texts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostPlatform for StubInputPlatform {
+        fn host_name(&self) -> String {
+            "stub-win".into()
+        }
+        fn p2p_endpoint_id(&self) -> String {
+            String::new()
+        }
+        fn downloads_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+        fn display_status(&self) -> crate::display::DisplayModeStatus {
+            crate::display::select_active_display(&[], false).0
+        }
+        fn clipboard_sync_enabled(&self) -> bool {
+            false
+        }
+        fn inject_input(&self, event: &InputEvent) {
+            self.injected.lock().unwrap().push(event.clone());
+        }
+        fn inject_winlogon_unlock_text(
+            &self,
+            text: &str,
+            wake_curtain_first: bool,
+            press_enter: bool,
+        ) {
+            self.unlock_texts.lock().unwrap().push((
+                text.to_string(),
+                wake_curtain_first,
+                press_enter,
+            ));
+        }
+        fn inject_fast_input(&self, _pkt: &vela_protocol::FastInputPacket) {}
+        fn switch_space(&self, _direction: i8) {}
+        fn pinch_zoom(&self, _scale_delta: f32, _x_norm: f32, _y_norm: f32) {}
+        fn list_windows(&self) -> Vec<vela_protocol::WindowInfo> {
+            Vec::new()
+        }
+        fn pull_window(&self, _window_id: u32) {}
+        fn return_window(&self, _window_id: u32) {}
+        fn return_all_windows(&self) {}
+        fn focus_window(&self, _window_id: u32) {}
+        fn set_clipboard_text(&self, _text: &str) {}
+        fn set_clipboard_image(&self, _mime: &str, _bytes: &[u8]) {}
+        fn record_remote_input(&self) {
+            self.record_remote_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn check_focus_click(&self, force_borrow: bool) -> FocusDecision {
+            if !force_borrow && self.require_borrow.load(Ordering::SeqCst) {
+                FocusDecision::RequireBorrow
+            } else {
+                FocusDecision::Allow
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gates_unlocked_text_commit_and_keys_on_hid_while_preserving_winlogon_unlock() {
+        let server = Arc::new(
+            vela_transport::VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap(),
+        );
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let srv_accept = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { srv_accept.accept().await.unwrap() });
+        let (client, _, _) =
+            vela_transport::connect_race(&[addr], Some(&fp), std::time::Duration::from_secs(3))
+                .await
+                .unwrap();
+        // Open the QUIC control bi-stream by sending an initial Ping so server.accept() completes.
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        let server_session = Arc::new(accept_task.await.unwrap());
+        assert!(matches!(
+            server_session.recv_control().await.unwrap(),
+            ControlMessage::Ping { ts_us: 1 }
+        ));
+
+        let platform = Arc::new(StubInputPlatform::new(true));
+        let platform_dyn: Arc<dyn HostPlatform> = platform.clone();
+        let is_locked = AtomicBool::new(false);
+        let last_remote_ms = AtomicU64::new(0);
+        let mut state = SessionInputState::new(Instant::now());
+
+        // 1. Unlocked TextCommit while Windows physical HID is active -> blocked + FocusRequiredNotice
+        let follow = state
+            .handle_input_event(
+                InputEvent::TextCommit {
+                    text: "rm -rf /tmp/demo\nls".into(),
+                    bracketed_paste_if_multiline: true,
+                },
+                &server_session,
+                &platform_dyn,
+                &is_locked,
+                &last_remote_ms,
+            )
+            .await
+            .unwrap();
+        assert!(!follow);
+        assert!(platform.injected.lock().unwrap().is_empty());
+        assert_eq!(platform.record_remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(last_remote_ms.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FocusRequiredNotice { x_norm, y_norm, .. }
+                if (x_norm + 1.0).abs() < 1e-4 && (y_norm + 1.0).abs() < 1e-4
+        ));
+
+        // 2. Unlocked Key down + up while HID active -> blocked + single FocusRequiredNotice
+        assert!(
+            !state
+                .handle_input_event(
+                    InputEvent::Key {
+                        mac_keycode: 0,
+                        modifiers: 0,
+                        down: true,
+                    },
+                    &server_session,
+                    &platform_dyn,
+                    &is_locked,
+                    &last_remote_ms,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .handle_input_event(
+                    InputEvent::Key {
+                        mac_keycode: 0,
+                        modifiers: 0,
+                        down: false,
+                    },
+                    &server_session,
+                    &platform_dyn,
+                    &is_locked,
+                    &last_remote_ms,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(platform.injected.lock().unwrap().is_empty());
+        assert_eq!(platform.record_remote_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::FocusRequiredNotice { x_norm, y_norm, .. }
+                if (x_norm + 1.0).abs() < 1e-4 && (y_norm + 1.0).abs() < 1e-4
+        ));
+
+        // 3. When HID goes idle (Allow), TextCommit injects and records remote input cleanly
+        platform.require_borrow.store(false, Ordering::SeqCst);
+        let _ = state
+            .handle_input_event(
+                InputEvent::TextCommit {
+                    text: "你好世界".into(),
+                    bracketed_paste_if_multiline: true,
+                },
+                &server_session,
+                &platform_dyn,
+                &is_locked,
+                &last_remote_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(platform.injected.lock().unwrap().len(), 1);
+        assert_eq!(platform.record_remote_calls.load(Ordering::SeqCst), 1);
+        assert!(last_remote_ms.load(Ordering::SeqCst) > 0);
+
+        // 4. Key pressed while Allow still releases on key-up even if HID becomes active mid-press
+        assert!(
+            state
+                .handle_input_event(
+                    InputEvent::Key {
+                        mac_keycode: 1,
+                        modifiers: 0,
+                        down: true,
+                    },
+                    &server_session,
+                    &platform_dyn,
+                    &is_locked,
+                    &last_remote_ms,
+                )
+                .await
+                .unwrap()
+        );
+        platform.require_borrow.store(true, Ordering::SeqCst);
+        let _ = state
+            .handle_input_event(
+                InputEvent::Key {
+                    mac_keycode: 1,
+                    modifiers: 0,
+                    down: false,
+                },
+                &server_session,
+                &platform_dyn,
+                &is_locked,
+                &last_remote_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(platform.injected.lock().unwrap().len(), 3);
+
+        // 5. Locked Winlogon desktop TextCommit bypasses RequireBorrow and unlocks cleanly
+        is_locked.store(true, Ordering::SeqCst);
+        let _ = state
+            .handle_input_event(
+                InputEvent::TextCommit {
+                    text: "998877".into(),
+                    bracketed_paste_if_multiline: false,
+                },
+                &server_session,
+                &platform_dyn,
+                &is_locked,
+                &last_remote_ms,
+            )
+            .await
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if !platform.unlock_texts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *platform.unlock_texts.lock().unwrap(),
+            vec![("998877".to_string(), true, true)]
+        );
+
+        server.close();
     }
 }

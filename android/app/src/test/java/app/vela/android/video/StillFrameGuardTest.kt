@@ -213,4 +213,55 @@ class StillFrameGuardTest {
         org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = false, isRemoteLocked = false))
         org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = false, isRemoteLocked = true))
     }
+
+    @Test
+    fun clearStillOverlaySynchronouslyInvalidatesInFlightStillDecodes() {
+        val guard = StillFrameGuard()
+        val genBeforeClear = guard.onVideoFrame(gopId = 7, frameId = 15, width = 1920, height = 1080)
+
+        // Simulate vela-still capturing genSnapshot before starting BitmapFactory.decodeByteArray
+        val capturedGen = guard.snapshotIfAccepted(gopId = 7, frameId = 15, width = 1920, height = 1080)
+        org.junit.Assert.assertEquals(genBeforeClear, capturedGen)
+
+        // Main thread calls clearStillOverlay() while decode is in flight -> synchronously increments generation!
+        val genAfterClear = guard.onStillCleared()
+        org.junit.Assert.assertTrue(genAfterClear > genBeforeClear)
+        assertFalse(guard.isGenerationCurrent(genBeforeClear))
+        assertFalse(
+            "In-flight still decode captured before clearStillOverlay() must never land after clearing",
+            guard.shouldAcceptStillFrame(
+                gopId = 7,
+                frameId = 15,
+                width = 1920,
+                height = 1080,
+                expectedGeneration = genBeforeClear
+            )
+        )
+
+        // Active dimensions remain preserved so a brand-new post-clear still frame is accepted cleanly
+        val postClearGen = guard.snapshotIfAccepted(gopId = 7, frameId = 15, width = 1920, height = 1080)
+        org.junit.Assert.assertEquals(genAfterClear, postClearGen)
+    }
+
+    @Test
+    fun kotlinFirstFrameTrackerGatesOnActualRenderedOutputAndEpochIsolation() {
+        val tracker = KotlinFirstFrameTracker()
+        val epoch0 = tracker.currentEpoch
+
+        // Enqueueing / non-rendered codec config buffer must NEVER fire first-frame
+        assertFalse(tracker.tryMarkRendered(epoch0, outputActuallyRendered = false))
+        // Real releaseOutputBuffer(index, true) fires first-frame exactly once per epoch
+        assertTrue(tracker.tryMarkRendered(epoch0, outputActuallyRendered = true))
+        assertFalse(tracker.tryMarkRendered(epoch0, outputActuallyRendered = true))
+
+        // Session/host/display switch resets epoch: late output from epoch0 MUST be rejected
+        val epoch1 = tracker.resetForNewSession()
+        org.junit.Assert.assertTrue(epoch1 > epoch0)
+        assertFalse(tracker.isEpochCurrent(epoch0))
+        assertFalse(tracker.tryMarkRendered(epoch0, outputActuallyRendered = true))
+
+        // First real rendered output of epoch1 fires cleanly
+        assertTrue(tracker.isEpochCurrent(epoch1))
+        assertTrue(tracker.tryMarkRendered(epoch1, outputActuallyRendered = true))
+    }
 }

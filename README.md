@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>把手机和平板，变成 Mac 与 Windows 的 120Hz 原生无线副屏与远程桌面。</strong><br>
-  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 10+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解与 Windows 10-bit HDR PQ、静止 4:4:4 锐化、原生 AAudio、国产中文输入法零吞字、双向 Ed25519 mTLS 1.3、macOS 桌面互控 Viewer 与刷指纹远程解锁。
+  共享自研 Rust QUIC / iroh 传输核，原生覆盖 Apple Silicon macOS、Windows 11/10 与 Android 10+：不黑屏、不锁屏、横竖屏自适应、真 120Hz 硬编硬解与 Windows 10-bit HDR PQ、高码率零闪烁画质（锁屏/兼容 4:4:4 静态叠层）、原生 AAudio、国产中文输入法零吞字、双向 Ed25519 mTLS 1.3、macOS/Windows 桌面互控 Viewer 与刷指纹远程解锁。
 </p>
 
 <p align="center">
@@ -32,9 +32,9 @@
   </a>
 </p>
 
-| **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1120 B** · 双层 TUN 安全 MTU | **0 元 · MIT** · 开源零订阅 |
+| **120 Hz** · 端到端硬件直出 | **1.20 ms** · 局域网实测 RTT | **1200 B** · RFC 9000 地板 · 禁 PMTUD | **0 元 · MIT** · 开源零订阅 |
 | :---: | :---: | :---: | :---: |
-| Android NDK 零 GC 解码 + 原生 AAudio | Windows 10-bit HDR PQ + 高码率零闪烁 HEVC | 穿透 5G IPv6 / Tailscale / FlClash | 双向 Ed25519 mTLS 1.3 + 国内签名加速更新 |
+| Android NDK 零 GC 解码 + 原生 AAudio | Windows 10-bit HDR PQ + 高码率零闪烁 HEVC | 适配 LAN / USB / 5G IPv6 / Tailscale / iroh | 双向 Ed25519 mTLS 1.3 + 国内签名加速更新 |
 
 ---
 
@@ -73,7 +73,7 @@
 - **硬件级凭据保险库**：解锁密码可选存入 Android 硬件级 `AndroidKeyStore` AES-256-GCM 保险库并强绑定 `BiometricPrompt`，每次刷指纹/面容按需解密、发送后立即清零内存。
 
 ### 05 · 多路并发直连：LAN / USB / Tailscale / iroh P2P
-- 基于共享 Rust `quinn` **QUIC Stream-per-Frame** + **不可靠数据报（`0x05 FastInput` / `0x06 CursorPosition`）** 传输核，启用 **ABR 2.0（滑动窗口 `min-RTT` + 直连/`iroh` P2P BBR3）** 与 `gop_id` 纪元围栏（绝不静默丢弃参考 P 帧），强制 `max_udp_payload_size <= 1120` 字节稳定穿透 5G IPv6、Tailscale 与 FlClash 双层 TUN。
+- 基于共享 Rust `quinn` **QUIC Stream-per-Frame** + **不可靠数据报（`0x05 FastInput` / `0x06 CursorPosition`）** 传输核，启用 **ABR 2.0（滑动窗口 `min-RTT` + 直连/`iroh` P2P BBR3）** 与 `gop_id` 纪元围栏（绝不静默丢弃参考 P 帧），锁定 RFC 9000 `1200 B` 最小 UDP 载荷并关闭 PMTUD（避免在 1280B IPv6/VPN 隧道上探测大包黑洞；对可用载荷低于 1200 B 的双层隧道可通过 USB 或 `iroh` 中继绕行）。
 - 支持同 Wi-Fi mDNS、USB-C `adb reverse`、Tailscale 与 `iroh` P2P 公网打洞自动 Happy Eyeballs 并发竞速，**绝不内嵌 VPN 抢占 Android 唯一的 `VpnService` 通道**。
 
 ### 06 · 多主机管理 & 完整生产力闭环

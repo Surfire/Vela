@@ -5,6 +5,32 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1-rc.2] - 2026-12-12
+
+> **全端稳定性、单席位输入安全、真首帧呈现门控与 WCAG AA 视觉对比度全面加固（预发布候选版）**——修复 macOS / Windows 桌面客户端首连与心跳死锁、QUIC 控制流取消失步、远端文字输入越权写入本机焦点、Android 待机重连越序与假首帧/IME 偏移、视频发送背压静默丢参考帧、Windows VDD 关机与多屏恢复缺口，厘清 RFC 9000 `1200 B` QUIC 载荷地板并上线全端 WCAG AA 对比度与 CI 自动门禁。
+
+### Fixed & Hardened
+
+- **macOS & Windows 桌面客户端零死锁与真实握手门控（PR #1 / #5 / #6）**：
+  - 根治 macOS `VelaDesktopViewerWindow` 在 `.connected`（`isSlotActive`）与自动刷新率 `.pong`（`sessionPool.activeSlot`）上的两处主线程 `NSLock` 重入死锁，以及 Windows `ViewerSessionPool` 同类互斥锁重入问题。
+  - 引入单调连接代次（macOS `connectionEpoch` / Windows `slot_generations` + 原子 `active_conn_gen`），解决 `reconcilePersistedHost` 改键后回调失效与旧连接晚到媒体帧串流；将「已连接」状态与主机持久化严格门控至 `HelloAck` 之后，错误配对码（401）不再假报成功或落盘；Windows Hub UI 正确渲染断线徽章与重连动作。
+- **QUIC 控制流原生取消安全（Rust Core + Windows）**：
+  - 在 `core/vela-transport` 的 `VelaSession` 内引入增量帧读取器 `ControlFrameReader`，使 `recv_control()` 在 `tokio::select!` / 超时取消时不再丢失半包字节或破坏 Stream 0 帧边界，并同步 pin 住 Windows Viewer/Host 三处并发 `select!` 循环。
+- **单席位 `TextCommit` 本地 HID 门控与终端多行安全（macOS + Windows）**：
+  - macOS `InputAndAXEngine.injectUnicodeText` 与 Windows `input_worker` 解锁态 `TextCommit`/`Key` 统一接入 1.5s 本地 HID 空闲裁决（macOS 并在 AX 等待后二次校验焦点归属），本机活跃时不写入本机窗口、不污染剪贴板并回传 `FocusRequiredNotice` 保留远端草稿；Windows `input.rs` 正式按终端进程安全处理 `bracketed_paste_if_multiline`，绝不向普通编辑器泄漏转义符或自动补回车。
+- **Android 会话真相、真首帧呈现与 IME 几何同步（PR #4 / #6）**：
+  - 待机主机断线时重置协商能力态，确保重连首包严格为 `Hello`；新增 `HANDSHAKING` 态分离「预绑 Surface」与 `HelloAck` 门控的 `isConnected`。
+  - Kotlin `MediaCodec` 首帧通知移至 `releaseOutputBuffer(_, true)` 真实输出之后，`clearStillOverlay()` 同步递增 `currentVideoGeneration` 消除静态图竞态；切屏绑定单调 `switchTransitionToken` 并在过渡期冻结输入，取消 2.5s/1.2s 假成功兜底（超时转明确等待/重试态）。
+  - 合入 PR #4 解决国产 ROM 重叠 IME 动画与收起后 BLAST `SurfaceControl` 几何失步导致的触控偏移。
+- **视频背压 IDR 恢复、Windows VDD 多屏/关机还屏与 RFC 9000 `1200 B` 对齐**：
+  - 新增非破坏 FFI 接口 `vela_server_send_video_ex`（`try_reserve` 满队零拷贝并返回 `OK/QUEUE_FULL/DISCONNECTED/INVALID_ARG`），macOS 满队丢参考帧触发 250ms 防抖 IDR；Windows 采集线程去除 `blocking_send` 阻塞并置位 `resume_force_kf`；修复 `SendVideoState` `gop_id == 0` 围栏盲区与过期 `12ms` 注释。
+  - Windows VDD 升级为按 `device_name` 索引多屏恢复快照（兼容旧单条快照），补齐 `WM_QUERYENDSESSION`/`WM_ENDSESSION`/`WM_DISPLAYCHANGE` 与 `--headless` `SetConsoleCtrlHandler` 关机还屏。
+  - 将 `QUIC_RFC9000_MIN_UDP_PAYLOAD = 1200`（禁用 PMTUD）与渲染/传输文档如实对齐 RFC 9000 §14 与 `quinn-proto`/`noq-proto` 实现边界。
+- **四端 WCAG AA 对比度统一与 CI 门禁补齐**：
+  - 统一深色主按钮为 `#04161B / #149EB8`（`5.82:1`）、浅色警告 `#945600`、Android 绿底按钮 `#04140A` 并清除 macOS 预览旧 `v0.5.1` 徽章；升级 `scripts/check-design-tokens.py`（98 组 AA 含 RGBA 胶囊 + 31 项四端源码色值一致性）并与双份 `vela_ffi.h` 零差异校验一起接入 `.github/workflows/ci.yml`。
+
+---
+
 ## [0.6.1-rc.1] - 2026-12-11
 
 > **Windows 原生桌面客户端（支持 Windows ↔ Windows / Windows ↔ macOS 互控）与全端配对码防泄露安全体系升级（预发布候选版）**——补齐 Windows 端缺失的远程控制桌面客户端能力（硬件加速 Media Foundation HEVC/H.264 解码、D3D11 VideoProcessor 零拷贝渲染、系统自带 Opus/PCM16 低延迟音频与最多 4 台多主机热待机秒切），修复 Windows ↔ Windows 键位映射缺陷，并为 macOS / Windows 全端上线一次性配对码自动轮换、防截屏隐私遮罩、一键刷新配对码与紧急撤销全部授权能力。
