@@ -9,17 +9,55 @@ import os
 import UniformTypeIdentifiers
 import VideoToolbox
 
+public typealias EncodedVideoHandler = @Sendable (
+    _ gopId: UInt32,
+    _ frameId: UInt32,
+    _ ptsUs: UInt64,
+    _ width: UInt16,
+    _ height: UInt16,
+    _ codec: VelaVideoCodec,
+    _ flags: UInt8,
+    _ annexB: Data
+) -> Void
+
+public typealias EncodedVideoBufferHandler = @Sendable (
+    _ gopId: UInt32,
+    _ frameId: UInt32,
+    _ ptsUs: UInt64,
+    _ width: UInt16,
+    _ height: UInt16,
+    _ codec: VelaVideoCodec,
+    _ flags: UInt8,
+    _ annexB: UnsafeBufferPointer<UInt8>
+) -> Void
+
 public struct EncodedVideoCallback: Sendable {
-    public let onVideo: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void
+    public let onVideo: EncodedVideoHandler?
+    public let onVideoBuffer: EncodedVideoBufferHandler?
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
 
     public init(
-        onVideo: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void,
+        onVideo: @escaping EncodedVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
         onAudio: EncodedAudioHandler? = nil
     ) {
         self.onVideo = onVideo
+        self.onVideoBuffer = nil
+        self.onStill = onStill
+        self.onAudio = onAudio
+    }
+
+    /// Direct single-copy video callback receiving a borrowed Annex-B byte view held under
+    /// `CapturePipeline.annexBLock`. Callers MUST perform only non-blocking, non-reentrant handoff
+    /// (such as `vela_server_send_video_ex`) and must not retain the buffer pointer after return.
+    public init(
+        onVideoBuffer: @escaping EncodedVideoBufferHandler,
+        onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
+        onAudio: EncodedAudioHandler? = nil
+    ) {
+        self.onVideo = nil
+        self.onVideoBuffer = onVideoBuffer
         self.onStill = onStill
         self.onAudio = onAudio
     }
@@ -122,6 +160,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    private static let annexBStartCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
     private let callbacks: EncodedVideoCallback
     public let telemetry: SessionTelemetry?
     private let captureQueue = DispatchQueue(label: "app.vela.capture", qos: .userInteractive)
@@ -130,7 +170,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private let stateLock = NSLock()
     private let warmPausedLock = OSAllocatedUnfairLock(initialState: false)
     private let annexBLock = NSLock()
-    private var reusableAnnexB = Data(capacity: 256 * 1024)
+    private var reusableAnnexB: [UInt8] = {
+        var buf: [UInt8] = []
+        buf.reserveCapacity(256 * 1024)
+        return buf
+    }()
 
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
@@ -844,6 +888,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         )
         if encodeStatus != noErr {
             telemetry?.recordEncodeError()
+            telemetry?.recordDroppedFrame()
             recoverCompressionSession(reason: "VTCompressionSessionEncodeFrame", status: encodeStatus)
             return
         }
@@ -1090,6 +1135,77 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
+    /// Converts 4-byte length-prefixed AVCC/HVCC NALUs (plus optional keyframe parameter sets) into
+    /// Annex-B in `reusableAnnexB` and dispatches via either the direct single-copy `onVideoBuffer`
+    /// callback (holding `annexBLock` across the non-blocking, non-reentrant handoff) or the legacy
+    /// owned-`Data` `onVideo` callback.
+    @discardableResult
+    public func packAndDispatchLengthPrefixedNALUs(
+        basePtr: UnsafePointer<UInt8>,
+        totalLen: Int,
+        parameterSets: [UnsafeBufferPointer<UInt8>] = [],
+        gopId: UInt32,
+        frameId: UInt32,
+        ptsUs: UInt64,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        flags: UInt8
+    ) -> Int {
+        annexBLock.lock()
+        reusableAnnexB.removeAll(keepingCapacity: true)
+        let requiredCapacity = max(256 * 1024, totalLen + 256)
+        if reusableAnnexB.capacity < requiredCapacity {
+            reusableAnnexB.reserveCapacity(requiredCapacity)
+        }
+
+        for ps in parameterSets {
+            if ps.baseAddress != nil, ps.count > 0 {
+                reusableAnnexB.append(contentsOf: Self.annexBStartCode)
+                reusableAnnexB.append(contentsOf: ps)
+            }
+        }
+
+        var offset = 0
+        while offset + 4 <= totalLen {
+            let b0 = UInt32(basePtr[offset])
+            let b1 = UInt32(basePtr[offset + 1])
+            let b2 = UInt32(basePtr[offset + 2])
+            let b3 = UInt32(basePtr[offset + 3])
+            let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            offset += 4
+            guard nalLen > 0, offset + nalLen <= totalLen else { break }
+            reusableAnnexB.append(contentsOf: Self.annexBStartCode)
+            reusableAnnexB.append(contentsOf: UnsafeBufferPointer(start: basePtr.advanced(by: offset), count: nalLen))
+            offset += nalLen
+        }
+
+        let payloadCount = reusableAnnexB.count
+        if let onVideoBuffer = callbacks.onVideoBuffer {
+            reusableAnnexB.withUnsafeBufferPointer { buf in
+                onVideoBuffer(gopId, frameId, ptsUs, width, height, codec, flags, buf)
+            }
+            annexBLock.unlock()
+        } else if let onVideo = callbacks.onVideo {
+            // Make an independent byte snapshot before unlocking so `reusableAnnexB` keeps unique CoW
+            // ownership and cannot race with concurrent VT callbacks or consumers reading `payload`.
+            let payload: Data
+            if reusableAnnexB.isEmpty {
+                payload = Data()
+            } else {
+                payload = reusableAnnexB.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return Data() }
+                    return Data(bytes: base, count: raw.count)
+                }
+            }
+            annexBLock.unlock()
+            onVideo(gopId, frameId, ptsUs, width, height, codec, flags, payload)
+        } else {
+            annexBLock.unlock()
+        }
+        return payloadCount
+    }
+
     fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
@@ -1127,15 +1243,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == noErr,
               let basePtr = rawPtr else { return }
 
-        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let ptsUs = UInt64(max(0, CMTimeGetSeconds(pts) * 1_000_000.0))
         let flags: UInt8 = (isKeyframe ? Self.videoFlagKeyframe : 0x00) | Self.videoColorFlags(for: curColorMode, codec: curCodec)
 
-        annexBLock.lock()
-        reusableAnnexB.removeAll(keepingCapacity: true)
-        reusableAnnexB.reserveCapacity(max(256 * 1024, totalLen + 256))
-
+        var paramSets: [UnsafeBufferPointer<UInt8>] = []
         // Prepend VPS/SPS/PPS in Annex-B format on every keyframe so MediaCodec can recover immediately.
         if isKeyframe, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
             if curCodec == .hevc {
@@ -1145,9 +1257,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
                     if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
-                       let ptr {
-                        reusableAnnexB.append(contentsOf: startCode)
-                        reusableAnnexB.append(ptr, count: size)
+                       let ptr, size > 0 {
+                        paramSets.append(UnsafeBufferPointer(start: ptr, count: size))
                     }
                 }
             } else {
@@ -1157,50 +1268,35 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     var ptr: UnsafePointer<UInt8>?
                     var size = 0
                     if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
-                       let ptr {
-                        reusableAnnexB.append(contentsOf: startCode)
-                        reusableAnnexB.append(ptr, count: size)
+                       let ptr, size > 0 {
+                        paramSets.append(UnsafeBufferPointer(start: ptr, count: size))
                     }
                 }
             }
         }
 
-        var offset = 0
-        while offset + 4 <= totalLen {
-            let b0 = UInt32(UInt8(bitPattern: basePtr[offset]))
-            let b1 = UInt32(UInt8(bitPattern: basePtr[offset + 1]))
-            let b2 = UInt32(UInt8(bitPattern: basePtr[offset + 2]))
-            let b3 = UInt32(UInt8(bitPattern: basePtr[offset + 3]))
-            let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
-            offset += 4
-            guard nalLen > 0, offset + nalLen <= totalLen else { break }
-            reusableAnnexB.append(contentsOf: startCode)
-            reusableAnnexB.append(UnsafeRawPointer(basePtr.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: nalLen)
-            offset += nalLen
-        }
-
-        // Make an independent byte snapshot before unlocking so `reusableAnnexB` keeps unique CoW
-        // ownership and cannot race with concurrent VT callbacks or consumers reading `payload`.
-        let payload: Data
-        if reusableAnnexB.isEmpty {
-            payload = Data()
-        } else {
-            payload = reusableAnnexB.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return Data() }
-                return Data(bytes: base, count: raw.count)
-            }
-        }
-        let payloadCount = payload.count
-        annexBLock.unlock()
+        let u8BasePtr = UnsafeRawPointer(basePtr).assumingMemoryBound(to: UInt8.self)
+        let payloadCount = packAndDispatchLengthPrefixedNALUs(
+            basePtr: u8BasePtr,
+            totalLen: totalLen,
+            parameterSets: paramSets,
+            gopId: curGop,
+            frameId: curFrame,
+            ptsUs: ptsUs,
+            width: curW,
+            height: curH,
+            codec: curCodec,
+            flags: flags
+        )
 
         if let telemetry, telemetry.isEnabled, let refcon = sourceFrameRefcon {
-            let nowUs = DispatchTime.now().uptimeNanoseconds / 1_000
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let nowUs = nowNs / 1_000
             let startUs = UInt64(UInt(bitPattern: refcon))
             let durationUs = UInt32(min(UInt64(UInt32.max), nowUs >= startUs ? (nowUs - startUs) : 0))
-            telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount)
+            telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount, timestampNs: nowNs)
         }
 
-        callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
         if shouldLogFirstKeyframe {
             print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) mode=\(curColorMode.rawValue) bytes=\(payloadCount)")
         }
@@ -1229,6 +1325,7 @@ private func vtOutputCallback(
     let pipeline = Unmanaged<CapturePipeline>.fromOpaque(refcon).takeUnretainedValue()
     if status != noErr {
         pipeline.telemetry?.recordEncodeError()
+        pipeline.telemetry?.recordDroppedFrame()
         pipeline.recoverCompressionSession(reason: "vtOutputCallback", status: status)
         return
     }
