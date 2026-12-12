@@ -312,7 +312,10 @@ public final class HostSessionController: @unchecked Sendable {
             config: config,
             callback: hostEventTrampoline,
             userdata: selfPtr
-        ) else { return nil }
+        ) else {
+            VelaDiagnosticLog.log("host", level: "ERROR", "Host server failed to start (bindAddr=\(bindAddr), enableP2P=\(enableP2P))")
+            return nil
+        }
         serverHandleLock.withLock {
             self.serverHandle = handle
         }
@@ -332,6 +335,7 @@ public final class HostSessionController: @unchecked Sendable {
         let fpLen = vela_server_fingerprint(handle, &fpBuf, fpBuf.count)
         let fp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         let port = vela_server_port(handle)
+        VelaDiagnosticLog.log("host", "Host started on port=\(port) enableP2P=\(enableP2P)")
         return (port, fp)
     }
 
@@ -446,6 +450,7 @@ public final class HostSessionController: @unchecked Sendable {
     /// sends `Disconnect` to the client, stops capture/sidecars, returns pulled windows if configured,
     /// and tears down the virtual display immediately.
     public func disconnectActiveClient() {
+        VelaDiagnosticLog.log("host", "Disconnect requested for active client")
         workQueue.async { [weak self] in
             guard let self else { return }
             if let bye = ProtocolCodec.disconnectJSON() {
@@ -483,6 +488,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public func teardownVirtualDisplayNow() {
+        VelaDiagnosticLog.log("display", "Tearing down virtual display immediately")
         cursorTracker.stop()
         cancelWarmPauseTeardown()
         _ = capturePipeline?.enqueueStop()
@@ -492,6 +498,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     public func stop() {
+        VelaDiagnosticLog.log("host", "Host stopping")
         releaseUnlockDisplayAwakeAssertion()
         autoFollowWorkItem?.cancel()
         autoFollowWorkItem = nil
@@ -614,6 +621,7 @@ public final class HostSessionController: @unchecked Sendable {
             case UInt32(VELA_EVENT_CLIENT_CONNECTED):
                 let remote = String(data: data, encoding: .utf8) ?? "?"
                 print("[vela-host] Client connected: \(remote)")
+                VelaDiagnosticLog.log("session", "Client connected: \(remote)")
                 self.isClientConnected = true
                 self.pendingWindowReturnItem?.cancel()
                 self.pendingWindowReturnItem = nil
@@ -665,6 +673,7 @@ public final class HostSessionController: @unchecked Sendable {
                 _ = self.capturePipeline?.enqueueStop()
                 let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
+                    VelaDiagnosticLog.log("session", "Client cleanly disconnected: \(remote); tearing down virtual display")
                     if shouldAutoReturn {
                         print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
                         self.inputEngine.returnAllPulledWindows()
@@ -674,6 +683,7 @@ public final class HostSessionController: @unchecked Sendable {
                     self.displayManager.teardownNow()
                     self.updateCachedDisplayBounds()
                 } else {
+                    VelaDiagnosticLog.log("session", level: "WARN", "Client disconnected unexpectedly: \(remote); scheduling lazy virtual display teardown (20s)")
                     if shouldAutoReturn {
                         print("[vela-host] Client disconnected unexpectedly: \(remote) (auto-return windows in 15s & teardown display in 20s unless reconnected)")
                         self.pendingWindowReturnItem?.cancel()
@@ -930,10 +940,12 @@ public final class HostSessionController: @unchecked Sendable {
                 let started = try await startTask.value
                 if started {
                     print("[vela-host] Streaming display \(target.displayID) at \(target.width)x\(target.height) \(fps)Hz (\(target.codec.rawValue), mode=\(colorMode.rawValue), hideCursor=\(hideCursor))")
+                    VelaDiagnosticLog.log("capture", "Stream active displayID=\(target.displayID) \(target.width)x\(target.height) \(fps)Hz codec=\(target.codec.rawValue) mode=\(colorMode.rawValue) hotSwitch=\(preferHotSwitch)")
                 }
             } catch {
                 print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
                 let nsErr = error as NSError
+                VelaDiagnosticLog.log("capture", level: "ERROR", "Failed to start capture displayID=\(target.displayID) domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription)")
                 let desc = nsErr.localizedDescription.lowercased()
                 if nsErr.code == -3801 || desc.contains("declined") || desc.contains("permission") || desc.contains("tcc") {
                     if let notice = ProtocolCodec.focusRequiredNotice(
@@ -952,6 +964,7 @@ public final class HostSessionController: @unchecked Sendable {
         switch msg {
         case let .hello(clientName, w, h, scale, ori, preferCodec):
             print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
+            VelaDiagnosticLog.log("session", "Hello: \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             let trimmedClientName = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedClientName.isEmpty {
                 self.onStatusChange?(trimmedClientName)
@@ -1096,6 +1109,7 @@ public final class HostSessionController: @unchecked Sendable {
                 return
             }
             print("[vela-host] Orientation change -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
+            VelaDiagnosticLog.log("display", "SetOrientation -> \(ori.rawValue) \(w)x\(h) @\(scale)x")
             guard let vd = displayManager.ensureDisplay(
                 physWidth: w,
                 physHeight: h,
@@ -1103,13 +1117,17 @@ public final class HostSessionController: @unchecked Sendable {
                 orientation: ori,
                 refreshHz: targetRefreshHz,
                 placement: displayPlacement
-            ) else { return }
+            ) else {
+                VelaDiagnosticLog.log("display", level: "WARN", "SetOrientation ensureDisplay failed for \(w)x\(h) @\(scale)x")
+                return
+            }
             self.activeDisplayID = vd.0
             let bounds = displayManager.currentBounds
             updateCachedDisplayBounds(bounds)
             inputEngine.refitPulledWindows(to: bounds)
             if let changed = ProtocolCodec.displayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori) {
                 sendControl(changed)
+                VelaDiagnosticLog.log("display", "DisplayChanged displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(ori.rawValue)")
             }
             let codec = self.currentCodec
             self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
@@ -2163,6 +2181,7 @@ public final class HostSessionController: @unchecked Sendable {
                 refreshHz: targetRefreshHz,
                 placement: displayPlacement
             ) {
+                VelaDiagnosticLog.log("display", "Virtual display ready displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(virtualSpec.orientation.rawValue)")
                 return (
                     targetId: "virtual",
                     displayID: vd.0,
@@ -2174,6 +2193,7 @@ public final class HostSessionController: @unchecked Sendable {
                 )
             }
             print("[vela-host] Warning: CGVirtualDisplay unavailable; falling back to primary physical display")
+            VelaDiagnosticLog.log("display", level: "WARN", "CGVirtualDisplay unavailable; falling back to primary physical display")
         }
         if let phys = resolvePhysicalDisplaySpec(for: "primary") {
             return phys
@@ -2288,6 +2308,7 @@ public final class HostSessionController: @unchecked Sendable {
     private func handleDisplayTargetControl(_ rawTarget: String) {
         let requested = Self.normalizeDisplayTarget(rawTarget)
         print("[vela-host] DisplayTargetControl requested=\(requested) current=\(activeDisplayTargetId)")
+        VelaDiagnosticLog.log("display", "DisplayTargetControl requested=\(requested) current=\(activeDisplayTargetId)")
 
         if requested == activeDisplayTargetId && activeStreamTarget != nil {
             if let deviceKey = currentClientDeviceKey {
@@ -2336,6 +2357,7 @@ public final class HostSessionController: @unchecked Sendable {
             orientation: activated.orientation
         ) {
             sendControl(changed)
+            VelaDiagnosticLog.log("display", "DisplayChanged target=\(activated.targetId) displayID=\(activated.displayID) \(activated.streamWidth)x\(activated.streamHeight) @\(activated.scale)x \(activated.orientation.rawValue)")
         }
         emitHostDisplaysUpdate()
 

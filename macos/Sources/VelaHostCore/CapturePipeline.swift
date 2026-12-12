@@ -345,6 +345,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             return s
         }
         if let oldStream {
+            VelaDiagnosticLog.log("capture", "Stopping active SCStream")
             try? await oldStream.stopCapture()
         }
         audioEncoder.reset()
@@ -585,6 +586,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                             self.lastEncodedFrameNs = 0
                             self.switchingInFlight = false
                         }
+                        VelaDiagnosticLog.log("capture", "Hot-switched SCStream to displayID=\(displayID) \(width)x\(height) \(clampedFps)Hz codec=\(codec.rawValue) mode=\(resolvedMode.rawValue)")
                         return true
                     } catch {
                         self.stateLock.withLock {
@@ -593,6 +595,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                         }
                         guard self.isGenerationCurrent(myGen) else { return false }
                         print("[vela-capture] In-place SCStream hot-switch failed (\(error.localizedDescription)); falling back to cold start")
+                        VelaDiagnosticLog.log("capture", level: "WARN", "In-place SCStream hot-switch failed for displayID=\(displayID); falling back to cold start: \(error.localizedDescription)")
                     }
                 }
 
@@ -656,7 +659,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
 
                 do {
                     try await scStream.startCapture()
+                    VelaDiagnosticLog.log("capture", "Cold-started SCStream after switch displayID=\(displayID) \(width)x\(height) \(clampedFps)Hz codec=\(codec.rawValue) mode=\(resolvedMode.rawValue)")
                 } catch {
+                    VelaDiagnosticLog.log("capture", level: "ERROR", "Cold-start SCStream failed displayID=\(displayID): \(error.localizedDescription)")
                     self.stateLock.withLock {
                         if self.stream === scStream {
                             self.stream = nil
@@ -767,6 +772,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             },
             startResource: { prepared in
                 try await prepared.stream.startCapture()
+                VelaDiagnosticLog.log("capture", "Started SCStream displayID=\(displayID) \(width)x\(height) \(clampedFps)Hz codec=\(codec.rawValue) mode=\(prepared.resolvedMode.rawValue)")
             },
             cleanup: { [weak self] prepared in
                 self?.stateLock.withLock {
@@ -1012,6 +1018,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 resolvedMode = colorMode
             } catch {
                 print("[vela-capture] \(colorMode.rawValue) unavailable (\(error.localizedDescription)); falling back to 8-bit 4:2:0")
+                VelaDiagnosticLog.log("capture", level: "WARN", "Encoder \(codec.rawValue)/\(colorMode.rawValue) unavailable; falling back to sdr8Bit420: \(error.localizedDescription)")
                 session = try createCompressionSession(width: width, height: height, codec: codec, colorMode: .sdr8Bit420)
                 resolvedMode = .sdr8Bit420
             }
@@ -1023,6 +1030,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         stateLock.lock()
         self.compressionSession = session
         stateLock.unlock()
+        VelaDiagnosticLog.log("capture", "Configured encoder \(width)x\(height) codec=\(codec.rawValue) mode=\(resolvedMode.rawValue)")
         return resolvedMode
     }
 
@@ -1053,6 +1061,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         guard let params else { return }
 
         print("[vela-capture] \(reason) failed (status=\(status)); recreating VideoToolbox session + forcing IDR")
+        VelaDiagnosticLog.log("capture", level: "WARN", "Encoder recovery triggered reason=\(reason) OSStatus=\(status); recreating VideoToolbox session")
         captureQueue.async { [weak self] in
             guard let self else { return }
             defer {
@@ -1073,6 +1082,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
             } catch {
                 print("[vela-capture] VideoToolbox session recovery failed: \(error.localizedDescription)")
+                VelaDiagnosticLog.log("capture", level: "ERROR", "VideoToolbox session recovery failed: \(error.localizedDescription)")
             }
         }
     }
@@ -1584,6 +1594,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             }
         }
         print("[vela-capture] SCStream stopped with error: \(error)")
+        let nsErr = error as NSError
+        VelaDiagnosticLog.log("capture", level: "ERROR", "SCStream didStopWithError domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription)")
     }
 }
 

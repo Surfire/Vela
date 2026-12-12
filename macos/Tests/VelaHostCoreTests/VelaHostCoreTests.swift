@@ -4857,4 +4857,91 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(VelaUpdater.formatTransferSpeed(260 * 1024), "260 KB/s")
         XCTAssertEqual(VelaUpdater.formatTransferSpeed(1536 * 1024), "1.5 MB/s")
     }
+
+    func testVelaDiagnosticLogRedactionPreservesDiagnosticsAndScrubsSecretsAndIPs() {
+        let raw = """
+        2026-12-12T16:53:39.123Z Client connected 192.168.1.42:47890 peer=[2001:db8::1]:47890 link=fe80::1a2b:3c4d:5e6f:7a8b%en0 full=2001:0db8:85a3:0000:0000:8a2e:0370:7334 loopback=::1
+        pairing_token=VELA_PAIR_998877 token=abc123XYZ secret="top_secret_val" key=myPrivateKey99 Bearer eyJhbGciOiJFZERTQSJ9
+        {"pairing_token": "jsonSecret123", "keyframe": true}
+        vela://pair?host=10.0.0.8&t=URI_SECRET_777
+        displayID=69733382 2560x1600 @2x codec=hevc mode=sdr8Bit420 macOS 15.4.1 v0.6.2 code=-3801 OSStatus=-12903 keyframe=1
+        """
+
+        let redacted = VelaDiagnosticLog.redactSensitiveText(raw)
+
+        // Secrets & IPs must be scrubbed.
+        XCTAssertFalse(redacted.contains("192.168.1.42"))
+        XCTAssertFalse(redacted.contains("10.0.0.8"))
+        XCTAssertFalse(redacted.contains("2001:db8::1"))
+        XCTAssertFalse(redacted.contains("fe80::1a2b"))
+        XCTAssertFalse(redacted.contains("2001:0db8:85a3"))
+        XCTAssertFalse(redacted.contains("::1"))
+        XCTAssertFalse(redacted.contains("VELA_PAIR_998877"))
+        XCTAssertFalse(redacted.contains("abc123XYZ"))
+        XCTAssertFalse(redacted.contains("top_secret_val"))
+        XCTAssertFalse(redacted.contains("myPrivateKey99"))
+        XCTAssertFalse(redacted.contains("eyJhbGciOiJFZERTQSJ9"))
+        XCTAssertFalse(redacted.contains("jsonSecret123"))
+        XCTAssertFalse(redacted.contains("URI_SECRET_777"))
+        XCTAssertTrue(redacted.contains("[REDACTED]"))
+        XCTAssertTrue(redacted.contains("[REDACTED_IP]"))
+
+        // Diagnostic metadata must stay intact.
+        XCTAssertTrue(redacted.contains("16:53:39.123Z"))
+        XCTAssertTrue(redacted.contains("displayID=69733382"))
+        XCTAssertTrue(redacted.contains("2560x1600"))
+        XCTAssertTrue(redacted.contains("codec=hevc"))
+        XCTAssertTrue(redacted.contains("macOS 15.4.1"))
+        XCTAssertTrue(redacted.contains("v0.6.2"))
+        XCTAssertTrue(redacted.contains("code=-3801"))
+        XCTAssertTrue(redacted.contains("OSStatus=-12903"))
+        XCTAssertTrue(redacted.contains("keyframe=1"))
+        XCTAssertTrue(redacted.contains("\"keyframe\": true"))
+    }
+
+    func testVelaDiagnosticLogRotationAndExportInTempDirectory() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("vela-diag-test-\(UUID().uuidString)", isDirectory: true)
+        let logDir = tempRoot.appendingPathComponent("logs", isDirectory: true)
+        let exportDir = tempRoot.appendingPathComponent("exports", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let logger = VelaDiagnosticLog(logDirectory: logDir, maxFileBytes: 1024, ringCapacity: 64)
+        for idx in 0..<24 {
+            logger.log(
+                "session",
+                "Event #\(idx) client=192.168.50.\(idx + 1):47890 token=secretTok\(idx) displayID=1001 2560x1600 codec=hevc"
+            )
+        }
+        logger.flush()
+
+        XCTAssertTrue(fm.fileExists(atPath: logger.currentLogFileURL.path), "Current log file should exist")
+        XCTAssertTrue(fm.fileExists(atPath: logger.previousLogFileURL.path), "Rotated previous log file should exist")
+
+        let currentAttrs = try fm.attributesOfItem(atPath: logger.currentLogFileURL.path)
+        let currentSize = (currentAttrs[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(currentSize, 0)
+        XCTAssertLessThanOrEqual(currentSize, 1024)
+
+        let exportedURL = try logger.exportDiagnostics(
+            to: exportDir,
+            extraHeader: [("ClientProbe", "peer=10.20.30.40 secret=headerSecret99")]
+        )
+        XCTAssertTrue(exportedURL.lastPathComponent.hasPrefix("vela-macos-diagnostics-"))
+        XCTAssertEqual(exportedURL.pathExtension, "log")
+
+        let exported = try String(contentsOf: exportedURL, encoding: .utf8)
+        XCTAssertTrue(exported.contains("=== Vela macOS Diagnostics ==="))
+        XCTAssertTrue(exported.contains("AppVersion:"))
+        XCTAssertTrue(exported.contains("macOSVersion:"))
+        XCTAssertTrue(exported.contains("SigningMode:"))
+        XCTAssertTrue(exported.contains("ActiveDisplays"))
+        XCTAssertTrue(exported.contains("=== Redacted Host Log ==="))
+        XCTAssertTrue(exported.contains("Event #23"))
+        XCTAssertTrue(exported.contains("displayID=1001 2560x1600 codec=hevc"))
+        XCTAssertTrue(exported.contains("ClientProbe: peer=[REDACTED_IP] secret=[REDACTED]"))
+        XCTAssertFalse(exported.contains("192.168.50."))
+        XCTAssertFalse(exported.contains("secretTok"))
+        XCTAssertFalse(exported.contains("headerSecret99"))
+    }
 }

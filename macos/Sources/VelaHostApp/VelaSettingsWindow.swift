@@ -891,6 +891,7 @@ struct VelaAboutSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @ObservedObject var updateStore: VelaUpdateStore
+    @State private var diagnosticExportError: String?
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
@@ -954,6 +955,38 @@ struct VelaAboutSettingsTab: View {
                     secondaryLinkButton(title: "MIT License", icon: "doc.text", url: VelaUpdater.licenseURL)
                 }
                 .padding(.top, 2)
+
+                // Diagnostics export action
+                VStack(spacing: 6) {
+                    Button {
+                        exportDiagnosticLog()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 10.5))
+                            Text("导出诊断日志")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(palette.inkPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6.5)
+                        .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(palette.cardBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    if let exportError = diagnosticExportError {
+                        Text(exportError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.red)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4.5)
+                            .background(palette.redSoft, in: Capsule(style: .continuous))
+                    }
+                }
             }
             .padding(.horizontal, 28)
 
@@ -1028,6 +1061,18 @@ struct VelaAboutSettingsTab: View {
             Text("QUIC Stream-per-Frame · mTLS 1.3 · CGVirtualDisplay")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(palette.inkTertiary)
+        }
+    }
+
+    private func exportDiagnosticLog() {
+        diagnosticExportError = nil
+        do {
+            let exportedURL = try VelaDiagnosticLog.shared.exportDiagnostics(
+                to: VelaDiagnosticLog.defaultLogDirectory
+            )
+            NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+        } catch {
+            diagnosticExportError = "导出诊断日志失败：\(error.localizedDescription)"
         }
     }
 

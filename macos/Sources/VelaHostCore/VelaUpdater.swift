@@ -1034,12 +1034,14 @@ public final class VelaUpdater: Sendable {
                 outcome = try await raceDirectAndCDNCheck(channel: channel)
             } catch let raceErr {
                 if let updErr = raceErr as? VelaUpdateError, updErr.isSecurityFailure {
+                    VelaDiagnosticLog.log("updater", level: "ERROR", "Update check security failure channel=\(channel.rawValue): \(updErr.localizedDescription)")
                     throw updErr
                 }
                 do {
                     let mirrorCandidate = try await checkSignedMirrors(channel: channel)
                     outcome = RacedManifestOutcome(candidate: mirrorCandidate, viaDirect: false)
                 } catch {
+                    VelaDiagnosticLog.log("updater", level: "ERROR", "Update check failed across direct/CDN/mirrors channel=\(channel.rawValue): \(raceErr.localizedDescription)")
                     throw raceErr
                 }
             }
@@ -1049,6 +1051,7 @@ public final class VelaUpdater: Sendable {
                 outcome = RacedManifestOutcome(candidate: directCandidate, viaDirect: true)
             } catch let directErr {
                 if let updErr = directErr as? VelaUpdateError, updErr.isSecurityFailure {
+                    VelaDiagnosticLog.log("updater", level: "ERROR", "Update check security failure channel=\(channel.rawValue): \(updErr.localizedDescription)")
                     throw updErr
                 }
                 do {
@@ -1059,6 +1062,7 @@ public final class VelaUpdater: Sendable {
                         let mirrorCandidate = try await checkSignedMirrors(channel: channel)
                         outcome = RacedManifestOutcome(candidate: mirrorCandidate, viaDirect: false)
                     } catch {
+                        VelaDiagnosticLog.log("updater", level: "ERROR", "Update check failed across direct/CDN/mirrors channel=\(channel.rawValue): \(directErr.localizedDescription)")
                         throw directErr
                     }
                 }
@@ -1066,6 +1070,10 @@ public final class VelaUpdater: Sendable {
         }
         routeState.lastDirectCheckSucceeded = outcome.viaDirect
         let candidate = outcome.candidate
+        VelaDiagnosticLog.log(
+            "updater",
+            "Update check succeeded channel=\(channel.rawValue) route=\(outcome.viaDirect ? "direct" : "cdn_or_mirror") candidate=\(candidate?.version ?? "up-to-date")"
+        )
 
         let canInstall: Bool
         switch mode {
@@ -1580,21 +1588,27 @@ public final class VelaUpdater: Sendable {
                     if let prefix = candidate.mirrorPrefix {
                         routeState.lastFastestMirrorPrefix = prefix
                     }
+                    VelaDiagnosticLog.log("updater", "Update archive downloaded and verified version=\(release.version) source=\(candidate.label)")
                     return fileURL
                 }
                 try? FileManager.default.removeItem(at: fileURL)
                 if candidate.isDirect {
+                    VelaDiagnosticLog.log("updater", level: "ERROR", "Direct update archive SHA-256 mismatch version=\(release.version)")
                     throw VelaUpdateError("安装包 SHA-256 校验失败，已中止更新。", isSecurityFailure: true)
                 }
+                VelaDiagnosticLog.log("updater", level: "WARN", "Mirror archive SHA-256 mismatch source=\(candidate.label); failing over to next candidate")
                 lastErr = VelaUpdateError("镜像下载校验失败，已自动切换备用镜像。")
             } catch is CancellationError {
                 throw CancellationError()
             } catch let updErr as VelaUpdateError where updErr.isSecurityFailure && candidate.isDirect {
+                VelaDiagnosticLog.log("updater", level: "ERROR", "Direct download security failure: \(updErr.localizedDescription)")
                 throw updErr
             } catch {
+                VelaDiagnosticLog.log("updater", level: "WARN", "Download failed source=\(candidate.label) hasMore=\(hasMore): \(error.localizedDescription)")
                 lastErr = error
             }
         }
+        VelaDiagnosticLog.log("updater", level: "ERROR", "All update download candidates exhausted for version=\(release.version)")
         throw lastErr ?? VelaUpdateError("所有更新下载源均不可用，请稍后重试。")
     }
 
@@ -1678,7 +1692,11 @@ public final class VelaUpdater: Sendable {
                 }
             }
         }
-        return Self.rankCandidatesWithProbeScores(candidates, scores: scores, failedProbeIds: failedIds)
+        let ranked = Self.rankCandidatesWithProbeScores(candidates, scores: scores, failedProbeIds: failedIds)
+        if let top = ranked.first {
+            VelaDiagnosticLog.log("updater", "Mirror probe ranked top=\(top.label) scored=\(scores.count) failed=\(failedIds.count) total=\(candidates.count)")
+        }
+        return ranked
     }
 
     /// Streams metadata/API payloads incrementally via `URLSession.bytes(for:delegate:)` with a strict
