@@ -5,6 +5,20 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2-rc.1] - 2026-12-12
+
+> **Android 平板竖屏适配与方向控制增强（预发布候选版）**——解决国产安卓平板在系统关闭自动旋转、连接磁吸键盘或强制横屏/平行视界模式下无法切换竖屏的问题，补齐应用内一键「转竖屏 / 转横屏」、真正的 Android 方向锁定联动与握手期旋转补同步。
+
+### Fixed & Added
+
+- **Android 平板一键转竖屏 / 转横屏与国产平板 ROM 兼容**：
+  - `AndroidManifest.xml` 为 `MainActivity` 补齐 `resizeableActivity="true"`、`screenOrientation="fullUser"` 与完整 `configChanges`，避免华为 HarmonyOS / 小米 HyperOS / 联想 / OPPO / vivo 平板触发强制横屏或平行视界拦截。
+  - 会话「更多」面板新增「**转竖屏 / 转横屏**」快捷按钮（通过 `SCREEN_ORIENTATION_SENSOR_PORTRAIT` / `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` 突破系统横屏锁定与键盘套限制），切换后自动通知 Mac / Windows 虚拟副屏同步旋转至原生竖屏；若当前处于实体屏模式则明确提示切回虚拟副屏。
+  - 修复「**锁定方向**」此前未真正锁定 Android 窗口方向（`SCREEN_ORIENTATION_LOCKED`）的问题，并在手动旋转后提供「**跟随系统**」一键恢复自动旋转。
+  - 修复在建连/握手期间（`HelloAck` 之前）旋转平板导致方向变更被丢弃的问题，握手完成后自动校验并补发 `SetOrientation`。
+
+---
+
 ## [0.6.1] - 2026-12-12
 
 > **全平台正式版 GA：Windows 原生桌面客户端、配对安全体系、全端稳定性/性能大加固、多主机跨屏一步直达与键入/切屏体验精修**——整合 `v0.6.1-rc.1` 至 `rc.3` 及最终真机实测收口改动，正式面向 macOS / Windows / Android 全端及 Homebrew 稳定通道发布。

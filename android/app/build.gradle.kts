@@ -12,8 +12,8 @@ android {
         applicationId = "app.vela.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.6.1"
+        versionCode = 9
+        versionName = "0.6.2"
 
         ((project.findProperty("VELA_VERSION_CODE") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("VELA_VERSION_CODE")?.takeIf { it.isNotBlank() })
