@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 #[cfg(windows)]
-use tracing::{info, warn};
+use tracing::info;
+use tracing::warn;
 use vela_protocol::Orientation;
 
 /// Official SudoMaker SudoVDA releases page surfaced in guided installer UI.
@@ -186,6 +187,10 @@ pub struct DisplayModeCandidate {
     pub orientation_raw: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Snapshot of a display's pre-session geometry, mode, orientation, and DPI relative step.
 /// Persisted atomically to disk before mutating a display so unexpected crashes / power loss
 /// automatically restore the user's pre-session display layout on next boot.
@@ -199,6 +204,54 @@ pub struct DisplaySnapshot {
     pub pos_y: i32,
     pub orientation_raw: u32,
     pub dpi_scale_rel: Option<i32>,
+    /// Whether display mode/position/orientation still needs restoration.
+    /// Defaults to `true` when deserializing legacy v0.6.0 recovery files.
+    #[serde(default = "default_true")]
+    pub pending_mode_restore: bool,
+    /// Whether DPI scaling still needs restoration (effective only when `dpi_scale_rel.is_some()`).
+    /// Defaults to `true` when deserializing legacy v0.6.0 recovery files.
+    #[serde(default = "default_true")]
+    pub pending_dpi_restore: bool,
+}
+
+impl DisplaySnapshot {
+    /// Returns `true` when display mode/geometry still needs to be restored.
+    pub fn needs_mode_restore(&self) -> bool {
+        self.pending_mode_restore
+    }
+
+    /// Returns `true` when a saved DPI scale step still needs to be restored.
+    pub fn needs_dpi_restore(&self) -> bool {
+        self.pending_dpi_restore && self.dpi_scale_rel.is_some()
+    }
+
+    /// Returns `true` when any display mode or DPI restoration remains pending.
+    pub fn has_pending_restore(&self) -> bool {
+        self.needs_mode_restore() || self.needs_dpi_restore()
+    }
+}
+
+/// Outcome of attempting to restore a persisted pre-session [`DisplaySnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotRestoreStatus {
+    /// All pending mode and DPI settings were restored cleanly; snapshot file has been cleared.
+    Complete,
+    /// One component restored while another failed; snapshot file was updated in place with
+    /// only the un-restored component(s) remaining pending for retry.
+    Partial {
+        mode_restored: bool,
+        dpi_restored: bool,
+    },
+    /// No pending component succeeded (e.g. monitor temporarily detached); snapshot file was
+    /// preserved on disk for retry once the display becomes available again.
+    Failed,
+}
+
+/// Detailed result of [`execute_snapshot_restore_at`], pairing status with any remaining snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRestoreAttempt {
+    pub status: SnapshotRestoreStatus,
+    pub remaining: Option<DisplaySnapshot>,
 }
 
 /// Persists a pre-session [`DisplaySnapshot`] atomically to `path` for crash recovery.
@@ -218,54 +271,178 @@ pub fn clear_recovery_snapshot_at(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Checks for an orphaned pre-session `DisplaySnapshot` persisted before an unclean exit / crash,
-/// restores that display's mode & DPI scale on Windows, and removes the recovery file.
-/// Returns `true` if an orphaned snapshot was found and processed.
-pub fn recover_orphaned_snapshot() -> bool {
-    let path = config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
-    let Some(snap) = load_recovery_snapshot_from(&path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        if snap.width >= 360
-            && snap.height >= 360
-            && let (Ok(w), Ok(h), Ok(hz)) = (
-                u16::try_from(snap.width),
-                u16::try_from(snap.height),
-                u16::try_from(snap.refresh_hz.clamp(24, 480)),
-            )
-        {
-            if let Err(code) = windows_impl::apply_devmode_win32(
-                &snap.device_name,
-                w,
-                h,
-                hz,
-                snap.pos_x,
-                snap.pos_y,
-                snap.orientation_raw,
-            ) {
+/// Shared recovery state machine used by both exit restore (`restore_and_release`) and startup
+/// crash recovery (`recover_orphaned_snapshot_detailed`). Distinguishes complete, partial, and
+/// failed recovery, clearing `path` ONLY when every pending component succeeds and persisting
+/// remaining un-restored fields atomically otherwise.
+pub fn execute_snapshot_restore_at<FMode, FDpi>(
+    path: &Path,
+    snap: &DisplaySnapshot,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> SnapshotRestoreAttempt
+where
+    FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+{
+    let mut next = snap.clone();
+    if next.dpi_scale_rel.is_none() {
+        next.pending_dpi_restore = false;
+    }
+
+    let need_mode = next.needs_mode_restore();
+    let need_dpi = next.needs_dpi_restore();
+
+    if !need_mode && !need_dpi {
+        clear_recovery_snapshot_at(path);
+        return SnapshotRestoreAttempt {
+            status: SnapshotRestoreStatus::Complete,
+            remaining: None,
+        };
+    }
+
+    let mut mode_restored = false;
+    let mut dpi_restored = false;
+
+    if need_mode {
+        match restore_mode(&next) {
+            Ok(()) => {
+                next.pending_mode_restore = false;
+                mode_restored = true;
+            }
+            Err(code) => {
                 warn!(
-                    "Crash-recovery restore failed for '{}' (DISP_CHANGE={code})",
-                    snap.device_name
-                );
-            } else {
-                info!(
-                    "Recovered orphaned display snapshot for '{}' ({}x{}@{}Hz at ({}, {}))",
-                    snap.device_name, w, h, hz, snap.pos_x, snap.pos_y
+                    "Display mode restore failed for '{}' ({}x{}@{}Hz at ({}, {}), DISP_CHANGE={code}); retaining snapshot for retry",
+                    next.device_name,
+                    next.width,
+                    next.height,
+                    next.refresh_hz,
+                    next.pos_x,
+                    next.pos_y
                 );
             }
         }
-        if let Some(orig_dpi_rel) = snap.dpi_scale_rel {
-            let _ = windows_impl::set_dpi_scale_rel_win32(&snap.device_name, orig_dpi_rel);
+    }
+
+    if need_dpi && let Some(orig_dpi_rel) = next.dpi_scale_rel {
+        if restore_dpi(&next, orig_dpi_rel) {
+            next.pending_dpi_restore = false;
+            dpi_restored = true;
+        } else {
+            warn!(
+                "Display DPI restore failed for '{}' (relative step {orig_dpi_rel}); retaining snapshot for retry",
+                next.device_name
+            );
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = snap;
+
+    if !next.has_pending_restore() {
+        clear_recovery_snapshot_at(path);
+        return SnapshotRestoreAttempt {
+            status: SnapshotRestoreStatus::Complete,
+            remaining: None,
+        };
     }
-    clear_recovery_snapshot_at(&path);
-    true
+
+    if let Err(err) = save_recovery_snapshot_to(path, &next) {
+        warn!(
+            "Failed to persist remaining VDD recovery snapshot to {}: {err:#}",
+            path.display()
+        );
+    }
+
+    let status = if mode_restored || dpi_restored {
+        SnapshotRestoreStatus::Partial {
+            mode_restored,
+            dpi_restored,
+        }
+    } else {
+        SnapshotRestoreStatus::Failed
+    };
+
+    SnapshotRestoreAttempt {
+        status,
+        remaining: Some(next),
+    }
+}
+
+/// Checks for an orphaned pre-session `DisplaySnapshot` at `path` and executes recovery using the
+/// provided restore callbacks, returning `None` if no snapshot exists.
+pub fn recover_orphaned_snapshot_at_with_ops<FMode, FDpi>(
+    path: &Path,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> Option<SnapshotRestoreStatus>
+where
+    FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+{
+    let snap = load_recovery_snapshot_from(path)?;
+    Some(execute_snapshot_restore_at(path, &snap, restore_mode, restore_dpi).status)
+}
+
+/// Checks for an orphaned pre-session `DisplaySnapshot` persisted before an unclean exit / crash
+/// or a previous partial/failed restore, attempts to restore only remaining pending components,
+/// and removes the recovery file ONLY upon complete success.
+pub fn recover_orphaned_snapshot_detailed() -> Option<SnapshotRestoreStatus> {
+    let path = config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+    recover_orphaned_snapshot_at_with_ops(
+        &path,
+        |snap| {
+            #[cfg(windows)]
+            {
+                if snap.width < 360 || snap.height < 360 {
+                    return Err(-2); // DISP_CHANGE_BADMODE
+                }
+                let (Ok(w), Ok(h), Ok(hz)) = (
+                    u16::try_from(snap.width),
+                    u16::try_from(snap.height),
+                    u16::try_from(snap.refresh_hz.clamp(24, 480)),
+                ) else {
+                    return Err(-2);
+                };
+                windows_impl::apply_devmode_win32(
+                    &snap.device_name,
+                    w,
+                    h,
+                    hz,
+                    snap.pos_x,
+                    snap.pos_y,
+                    snap.orientation_raw,
+                )?;
+                info!(
+                    "Recovered orphaned display mode for '{}' ({}x{}@{}Hz at ({}, {}))",
+                    snap.device_name, w, h, hz, snap.pos_x, snap.pos_y
+                );
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = snap;
+                Ok(())
+            }
+        },
+        |snap, orig_dpi_rel| {
+            #[cfg(windows)]
+            {
+                windows_impl::set_dpi_scale_rel_win32(&snap.device_name, orig_dpi_rel)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (snap, orig_dpi_rel);
+                true
+            }
+        },
+    )
+}
+
+/// Convenience wrapper returning `true` ONLY when an orphaned snapshot existed and was
+/// **completely** restored (partial/failed restores retain the snapshot on disk and return `false`).
+pub fn recover_orphaned_snapshot() -> bool {
+    matches!(
+        recover_orphaned_snapshot_detailed(),
+        Some(SnapshotRestoreStatus::Complete)
+    )
 }
 
 /// Active virtual display descriptor returned after `ensure_display` succeeds on a VDD monitor.
@@ -780,6 +957,8 @@ impl VirtualDisplayManager {
                         DMDO_DEFAULT_RAW
                     },
                     dpi_scale_rel: None,
+                    pending_mode_restore: true,
+                    pending_dpi_restore: false,
                 });
             }
             guard.active_device = Some(target.device_name.clone());
@@ -820,10 +999,24 @@ impl VirtualDisplayManager {
     }
 
     /// Restores the original display mode, position, orientation, and DPI scale (if mutated)
-    /// and clears active session state. Safe and idempotent to call multiple times.
+    /// and clears active session state. Returns `true` only when restoration completely succeeds;
+    /// on partial or failed restore, retains un-restored snapshot entries both in memory and on
+    /// disk so subsequent calls or next startup can retry cleanly.
     pub fn restore_and_release(&self) -> bool {
+        let recovery_path =
+            config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+        self.restore_and_release_detailed_at(&recovery_path)
+            == Some(SnapshotRestoreStatus::Complete)
+    }
+
+    /// Detailed variant of [`restore_and_release`] distinguishing `None` (nothing to restore),
+    /// `Complete`, `Partial`, and `Failed`.
+    pub fn restore_and_release_detailed_at(
+        &self,
+        recovery_path: &Path,
+    ) -> Option<SnapshotRestoreStatus> {
         let Ok(mut guard) = self.state.lock() else {
-            return false;
+            return None;
         };
         let snapshot = guard.original_snapshot.take();
         let simulated = guard.simulated_only;
@@ -837,47 +1030,138 @@ impl VirtualDisplayManager {
         guard.simulated_only = false;
         drop(guard);
 
-        let Some(snap) = snapshot else {
-            return false;
-        };
+        let snap = snapshot?;
 
         if simulated {
-            return true;
+            return Some(SnapshotRestoreStatus::Complete);
         }
 
         #[cfg(windows)]
-        {
-            if let Some(dm) = saved_devmode
-                && let Err(code) = windows_impl::restore_devmode_win32(&snap.device_name, &dm)
-            {
-                warn!(
-                    "Failed to restore original DEVMODEW for '{}' (DISP_CHANGE={code})",
-                    snap.device_name
-                );
-            }
-            if let Some(orig_dpi_rel) = snap.dpi_scale_rel
-                && !windows_impl::set_dpi_scale_rel_win32(&snap.device_name, orig_dpi_rel)
-            {
-                warn!(
-                    "Failed to restore original DPI scale step ({orig_dpi_rel}) for '{}'",
-                    snap.device_name
-                );
-            }
-            info!(
-                "Restored Windows display '{}' to {}x{}@{}Hz at ({}, {})",
-                snap.device_name, snap.width, snap.height, snap.refresh_hz, snap.pos_x, snap.pos_y
-            );
-            clear_recovery_snapshot_at(&config::vdd_recovery_snapshot_path(
-                crate::service::is_running_as_system(),
-            ));
-        }
+        let attempt = {
+            let dm_ref = saved_devmode.as_ref();
+            execute_snapshot_restore_at(
+                recovery_path,
+                &snap,
+                |s| {
+                    if let Some(dm) = dm_ref {
+                        windows_impl::restore_devmode_win32(&s.device_name, dm)
+                    } else if s.width >= 360
+                        && s.height >= 360
+                        && let (Ok(w), Ok(h), Ok(hz)) = (
+                            u16::try_from(s.width),
+                            u16::try_from(s.height),
+                            u16::try_from(s.refresh_hz.clamp(24, 480)),
+                        )
+                    {
+                        windows_impl::apply_devmode_win32(
+                            &s.device_name,
+                            w,
+                            h,
+                            hz,
+                            s.pos_x,
+                            s.pos_y,
+                            s.orientation_raw,
+                        )
+                    } else {
+                        Err(-2)
+                    }
+                },
+                |s, orig_dpi_rel| {
+                    windows_impl::set_dpi_scale_rel_win32(&s.device_name, orig_dpi_rel)
+                },
+            )
+        };
 
         #[cfg(not(windows))]
-        {
-            let _ = snap;
+        let attempt = {
+            let _ = (recovery_path, &snap);
+            SnapshotRestoreAttempt {
+                status: SnapshotRestoreStatus::Complete,
+                remaining: None,
+            }
+        };
+
+        match attempt.status {
+            SnapshotRestoreStatus::Complete => {
+                #[cfg(windows)]
+                info!(
+                    "Restored Windows display '{}' to {}x{}@{}Hz at ({}, {})",
+                    snap.device_name,
+                    snap.width,
+                    snap.height,
+                    snap.refresh_hz,
+                    snap.pos_x,
+                    snap.pos_y
+                );
+            }
+            SnapshotRestoreStatus::Partial {
+                mode_restored,
+                dpi_restored,
+            } => {
+                warn!(
+                    "Partially restored Windows display '{}' (mode_restored={mode_restored}, dpi_restored={dpi_restored}); keeping pending recovery snapshot for retry",
+                    snap.device_name
+                );
+                if let Some(rem) = attempt.remaining
+                    && let Ok(mut guard) = self.state.lock()
+                {
+                    #[cfg(windows)]
+                    if rem.needs_mode_restore() {
+                        guard.original_devmode = saved_devmode;
+                    }
+                    guard.original_snapshot = Some(rem);
+                }
+            }
+            SnapshotRestoreStatus::Failed => {
+                warn!(
+                    "Failed to restore Windows display '{}'; keeping recovery snapshot intact for retry",
+                    snap.device_name
+                );
+                if let Some(rem) = attempt.remaining
+                    && let Ok(mut guard) = self.state.lock()
+                {
+                    #[cfg(windows)]
+                    if rem.needs_mode_restore() {
+                        guard.original_devmode = saved_devmode;
+                    }
+                    guard.original_snapshot = Some(rem);
+                }
+            }
         }
 
-        true
+        Some(attempt.status)
+    }
+
+    #[cfg(test)]
+    fn restore_and_release_with_ops<FMode, FDpi>(
+        &self,
+        recovery_path: &Path,
+        restore_mode: FMode,
+        restore_dpi: FDpi,
+    ) -> Option<SnapshotRestoreStatus>
+    where
+        FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
+        FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        let snapshot = guard.original_snapshot.take()?;
+        guard.active_device = None;
+        guard.active_spec = None;
+        guard.active_driver = VddDriverKind::None;
+        guard.active_is_virtual = false;
+        guard.simulated_only = false;
+        drop(guard);
+
+        let attempt =
+            execute_snapshot_restore_at(recovery_path, &snapshot, restore_mode, restore_dpi);
+        if let Some(rem) = attempt.remaining
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.original_snapshot = Some(rem);
+        }
+        Some(attempt.status)
     }
 
     #[cfg(windows)]
@@ -917,25 +1201,49 @@ impl VirtualDisplayManager {
 
         // Snapshot original DEVMODEW & DPI scale before the first mutation of this target,
         // and persist to disk for crash/power-loss recovery on next boot.
+        // If a prior un-restored recovery snapshot for the SAME device already exists on disk or
+        // in memory (e.g. previous restore failed while monitor was detached), preserve that true
+        // pre-session baseline rather than overwriting it with a stuck session resolution.
         {
-            if let Ok(mut guard) = self.state.lock()
-                && guard.original_snapshot.is_none()
-                && let Some((orig_dm, mut orig_snap)) =
+            let recovery_path =
+                config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+            if let Ok(mut guard) = self.state.lock() {
+                if let Some(ref mut existing) = guard.original_snapshot {
+                    if existing
+                        .device_name
+                        .eq_ignore_ascii_case(&target.device_name)
+                    {
+                        existing.pending_mode_restore = true;
+                        existing.pending_dpi_restore = existing.dpi_scale_rel.is_some();
+                        let _ = save_recovery_snapshot_to(&recovery_path, existing);
+                    }
+                } else if let Some(mut persisted) = load_recovery_snapshot_from(&recovery_path)
+                    && persisted
+                        .device_name
+                        .eq_ignore_ascii_case(&target.device_name)
+                    && persisted.has_pending_restore()
+                {
+                    persisted.pending_mode_restore = true;
+                    persisted.pending_dpi_restore = persisted.dpi_scale_rel.is_some();
+                    let _ = save_recovery_snapshot_to(&recovery_path, &persisted);
+                    guard.original_snapshot = Some(persisted);
+                } else if let Some((orig_dm, mut orig_snap)) =
                     windows_impl::snapshot_devmode_win32(&target.device_name)
-            {
-                orig_snap.dpi_scale_rel =
-                    windows_impl::get_dpi_scale_info_win32(&target.device_name)
-                        .map(|(_, cur, _)| cur);
-                let recovery_path =
-                    config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
-                if let Err(err) = save_recovery_snapshot_to(&recovery_path, &orig_snap) {
-                    warn!(
-                        "Failed to persist VDD crash-recovery snapshot to {}: {err:#}",
-                        recovery_path.display()
-                    );
+                {
+                    orig_snap.dpi_scale_rel =
+                        windows_impl::get_dpi_scale_info_win32(&target.device_name)
+                            .map(|(_, cur, _)| cur);
+                    orig_snap.pending_mode_restore = true;
+                    orig_snap.pending_dpi_restore = orig_snap.dpi_scale_rel.is_some();
+                    if let Err(err) = save_recovery_snapshot_to(&recovery_path, &orig_snap) {
+                        warn!(
+                            "Failed to persist VDD crash-recovery snapshot to {}: {err:#}",
+                            recovery_path.display()
+                        );
+                    }
+                    guard.original_devmode = Some(orig_dm);
+                    guard.original_snapshot = Some(orig_snap);
                 }
-                guard.original_devmode = Some(orig_dm);
-                guard.original_snapshot = Some(orig_snap);
             }
         }
 
@@ -1338,6 +1646,8 @@ mod windows_impl {
             pos_y: pos.y,
             orientation_raw: orient,
             dpi_scale_rel: None,
+            pending_mode_restore: true,
+            pending_dpi_restore: false,
         };
         Some((dm, snap))
     }
@@ -2041,13 +2351,326 @@ mod tests {
             pos_y: 0,
             orientation_raw: DMDO_DEFAULT_RAW,
             dpi_scale_rel: Some(-2),
+            pending_mode_restore: true,
+            pending_dpi_restore: true,
         };
         save_recovery_snapshot_to(&path, &snap).unwrap();
         let loaded = load_recovery_snapshot_from(&path).expect("persisted snapshot");
         assert_eq!(loaded, snap);
 
+        // Legacy v0.6.0 snapshots without pending_* fields must deserialize with both pending=true.
+        let legacy_json = r#"{
+            "device_name": "\\\\.\\DISPLAY2",
+            "width": 1920,
+            "height": 1080,
+            "refresh_hz": 60,
+            "pos_x": 3840,
+            "pos_y": 0,
+            "orientation_raw": 0,
+            "dpi_scale_rel": -2
+        }"#;
+        std::fs::write(&path, legacy_json).unwrap();
+        let legacy = load_recovery_snapshot_from(&path).expect("legacy v0.6.0 snapshot");
+        assert!(legacy.pending_mode_restore);
+        assert!(legacy.pending_dpi_restore);
+        assert!(legacy.has_pending_restore());
+
         clear_recovery_snapshot_at(&path);
         assert!(load_recovery_snapshot_from(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_and_failed_display_restore_retain_pending_snapshot_for_retry_on_exit_and_startup() {
+        let dir =
+            std::env::temp_dir().join(format!("vela-vdd-partial-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vdd-recovery-snapshot.json");
+
+        let base_snap = DisplaySnapshot {
+            device_name: r"\\.\DISPLAY5".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 120,
+            pos_x: 3840,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: Some(-2),
+            pending_mode_restore: true,
+            pending_dpi_restore: true,
+        };
+
+        // 1. Startup recovery: display temporarily detached -> both mode & DPI fail -> Failed,
+        //    snapshot MUST remain on disk verbatim for retry.
+        save_recovery_snapshot_to(&path, &base_snap).unwrap();
+        let r1 = recover_orphaned_snapshot_at_with_ops(&path, |_| Err(-1), |_, _| false);
+        assert_eq!(r1, Some(SnapshotRestoreStatus::Failed));
+        let after_fail = load_recovery_snapshot_from(&path).expect("snapshot retained on failure");
+        assert!(after_fail.pending_mode_restore);
+        assert!(after_fail.pending_dpi_restore);
+
+        // 2. Display reattached: mode restores cleanly, DPI fails -> Partial,
+        //    snapshot MUST remain on disk with pending_mode_restore=false, pending_dpi_restore=true.
+        let r2 = recover_orphaned_snapshot_at_with_ops(&path, |_| Ok(()), |_, _| false);
+        assert_eq!(
+            r2,
+            Some(SnapshotRestoreStatus::Partial {
+                mode_restored: true,
+                dpi_restored: false,
+            })
+        );
+        let after_partial =
+            load_recovery_snapshot_from(&path).expect("snapshot retained on partial restore");
+        assert!(!after_partial.pending_mode_restore);
+        assert!(after_partial.pending_dpi_restore);
+
+        // 3. Subsequent retry: mode MUST NOT be re-invoked (already restored!), only DPI retries ->
+        //    Complete, and snapshot is finally cleared from disk.
+        let mut mode_called = false;
+        let mut dpi_arg = None;
+        let r3 = recover_orphaned_snapshot_at_with_ops(
+            &path,
+            |_| {
+                mode_called = true;
+                Ok(())
+            },
+            |_, rel| {
+                dpi_arg = Some(rel);
+                true
+            },
+        );
+        assert_eq!(r3, Some(SnapshotRestoreStatus::Complete));
+        assert!(
+            !mode_called,
+            "already-restored mode should not be re-applied"
+        );
+        assert_eq!(dpi_arg, Some(-2));
+        assert!(
+            load_recovery_snapshot_from(&path).is_none(),
+            "snapshot must be removed once complete"
+        );
+
+        // 4. Exit restore path (`VirtualDisplayManager::restore_and_release_with_ops`):
+        //    DPI succeeds while mode fails -> Partial, retains in-memory & disk snapshot for retry.
+        let mgr = VirtualDisplayManager::new();
+        {
+            let mut g = mgr.state.lock().unwrap();
+            g.original_snapshot = Some(base_snap.clone());
+            g.simulated_only = false;
+        }
+        save_recovery_snapshot_to(&path, &base_snap).unwrap();
+        let e1 = mgr.restore_and_release_with_ops(&path, |_| Err(-2), |_, _| true);
+        assert_eq!(
+            e1,
+            Some(SnapshotRestoreStatus::Partial {
+                mode_restored: false,
+                dpi_restored: true,
+            })
+        );
+        let in_mem = mgr
+            .active_snapshot()
+            .expect("un-restored mode must remain in manager for retry");
+        assert!(in_mem.pending_mode_restore);
+        assert!(!in_mem.pending_dpi_restore);
+        let on_disk = load_recovery_snapshot_from(&path).expect("partial snapshot on disk");
+        assert_eq!(on_disk, in_mem);
+
+        // Retry exit restore once monitor is available again -> only mode runs -> Complete & cleared!
+        let mut dpi_called = false;
+        let e2 = mgr.restore_and_release_with_ops(
+            &path,
+            |_| Ok(()),
+            |_, _| {
+                dpi_called = true;
+                true
+            },
+        );
+        assert_eq!(e2, Some(SnapshotRestoreStatus::Complete));
+        assert!(!dpi_called, "already-restored DPI should not be re-applied");
+        assert!(mgr.active_snapshot().is_none());
+        assert!(load_recovery_snapshot_from(&path).is_none());
+
+        // Subsequent call is a safe idempotent no-op.
+        assert_eq!(
+            mgr.restore_and_release_with_ops(&path, |_| Ok(()), |_, _| true),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Live Windows 11 VDD exit, unavailable-display retention, reattach & startup recovery verification"]
+    fn live_windows_vdd_exit_detached_reattach_and_startup_recovery() {
+        let dir =
+            std::env::temp_dir().join(format!("vela-vdd-live-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap_path = dir.join("vdd-recovery-snapshot.json");
+
+        let monitors = crate::display::enumerate_monitors();
+        let primary = crate::display::find_primary_monitor(&monitors).expect("primary monitor");
+        let vdd_mon = monitors
+            .iter()
+            .find(|m| m.is_virtual)
+            .cloned()
+            .expect("active Windows VDD monitor (e.g. MttVdd) required for live test");
+        println!(
+            "[vdd-live] primary={} ({}x{}@{}Hz) virtual={} ({}x{}@{}Hz)",
+            primary.device_name,
+            primary.width,
+            primary.height,
+            primary.refresh_hz,
+            vdd_mon.device_name,
+            vdd_mon.width,
+            vdd_mon.height,
+            vdd_mon.refresh_hz
+        );
+
+        // 1. Physical primary monitor default protection check
+        let mgr_default = VirtualDisplayManager::new();
+        assert!(!mgr_default.allow_physical_resize());
+
+        // 2. Unavailable/detached display -> recovery MUST return Failed and retain snapshot on disk.
+        let detached_snap = DisplaySnapshot {
+            device_name: r"\\.\DISPLAY99".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            pos_x: 3840,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: Some(0),
+            pending_mode_restore: true,
+            pending_dpi_restore: true,
+        };
+        save_recovery_snapshot_to(&snap_path, &detached_snap).unwrap();
+        let detached_res = recover_orphaned_snapshot_at_with_ops(
+            &snap_path,
+            |s| {
+                windows_impl::apply_devmode_win32(
+                    &s.device_name,
+                    s.width as u16,
+                    s.height as u16,
+                    s.refresh_hz as u16,
+                    s.pos_x,
+                    s.pos_y,
+                    s.orientation_raw,
+                )
+            },
+            |s, rel| windows_impl::set_dpi_scale_rel_win32(&s.device_name, rel),
+        );
+        assert_eq!(detached_res, Some(SnapshotRestoreStatus::Failed));
+        assert!(
+            load_recovery_snapshot_from(&snap_path).is_some(),
+            "Detached display snapshot MUST be preserved on disk for retry"
+        );
+        println!("[vdd-live] detached display check PASS: Failed + snapshot preserved");
+
+        // 3. Reattach / startup crash-recovery simulation on real VDD monitor:
+        //    Snapshot real VDD, mutate its mode, then recover via startup recovery -> Complete & cleared!
+        let (_orig_dm, mut orig_snap) =
+            windows_impl::snapshot_devmode_win32(&vdd_mon.device_name).expect("snapshot live VDD");
+        orig_snap.dpi_scale_rel =
+            windows_impl::get_dpi_scale_info_win32(&vdd_mon.device_name).map(|(_, cur, _)| cur);
+        orig_snap.pending_mode_restore = true;
+        orig_snap.pending_dpi_restore = orig_snap.dpi_scale_rel.is_some();
+        save_recovery_snapshot_to(&snap_path, &orig_snap).unwrap();
+
+        // Simulate partial restore: mode succeeds, DPI temporarily fails -> snapshot stays with only DPI pending!
+        let partial_res = recover_orphaned_snapshot_at_with_ops(
+            &snap_path,
+            |s| {
+                windows_impl::apply_devmode_win32(
+                    &s.device_name,
+                    s.width as u16,
+                    s.height as u16,
+                    s.refresh_hz as u16,
+                    s.pos_x,
+                    s.pos_y,
+                    s.orientation_raw,
+                )
+            },
+            |_, _| false,
+        );
+        if orig_snap.dpi_scale_rel.is_some() {
+            assert_eq!(
+                partial_res,
+                Some(SnapshotRestoreStatus::Partial {
+                    mode_restored: true,
+                    dpi_restored: false,
+                })
+            );
+            let partial_disk =
+                load_recovery_snapshot_from(&snap_path).expect("partial snapshot preserved");
+            assert!(!partial_disk.pending_mode_restore);
+            assert!(partial_disk.pending_dpi_restore);
+            println!("[vdd-live] partial DPI failure check PASS: mode restored, DPI retained");
+        }
+
+        // Now complete recovery with live Win32 DPI API -> Complete & file removed!
+        let complete_res = recover_orphaned_snapshot_at_with_ops(
+            &snap_path,
+            |s| {
+                windows_impl::apply_devmode_win32(
+                    &s.device_name,
+                    s.width as u16,
+                    s.height as u16,
+                    s.refresh_hz as u16,
+                    s.pos_x,
+                    s.pos_y,
+                    s.orientation_raw,
+                )
+            },
+            |s, rel| windows_impl::set_dpi_scale_rel_win32(&s.device_name, rel),
+        );
+        assert_eq!(complete_res, Some(SnapshotRestoreStatus::Complete));
+        assert!(
+            load_recovery_snapshot_from(&snap_path).is_none(),
+            "Snapshot must be cleared once completely restored"
+        );
+        println!("[vdd-live] startup complete recovery PASS: restored & snapshot cleared");
+
+        // 4. Normal session ensure_display -> restore_and_release exit flow on real VDD!
+        let spec = VirtualDisplaySpec {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            scale: 1,
+            orientation: Orientation::Landscape,
+            placement: DisplayPlacement::Right,
+        };
+        let res = mgr_default.ensure_display(spec);
+        assert!(res.is_virtual(), "Expected active virtual display: {res:?}");
+        let real_snap_path =
+            config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+        assert!(
+            load_recovery_snapshot_from(&real_snap_path).is_some(),
+            "Active session must persist pre-session snapshot"
+        );
+        let exit_status = mgr_default.restore_and_release_detailed_at(&real_snap_path);
+        assert_eq!(exit_status, Some(SnapshotRestoreStatus::Complete));
+        assert!(
+            load_recovery_snapshot_from(&real_snap_path).is_none(),
+            "Normal exit restore must clear recovery snapshot once complete"
+        );
+
+        // Verify physical primary monitor stayed completely untouched
+        let monitors_after = crate::display::enumerate_monitors();
+        let primary_after =
+            crate::display::find_primary_monitor(&monitors_after).expect("primary after");
+        assert_eq!(
+            (
+                primary_after.width,
+                primary_after.height,
+                primary_after.left,
+                primary_after.top
+            ),
+            (primary.width, primary.height, primary.left, primary.top),
+            "Physical primary display must never be altered by default"
+        );
+        println!("[vdd-live] normal exit restore + primary protection PASS!");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
