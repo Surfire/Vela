@@ -100,8 +100,12 @@ def sanitize_metadata(raw: dict[str, Any]) -> tuple[dict[str, Any], int]:
                     s, c = scrub_text(elem)
                     redactions += c
                     items.append(s)
-                elif isinstance(elem, (int, float, bool)):
+                elif isinstance(elem, (int, float, bool)) or elem is None:
                     items.append(elem)
+                elif isinstance(elem, dict):
+                    nested_elem, c = sanitize_metadata(elem)
+                    redactions += c
+                    items.append(nested_elem)
             clean[key] = items
         elif isinstance(val, dict):
             nested, c = sanitize_metadata(val)
@@ -221,9 +225,25 @@ def normalize_segment(raw: dict[str, Any], default_label: str) -> tuple[dict[str
     label, c = scrub_text(label_raw)
     redactions += c
 
-    # Detect platform schema
-    is_macos = "encodeLatencyUs" in raw or "encodedFrames" in raw
-    is_windows = "capture_encode" in raw or "frames_recorded" in raw
+    # Detect platform schema (supports macOS snake_case SessionTelemetryReport, legacy camelCase, and Windows TelemetryReport)
+    is_macos = any(
+        k in raw
+        for k in (
+            "encode_latency_us",
+            "ping_processing_us",
+            "encoded_frames",
+            "encodeLatencyUs",
+            "encodedFrames",
+        )
+    )
+    is_windows = any(
+        k in raw
+        for k in (
+            "capture_encode",
+            "frames_recorded",
+            "diagnostics_enabled",
+        )
+    )
     platform_hint = str(
         raw.get("platform")
         or ("macos" if is_macos else ("windows" if is_windows else "unknown"))
@@ -232,21 +252,46 @@ def normalize_segment(raw: dict[str, Any], default_label: str) -> tuple[dict[str
     redactions += c
 
     metrics: dict[str, dict[str, int]] = {}
-    encode_block = _normalize_percentile_block(raw.get("encodeLatencyUs") or raw.get("capture_encode"))
+    encode_block = _normalize_percentile_block(
+        raw.get("encode_latency_us")
+        or raw.get("encodeLatencyUs")
+        or raw.get("capture_encode")
+    )
     if encode_block is not None:
         metrics["encode_latency"] = encode_block
 
-    rtt_block = _normalize_percentile_block(raw.get("rtt") or raw.get("rttUs"))
+    rtt_block = _normalize_percentile_block(
+        raw.get("rtt") or raw.get("rtt_us") or raw.get("rttUs")
+    )
     if rtt_block is not None:
         metrics["rtt"] = rtt_block
 
-    ping_block = _normalize_percentile_block(raw.get("pingProcessingUs") or raw.get("ping_processing"))
+    ping_block = _normalize_percentile_block(
+        raw.get("ping_processing_us")
+        or raw.get("pingProcessingUs")
+        or raw.get("ping_processing")
+    )
     if ping_block is not None:
         metrics["ping_processing"] = ping_block
 
-    frames = int(raw.get("encodedFrames", raw.get("frames_recorded", 0)) or 0)
-    encode_errors = int(raw.get("encodeErrors", raw.get("encode_errors", 0)) or 0)
-    encoded_bytes = int(raw.get("totalEncodedBytes", raw.get("total_encoded_bytes", 0)) or 0)
+    frames = int(
+        raw.get(
+            "encoded_frames",
+            raw.get("encodedFrames", raw.get("frames_recorded", 0)),
+        )
+        or 0
+    )
+    encode_errors = int(raw.get("encode_errors", raw.get("encodeErrors", 0)) or 0)
+    encoded_bytes = int(
+        raw.get("total_encoded_bytes", raw.get("totalEncodedBytes", 0)) or 0
+    )
+
+    if "enabled" in raw:
+        enabled = bool(raw["enabled"])
+    elif "diagnostics_enabled" in raw:
+        enabled = bool(raw["diagnostics_enabled"])
+    else:
+        enabled = True
 
     meta_raw = {
         k: v
@@ -254,22 +299,27 @@ def normalize_segment(raw: dict[str, Any], default_label: str) -> tuple[dict[str
         if k
         not in {
             "enabled",
+            "diagnostics_enabled",
             "label",
             "segment",
             "scenario",
             "platform",
+            "encode_latency_us",
             "encodeLatencyUs",
             "capture_encode",
+            "ping_processing_us",
             "pingProcessingUs",
             "ping_processing",
             "rtt",
+            "rtt_us",
             "rttUs",
+            "encoded_frames",
             "encodedFrames",
             "frames_recorded",
-            "encodeErrors",
             "encode_errors",
-            "totalEncodedBytes",
+            "encodeErrors",
             "total_encoded_bytes",
+            "totalEncodedBytes",
         }
     }
     metadata, meta_redactions = sanitize_metadata(meta_raw)
@@ -278,7 +328,7 @@ def normalize_segment(raw: dict[str, Any], default_label: str) -> tuple[dict[str
     segment = {
         "label": label,
         "platform": platform_clean,
-        "enabled": bool(raw.get("enabled", True)),
+        "enabled": enabled,
         "frames": frames,
         "encode_errors": encode_errors,
         "total_encoded_bytes": encoded_bytes,
@@ -403,39 +453,72 @@ def run_self_test(root: Path) -> int:
     p = nearest_rank_percentiles([v * 10 for v in range(1, 101)])
     assert p == {"count": 100, "min_us": 10, "p50_us": 500, "p95_us": 950, "p99_us": 990, "max_us": 1000}, p
 
-    # 2. macOS + Windows telemetry ingestion + PII scrubbing
+    # 2. Real macOS SessionTelemetryReport (snake_case + histograms) + Windows TelemetryReport
+    #    (diagnostics_enabled true & false) + legacy camelCase + PII scrubbing
     sample_payload = {
         "segments": [
             {
-                "label": "lan-mac-120hz",
+                "label": "lan-mac-120hz-report",
+                "schema_version": 1,
+                "platform": "macos",
+                "redacted": True,
                 "enabled": True,
-                "encodedFrames": 1200,
-                "encodeErrors": 0,
-                "totalEncodedBytes": 48000000,
-                "encodeLatencyUs": {
+                "target_refresh_hz": 120,
+                "actual_hz": 119.8,
+                "sample_window_ms": 10000,
+                "encoded_frames": 1200,
+                "encode_errors": 0,
+                "total_encoded_bytes": 48000000,
+                "dropped_frames": 2,
+                "dropped_reference_frames": 0,
+                "dropped_disposable_frames": 2,
+                "queue_full_count": 2,
+                "encode_latency_us": {
                     "count": 256,
-                    "minUs": 1100,
-                    "p50Us": 2200,
-                    "p95Us": 3600,
-                    "p99Us": 4200,
-                    "maxUs": 5100,
+                    "min_us": 1100,
+                    "p50_us": 2200,
+                    "p95_us": 3600,
+                    "p99_us": 4200,
+                    "max_us": 5100,
                 },
-                "pingProcessingUs": {
+                "encode_latency_histogram": {
+                    "total_count": 256,
+                    "buckets": [
+                        {"upper_bound_us": 2000, "count": 100},
+                        {"upper_bound_us": 4000, "count": 148},
+                        {"upper_bound_us": None, "count": 8},
+                    ],
+                },
+                "ping_processing_us": {
                     "count": 256,
-                    "minUs": 20,
-                    "p50Us": 45,
-                    "p95Us": 90,
-                    "p99Us": 120,
-                    "maxUs": 180,
+                    "min_us": 20,
+                    "p50_us": 45,
+                    "p95_us": 90,
+                    "p99_us": 120,
+                    "max_us": 180,
+                },
+                "ping_processing_histogram": {
+                    "total_count": 256,
+                    "buckets": [
+                        {"upper_bound_us": 100, "count": 244},
+                        {"upper_bound_us": None, "count": 12},
+                    ],
                 },
                 "hostname": "secret-macbook.local",
                 "ip_address": "100.100.10.20",
                 "notes": "captured from /Users/alice/Desktop via 192.168.1.42",
             },
             {
-                "label": "lan-win-120hz",
-                "enabled": True,
+                "label": "lan-win-120hz-report",
+                "schema_version": 1,
+                "platform": "windows",
+                "diagnostics_enabled": True,
                 "frames_recorded": 2400,
+                "frames_dropped_disposable": 3,
+                "frames_dropped_reference": 1,
+                "queue_full_events": 4,
+                "target_hz": 120,
+                "actual_hz": 119.42,
                 "capture_encode": {
                     "count": 256,
                     "min_us": 900,
@@ -464,17 +547,88 @@ def run_self_test(root: Path) -> int:
                 "pairing_token": "DO-NOT-EMIT",
                 "notes": r"win path C:\Users\alice\AppData",
             },
+            {
+                "label": "win-diagnostics-disabled",
+                "schema_version": 1,
+                "platform": "windows",
+                "diagnostics_enabled": False,
+                "frames_recorded": 0,
+                "frames_dropped_disposable": 0,
+                "frames_dropped_reference": 0,
+                "queue_full_events": 0,
+                "target_hz": 0,
+                "actual_hz": 0.0,
+                "capture_encode": {
+                    "count": 0,
+                    "min_us": 0,
+                    "p50_us": 0,
+                    "p95_us": 0,
+                    "p99_us": 0,
+                    "max_us": 0,
+                },
+                "rtt": {
+                    "count": 0,
+                    "min_us": 0,
+                    "p50_us": 0,
+                    "p95_us": 0,
+                    "p99_us": 0,
+                    "max_us": 0,
+                },
+                "ping_processing": {
+                    "count": 0,
+                    "min_us": 0,
+                    "p50_us": 0,
+                    "p95_us": 0,
+                    "p99_us": 0,
+                    "max_us": 0,
+                },
+            },
+            {
+                "label": "legacy-macos-camel",
+                "enabled": True,
+                "encodedFrames": 60,
+                "encodeErrors": 0,
+                "totalEncodedBytes": 1200000,
+                "encodeLatencyUs": {
+                    "count": 60,
+                    "minUs": 1500,
+                    "p50Us": 2500,
+                    "p95Us": 4000,
+                    "p99Us": 4500,
+                    "maxUs": 4900,
+                },
+            },
         ]
     }
 
     segments, redactions = ingest_telemetry_payload(sample_payload, "self-test")
-    assert len(segments) == 2
+    assert len(segments) == 4
     assert segments[0]["platform"] == "macos"
+    assert segments[0]["enabled"] is True
+    assert segments[0]["frames"] == 1200
+    assert segments[0]["metrics_us"]["encode_latency"]["p95_us"] == 3600
+    assert segments[0]["metrics_us"]["ping_processing"]["p95_us"] == 90
+    hist_buckets = segments[0]["metadata"]["encode_latency_histogram"]["buckets"]
+    assert len(hist_buckets) == 3 and hist_buckets[0] == {"upper_bound_us": 2000, "count": 100}, hist_buckets
+    assert hist_buckets[2] == {"upper_bound_us": None, "count": 8}, hist_buckets
+
     assert segments[1]["platform"] == "windows"
+    assert segments[1]["enabled"] is True
+    assert segments[1]["frames"] == 2400
+    assert segments[1]["metrics_us"]["encode_latency"]["p95_us"] == 6400
+    assert segments[1]["metrics_us"]["rtt"]["p50_us"] == 1200
+
+    assert segments[2]["platform"] == "windows"
+    assert segments[2]["enabled"] is False, f"Expected diagnostics_enabled=False -> enabled=False, got {segments[2]}"
+
+    assert segments[3]["platform"] == "macos"
+    assert segments[3]["frames"] == 60
+    assert segments[3]["metrics_us"]["encode_latency"]["p95_us"] == 4000
     assert redactions >= 6, f"Expected PII redactions >= 6, got {redactions}"
 
     summary = aggregate_segments(segments)
     enc = summary["envelopes_us"]["encode_latency"]
+    assert enc["segments_with_data"] == 3, enc
     assert enc["p95_range_us"] == [3600, 6400], enc
     assert enc["p99_range_us"] == [4200, 8100], enc
     assert enc["min_us"] == 900 and enc["max_us"] == 9200, enc
