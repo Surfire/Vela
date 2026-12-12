@@ -318,17 +318,13 @@ pub(crate) mod win32 {
             })
         }
 
-        pub fn reset(&mut self) {
+        pub fn hard_reset(&mut self) {
             self.gate.reset();
             if let Some(ref mft) = self.mft {
                 unsafe {
                     let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 }
             }
-        }
-
-        pub fn hard_reset(&mut self) {
-            self.gate.reset();
             self.mft = None;
             self.active_codec = None;
             self.active_width = 0;

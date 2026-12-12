@@ -464,6 +464,7 @@ mod win32 {
 
                     renderer.clear_black();
                     let mut frame_count = 0u32;
+                    let mut first_frame_reported = false;
                     let mut last_stats = Instant::now();
                     let mut last_kf_req = Instant::now() - Duration::from_secs(5);
                     let mut latest_anchor = (0u32, 0u32);
@@ -475,9 +476,11 @@ mod win32 {
                                 renderer.resize(w, h);
                             }
                             MediaWorkerCmd::Reset => {
-                                decoder.reset();
+                                decoder.hard_reset();
                                 latest_anchor = (0, 0);
                                 frame_count = 0;
+                                first_frame_reported = false;
+                                last_stats = Instant::now();
                                 renderer.clear_black();
                             }
                             MediaWorkerCmd::StillFrame { header, payload } => {
@@ -505,12 +508,17 @@ mod win32 {
                                         latest_anchor = (header.gop_id, header.frame_id);
                                         frame_count += 1;
                                         let elapsed = last_stats.elapsed();
-                                        if elapsed >= Duration::from_millis(500) {
-                                            let fps = ((f64::from(frame_count)
-                                                / elapsed.as_secs_f64())
-                                            .round()
-                                                as u32)
-                                                .min(240);
+                                        if !first_frame_reported
+                                            || elapsed >= Duration::from_millis(500)
+                                        {
+                                            let fps = if !first_frame_reported {
+                                                first_frame_reported = true;
+                                                frame_count.max(1)
+                                            } else {
+                                                let secs = elapsed.as_secs_f64().max(0.001);
+                                                ((f64::from(frame_count) / secs).round() as u32)
+                                                    .clamp(1, 240)
+                                            };
                                             frame_count = 0;
                                             last_stats = Instant::now();
                                             let codec_label = match header.codec {
@@ -1094,27 +1102,23 @@ mod win32 {
                         let is_wan = is_likely_wan_remote(&remote_label);
                         let final_id =
                             self.persist_connected_host(&slot_id, &remote_label, &fingerprint);
-                        self.pool.update_slot(&final_id, |s| {
-                            s.is_connecting = false;
-                            s.is_connected = true;
-                            s.is_likely_wan_route = is_wan;
-                            s.status_text = format!("已连接 · {remote_label}");
-                            s.is_standby = !self.pool.is_slot_active(&final_id);
-                        });
-                        if self.pool.is_slot_active(&final_id) {
-                            self.apply_local_audio_state();
-                            if let Some(slot) = self.pool.slot(&final_id)
-                                && let Some(h) = self.slots.borrow().get(&final_id)
-                            {
-                                h.send_control(ControlMessage::AudioControl {
-                                    enabled: slot.audio_enabled,
-                                });
+                        if let Some(outcome) =
+                            self.pool
+                                .mark_slot_connected(&final_id, &remote_label, is_wan)
+                        {
+                            if outcome.is_active {
+                                self.apply_local_audio_state();
+                                if let Some(h) = self.slots.borrow().get(&final_id) {
+                                    h.send_control(ControlMessage::AudioControl {
+                                        enabled: outcome.audio_enabled,
+                                    });
+                                }
+                                unsafe {
+                                    let _ = SetFocus(Some(self.canvas_hwnd));
+                                }
+                            } else if let Some(h) = self.slots.borrow().get(&final_id) {
+                                h.send_control(ControlMessage::AudioControl { enabled: false });
                             }
-                            unsafe {
-                                let _ = SetFocus(Some(self.canvas_hwnd));
-                            }
-                        } else if let Some(h) = self.slots.borrow().get(&final_id) {
-                            h.send_control(ControlMessage::AudioControl { enabled: false });
                         }
                         self.repaint_toolbar();
                         self.notify_slots_changed();
@@ -2583,6 +2587,7 @@ mod win32 {
                         }
                     });
                     state.repaint_toolbar();
+                    state.notify_slots_changed();
                 }
                 LRESULT(0)
             }
@@ -2883,5 +2888,372 @@ mod win32 {
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::viewer::display_planner::ViewerDisplayMode;
+    use std::sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetClientRect, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+    };
+    use windows::core::w;
+
+    fn assert_gui_responsive(controller: &ViewerWindowController, label: &str) -> HWND {
+        let raw_hwnd = controller
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .viewer_hwnd;
+        assert_ne!(raw_hwnd, 0, "{label}: viewer HWND should be created");
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        let mut res_out: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1500,
+                Some(&mut res_out),
+            )
+        };
+        assert_ne!(
+            ok.0, 0,
+            "{label}: Viewer GUI thread hung / deadlocked (WM_NULL timed out)"
+        );
+        hwnd
+    }
+
+    fn shutdown_with_timeout(controller: ViewerWindowController, timeout: Duration) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            controller.shutdown();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(timeout).is_ok(),
+            "ViewerWindowController::shutdown() timed out (GUI thread stuck)"
+        );
+    }
+
+    #[test]
+    fn viewer_gui_thread_first_connect_does_not_deadlock_on_loopback() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let server = Arc::new(
+            rt.block_on(async {
+                vela_transport::VelaServer::bind("127.0.0.1:0".parse().unwrap(), None)
+            })
+            .expect("bind loopback VelaServer"),
+        );
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex();
+
+        let srv = Arc::clone(&server);
+        let srv_task = rt.spawn(async move {
+            if let Some(sess) = srv.accept().await {
+                if let Ok(vela_protocol::ControlMessage::Hello { prefer_codec, .. }) =
+                    sess.recv_control().await
+                {
+                    let _ = sess
+                        .send_control(&vela_protocol::ControlMessage::HelloAck {
+                            protocol_version: vela_protocol::PROTOCOL_VERSION,
+                            host_name: "LoopbackHost".to_string(),
+                            display_width: 1920,
+                            display_height: 1080,
+                            scale: 1,
+                            orientation: vela_protocol::Orientation::Landscape,
+                            active_codec: prefer_codec,
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
+                sess.close();
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vela-viewer-gui-deadlock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let store = Arc::new(SavedHostsStore::open(tmp_dir.join("saved-hosts.json")));
+        let latest_slots = Arc::new(Mutex::new(Vec::<ViewerActiveSlotSummary>::new()));
+        let (connected_tx, connected_rx) = mpsc::channel::<ViewerActiveSlotSummary>();
+        let slots_cb_ref = Arc::clone(&latest_slots);
+        let connected_tx = Arc::new(Mutex::new(Some(connected_tx)));
+        let connected_tx_cb = Arc::clone(&connected_tx);
+
+        let controller = ViewerWindowController::new(
+            rt.handle().clone(),
+            Arc::clone(&store),
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(|| {}),
+            Arc::new(move |slots| {
+                if let Ok(mut g) = slots_cb_ref.lock() {
+                    *g = slots.clone();
+                }
+                if let Some(conn) = slots.iter().find(|s| s.is_connected && !s.is_connecting)
+                    && let Ok(mut tx_opt) = connected_tx_cb.lock()
+                    && let Some(tx) = tx_opt.take()
+                {
+                    let _ = tx.send(conn.clone());
+                }
+            }),
+        );
+
+        let host = SavedHost {
+            id: "loopback-slot".to_string(),
+            name: "LoopbackHost".to_string(),
+            host_os: "windows".to_string(),
+            lan_ip: "127.0.0.1".to_string(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".to_string()),
+            last_connected_at: 0,
+        };
+        controller.connect_host(host);
+
+        let connected = connected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first connect deadlocked or timed out before reporting is_connected=true");
+        assert!(connected.is_active);
+        assert!(connected.is_connected);
+        assert!(!connected.is_connecting);
+
+        // Prove the Win32 GUI message loop is responsive immediately after NetUiMsg::Connected.
+        let _ = assert_gui_responsive(&controller, "post-first-connect");
+
+        shutdown_with_timeout(controller, Duration::from_secs(3));
+        srv_task.abort();
+        server.close();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[ignore = "Live Windows 11 GUI E2E verification against real Mac + Windows hosts"]
+    fn live_windows_gui_viewer_e2e_mac_and_windows_switch() {
+        let host1_json = std::env::var("VELA_GUI_E2E_HOST1_JSON")
+            .expect("VELA_GUI_E2E_HOST1_JSON env var required");
+        let host2_json = std::env::var("VELA_GUI_E2E_HOST2_JSON")
+            .expect("VELA_GUI_E2E_HOST2_JSON env var required");
+
+        let mut h1 = SavedHost::from_pairing_json(&host1_json).expect("parse host1 JSON");
+        h1.id = "live-host-1".to_string();
+        h1.audio_enabled = false;
+        let mut h2 = SavedHost::from_pairing_json(&host2_json).expect("parse host2 JSON");
+        h2.id = "live-host-2".to_string();
+        h2.audio_enabled = false;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vela-viewer-gui-live-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let store = Arc::new(SavedHostsStore::open(tmp_dir.join("saved-hosts.json")));
+        let snapshots = Arc::new(Mutex::new(Vec::<ViewerActiveSlotSummary>::new()));
+        let cb_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let snaps_cb = Arc::clone(&snapshots);
+        let seq_cb = Arc::clone(&cb_seq);
+
+        let controller = ViewerWindowController::new(
+            rt.handle().clone(),
+            Arc::clone(&store),
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(|| {}),
+            Arc::new(move |slots| {
+                if let Ok(mut g) = snaps_cb.lock() {
+                    *g = slots;
+                }
+                seq_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let wait_for = |pred: &dyn Fn(&[ViewerActiveSlotSummary], u64) -> bool,
+                        timeout: Duration,
+                        desc: &str|
+         -> Vec<ViewerActiveSlotSummary> {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                let seq = cb_seq.load(Ordering::SeqCst);
+                let cur = snapshots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if pred(&cur, seq) {
+                    return cur;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let last = snapshots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            panic!(
+                "Timed out waiting for {desc}; seq={} last slots={last:?}",
+                cb_seq.load(Ordering::SeqCst)
+            );
+        };
+
+        let send_gui_input = |root_hwnd: HWND, label: &str| {
+            let canvas = unsafe {
+                FindWindowExW(Some(root_hwnd), None, w!("VelaDesktopViewerCanvas"), None)
+            }
+            .expect("find VelaDesktopViewerCanvas child HWND");
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(canvas, &mut rc);
+            }
+            let cx = ((rc.right - rc.left) / 2).max(40);
+            let cy = ((rc.bottom - rc.top) / 2).max(40);
+            let lp1 = LPARAM(((cy as isize) << 16) | (cx as isize & 0xFFFF));
+            let lp2 = LPARAM((((cy + 36) as isize) << 16) | ((cx + 48) as isize & 0xFFFF));
+            unsafe {
+                let _ = PostMessageW(Some(canvas), WM_MOUSEMOVE, WPARAM(0), lp1);
+                let _ = PostMessageW(Some(canvas), WM_MOUSEMOVE, WPARAM(0), lp2);
+                // Safe non-destructive scroll + modifier key round-trip through real canvas_wnd_proc
+                let _ = PostMessageW(
+                    Some(canvas),
+                    WM_MOUSEWHEEL,
+                    WPARAM((120u16 as usize) << 16),
+                    lp2,
+                );
+                let _ = PostMessageW(
+                    Some(canvas),
+                    WM_KEYDOWN,
+                    WPARAM(usize::from(VK_SHIFT.0)),
+                    LPARAM(0),
+                );
+                let _ = PostMessageW(
+                    Some(canvas),
+                    WM_KEYUP,
+                    WPARAM(usize::from(VK_SHIFT.0)),
+                    LPARAM(0),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            println!(
+                "[gui-e2e] posted real Win32 mouse+wheel+keyboard input on {label} at ({cx},{cy})->({},{})",
+                cx + 48,
+                cy + 36
+            );
+        };
+
+        // 1. Connect Host 1 (Mac) -> verify zero deadlock, first frame, real input.
+        println!(
+            "[gui-e2e] 1) Connecting Host 1 ({} / {})...",
+            h1.name, h1.host_os
+        );
+        controller.connect_host(h1.clone());
+        let s1 = wait_for(
+            &|slots, _| {
+                slots.iter().any(|s| {
+                    s.id == "live-host-1" && s.is_active && s.is_connected && s.live_fps > 0
+                })
+            },
+            Duration::from_secs(12),
+            "Host 1 connected + first frame (live_fps > 0)",
+        );
+        let root_hwnd = assert_gui_responsive(&controller, "host1-connected");
+        println!("[gui-e2e] Host 1 live: {s1:?}");
+        send_gui_input(root_hwnd, "Host 1");
+        let _ = assert_gui_responsive(&controller, "host1-post-input");
+
+        // 2. Connect Host 2 (Windows) in same GUI window -> verify first frame + real input.
+        println!(
+            "[gui-e2e] 2) Connecting Host 2 ({} / {})...",
+            h2.name, h2.host_os
+        );
+        controller.connect_host(h2.clone());
+        let s2 = wait_for(
+            &|slots, _| {
+                slots.len() == 2
+                    && slots
+                        .iter()
+                        .any(|s| s.id == "live-host-1" && !s.is_active && s.is_connected)
+                    && slots.iter().any(|s| {
+                        s.id == "live-host-2" && s.is_active && s.is_connected && s.live_fps > 0
+                    })
+            },
+            Duration::from_secs(12),
+            "Host 2 connected + first frame while Host 1 in standby",
+        );
+        let _ = assert_gui_responsive(&controller, "host2-connected");
+        println!("[gui-e2e] Host 2 live (Host 1 standby): {s2:?}");
+        send_gui_input(root_hwnd, "Host 2");
+        let _ = assert_gui_responsive(&controller, "host2-post-input");
+
+        // 3. Switch back to Host 1 (Mac) -> verify active & fresh post-switch frames resume.
+        println!("[gui-e2e] 3) Switching back to Host 1...");
+        let seq_before_s3 = cb_seq.load(Ordering::SeqCst);
+        controller.switch_slot("live-host-1".to_string());
+        let s3 = wait_for(
+            &|slots, seq| {
+                seq >= seq_before_s3 + 2
+                    && slots.iter().any(|s| {
+                        s.id == "live-host-1" && s.is_active && s.is_connected && s.live_fps > 0
+                    })
+            },
+            Duration::from_secs(8),
+            "Switch back to Host 1 + fresh post-switch frames",
+        );
+        let _ = assert_gui_responsive(&controller, "switched-back-host1");
+        println!("[gui-e2e] Switched back to Host 1: {s3:?}");
+        send_gui_input(root_hwnd, "Host 1 (post-switch)");
+
+        // 4. Switch to Host 2 (Windows) again -> verify active & fresh post-switch frames resume.
+        println!("[gui-e2e] 4) Switching to Host 2 again...");
+        let seq_before_s4 = cb_seq.load(Ordering::SeqCst);
+        controller.switch_slot("live-host-2".to_string());
+        let s4 = wait_for(
+            &|slots, seq| {
+                seq >= seq_before_s4 + 2
+                    && slots.iter().any(|s| {
+                        s.id == "live-host-2" && s.is_active && s.is_connected && s.live_fps > 0
+                    })
+            },
+            Duration::from_secs(8),
+            "Switch to Host 2 again + fresh post-switch frames",
+        );
+        let _ = assert_gui_responsive(&controller, "switched-host2-again");
+        println!("[gui-e2e] Switched to Host 2 again: {s4:?}");
+
+        // 5. Disconnect Host 2 -> verify Host 1 auto-activates, then disconnect Host 1 & clean exit.
+        println!("[gui-e2e] 5) Disconnecting Host 2 -> verifying Host 1 auto-activates...");
+        controller.disconnect_slot("live-host-2".to_string());
+        let s5 = wait_for(
+            &|slots, _| slots.len() == 1 && slots[0].id == "live-host-1" && slots[0].is_active,
+            Duration::from_secs(5),
+            "Host 1 auto-activated after Host 2 disconnect",
+        );
+        println!("[gui-e2e] After Host 2 disconnect: {s5:?}");
+        controller.disconnect_slot("live-host-1".to_string());
+        let s6 = wait_for(
+            &|slots, _| slots.is_empty(),
+            Duration::from_secs(5),
+            "All slots disconnected cleanly",
+        );
+        println!("[gui-e2e] After Host 1 disconnect: {s6:?}");
+        shutdown_with_timeout(controller, Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        println!("[gui-e2e] ALL LIVE WINDOWS GUI E2E CHECKS PASSED!");
     }
 }
