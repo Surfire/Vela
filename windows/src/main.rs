@@ -1291,9 +1291,26 @@ fn main() -> Result<()> {
     let prefer_virtual_flag = Arc::new(AtomicBool::new(cfg.prefer_virtual_display));
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
 
-    // Recover any display topology snapshot orphaned by an unexpected crash/reboot.
-    if vela_win::display::vdd::recover_orphaned_snapshot() {
-        info!("Recovered orphaned virtual display snapshot from previous run.");
+    // Recover any display topology snapshot orphaned by an unexpected crash/reboot
+    // or a previous partial/failed restore (retains un-restored fields on disk for retry).
+    match vela_win::display::vdd::recover_orphaned_snapshot_detailed() {
+        Some(vela_win::display::vdd::SnapshotRestoreStatus::Complete) => {
+            info!("Recovered orphaned virtual display snapshot from previous run.");
+        }
+        Some(vela_win::display::vdd::SnapshotRestoreStatus::Partial {
+            mode_restored,
+            dpi_restored,
+        }) => {
+            warn!(
+                "Partially recovered orphaned virtual display snapshot (mode_restored={mode_restored}, dpi_restored={dpi_restored}); remaining entries retained for retry."
+            );
+        }
+        Some(vela_win::display::vdd::SnapshotRestoreStatus::Failed) => {
+            warn!(
+                "Deferred orphaned virtual display snapshot recovery (display unavailable); snapshot retained for retry."
+            );
+        }
+        None => {}
     }
 
     let vdd = Arc::new(VirtualDisplayManager::new());
