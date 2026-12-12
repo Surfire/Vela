@@ -136,6 +136,25 @@ enum class HostSlotStatus {
 }
 
 /**
+ * Unified Android Activity + remote host virtual-display orientation mode.
+ *
+ * - [AUTO]: Obeys device/system rotation (`SCREEN_ORIENTATION_FULL_USER`) and syncs host virtual display.
+ * - [LOCKED]: Locks both Android (`SCREEN_ORIENTATION_LOCKED`) and host orientation.
+ * - [FORCE_PORTRAIT] / [FORCE_LANDSCAPE]: Explicitly overrides tablet system landscape lock or keyboard-dock
+ *   orientation lock via `SCREEN_ORIENTATION_SENSOR_PORTRAIT` / `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` while
+ *   allowing the host virtual display to adapt immediately to the chosen orientation.
+ */
+enum class SessionOrientationMode {
+    AUTO,
+    LOCKED,
+    FORCE_PORTRAIT,
+    FORCE_LANDSCAPE;
+
+    val blocksHostOrientationSync: Boolean
+        get() = this == LOCKED
+}
+
+/**
  * Compact UI projection of a connected, warm-standby, or saved host for the More sheet
  * and Quick Switcher overlay.
  */
@@ -186,6 +205,7 @@ data class SessionUiState(
     val showShortcutStrip: Boolean = false,
     val directTouchMode: Boolean = false,
     val orientationLocked: Boolean = false,
+    val orientationMode: SessionOrientationMode = SessionOrientationMode.AUTO,
     val isPortrait: Boolean = true,
     val preferredRefreshHz: Int = VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ,
     val displayPlacement: String = VelaAppPrefs.DEFAULT_PHONE_DISPLAY_PLACEMENT,

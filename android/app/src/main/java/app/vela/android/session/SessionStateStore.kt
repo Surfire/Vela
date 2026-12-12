@@ -492,13 +492,47 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         return next
     }
 
-    fun toggleOrientationLocked(): Boolean {
-        var next = false
+    fun setOrientationMode(mode: SessionOrientationMode): SessionOrientationMode {
         _state.update {
-            next = !it.orientationLocked
-            it.copy(orientationLocked = next)
+            it.copy(
+                orientationMode = mode,
+                orientationLocked = mode.blocksHostOrientationSync
+            )
+        }
+        return mode
+    }
+
+    fun rotateToOppositeOrientation(): SessionOrientationMode {
+        var next = SessionOrientationMode.FORCE_PORTRAIT
+        _state.update {
+            next = if (it.isPortrait) {
+                SessionOrientationMode.FORCE_LANDSCAPE
+            } else {
+                SessionOrientationMode.FORCE_PORTRAIT
+            }
+            it.copy(
+                orientationMode = next,
+                orientationLocked = false
+            )
         }
         return next
+    }
+
+    fun toggleOrientationLocked(): Boolean {
+        var locked = false
+        _state.update {
+            val nextMode = if (it.orientationMode == SessionOrientationMode.AUTO) {
+                SessionOrientationMode.LOCKED
+            } else {
+                SessionOrientationMode.AUTO
+            }
+            locked = nextMode.blocksHostOrientationSync
+            it.copy(
+                orientationMode = nextMode,
+                orientationLocked = locked
+            )
+        }
+        return locked
     }
 
     fun setPortrait(portrait: Boolean) {

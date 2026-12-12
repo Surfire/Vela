@@ -8,6 +8,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -131,6 +132,7 @@ import app.vela.android.session.MultiHostSessionHub
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
+import app.vela.android.session.SessionOrientationMode
 import app.vela.android.session.SessionStateStore
 import app.vela.android.session.SwitchTransitionCoordinator
 import app.vela.android.session.SwitchTransitionKind
@@ -2156,10 +2158,21 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
+    private fun applySessionOrientationMode(mode: SessionOrientationMode) {
+        requestedOrientation = when (mode) {
+            SessionOrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            SessionOrientationMode.LOCKED -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            SessionOrientationMode.FORCE_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            SessionOrientationMode.FORCE_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyVelaImmersiveFullscreen()
         val (cw, ch) = currentContainerSize()
+        val portraitNow = if (cw > 0 && ch > 0) ch >= cw else newConfig.orientation == Configuration.ORIENTATION_PORTRAIT
+        sessionStore.setPortrait(portraitNow)
         scheduleGeometryResizeCheck(cw, ch)
     }
 
@@ -3582,15 +3595,35 @@ class SessionActivity : FragmentActivity() {
                         showToast("无法打开文件选择器", 1800L)
                     }
                 },
+                onRotateOrientation = {
+                    val nextMode = sessionStore.rotateToOppositeOrientation()
+                    sessionStore.setShowMoreSheet(false)
+                    applySessionOrientationMode(nextMode)
+                    val targetLabel = if (nextMode == SessionOrientationMode.FORCE_PORTRAIT) "竖屏" else "横屏"
+                    val cur = sessionStore.current
+                    if (cur.hostSupportsDisplaySwitch && cur.activeDisplayId != "virtual") {
+                        showToast("已切换$targetLabel（当前为实体屏，切到虚拟副屏可全屏适配）", 2200L)
+                    } else {
+                        showToast("已切换$targetLabel", 1500L)
+                    }
+                },
                 onToggleOrientationLock = {
+                    val wasManual = sessionStore.current.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
+                        sessionStore.current.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
                     val locked = sessionStore.toggleOrientationLocked()
                     sessionStore.setShowMoreSheet(false)
+                    applySessionOrientationMode(sessionStore.current.orientationMode)
                     if (!locked) {
                         sessionHub.activeHostId?.let { activeId ->
                             syncVirtualOrientationForSlotIfNeeded(activeId)
                         }
                     }
-                    showToast(if (locked) "已锁定屏幕方向" else "已取消方向锁定", 1500L)
+                    val msg = when {
+                        locked -> "已锁定当前屏幕方向"
+                        wasManual -> "已恢复跟随系统自动旋转"
+                        else -> "已取消方向锁定"
+                    }
+                    showToast(msg, 1500L)
                 },
                 onReturnAllWindows = {
                     client.returnAllWindows()
@@ -4182,6 +4215,7 @@ class SessionActivity : FragmentActivity() {
             val oldW = oldRight - oldLeft
             val oldH = oldBottom - oldTop
             if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH || currentViewportRect.width <= 0)) {
+                sessionStore.setPortrait(newH >= newW)
                 relayoutVideoViews()
                 updateImeViewportShift(animate = false)
                 scheduleGeometryResizeCheck(newW, newH)
@@ -5221,6 +5255,13 @@ class SessionActivity : FragmentActivity() {
                             }
                             remoteVideoScale = ackScale
                             updateRemoteVideoSize(w, h)
+                            val (liveW, liveH) = currentContainerSize()
+                            if (liveW > 0 && liveH > 0) {
+                                lastSentContainerW = liveW
+                                lastSentContainerH = liveH
+                                sessionStore.setPortrait(liveH >= liveW)
+                            }
+                            syncVirtualOrientationForSlotIfNeeded(hostId)
                             applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
                             syncNdkVideoConfig(colorMode = colorMode)
                             videoDecodeRoute.activeSurface?.takeIf { it.isValid }?.let { surface ->

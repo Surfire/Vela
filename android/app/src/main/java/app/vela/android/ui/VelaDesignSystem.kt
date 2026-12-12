@@ -482,6 +482,27 @@ object VelaIcons {
         }
     }
 
+    val RotateScreen: ImageVector by lazy {
+        icon("RotateScreen") {
+            path(stroke = stroke, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                // Tilted device frame
+                moveTo(10.5f, 4.5f)
+                lineTo(19.5f, 13.5f)
+                lineTo(13.5f, 19.5f)
+                lineTo(4.5f, 10.5f)
+                close()
+                // Upper-right rotation arc + arrowhead
+                moveTo(15.5f, 3.8f)
+                arcTo(8.5f, 8.5f, 0f, false, true, 20.2f, 8.5f)
+                moveTo(18.2f, 8.5f); lineTo(20.6f, 8.5f); lineTo(20.6f, 6.1f)
+                // Lower-left rotation arc + arrowhead
+                moveTo(8.5f, 20.2f)
+                arcTo(8.5f, 8.5f, 0f, false, true, 3.8f, 15.5f)
+                moveTo(5.8f, 15.5f); lineTo(3.4f, 15.5f); lineTo(3.4f, 17.9f)
+            }
+        }
+    }
+
     val Refresh: ImageVector by lazy {
         icon("Refresh") {
             path(stroke = stroke, strokeLineWidth = 1.8f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {

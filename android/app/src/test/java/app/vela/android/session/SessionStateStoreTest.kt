@@ -413,4 +413,53 @@ class SessionStateStoreTest {
         )
         assertFalse(coord.isBlockingInput)
     }
+
+    @Test
+    fun orientationModeSupportsManualPortraitOverrideAndTrueLockReturnToAuto() {
+        val store = SessionStateStore()
+        store.initialize(
+            hostId = "mac-1",
+            hostName = "MacBook Pro",
+            hostOs = "macos",
+            directTouchMode = false,
+            remoteAudioEnabled = true,
+            preferredRefreshHz = 120,
+            displayPlacement = "right",
+            clientCursorEnabled = true,
+            videoColorMode = "auto",
+            swapCtrlAndCmd = false,
+            sessionAutoAcceptFiles = false,
+            telemetryHudEnabled = false,
+            isPortrait = false
+        )
+        assertEquals(SessionOrientationMode.AUTO, store.current.orientationMode)
+        assertFalse(store.current.orientationLocked)
+
+        // 1. From landscape tablet -> tap "转竖屏": forces portrait WITHOUT blocking host sync!
+        val forcedPortrait = store.rotateToOppositeOrientation()
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, forcedPortrait)
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, store.current.orientationMode)
+        assertFalse("Manual portrait switch must allow host SetOrientation sync", store.current.orientationLocked)
+
+        // Container actually rotates to portrait -> tapping rotate again flips to FORCE_LANDSCAPE
+        store.setPortrait(true)
+        val forcedLandscape = store.rotateToOppositeOrientation()
+        assertEquals(SessionOrientationMode.FORCE_LANDSCAPE, forcedLandscape)
+        assertFalse(store.current.orientationLocked)
+
+        // 2. Tapping lock tile while in manual override ("跟随系统") returns cleanly to AUTO
+        assertFalse(store.toggleOrientationLocked())
+        assertEquals(SessionOrientationMode.AUTO, store.current.orientationMode)
+        assertFalse(store.current.orientationLocked)
+
+        // 3. Tapping lock tile while in AUTO locks BOTH Android & host sync
+        assertTrue(store.toggleOrientationLocked())
+        assertEquals(SessionOrientationMode.LOCKED, store.current.orientationMode)
+        assertTrue(store.current.orientationLocked)
+
+        // 4. Tapping rotate while locked breaks lock so deliberate portrait/landscape switch still works
+        store.setPortrait(false)
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, store.rotateToOppositeOrientation())
+        assertFalse(store.current.orientationLocked)
+    }
 }

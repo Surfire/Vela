@@ -76,6 +76,7 @@ import app.vela.android.session.AxInspectSnapshot
 import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionHostSummary
+import app.vela.android.session.SessionOrientationMode
 import app.vela.android.session.SessionStreamHealthClassifier
 import app.vela.android.session.SessionUiState
 import app.vela.android.session.StreamHealthKind
@@ -895,6 +896,7 @@ fun SessionMoreSheetContent(
     onToggleTelemetryHud: (Boolean) -> Unit,
     onInspectAxCenter: () -> Unit,
     onSendFileToHost: () -> Unit,
+    onRotateOrientation: () -> Unit = {},
     onToggleOrientationLock: () -> Unit,
     onReturnAllWindows: () -> Unit,
     onDisconnect: () -> Unit
@@ -1149,7 +1151,15 @@ fun SessionMoreSheetContent(
             }
         }
 
-        // 4. Control-Center Quick Action Tiles (high-frequency daily controls in 1 crisp row)
+        // 4. Control-Center Quick Action Tiles (high-frequency daily controls in 1 crisp 4-tile row)
+        val isManualRotation = uiState.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
+            uiState.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
+        val orientationLockLabel = when (uiState.orientationMode) {
+            SessionOrientationMode.AUTO -> "锁定方向"
+            SessionOrientationMode.LOCKED -> "已锁方向"
+            SessionOrientationMode.FORCE_PORTRAIT,
+            SessionOrientationMode.FORCE_LANDSCAPE -> "跟随系统"
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1162,9 +1172,16 @@ fun SessionMoreSheetContent(
                 modifier = Modifier.weight(1f)
             )
             SessionQuickActionTile(
+                icon = VelaIcons.RotateScreen,
+                label = if (uiState.isPortrait) "转横屏" else "转竖屏",
+                active = isManualRotation,
+                onClick = onRotateOrientation,
+                modifier = Modifier.weight(1f)
+            )
+            SessionQuickActionTile(
                 icon = VelaIcons.Lock,
-                label = if (uiState.orientationLocked) "已锁方向" else "锁定方向",
-                active = uiState.orientationLocked,
+                label = orientationLockLabel,
+                active = uiState.orientationMode != SessionOrientationMode.AUTO,
                 onClick = onToggleOrientationLock,
                 modifier = Modifier.weight(1f)
             )
@@ -1176,19 +1193,10 @@ fun SessionMoreSheetContent(
                 onClick = onSendFileToHost,
                 modifier = Modifier.weight(1f)
             )
-            if (hasPulledWindows) {
-                SessionQuickActionTile(
-                    icon = VelaIcons.ReturnWindows,
-                    label = "窗口归位",
-                    active = false,
-                    onClick = onReturnAllWindows,
-                    modifier = Modifier.weight(1f)
-                )
-            }
         }
 
-        // Narrow-screen / compact-dock overflow row so Voice, Windows, and Shortcuts remain 1 tap away
-        if (isNarrowScreen || hasSwitcherTargets) {
+        // Narrow-screen / compact-dock / pulled-windows overflow row
+        if (isNarrowScreen || hasSwitcherTargets || hasPulledWindows) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1209,13 +1217,24 @@ fun SessionMoreSheetContent(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                SessionQuickActionTile(
-                    icon = VelaIcons.CommandKey,
-                    label = if (uiState.showShortcutStrip) "收起快捷键" else "快捷键栏",
-                    active = uiState.showShortcutStrip,
-                    onClick = onToggleShortcutStrip,
-                    modifier = Modifier.weight(1f)
-                )
+                if (hasPulledWindows) {
+                    SessionQuickActionTile(
+                        icon = VelaIcons.ReturnWindows,
+                        label = "窗口归位",
+                        active = false,
+                        onClick = onReturnAllWindows,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (isNarrowScreen || hasSwitcherTargets) {
+                    SessionQuickActionTile(
+                        icon = VelaIcons.CommandKey,
+                        label = if (uiState.showShortcutStrip) "收起快捷键" else "快捷键栏",
+                        active = uiState.showShortcutStrip,
+                        onClick = onToggleShortcutStrip,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
