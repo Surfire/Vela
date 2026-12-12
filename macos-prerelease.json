@@ -1,0 +1,8 @@
+{
+  "version": "0.6.2-rc.3",
+  "build": "9",
+  "sha256": "65c2fd3116543a57bd4cedc1e67d279a7d8c0fdcfab019e3fca1dd70912b2eba",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.6.2-rc.3/Vela-macos-arm64.zip",
+  "notes": "Vela v0.6.2-rc.3 (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 10+ arm64)",
+  "min_macos": "15.0"
+}

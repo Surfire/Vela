@@ -1,0 +1,8 @@
+{
+  "version": "0.6.1",
+  "version_code": 8,
+  "sha256": "689d23595565177dfc9182e09312a262ea21564b8f15a31a516e366d743c09f9",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-android-arm64.apk",
+  "notes": "Vela v0.6.1 (Android 10+ arm64-v8a)",
+  "min_sdk": 29
+}

@@ -1,0 +1,9 @@
+{
+  "version": "0.6.1",
+  "build": "13",
+  "url": "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-0.6.1-win64-setup.exe",
+  "sha256": "7cdcc9690eaef35fe8c8f2478f3058715862cdcf7669981092c133fd527bfc39",
+  "size": 7271816,
+  "notes": "Vela v0.6.1 (Windows 10/11 x64 Native Host)",
+  "min_windows": "10.0.19041"
+}
