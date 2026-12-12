@@ -1105,18 +1105,33 @@ class SessionActivity : FragmentActivity() {
         connectAdditionalHost(savedHost)
     }
 
-    private fun switchToExistingHost(targetHostId: String) {
-        if (sessionHub.isActive(targetHostId)) return
+    private fun switchToExistingHost(targetHostId: String, targetDisplayId: String? = null) {
+        val requestedDisplayId = targetDisplayId?.trim()?.takeIf { it.isNotEmpty() }
+        if (sessionHub.isActive(targetHostId)) {
+            if (requestedDisplayId != null) {
+                selectDisplayTarget(requestedDisplayId)
+            }
+            return
+        }
         val outgoingHostId = sessionHub.activeHostId
         val outgoingDisplayId = sessionHub.activeSlot?.activeDisplayId.orEmpty()
         captureActiveSurfacePreviewAsync(outgoingHostId, outgoingDisplayId)
 
         val targetSlot = sessionHub.getSlot(targetHostId) ?: return
-        val targetDisplayKey = targetSlot.activeDisplayId.takeIf { it.isNotBlank() }?.let {
+        val effectiveTargetDisplayId = requestedDisplayId ?: targetSlot.activeDisplayId
+        val targetDisplayKey = effectiveTargetDisplayId.takeIf { it.isNotBlank() }?.let {
             "display:$targetHostId:$it"
+        }
+        val targetDisplayLabel = effectiveTargetDisplayId.takeIf { it.isNotBlank() }?.let { dispId ->
+            targetSlot.displays.firstOrNull { it.id == dispId }?.displayLabel
         }
         val outgoingFallbackKey = outgoingHostId?.takeIf { it.isNotBlank() }?.let { outId ->
             outgoingDisplayId.takeIf { it.isNotBlank() }?.let { "display:$outId:$it" } ?: "host:$outId"
+        }
+        val transitionLabel = if (requestedDisplayId != null && !targetDisplayLabel.isNullOrBlank()) {
+            "正在切换到 ${targetSlot.spec.hostName} · $targetDisplayLabel"
+        } else {
+            "正在切换到 ${targetSlot.spec.hostName}"
         }
         val switchToken = armSwitchTransitionPreview(
             targetHostId = targetHostId,
@@ -1125,18 +1140,39 @@ class SessionActivity : FragmentActivity() {
             primaryKey = targetDisplayKey ?: "host:$targetHostId",
             fallbackKey = "host:$targetHostId",
             outgoingFallbackKey = outgoingFallbackKey,
-            transitionLabel = "正在切换到 ${targetSlot.spec.hostName}"
+            transitionLabel = transitionLabel
         )
 
         val liveSurface = videoDecodeRoute.activeSurface?.takeIf { it.isValid }
+        val desiredVirtual = currentVirtualOrientationSpec()
+        val locked = sessionStore.current.orientationLocked
         prepareOutgoingActiveHostForSwitch()
-        val result = sessionHub.switchToHost(targetHostId = targetHostId, currentSurface = liveSurface) ?: run {
+        val result = sessionHub.switchToHost(
+            targetHostId = targetHostId,
+            currentSurface = liveSurface,
+            targetDisplayId = requestedDisplayId,
+            desiredVirtualSpec = desiredVirtual,
+            orientationLocked = locked
+        ) ?: run {
             clearSwitchTransitionPreview(expectedToken = switchToken)
             return
         }
         val incoming = result.activeSlot
         syncActiveHostFieldsFromSlot(incoming)
         projectSlotToSessionStore(incoming)
+        if (result.switchedDisplayTarget != null) {
+            if (result.switchedDisplayTarget == "virtual" && !locked) {
+                lastSentDisplayW = desiredVirtual.pixelWidth
+                lastSentDisplayH = desiredVirtual.pixelHeight
+                lastSentPortrait = desiredVirtual.isPortrait
+                sessionStore.setPortrait(desiredVirtual.isPortrait)
+            }
+            persistHostMetadataAsync(
+                hostId = incoming.hostId,
+                preferredDisplayTarget = result.switchedDisplayTarget,
+                lastDisplayName = targetDisplayLabel ?: result.switchedDisplayTarget
+            )
+        }
         audioPlayer?.setMuted(!incoming.audioEnabled)
         if (incoming.isConnected) {
             if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
@@ -1171,7 +1207,12 @@ class SessionActivity : FragmentActivity() {
         refreshHostSummaries()
         updateForegroundServiceNotification()
         ensureStandbyKeepaliveLoop()
-        showAmbientBadge("已切换 · ${incoming.spec.hostName}", 1200L)
+        val ambientLabel = if (result.switchedDisplayTarget != null && !targetDisplayLabel.isNullOrBlank()) {
+            "已切换 · ${incoming.spec.hostName} · $targetDisplayLabel"
+        } else {
+            "已切换 · ${incoming.spec.hostName}"
+        }
+        showAmbientBadge(ambientLabel, 1200L)
     }
 
     private fun connectAdditionalHost(savedHost: SavedVelaHost) {
@@ -3343,9 +3384,13 @@ class SessionActivity : FragmentActivity() {
                 showTapQuickSwitcher = false
                 switchOrConnectHost(targetHostId)
             },
-            onQuickSwitchDisplay = { targetDisplayId ->
+            onQuickSwitchDisplay = { targetHostId, targetDisplayId ->
                 showTapQuickSwitcher = false
-                selectDisplayTarget(targetDisplayId)
+                if (targetHostId.isBlank() || sessionHub.isActive(targetHostId)) {
+                    selectDisplayTarget(targetDisplayId)
+                } else {
+                    switchToExistingHost(targetHostId, targetDisplayId = targetDisplayId)
+                }
             },
             onToggleDirectTouch = {
                 val next = sessionStore.toggleDirectTouchMode()
@@ -3439,6 +3484,14 @@ class SessionActivity : FragmentActivity() {
                 onSwitchHost = { targetHostId ->
                     sessionStore.setShowMoreSheet(false)
                     switchOrConnectHost(targetHostId)
+                },
+                onSelectHostDisplay = { targetHostId, targetDisplayId ->
+                    sessionStore.setShowMoreSheet(false)
+                    if (sessionHub.isActive(targetHostId)) {
+                        selectDisplayTarget(targetDisplayId)
+                    } else {
+                        switchToExistingHost(targetHostId, targetDisplayId = targetDisplayId)
+                    }
                 },
                 onDisconnectHost = { targetHostId ->
                     disconnectSingleHost(targetHostId)

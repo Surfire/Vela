@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -152,6 +153,7 @@ fun QuickSwitcherOverlay(
                                 isCardPortrait = isCardPortrait
                             )
                             Column(
+                                modifier = Modifier.widthIn(max = maxOf(cardW, 176.dp)),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -182,14 +184,16 @@ fun QuickSwitcherOverlay(
                                     fontWeight = FontWeight.SemiBold,
                                     color = VelaColors.TextPrimary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
                                 )
                                 Text(
                                     text = item.subtitle,
                                     fontSize = 11.5.sp,
                                     color = VelaColors.TextSecondary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
                                 )
                             }
                         }
@@ -440,6 +444,27 @@ private fun QuickSwitcherPreviewCard(
         is QuickSwitcherItem.DisplayItem -> item.displayKindTag
     }
     val orientationTag = if (isCardPortrait) "竖屏" else "横屏"
+    val topLeftPillText = when {
+        item is QuickSwitcherItem.DisplayItem && item.showHostPrefix ->
+            "${item.osShortTag} · ${item.displayKindTag}"
+        else -> "$badgeTag · $orientationTag"
+    }
+    val (cardStatusLabel, cardStatusColor) = when (item) {
+        is QuickSwitcherItem.HostItem -> when {
+            item.isActive -> "当前" to VelaColors.ConnectedGreen
+            item.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切" to VelaColors.AccentCyan
+            item.status == HostSlotStatus.CONNECTING || item.status == HostSlotStatus.HANDSHAKING ->
+                "连接中" to VelaColors.WarningAmber
+            item.status == HostSlotStatus.RECONNECTING -> "重连中" to VelaColors.WarningAmber
+            item.status == HostSlotStatus.DISCONNECTED -> "已断开" to VelaColors.DestructiveRed
+            else -> (if (interactiveTapMode) "点击连接" else "松手连接") to VelaColors.TextSecondary
+        }
+        is QuickSwitcherItem.DisplayItem -> when {
+            item.isActive -> "当前" to VelaColors.ConnectedGreen
+            item.hostStatus == HostSlotStatus.WARM_STANDBY -> "待机秒切" to VelaColors.AccentCyan
+            else -> (if (interactiveTapMode) "点击切换" else "可切换") to VelaColors.AccentCyan
+        }
+    }
 
     Surface(
         color = Color(0xFF0A0F14),
@@ -478,70 +503,60 @@ private fun QuickSwitcherPreviewCard(
                 )
             }
 
-            // Compact top-left glass header pill (status dot + OS/display tag + Portrait/Landscape cue)
-            Surface(
-                color = VelaColors.GlassPillHigh.copy(alpha = 0.86f),
-                shape = CircleShape,
-                border = BorderStroke(
-                    width = 0.75.dp,
-                    color = if (isFocused) VelaColors.AccentCyan.copy(alpha = 0.50f) else VelaColors.Hairline
-                ),
+            // Non-overlapping top glass header row (left: host/display badge, right: live status pill)
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(8.dp)
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                Surface(
+                    color = VelaColors.GlassPillHigh.copy(alpha = 0.86f),
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        width = 0.75.dp,
+                        color = if (isFocused) VelaColors.AccentCyan.copy(alpha = 0.50f) else VelaColors.Hairline
+                    ),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Text(
+                            text = topLeftPillText,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    color = VelaColors.GlassPillHigh.copy(alpha = 0.88f),
+                    shape = CircleShape,
+                    border = BorderStroke(0.75.dp, cardStatusColor.copy(alpha = 0.55f))
+                ) {
                     Text(
-                        text = "$badgeTag · $orientationTag",
+                        text = cardStatusLabel,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = VelaColors.TextPrimary
+                        color = cardStatusColor,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
-            }
-
-            // Explicit target-card status pill (top-right): shows active / standby / connecting / disconnected / switchable
-            val (cardStatusLabel, cardStatusColor) = when (item) {
-                is QuickSwitcherItem.HostItem -> when {
-                    item.isActive -> "当前" to VelaColors.ConnectedGreen
-                    item.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切" to VelaColors.AccentCyan
-                    item.status == HostSlotStatus.CONNECTING || item.status == HostSlotStatus.HANDSHAKING ->
-                        "连接中" to VelaColors.WarningAmber
-                    item.status == HostSlotStatus.RECONNECTING -> "重连中" to VelaColors.WarningAmber
-                    item.status == HostSlotStatus.DISCONNECTED -> "已断开" to VelaColors.DestructiveRed
-                    else -> (if (interactiveTapMode) "点击连接" else "松手连接") to VelaColors.TextSecondary
-                }
-                is QuickSwitcherItem.DisplayItem -> if (item.isActive) {
-                    "当前" to VelaColors.ConnectedGreen
-                } else {
-                    (if (interactiveTapMode) "点击切换" else "可切换") to VelaColors.AccentCyan
-                }
-            }
-            Surface(
-                color = VelaColors.GlassPillHigh.copy(alpha = 0.88f),
-                shape = CircleShape,
-                border = BorderStroke(0.75.dp, cardStatusColor.copy(alpha = 0.55f)),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-            ) {
-                Text(
-                    text = cardStatusLabel,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = cardStatusColor,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                )
             }
         }
     }

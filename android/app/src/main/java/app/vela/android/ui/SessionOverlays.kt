@@ -881,6 +881,7 @@ fun SessionMoreSheetContent(
     onOpenWindowsOverview: () -> Unit = {},
     onToggleShortcutStrip: () -> Unit = {},
     onSwitchHost: (hostId: String) -> Unit = {},
+    onSelectHostDisplay: (hostId: String, displayId: String) -> Unit = { _, _ -> },
     onDisconnectHost: (hostId: String) -> Unit = {},
     onConnectOtherHost: () -> Unit = {},
     onSelectDisplayTarget: (targetId: String) -> Unit = {},
@@ -901,7 +902,7 @@ fun SessionMoreSheetContent(
     val hasPulledWindows = windowsList.any { it.onVirtual }
     val showMultiHostCard = shouldShowMultiHostSwitcherCard(uiState.connectedHosts)
     val showDisplayPlacement = shouldShowDisplayPlacementInMoreSheet(uiState)
-    val hasSwitcherTargets = uiState.connectedHosts.size > 1 || (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.size > 1)
+    val hasSwitcherTargets = buildQuickSwitcherItems(uiState).size > 1
     val isNarrowScreen = LocalConfiguration.current.screenWidthDp < 380
     val resolvedTargetHz = VelaAppPrefs.resolveTargetRefreshHz(uiState.preferredRefreshHz, maxPanelRefreshHz).let {
         if (uiState.thermalThrottled) minOf(it, 60) else it
@@ -1113,6 +1114,7 @@ fun SessionMoreSheetContent(
             SessionMultiHostSwitcherCard(
                 hosts = uiState.connectedHosts,
                 onSelectHost = onSwitchHost,
+                onSelectHostDisplay = onSelectHostDisplay,
                 onDisconnectHost = onDisconnectHost,
                 onConnectOtherHost = onConnectOtherHost
             )
@@ -1450,6 +1452,7 @@ private fun SessionQuickActionTile(
 private fun SessionMultiHostSwitcherCard(
     hosts: List<SessionHostSummary>,
     onSelectHost: (String) -> Unit,
+    onSelectHostDisplay: (hostId: String, displayId: String) -> Unit = { _, _ -> },
     onDisconnectHost: (String) -> Unit,
     onConnectOtherHost: () -> Unit
 ) {
@@ -1502,8 +1505,19 @@ private fun SessionMultiHostSwitcherCard(
                             VelaColors.WarningAmber
                         else -> VelaColors.TextTertiary
                     }
+                    val standbyDisplays = if (!host.isActive &&
+                        host.status == HostSlotStatus.WARM_STANDBY &&
+                        host.supportsV06Controls &&
+                        host.displays.size > 1
+                    ) {
+                        host.displays
+                    } else {
+                        emptyList()
+                    }
                     val statusLabel = when {
                         host.isActive -> "当前"
+                        host.status == HostSlotStatus.WARM_STANDBY && standbyDisplays.isNotEmpty() ->
+                            "待机 · 秒切 · ${standbyDisplays.size} 屏"
                         host.status == HostSlotStatus.WARM_STANDBY -> "待机 · 秒切"
                         host.status == HostSlotStatus.CONNECTING -> "连接中…"
                         host.status == HostSlotStatus.RECONNECTING -> "重连中…"
@@ -1531,69 +1545,112 @@ private fun SessionMultiHostSwitcherCard(
                             .clip(RoundedCornerShape(12.dp))
                             .clickable { onSelectHost(host.hostId) }
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(9.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.5.dp)
-                                    .background(dotColor, CircleShape)
-                            )
-                            Surface(
-                                color = VelaColors.ElevatedSurface,
-                                shape = RoundedCornerShape(6.dp),
-                                border = BorderStroke(0.75.dp, VelaColors.Hairline)
+                        Column {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp)
                             ) {
-                                Text(
-                                    text = osTag,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = VelaColors.TextSecondary,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                )
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = host.hostName,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VelaColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = statusLabel,
-                                    fontSize = 11.sp,
-                                    color = if (host.isActive || host.status == HostSlotStatus.WARM_STANDBY) {
-                                        VelaColors.AccentCyan
-                                    } else {
-                                        VelaColors.TextSecondary
-                                    },
-                                    maxLines = 1
-                                )
-                            }
-                            if (host.status != HostSlotStatus.SAVED) {
                                 Box(
                                     modifier = Modifier
-                                        .size(48.dp)
-                                        .clickable { onDisconnectHost(host.hostId) },
-                                    contentAlignment = Alignment.Center
+                                        .size(7.5.dp)
+                                        .background(dotColor, CircleShape)
+                                )
+                                Surface(
+                                    color = VelaColors.ElevatedSurface,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(0.75.dp, VelaColors.Hairline)
                                 ) {
+                                    Text(
+                                        text = osTag,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VelaColors.TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = host.hostName,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = VelaColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = statusLabel,
+                                        fontSize = 11.sp,
+                                        color = if (host.isActive || host.status == HostSlotStatus.WARM_STANDBY) {
+                                            VelaColors.AccentCyan
+                                        } else {
+                                            VelaColors.TextSecondary
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                                if (host.status != HostSlotStatus.SAVED) {
                                     Box(
                                         modifier = Modifier
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .background(VelaColors.ElevatedSurface),
+                                            .size(48.dp)
+                                            .clickable { onDisconnectHost(host.hostId) },
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(
-                                            imageVector = VelaIcons.CloseX,
-                                            contentDescription = "断开 ${host.hostName}",
-                                            tint = VelaColors.TextSecondary,
-                                            modifier = Modifier.size(13.dp)
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(VelaColors.ElevatedSurface),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = VelaIcons.CloseX,
+                                                contentDescription = "断开 ${host.hostName}",
+                                                tint = VelaColors.TextSecondary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (standbyDisplays.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(start = 11.dp, end = 11.dp, bottom = 9.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    standbyDisplays.forEach { display ->
+                                        val isLastActiveOnHost = display.id == host.activeDisplayId
+                                        Surface(
+                                            color = if (isLastActiveOnHost) {
+                                                VelaColors.AccentCyan.copy(alpha = 0.16f)
+                                            } else {
+                                                VelaColors.ElevatedSurface.copy(alpha = 0.85f)
+                                            },
+                                            shape = RoundedCornerShape(9.dp),
+                                            border = BorderStroke(
+                                                width = 0.75.dp,
+                                                color = if (isLastActiveOnHost) {
+                                                    VelaColors.AccentCyan.copy(alpha = 0.45f)
+                                                } else {
+                                                    VelaColors.Hairline
+                                                }
+                                            ),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .clickable { onSelectHostDisplay(host.hostId, display.id) }
+                                        ) {
+                                            Text(
+                                                text = display.displayLabel,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isLastActiveOnHost) VelaColors.AccentCyan else VelaColors.TextPrimary,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }

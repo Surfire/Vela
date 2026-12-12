@@ -177,7 +177,8 @@ class HostSessionSlot<S : Any>(
         isActive = hostId == activeHostId,
         rttMs = rttMs,
         activeDisplayId = activeDisplayId,
-        supportsV06Controls = supportsV06Controls
+        supportsV06Controls = supportsV06Controls,
+        displays = if (isConnected && supportsV06Controls) displays else emptyList()
     )
 }
 
@@ -200,7 +201,8 @@ data class HostSwitchResult<S : Any>(
     val previousHostId: String?,
     val activeHostId: String,
     val activeSlot: HostSessionSlot<S>,
-    val attachedNdkSurface: Boolean
+    val attachedNdkSurface: Boolean,
+    val switchedDisplayTarget: String? = null
 )
 
 /**
@@ -349,6 +351,8 @@ class MultiHostSessionHub<S : Any>(
         slot.helloAcked = false
         slot.hasFirstFrame = false
         slot.supportsV06Controls = false
+        slot.displays = emptyList()
+        slot.activeDisplayId = ""
         slot.videoPausedByStandby = false
         slot.hostAudioSupported = false
         slot.hostFileTransferSupported = false
@@ -670,17 +674,36 @@ class MultiHostSessionHub<S : Any>(
      */
     fun switchToHost(
         targetHostId: String,
-        currentSurface: S? = null
+        currentSurface: S? = null,
+        targetDisplayId: String? = null,
+        desiredVirtualSpec: VirtualDisplayOrientationSpec? = null,
+        orientationLocked: Boolean = false
     ): HostSwitchResult<S>? {
         val target = slots[targetHostId] ?: return null
+        val cleanTargetDisplay = targetDisplayId?.trim()?.takeIf { it.isNotEmpty() }
         val previousId = activeHostId
         if (previousId == targetHostId) {
+            var switchedDisplayTarget: String? = null
+            if (cleanTargetDisplay != null &&
+                target.supportsV06Controls &&
+                target.isConnected &&
+                cleanTargetDisplay != target.activeDisplayId &&
+                requestDisplayTarget(
+                    hostId = targetHostId,
+                    targetId = cleanTargetDisplay,
+                    desiredVirtualSpec = desiredVirtualSpec,
+                    orientationLocked = orientationLocked
+                )
+            ) {
+                switchedDisplayTarget = cleanTargetDisplay
+            }
             return HostSwitchResult(
                 switched = false,
                 previousHostId = previousId,
                 activeHostId = targetHostId,
                 activeSlot = target,
-                attachedNdkSurface = target.surfaceAttached
+                attachedNdkSurface = target.surfaceAttached,
+                switchedDisplayTarget = switchedDisplayTarget
             )
         }
 
@@ -691,11 +714,31 @@ class MultiHostSessionHub<S : Any>(
 
         activeHostId = targetHostId
         var attached = false
+        var switchedDisplayTarget: String? = null
         if (target.isConnected) {
             target.status = HostSlotStatus.ACTIVE
             if (currentSurface != null && isSurfaceValid(currentSurface)) {
                 attached = target.transport.attachVideoSurface(currentSurface)
                 target.surfaceAttached = attached
+            }
+            if (cleanTargetDisplay != null &&
+                target.supportsV06Controls &&
+                cleanTargetDisplay != target.activeDisplayId
+            ) {
+                if (cleanTargetDisplay == "virtual" && desiredVirtualSpec != null && !orientationLocked) {
+                    syncVirtualOrientationIfNeeded(
+                        hostId = targetHostId,
+                        desiredSpec = desiredVirtualSpec,
+                        targetDisplayId = "virtual",
+                        orientationLocked = false
+                    )
+                }
+                target.spec = target.spec.copy(preferredDisplayTarget = cleanTargetDisplay)
+                target.preferredDisplayTargetApplied = true
+                if (target.transport.sendDisplayTarget(cleanTargetDisplay)) {
+                    target.activeDisplayId = cleanTargetDisplay
+                    switchedDisplayTarget = cleanTargetDisplay
+                }
             }
             val resumedFromStandby = if (target.supportsV06Controls && target.videoPausedByStandby) {
                 target.transport.sendVideoStreamControl(paused = false)
@@ -706,17 +749,23 @@ class MultiHostSessionHub<S : Any>(
             }
             if (!target.supportsV06Controls) {
                 target.transport.requestKeyframe()
-            } else if (!resumedFromStandby) {
+            } else if (!resumedFromStandby && switchedDisplayTarget == null) {
                 target.transport.requestKeyframe()
             }
             if (target.hostAudioSupported) {
                 target.transport.sendAudioControl(target.audioEnabled)
             }
-        } else if (target.canAttachSurface && currentSurface != null && isSurfaceValid(currentSurface)) {
-            // Transport is up and handshaking: pre-attach surface so frame #0 IDR is never
-            // dropped, while sending zero control packets before `HelloAck`.
-            attached = target.transport.attachVideoSurface(currentSurface)
-            target.surfaceAttached = attached
+        } else {
+            if (cleanTargetDisplay != null) {
+                target.spec = target.spec.copy(preferredDisplayTarget = cleanTargetDisplay)
+                target.preferredDisplayTargetApplied = false
+            }
+            if (target.canAttachSurface && currentSurface != null && isSurfaceValid(currentSurface)) {
+                // Transport is up and handshaking: pre-attach surface so frame #0 IDR is never
+                // dropped, while sending zero control packets before `HelloAck`.
+                attached = target.transport.attachVideoSurface(currentSurface)
+                target.surfaceAttached = attached
+            }
         }
 
         return HostSwitchResult(
@@ -724,7 +773,8 @@ class MultiHostSessionHub<S : Any>(
             previousHostId = previousId,
             activeHostId = targetHostId,
             activeSlot = target,
-            attachedNdkSurface = attached
+            attachedNdkSurface = attached,
+            switchedDisplayTarget = switchedDisplayTarget
         )
     }
 
@@ -771,6 +821,8 @@ class MultiHostSessionHub<S : Any>(
         slot.helloAcked = false
         slot.hasFirstFrame = false
         slot.supportsV06Controls = false
+        slot.displays = emptyList()
+        slot.activeDisplayId = ""
         slot.videoPausedByStandby = false
         slot.hostAudioSupported = false
         slot.hostFileTransferSupported = false

@@ -127,7 +127,7 @@ fun BoxScope.SessionBottomDockBar(
     onQuickSwitcherOpened: () -> Unit = {},
     onCollapsedHandleAnchorCommitted: (DockHandleAnchor) -> Unit = {},
     onQuickSwitchHost: (hostId: String) -> Unit = {},
-    onQuickSwitchDisplay: (displayId: String) -> Unit = {},
+    onQuickSwitchDisplay: (hostId: String, displayId: String) -> Unit = { _, _ -> },
     onToggleDirectTouch: () -> Unit,
     onShowKeyboard: () -> Unit,
     onToggleVoice: () -> Unit,
@@ -162,7 +162,7 @@ fun BoxScope.SessionBottomDockBar(
     val latestOnSelectSwitcherItem by rememberUpdatedState<(QuickSwitcherItem) -> Unit> { picked ->
         when (picked) {
             is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
-            is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.displayId)
+            is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.hostId, picked.displayId)
         }
     }
 
@@ -642,7 +642,7 @@ fun BoxScope.SessionBottomDockBar(
         onSelectSwitcherItem = { picked ->
             when (picked) {
                 is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
-                is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.displayId)
+                is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.hostId, picked.displayId)
             }
         },
         modifier = Modifier.fillMaxSize()
