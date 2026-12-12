@@ -4794,4 +4794,67 @@ final class VelaHostCoreTests: XCTestCase {
             bufferWidth: 0, bufferHeight: 0, expectedWidth: 1056, expectedHeight: 2240
         ))
     }
+
+    func testVelaUpdaterDomesticWatchdogAndMirrorCandidateRanking() {
+        XCTAssertTrue(VelaUpdater.isChinaNetworkHint(regionIdentifier: "CN", timeZoneIdentifier: "UTC"))
+        XCTAssertTrue(VelaUpdater.isChinaNetworkHint(regionIdentifier: "US", timeZoneIdentifier: "Asia/Shanghai"))
+        XCTAssertFalse(VelaUpdater.isChinaNetworkHint(regionIdentifier: "US", timeZoneIdentifier: "America/Los_Angeles"))
+
+        var wd = VelaDownloadSpeedWatchdog(
+            startedAt: 100.0,
+            minThroughputBytesPerSec: 100 * 1024,
+            warmupSeconds: 4.0,
+            stallTimeoutSeconds: 6.0,
+            enforceMinThroughput: true
+        )
+        // Warmup grace period allows initial slow bytes.
+        XCTAssertNil(wd.onChunk(now: 102.0, bytesRead: 60 * 1024))
+        // After warmup, 90 KB in 4.5s (20 KB/s < 100 KB/s) triggers abort.
+        let slowReason = wd.onChunk(now: 104.5, bytesRead: 30 * 1024)
+        XCTAssertNotNil(slowReason)
+        XCTAssertTrue(slowReason?.contains("速度过慢") == true)
+
+        // Final candidate disables low-speed cutoff, only tripping on full stall.
+        var lastWd = VelaDownloadSpeedWatchdog(
+            startedAt: 100.0,
+            minThroughputBytesPerSec: 100 * 1024,
+            warmupSeconds: 4.0,
+            stallTimeoutSeconds: 6.0,
+            enforceMinThroughput: false
+        )
+        XCTAssertNil(lastWd.onChunk(now: 105.0, bytesRead: 20 * 1024))
+        XCTAssertNil(lastWd.evaluate(now: 110.5))
+        XCTAssertNotNil(lastWd.evaluate(now: 111.2))
+
+        let releaseURL = URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.2-rc.1/VelaHost-0.6.2-rc.1.zip")!
+        let mirrors = ["https://gh-proxy.org/", "https://ghfast.top/", "https://hk.gh-proxy.com/"]
+        let cnOrder = VelaUpdater.buildDownloadCandidates(
+            releaseURL: releaseURL,
+            mirrors: mirrors,
+            preferMirrors: true,
+            lastFastestMirror: "https://ghfast.top/"
+        )
+        XCTAssertEqual(cnOrder.map(\.id), ["https://ghfast.top/", "https://gh-proxy.org/", "https://hk.gh-proxy.com/", "direct"])
+
+        let switched = VelaUpdater.buildDownloadCandidates(
+            releaseURL: releaseURL,
+            mirrors: mirrors,
+            preferMirrors: true,
+            lastFastestMirror: "https://ghfast.top/",
+            excludeSourceIds: ["https://ghfast.top/"]
+        )
+        XCTAssertEqual(switched.map(\.id), ["https://gh-proxy.org/", "https://hk.gh-proxy.com/", "direct"])
+
+        let ranked = VelaUpdater.rankCandidatesWithProbeScores(
+            cnOrder,
+            scores: [
+                "https://gh-proxy.org/": VelaProbeScore(candidateId: "https://gh-proxy.org/", bytesPerSecond: 160_000, elapsedSeconds: 0.4),
+                "https://hk.gh-proxy.com/": VelaProbeScore(candidateId: "https://hk.gh-proxy.com/", bytesPerSecond: 310_000, elapsedSeconds: 0.2),
+            ],
+            failedProbeIds: ["direct"]
+        )
+        XCTAssertEqual(ranked.map(\.id), ["https://hk.gh-proxy.com/", "https://gh-proxy.org/", "https://ghfast.top/", "direct"])
+        XCTAssertEqual(VelaUpdater.formatTransferSpeed(260 * 1024), "260 KB/s")
+        XCTAssertEqual(VelaUpdater.formatTransferSpeed(1536 * 1024), "1.5 MB/s")
+    }
 }

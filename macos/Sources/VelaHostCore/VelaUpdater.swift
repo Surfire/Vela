@@ -223,9 +223,158 @@ public struct VelaUpdateCheckResult: Equatable, Sendable {
 public struct VelaUpdateError: LocalizedError, Sendable {
     public let errorDescription: String?
     public let isSecurityFailure: Bool
-    public init(_ message: String, isSecurityFailure: Bool = false) {
+    public let isSlowSource: Bool
+    public init(_ message: String, isSecurityFailure: Bool = false, isSlowSource: Bool = false) {
         self.errorDescription = message
         self.isSecurityFailure = isSecurityFailure
+        self.isSlowSource = isSlowSource
+    }
+}
+
+public struct VelaDownloadProgress: Equatable, Sendable {
+    public let fraction: Double?
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Int64
+    public let sourceId: String
+    public let sourceLabel: String
+
+    public init(
+        fraction: Double?,
+        downloadedBytes: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Int64,
+        sourceId: String,
+        sourceLabel: String
+    ) {
+        self.fraction = fraction
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.bytesPerSecond = bytesPerSecond
+        self.sourceId = sourceId
+        self.sourceLabel = sourceLabel
+    }
+
+    public func formatStatusLine() -> String {
+        if sourceLabel.isEmpty {
+            return "正在测速优选下载节点…"
+        }
+        var parts = [sourceLabel]
+        if bytesPerSecond > 0 {
+            parts.append(VelaUpdater.formatTransferSpeed(bytesPerSecond))
+        } else if downloadedBytes == 0 {
+            parts.append("连接中…")
+        }
+        if totalBytes > 0 {
+            let pct = Int(min(100, max(0, (Double(downloadedBytes) / Double(totalBytes)) * 100.0)))
+            parts.append("\(pct)%")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct VelaDownloadSpeedWatchdog: Sendable {
+    public let startedAt: Double
+    public let minThroughputBytesPerSec: Int64
+    public let warmupSeconds: Double
+    public let stallTimeoutSeconds: Double
+    public let windowResetSeconds: Double
+    public let enforceMinThroughput: Bool
+
+    private var lastByteAt: Double
+    private var windowStartAt: Double
+    private var windowBytes: Int64 = 0
+    private var totalBytes: Int64 = 0
+
+    public init(
+        startedAt: Double,
+        minThroughputBytesPerSec: Int64 = VelaUpdater.minDownloadBytesPerSec,
+        warmupSeconds: Double = VelaUpdater.speedWarmupSeconds,
+        stallTimeoutSeconds: Double = VelaUpdater.stallTimeoutSeconds,
+        windowResetSeconds: Double = VelaUpdater.speedWindowSeconds,
+        enforceMinThroughput: Bool = true
+    ) {
+        self.startedAt = startedAt
+        self.minThroughputBytesPerSec = minThroughputBytesPerSec
+        self.warmupSeconds = warmupSeconds
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.windowResetSeconds = windowResetSeconds
+        self.enforceMinThroughput = enforceMinThroughput
+        self.lastByteAt = startedAt
+        self.windowStartAt = startedAt
+    }
+
+    public mutating func onChunk(now: Double, bytesRead: Int) -> String? {
+        if bytesRead > 0 {
+            lastByteAt = now
+            totalBytes += Int64(bytesRead)
+            windowBytes += Int64(bytesRead)
+        }
+        return evaluate(now: now)
+    }
+
+    public mutating func evaluate(now: Double) -> String? {
+        let stalled = max(0.0, now - lastByteAt)
+        if stalled >= stallTimeoutSeconds {
+            return "下载停滞超过 \(Int(stallTimeoutSeconds))s"
+        }
+        guard enforceMinThroughput else { return nil }
+        let elapsedTotal = max(0.0, now - startedAt)
+        guard elapsedTotal >= warmupSeconds else { return nil }
+
+        let windowElapsed = max(0.001, now - windowStartAt)
+        if windowElapsed >= warmupSeconds {
+            let rate = Int64(Double(windowBytes) / windowElapsed)
+            if rate < minThroughputBytesPerSec {
+                return "下载速度过慢 (\(VelaUpdater.formatTransferSpeed(rate)))"
+            }
+            if windowElapsed >= windowResetSeconds {
+                let halfWarmup = warmupSeconds * 0.5
+                windowStartAt = now - halfWarmup
+                windowBytes = Int64(Double(rate) * halfWarmup)
+            }
+        }
+        return nil
+    }
+
+    public func currentBytesPerSecond(now: Double) -> Int64 {
+        let windowElapsed = now - windowStartAt
+        if windowBytes > 0 && windowElapsed >= 0.3 {
+            return Int64(Double(windowBytes) / windowElapsed)
+        }
+        let totalElapsed = now - startedAt
+        if totalBytes > 0 && totalElapsed >= 0.3 {
+            return Int64(Double(totalBytes) / totalElapsed)
+        }
+        return 0
+    }
+}
+
+public struct VelaDownloadCandidate: Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let url: URL
+    public let isDirect: Bool
+    public let mirrorPrefix: String?
+
+    public init(id: String, label: String, url: URL, isDirect: Bool, mirrorPrefix: String?) {
+        self.id = id
+        self.label = label
+        self.url = url
+        self.isDirect = isDirect
+        self.mirrorPrefix = mirrorPrefix
+    }
+}
+
+public struct VelaProbeScore: Equatable, Sendable {
+    public let candidateId: String
+    public let bytesPerSecond: Int64
+    public let elapsedSeconds: Double
+
+    public init(candidateId: String, bytesPerSecond: Int64, elapsedSeconds: Double) {
+        self.candidateId = candidateId
+        self.bytesPerSecond = bytesPerSecond
+        self.elapsedSeconds = elapsedSeconds
     }
 }
 
@@ -473,9 +622,62 @@ public final class VelaUpdater: Sendable {
     private static let mirrorsByteLimit = 64 * 1024
     private static let signatureByteLimit = 1024
     private static let releasesByteLimit = 1024 * 1024
+    public static let directProbeTimeout: TimeInterval = 5.0
+    public static let cdnProbeTimeout: TimeInterval = 6.0
+    public static let probeRangeTimeout: TimeInterval = 3.5
+    public static let probeCollectGraceSeconds: TimeInterval = 0.9
+    public static let probeRangeBytes: Int = 65_536
+    public static let downloadRequestTimeout: TimeInterval = 8.0
+    public static let minDownloadBytesPerSec: Int64 = 100 * 1024
+    public static let speedWarmupSeconds: Double = 4.5
+    public static let stallTimeoutSeconds: Double = 6.5
+    public static let speedWindowSeconds: Double = 8.0
+    private static let mirrorCacheTTLSeconds: TimeInterval = 300
+    private static let chinaTimeZones: Set<String> = [
+        "Asia/Shanghai",
+        "Asia/Chongqing",
+        "Asia/Harbin",
+        "Asia/Urumqi",
+    ]
     private static let validationFlags = SecCSFlags(
         rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
     )
+
+    private final class RouteStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _lastDirectCheckSucceeded: Bool?
+        private var _lastFastestMirrorPrefix: String?
+        private var _cachedMirrors: [String]?
+        private var _cachedMirrorsAt: Date?
+
+        var lastDirectCheckSucceeded: Bool? {
+            get { lock.withLock { _lastDirectCheckSucceeded } }
+            set { lock.withLock { _lastDirectCheckSucceeded = newValue } }
+        }
+
+        var lastFastestMirrorPrefix: String? {
+            get { lock.withLock { _lastFastestMirrorPrefix } }
+            set { lock.withLock { _lastFastestMirrorPrefix = newValue } }
+        }
+
+        func validCachedMirrors(now: Date, ttl: TimeInterval) -> [String]? {
+            lock.withLock {
+                guard let mirrors = _cachedMirrors,
+                      let ts = _cachedMirrorsAt,
+                      now.timeIntervalSince(ts) < ttl else {
+                    return nil
+                }
+                return mirrors
+            }
+        }
+
+        func setCachedMirrors(_ mirrors: [String], at now: Date) {
+            lock.withLock {
+                _cachedMirrors = mirrors
+                _cachedMirrorsAt = now
+            }
+        }
+    }
 
     private struct GitHubReleaseEntry: Decodable {
         struct Asset: Decodable {
@@ -491,6 +693,7 @@ public final class VelaUpdater: Sendable {
 
     private let session: URLSession
     private let transport: VelaUpdateTransport
+    private let routeState = RouteStateBox()
     public let bundleURL: URL
 
     public init(bundleURL: URL = Bundle.main.bundleURL) {
@@ -499,9 +702,87 @@ public final class VelaUpdater: Sendable {
         self.transport = transport
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = Self.downloadRequestTimeout
         config.timeoutIntervalForResource = 300
         self.session = URLSession(configuration: config, delegate: transport, delegateQueue: nil)
+    }
+
+    public static func isChinaNetworkHint(
+        regionIdentifier: String? = Locale.current.region?.identifier,
+        timeZoneIdentifier: String = TimeZone.current.identifier
+    ) -> Bool {
+        if let region = regionIdentifier, region.caseInsensitiveCompare("CN") == .orderedSame {
+            return true
+        }
+        return chinaTimeZones.contains(timeZoneIdentifier)
+    }
+
+    public static func formatTransferSpeed(_ bytesPerSecond: Int64) -> String {
+        guard bytesPerSecond > 0 else { return "0 KB/s" }
+        if bytesPerSecond >= 1024 * 1024 {
+            return String(format: "%.1f MB/s", Double(bytesPerSecond) / (1024.0 * 1024.0))
+        }
+        return "\(max(1, bytesPerSecond / 1024)) KB/s"
+    }
+
+    public static func buildDownloadCandidates(
+        releaseURL: URL,
+        mirrors: [String],
+        preferMirrors: Bool,
+        lastFastestMirror: String? = nil,
+        excludeSourceIds: Set<String> = []
+    ) -> [VelaDownloadCandidate] {
+        let direct = VelaDownloadCandidate(
+            id: "direct",
+            label: "GitHub 直连",
+            url: releaseURL,
+            isDirect: true,
+            mirrorPrefix: nil
+        )
+        var mirrorCandidates: [VelaDownloadCandidate] = []
+        if isPinnedOfficialReleaseURL(releaseURL) {
+            for prefix in mirrors {
+                guard let mirrorURL = applyGitHubMirrorPrefix(prefix, to: releaseURL),
+                      let mirrorHost = URL(string: prefix)?.host?.lowercased() else {
+                    continue
+                }
+                mirrorCandidates.append(
+                    VelaDownloadCandidate(
+                        id: prefix,
+                        label: mirrorHost,
+                        url: mirrorURL,
+                        isDirect: false,
+                        mirrorPrefix: prefix
+                    )
+                )
+            }
+        }
+        let orderedMirrors: [VelaDownloadCandidate]
+        if let preferred = lastFastestMirror {
+            orderedMirrors = mirrorCandidates.filter { $0.mirrorPrefix == preferred }
+                + mirrorCandidates.filter { $0.mirrorPrefix != preferred }
+        } else {
+            orderedMirrors = mirrorCandidates
+        }
+        let combined = (preferMirrors && !orderedMirrors.isEmpty)
+            ? (orderedMirrors + [direct])
+            : ([direct] + orderedMirrors)
+        let filtered = combined.filter { !excludeSourceIds.contains($0.id) }
+        return filtered.isEmpty ? combined : filtered
+    }
+
+    public static func rankCandidatesWithProbeScores(
+        _ candidates: [VelaDownloadCandidate],
+        scores: [String: VelaProbeScore],
+        failedProbeIds: Set<String>
+    ) -> [VelaDownloadCandidate] {
+        guard !scores.isEmpty || !failedProbeIds.isEmpty else { return candidates }
+        let passed = candidates
+            .filter { scores[$0.id] != nil }
+            .sorted { (scores[$0.id]?.bytesPerSecond ?? 0) > (scores[$1.id]?.bytesPerSecond ?? 0) }
+        let unprobed = candidates.filter { scores[$0.id] == nil && !failedProbeIds.contains($0.id) }
+        let failed = candidates.filter { failedProbeIds.contains($0.id) && scores[$0.id] == nil }
+        return passed + unprobed + failed
     }
 
     deinit {
@@ -731,6 +1012,11 @@ public final class VelaUpdater: Sendable {
 
     // MARK: - Network Check (3-Tier: Direct GitHub -> Signed jsDelivr CDN -> Signed Mirrors)
 
+    private struct RacedManifestOutcome: Sendable {
+        let candidate: VelaReleaseManifest?
+        let viaDirect: Bool
+    }
+
     public func checkForUpdates(channel: VelaUpdateChannel) async throws -> VelaUpdateCheckResult {
         let mode = runningSigningMode()
         let isAdHoc: Bool
@@ -741,29 +1027,45 @@ public final class VelaUpdater: Sendable {
             isAdHoc = true
         }
 
-        let candidate: VelaReleaseManifest?
-        do {
-            // Tier 1: Direct GitHub Releases (zero CDN/mirror traffic when healthy).
-            candidate = try await checkDirectGitHub(channel: channel)
-        } catch let directErr {
-            // Never silently bypass a cryptographic signature violation on direct GitHub.
-            if let updErr = directErr as? VelaUpdateError, updErr.isSecurityFailure {
-                throw updErr
-            }
-            // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
-            // Never use `try?` optional flattening here: `nil` means Ed25519 verification succeeded
-            // and the app is already up to date, NOT a network failure!
+        let preferCDNRace = Self.isChinaNetworkHint() || routeState.lastDirectCheckSucceeded == false
+        let outcome: RacedManifestOutcome
+        if preferCDNRace {
             do {
-                candidate = try await checkSignedCDNFeed(channel: channel)
-            } catch {
+                outcome = try await raceDirectAndCDNCheck(channel: channel)
+            } catch let raceErr {
+                if let updErr = raceErr as? VelaUpdateError, updErr.isSecurityFailure {
+                    throw updErr
+                }
                 do {
-                    // Tier 3: Signed `mirrors.json` + built-in HTTPS GitHub proxies (strictly fail-closed Ed25519).
-                    candidate = try await checkSignedMirrors(channel: channel)
+                    let mirrorCandidate = try await checkSignedMirrors(channel: channel)
+                    outcome = RacedManifestOutcome(candidate: mirrorCandidate, viaDirect: false)
                 } catch {
-                    throw directErr
+                    throw raceErr
+                }
+            }
+        } else {
+            do {
+                let directCandidate = try await checkDirectGitHub(channel: channel)
+                outcome = RacedManifestOutcome(candidate: directCandidate, viaDirect: true)
+            } catch let directErr {
+                if let updErr = directErr as? VelaUpdateError, updErr.isSecurityFailure {
+                    throw updErr
+                }
+                do {
+                    let cdnCandidate = try await checkSignedCDNFeed(channel: channel)
+                    outcome = RacedManifestOutcome(candidate: cdnCandidate, viaDirect: false)
+                } catch {
+                    do {
+                        let mirrorCandidate = try await checkSignedMirrors(channel: channel)
+                        outcome = RacedManifestOutcome(candidate: mirrorCandidate, viaDirect: false)
+                    } catch {
+                        throw directErr
+                    }
                 }
             }
         }
+        routeState.lastDirectCheckSucceeded = outcome.viaDirect
+        let candidate = outcome.candidate
 
         let canInstall: Bool
         switch mode {
@@ -781,6 +1083,44 @@ public final class VelaUpdater: Sendable {
         )
     }
 
+    private func raceDirectAndCDNCheck(channel: VelaUpdateChannel) async throws -> RacedManifestOutcome {
+        try await withThrowingTaskGroup(of: Result<RacedManifestOutcome, Error>.self) { group in
+            group.addTask {
+                do {
+                    let rel = try await self.checkDirectGitHub(channel: channel)
+                    return .success(RacedManifestOutcome(candidate: rel, viaDirect: true))
+                } catch {
+                    return .failure(error)
+                }
+            }
+            for base in Self.updateFeedCDNBases {
+                group.addTask {
+                    do {
+                        let rel = try await self.checkSignedCDNFeedFromBase(base, channel: channel)
+                        return .success(RacedManifestOutcome(candidate: rel, viaDirect: false))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+            var lastError: Error?
+            for try await res in group {
+                switch res {
+                case let .success(val):
+                    group.cancelAll()
+                    return val
+                case let .failure(err):
+                    if let updErr = err as? VelaUpdateError, updErr.isSecurityFailure {
+                        group.cancelAll()
+                        throw updErr
+                    }
+                    lastError = err
+                }
+            }
+            throw lastError ?? VelaUpdateError("无法获取已签名的更新清单。")
+        }
+    }
+
     private func checkDirectGitHub(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
         let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
         let manifestURL: URL
@@ -795,6 +1135,7 @@ public final class VelaUpdater: Sendable {
                     "User-Agent": "VelaHost/\(Self.currentAppVersion())",
                     "Accept": "application/vnd.github+json",
                 ],
+                timeout: Self.directProbeTimeout,
                 validator: Self.isAllowedMetadataURL
             )
             guard let foundURL = Self.selectManifestAssetURL(
@@ -810,6 +1151,7 @@ public final class VelaUpdater: Sendable {
             manifestURL,
             limit: Self.manifestByteLimit,
             headers: ua,
+            timeout: Self.directProbeTimeout,
             validator: Self.isAllowedMetadataURL
         )
         var detachedSig: String?
@@ -818,6 +1160,7 @@ public final class VelaUpdater: Sendable {
                sigURL,
                limit: Self.signatureByteLimit,
                headers: ua,
+               timeout: Self.directProbeTimeout,
                validator: Self.isAllowedMetadataURL
            ) {
             detachedSig = String(data: sigData, encoding: .utf8)
@@ -833,77 +1176,120 @@ public final class VelaUpdater: Sendable {
         )
     }
 
-    private func checkSignedCDNFeed(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
+    private func checkSignedCDNFeedFromBase(_ base: String, channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
         let fileName = "macos-\(channel.rawValue).json"
         let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
-        var lastError: Error?
-        for base in Self.updateFeedCDNBases {
-            guard let manifestURL = URL(string: "\(base)\(fileName)"),
-                  let sigURL = URL(string: "\(base)\(fileName).sig") else {
-                continue
-            }
-            do {
-                let manifestData = try await downloadBytes(
-                    manifestURL,
-                    limit: Self.manifestByteLimit,
-                    headers: ua,
-                    validator: Self.isAllowedCDNFeedURL
-                )
-                let sigData = try await downloadBytes(
-                    sigURL,
-                    limit: Self.signatureByteLimit,
-                    headers: ua,
-                    validator: Self.isAllowedCDNFeedURL
-                )
-                guard let sigText = String(data: sigData, encoding: .utf8) else { continue }
-                let candidate = try Self.parseAndCompareManifest(
-                    manifestData,
-                    channel: channel,
-                    currentVersion: Self.currentAppVersion(),
-                    currentBuild: Self.currentAppBuild(),
-                    pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
-                    detachedSignature: sigText,
-                    requireSignature: true
-                )
-                if let candidate, !Self.isPinnedOfficialReleaseURL(candidate.url) {
-                    continue
-                }
-                return candidate
-            } catch {
-                lastError = error
-            }
+        guard let manifestURL = URL(string: "\(base)\(fileName)"),
+              let sigURL = URL(string: "\(base)\(fileName).sig") else {
+            throw VelaUpdateError("无效的 CDN 更新地址。")
         }
-        throw lastError ?? VelaUpdateError("无法从 CDN 获取已签名的更新清单。")
+        let manifestData = try await downloadBytes(
+            manifestURL,
+            limit: Self.manifestByteLimit,
+            headers: ua,
+            timeout: Self.cdnProbeTimeout,
+            validator: Self.isAllowedCDNFeedURL
+        )
+        let sigData = try await downloadBytes(
+            sigURL,
+            limit: Self.signatureByteLimit,
+            headers: ua,
+            timeout: Self.cdnProbeTimeout,
+            validator: Self.isAllowedCDNFeedURL
+        )
+        guard let sigText = String(data: sigData, encoding: .utf8) else {
+            throw VelaUpdateError("CDN 签名编码无效。")
+        }
+        let candidate = try Self.parseAndCompareManifest(
+            manifestData,
+            channel: channel,
+            currentVersion: Self.currentAppVersion(),
+            currentBuild: Self.currentAppBuild(),
+            pinnedPublicKey: Self.pinnedManifestPublicKeyHex,
+            detachedSignature: sigText,
+            requireSignature: true
+        )
+        if let candidate, !Self.isPinnedOfficialReleaseURL(candidate.url) {
+            throw VelaUpdateError("CDN 清单下载地址不在官方白名单内。")
+        }
+        return candidate
+    }
+
+    private func checkSignedCDNFeed(channel: VelaUpdateChannel) async throws -> VelaReleaseManifest? {
+        try await withThrowingTaskGroup(of: Result<VelaReleaseManifest?, Error>.self) { group in
+            for base in Self.updateFeedCDNBases {
+                group.addTask {
+                    do {
+                        return .success(try await self.checkSignedCDNFeedFromBase(base, channel: channel))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+            var lastError: Error?
+            for try await res in group {
+                switch res {
+                case let .success(val):
+                    group.cancelAll()
+                    return val
+                case let .failure(err):
+                    lastError = err
+                }
+            }
+            throw lastError ?? VelaUpdateError("无法从 CDN 获取已签名的更新清单。")
+        }
     }
 
     private func resolveGitHubMirrors() async -> [String] {
+        let now = Date()
+        if let cached = routeState.validCachedMirrors(now: now, ttl: Self.mirrorCacheTTLSeconds) {
+            return cached
+        }
         let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
-        for base in Self.updateFeedCDNBases {
-            guard let mirrorsURL = URL(string: "\(base)mirrors.json"),
-                  let sigURL = URL(string: "\(base)mirrors.json.sig") else {
-                continue
+        let fetched: [String]? = await withTaskGroup(of: [String]?.self) { group in
+            for base in Self.updateFeedCDNBases {
+                group.addTask {
+                    guard let mirrorsURL = URL(string: "\(base)mirrors.json"),
+                          let sigURL = URL(string: "\(base)mirrors.json.sig") else {
+                        return nil
+                    }
+                    guard let data = try? await self.downloadBytes(
+                        mirrorsURL,
+                        limit: Self.mirrorsByteLimit,
+                        headers: ua,
+                        timeout: Self.cdnProbeTimeout,
+                        validator: Self.isAllowedCDNFeedURL
+                    ),
+                    let sigData = try? await self.downloadBytes(
+                        sigURL,
+                        limit: Self.signatureByteLimit,
+                        headers: ua,
+                        timeout: Self.cdnProbeTimeout,
+                        validator: Self.isAllowedCDNFeedURL
+                    ),
+                    let sigText = String(data: sigData, encoding: .utf8),
+                    Self.verifyManifestEd25519(
+                        publicKey: Self.pinnedManifestPublicKeyHex,
+                        message: data,
+                        signature: sigText
+                    ),
+                    let parsed = Self.parseMirrorsManifest(data) else {
+                        return nil
+                    }
+                    return parsed
+                }
             }
-            if let data = try? await downloadBytes(
-                mirrorsURL,
-                limit: Self.mirrorsByteLimit,
-                headers: ua,
-                validator: Self.isAllowedCDNFeedURL
-            ),
-               let sigData = try? await downloadBytes(
-                   sigURL,
-                   limit: Self.signatureByteLimit,
-                   headers: ua,
-                   validator: Self.isAllowedCDNFeedURL
-               ),
-               let sigText = String(data: sigData, encoding: .utf8),
-               Self.verifyManifestEd25519(
-                   publicKey: Self.pinnedManifestPublicKeyHex,
-                   message: data,
-                   signature: sigText
-               ),
-               let parsed = Self.parseMirrorsManifest(data) {
-                return parsed
+            for await result in group {
+                if let result, !result.isEmpty {
+                    group.cancelAll()
+                    return result
+                }
             }
+            return nil
+        }
+        if let fetched {
+            routeState.setCachedMirrors(fetched, at: now)
+            return fetched
         }
         return Self.defaultGitHubMirrorPrefixes
     }
@@ -969,7 +1355,11 @@ public final class VelaUpdater: Sendable {
     /// validates (and in local-signer mode, automatically re-signs with the user's persistent local
     /// certificate so macOS TCC preserves permissions) against the running app's designated requirement,
     /// and atomically swaps the `.app` bundle with automatic rollback if post-swap verification fails.
-    public func installInPlace(_ release: VelaReleaseManifest) async throws -> URL {
+    public func installInPlace(
+        _ release: VelaReleaseManifest,
+        excludeSources: Set<String> = [],
+        onProgress: (@Sendable (VelaDownloadProgress) -> Void)? = nil
+    ) async throws -> URL {
         guard bundleURL.pathExtension == "app" else {
             throw VelaUpdateError("当前非 .app 安装包运行，请前往 GitHub Releases 手动下载更新。")
         }
@@ -995,7 +1385,11 @@ public final class VelaUpdater: Sendable {
         guard Self.isAllowedDownloadURL(release.url) else {
             throw VelaUpdateError("更新下载地址不在允许的 GitHub 域名白名单内。")
         }
-        let archiveURL = try await downloadVerifiedArchive(for: release)
+        let archiveURL = try await downloadVerifiedArchive(
+            for: release,
+            excludeSources: excludeSources,
+            onProgress: onProgress
+        )
         defer { try? FileManager.default.removeItem(at: archiveURL) }
 
         guard let resolvedPath = realpath(bundleURL.path, nil) else {
@@ -1129,60 +1523,162 @@ public final class VelaUpdater: Sendable {
 
     // MARK: - Private Helpers
 
-    /// Downloads the release ZIP with Direct -> Signed Mirror fallback and strict SHA-256 verification.
-    /// Any tampered or truncated mirror payload is immediately deleted and fails over to the next mirror.
-    private func downloadVerifiedArchive(for release: VelaReleaseManifest) async throws -> URL {
+    /// Downloads the release ZIP with CN-aware live mirror probing, streaming throughput/stall
+    /// watchdog failover, and strict SHA-256 verification.
+    private func downloadVerifiedArchive(
+        for release: VelaReleaseManifest,
+        excludeSources: Set<String> = [],
+        onProgress: (@Sendable (VelaDownloadProgress) -> Void)? = nil
+    ) async throws -> URL {
         let expectedSha = release.sha256.lowercased()
         let ua = ["User-Agent": "VelaHost/\(Self.currentAppVersion())"]
-
-        do {
-            let directFile = try await downloadToTemporaryFile(
-                release.url,
-                headers: ua,
-                validator: Self.isAllowedDownloadURL
-            )
-            let actual = try Self.sha256Hex(of: directFile)
-            if actual == expectedSha {
-                return directFile
-            }
-            try? FileManager.default.removeItem(at: directFile)
-            throw VelaUpdateError("安装包 SHA-256 校验失败，已中止更新。", isSecurityFailure: true)
-        } catch let directErr {
-            if let updErr = directErr as? VelaUpdateError, updErr.isSecurityFailure {
-                throw updErr
-            }
-            guard Self.isPinnedOfficialReleaseURL(release.url) else {
-                throw directErr
-            }
-            let mirrors = await resolveGitHubMirrors()
-            var lastErr: Error = directErr
-            for prefix in mirrors {
-                guard let mirrorURL = Self.applyGitHubMirrorPrefix(prefix, to: release.url),
-                      let mirrorHost = URL(string: prefix)?.host?.lowercased() else {
-                    continue
-                }
-                let validator: @Sendable (URL) -> Bool = { url in
-                    Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost)
-                }
-                do {
-                    let mirrorFile = try await downloadToTemporaryFile(
-                        mirrorURL,
-                        headers: ua,
-                        validator: validator
-                    )
-                    let actual = try Self.sha256Hex(of: mirrorFile)
-                    if actual == expectedSha {
-                        return mirrorFile
-                    }
-                    // Tampered/truncated mirror: delete immediately and fail over cleanly.
-                    try? FileManager.default.removeItem(at: mirrorFile)
-                    lastErr = VelaUpdateError("镜像下载校验失败，已自动切换备用镜像。")
-                } catch {
-                    lastErr = error
-                }
-            }
-            throw lastErr
+        let preferMirrors = Self.isChinaNetworkHint() || routeState.lastDirectCheckSucceeded == false
+        let mirrors = Self.isPinnedOfficialReleaseURL(release.url) ? await resolveGitHubMirrors() : []
+        let initialCandidates = Self.buildDownloadCandidates(
+            releaseURL: release.url,
+            mirrors: mirrors,
+            preferMirrors: preferMirrors,
+            lastFastestMirror: routeState.lastFastestMirrorPrefix,
+            excludeSourceIds: excludeSources
+        )
+        let orderedCandidates: [VelaDownloadCandidate]
+        if preferMirrors && initialCandidates.count > 1 {
+            onProgress?(VelaDownloadProgress(
+                fraction: nil,
+                downloadedBytes: 0,
+                totalBytes: -1,
+                bytesPerSecond: 0,
+                sourceId: "",
+                sourceLabel: ""
+            ))
+            orderedCandidates = await rankCandidatesByLiveProbe(initialCandidates, headers: ua)
+        } else {
+            orderedCandidates = initialCandidates
         }
+
+        var lastErr: Error?
+        for (idx, candidate) in orderedCandidates.enumerated() {
+            try Task.checkCancellation()
+            let hasMore = idx < orderedCandidates.count - 1
+            let validator: @Sendable (URL) -> Bool = if candidate.isDirect {
+                Self.isAllowedDownloadURL
+            } else {
+                { url in Self.isAllowedMirrorURL(url, mirrorHost: candidate.label) }
+            }
+            do {
+                let (fileURL, actualSha) = try await streamDownloadAndHash(
+                    candidate.url,
+                    headers: ua,
+                    validator: validator,
+                    sourceId: candidate.id,
+                    sourceLabel: candidate.label,
+                    enforceMinThroughput: hasMore,
+                    onProgress: onProgress
+                )
+                if actualSha == expectedSha {
+                    routeState.lastDirectCheckSucceeded = candidate.isDirect
+                    if let prefix = candidate.mirrorPrefix {
+                        routeState.lastFastestMirrorPrefix = prefix
+                    }
+                    return fileURL
+                }
+                try? FileManager.default.removeItem(at: fileURL)
+                if candidate.isDirect {
+                    throw VelaUpdateError("安装包 SHA-256 校验失败，已中止更新。", isSecurityFailure: true)
+                }
+                lastErr = VelaUpdateError("镜像下载校验失败，已自动切换备用镜像。")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let updErr as VelaUpdateError where updErr.isSecurityFailure && candidate.isDirect {
+                throw updErr
+            } catch {
+                lastErr = error
+            }
+        }
+        throw lastErr ?? VelaUpdateError("所有更新下载源均不可用，请稍后重试。")
+    }
+
+    private func probeSingleCandidate(
+        _ candidate: VelaDownloadCandidate,
+        headers: [String: String]
+    ) async -> VelaProbeScore? {
+        let validator: @Sendable (URL) -> Bool = if candidate.isDirect {
+            Self.isAllowedDownloadURL
+        } else {
+            { url in Self.isAllowedMirrorURL(url, mirrorHost: candidate.label) }
+        }
+        guard validator(candidate.url) else { return nil }
+        var req = URLRequest(url: candidate.url)
+        req.timeoutInterval = Self.probeRangeTimeout
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("bytes=0-\(Self.probeRangeBytes - 1)", forHTTPHeaderField: "Range")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let delegate = VelaPinnedRedirectDelegate(validator: validator)
+        do {
+            let (asyncBytes, response) = try await session.bytes(for: req, delegate: delegate)
+            guard let http = response as? HTTPURLResponse,
+                  let finalURL = http.url,
+                  validator(finalURL),
+                  http.statusCode == 206 || http.statusCode == 200 else {
+                return nil
+            }
+            var received = 0
+            for try await _ in asyncBytes {
+                received += 1
+                if received >= Self.probeRangeBytes { break }
+            }
+            guard received > 0 else { return nil }
+            let elapsed = max(0.001, CFAbsoluteTimeGetCurrent() - start)
+            let rate = Int64(Double(received) / elapsed)
+            return VelaProbeScore(candidateId: candidate.id, bytesPerSecond: rate, elapsedSeconds: elapsed)
+        } catch {
+            return nil
+        }
+    }
+
+    private func rankCandidatesByLiveProbe(
+        _ candidates: [VelaDownloadCandidate],
+        headers: [String: String]
+    ) async -> [VelaDownloadCandidate] {
+        guard candidates.count > 1 else { return candidates }
+        let toProbe = Array(candidates.prefix(4))
+        let state = NSLock()
+        var scores: [String: VelaProbeScore] = [:]
+        var failedIds: Set<String> = []
+
+        await withTaskGroup(of: (String, VelaProbeScore?).self) { group in
+            for cand in toProbe {
+                group.addTask {
+                    let score = await self.probeSingleCandidate(cand, headers: headers)
+                    return (cand.id, score)
+                }
+            }
+            var gotWinnerAt: CFAbsoluteTime?
+            for await (id, score) in group {
+                state.withLock {
+                    if let score {
+                        scores[id] = score
+                    } else {
+                        failedIds.insert(id)
+                    }
+                }
+                if score != nil && gotWinnerAt == nil {
+                    gotWinnerAt = CFAbsoluteTimeGetCurrent()
+                    // Give peer mirrors a brief grace window to complete, then stop waiting on dead ones.
+                    group.addTask {
+                        try? await Task.sleep(for: .milliseconds(Int(Self.probeCollectGraceSeconds * 1000)))
+                        return ("__grace_done__", nil)
+                    }
+                }
+                if id == "__grace_done__" {
+                    group.cancelAll()
+                    break
+                }
+            }
+        }
+        return Self.rankCandidatesWithProbeScores(candidates, scores: scores, failedProbeIds: failedIds)
     }
 
     /// Streams metadata/API payloads incrementally via `URLSession.bytes(for:delegate:)` with a strict
@@ -1191,12 +1687,14 @@ public final class VelaUpdater: Sendable {
         _ url: URL,
         limit: Int,
         headers: [String: String] = [:],
+        timeout: TimeInterval = VelaUpdater.directProbeTimeout,
         validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedMetadataURL
     ) async throws -> Data {
         guard validator(url) else {
             throw VelaUpdateError("更新元数据地址不在允许的域名白名单内。")
         }
         var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
@@ -1229,34 +1727,258 @@ public final class VelaUpdater: Sendable {
         return buffer
     }
 
-    private func downloadToTemporaryFile(
+    /// Chunk-streaming archive downloader backed by `URLSessionDataDelegate` so large release ZIPs
+    /// incur zero per-byte async overhead while enforcing per-hop redirect pinning, live throughput/stall
+    /// watchdog failover, and incremental SHA-256 hashing.
+    private final class StreamingArchiveDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let validator: @Sendable (URL) -> Bool
+        private let sourceId: String
+        private let sourceLabel: String
+        private let onProgress: (@Sendable (VelaDownloadProgress) -> Void)?
+        private let fileURL: URL
+        private var fileHandle: FileHandle?
+        private var hasher = SHA256()
+        private var watchdog: VelaDownloadSpeedWatchdog
+        private var downloadedBytes: Int64 = 0
+        private var totalBytes: Int64 = -1
+        private var lastReportAt: Double = 0
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<(URL, String), Error>?
+        private var finished = false
+        private var activeTask: URLSessionDataTask?
+        private var customError: Error?
+
+        init(
+            fileURL: URL,
+            validator: @escaping @Sendable (URL) -> Bool,
+            sourceId: String,
+            sourceLabel: String,
+            enforceMinThroughput: Bool,
+            onProgress: (@Sendable (VelaDownloadProgress) -> Void)?
+        ) {
+            self.fileURL = fileURL
+            self.validator = validator
+            self.sourceId = sourceId
+            self.sourceLabel = sourceLabel
+            self.onProgress = onProgress
+            self.watchdog = VelaDownloadSpeedWatchdog(
+                startedAt: CFAbsoluteTimeGetCurrent(),
+                enforceMinThroughput: enforceMinThroughput
+            )
+            super.init()
+        }
+
+        func start(
+            request: URLRequest,
+            continuation: CheckedContinuation<(URL, String), Error>
+        ) -> URLSession {
+            let config = URLSessionConfiguration.ephemeral
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForRequest = VelaUpdater.downloadRequestTimeout
+            config.timeoutIntervalForResource = 300
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let dlSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+            lock.withLock {
+                self.continuation = continuation
+                let task = dlSession.dataTask(with: request)
+                self.activeTask = task
+                task.resume()
+            }
+            return dlSession
+        }
+
+        func cancel() {
+            let task = lock.withLock { () -> URLSessionDataTask? in
+                if customError == nil {
+                    customError = CancellationError()
+                }
+                return activeTask
+            }
+            task?.cancel()
+        }
+
+        private func finish(with result: Result<(URL, String), Error>) {
+            let cont: CheckedContinuation<(URL, String), Error>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                try? fileHandle?.close()
+                fileHandle = nil
+                if case .failure = result {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if let url = request.url, validator(url) {
+                completionHandler(request)
+            } else {
+                lock.withLock {
+                    customError = VelaUpdateError("已拦截跳转到非允许域名的更新地址。", isSecurityFailure: true)
+                }
+                completionHandler(nil)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse,
+                  let finalURL = http.url,
+                  validator(finalURL) else {
+                lock.withLock { customError = VelaUpdateError("无法验证更新服务器响应。") }
+                completionHandler(.cancel)
+                return
+            }
+            guard http.statusCode == 200 else {
+                let msg = http.statusCode == 404
+                    ? "暂未发布对应渠道的更新清单。"
+                    : "更新服务器返回状态码 \(http.statusCode)。"
+                lock.withLock { customError = VelaUpdateError(msg) }
+                completionHandler(.cancel)
+                return
+            }
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            guard let fh = try? FileHandle(forWritingTo: fileURL) else {
+                lock.withLock { customError = VelaUpdateError("无法创建临时下载文件。") }
+                completionHandler(.cancel)
+                return
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.withLock {
+                self.fileHandle = fh
+                self.totalBytes = http.expectedContentLength
+                self.watchdog = VelaDownloadSpeedWatchdog(
+                    startedAt: now,
+                    enforceMinThroughput: self.watchdog.enforceMinThroughput
+                )
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let now = CFAbsoluteTimeGetCurrent()
+            var slowMessage: String?
+            var progressSnapshot: VelaDownloadProgress?
+            var writeError: Error?
+
+            lock.withLock {
+                guard !finished, let fh = fileHandle else { return }
+                do {
+                    try fh.write(contentsOf: data)
+                } catch {
+                    writeError = error
+                    return
+                }
+                hasher.update(data: data)
+                downloadedBytes += Int64(data.count)
+                if let reason = watchdog.onChunk(now: now, bytesRead: data.count) {
+                    slowMessage = "\(sourceLabel) \(reason)，自动切换更快的源"
+                    customError = VelaUpdateError(slowMessage!, isSlowSource: true)
+                    return
+                }
+                if now - lastReportAt >= 0.25 || (totalBytes > 0 && downloadedBytes >= totalBytes) {
+                    lastReportAt = now
+                    let frac: Double? = totalBytes > 0
+                        ? min(1.0, max(0.0, Double(downloadedBytes) / Double(totalBytes)))
+                        : nil
+                    progressSnapshot = VelaDownloadProgress(
+                        fraction: frac,
+                        downloadedBytes: downloadedBytes,
+                        totalBytes: totalBytes,
+                        bytesPerSecond: watchdog.currentBytesPerSecond(now: now),
+                        sourceId: sourceId,
+                        sourceLabel: sourceLabel
+                    )
+                }
+            }
+            if let writeError {
+                lock.withLock { customError = writeError }
+                dataTask.cancel()
+                return
+            }
+            if slowMessage != nil {
+                dataTask.cancel()
+                return
+            }
+            if let snap = progressSnapshot {
+                onProgress?(snap)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            defer { session.finishTasksAndInvalidate() }
+            if let overrideErr = lock.withLock({ customError }) {
+                finish(with: .failure(overrideErr))
+                return
+            }
+            if let error {
+                finish(with: .failure(error))
+                return
+            }
+            let shaHex: String = lock.withLock {
+                hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            }
+            finish(with: .success((fileURL, shaHex)))
+        }
+    }
+
+    private func streamDownloadAndHash(
         _ url: URL,
         headers: [String: String] = [:],
-        validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedDownloadURL
-    ) async throws -> URL {
+        validator: @escaping @Sendable (URL) -> Bool = VelaUpdater.isAllowedDownloadURL,
+        sourceId: String,
+        sourceLabel: String,
+        enforceMinThroughput: Bool,
+        onProgress: (@Sendable (VelaDownloadProgress) -> Void)?
+    ) async throws -> (URL, String) {
         guard validator(url) else {
             throw VelaUpdateError("更新下载地址不在允许的域名白名单内。")
         }
+        onProgress?(VelaDownloadProgress(
+            fraction: nil,
+            downloadedBytes: 0,
+            totalBytes: -1,
+            bytesPerSecond: 0,
+            sourceId: sourceId,
+            sourceLabel: sourceLabel
+        ))
         var request = URLRequest(url: url)
+        request.timeoutInterval = Self.downloadRequestTimeout
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
-        let delegate = VelaPinnedRedirectDelegate(validator: validator)
-        let (fileURL, response) = try await session.download(for: request, delegate: delegate)
-        guard let http = response as? HTTPURLResponse,
-              let finalURL = http.url,
-              validator(finalURL) else {
-            try? FileManager.default.removeItem(at: fileURL)
-            throw VelaUpdateError("无法验证更新服务器响应。")
-        }
-        guard http.statusCode == 200 else {
-            try? FileManager.default.removeItem(at: fileURL)
-            if http.statusCode == 404 {
-                throw VelaUpdateError("暂未发布对应渠道的更新清单。")
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-update-\(UUID().uuidString).zip")
+        let delegate = StreamingArchiveDelegate(
+            fileURL: tempURL,
+            validator: validator,
+            sourceId: sourceId,
+            sourceLabel: sourceLabel,
+            enforceMinThroughput: enforceMinThroughput,
+            onProgress: onProgress
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                _ = delegate.start(request: request, continuation: continuation)
             }
-            throw VelaUpdateError("更新服务器返回状态码 \(http.statusCode)。")
+        } onCancel: {
+            delegate.cancel()
         }
-        return fileURL
     }
 
     private static func signingMode(for staticCode: SecStaticCode) -> SigningMode {
@@ -1491,10 +2213,13 @@ public final class VelaUpdateStore: ObservableObject {
     @Published public private(set) var installableInPlace: Bool = false
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var isInstalling: Bool = false
+    @Published public private(set) var downloadProgress: VelaDownloadProgress?
     @Published public private(set) var hasChecked: Bool = false
     @Published public private(set) var lastCheckedAt: Date?
     @Published public private(set) var statusMessage: String?
     @Published public private(set) var errorMessage: String?
+
+    private var skippedDownloadSources: Set<String> = []
 
     public let isAdHocBuild: Bool
     public let isLocalSignerBuild: Bool
@@ -1599,7 +2324,7 @@ public final class VelaUpdateStore: ObservableObject {
         }
     }
 
-    public func installOrOpenDownload() {
+    public func installOrOpenDownload(excludeSources: Set<String> = []) {
         guard let release = availableRelease else {
             openReleasePage()
             return
@@ -1608,23 +2333,52 @@ public final class VelaUpdateStore: ObservableObject {
             openReleasePage()
             return
         }
-        guard !isInstalling else { return }
+        if isInstalling && excludeSources.isEmpty { return }
+        activeTask?.cancel()
         isInstalling = true
+        skippedDownloadSources = excludeSources
+        downloadProgress = nil
         errorMessage = nil
-        statusMessage = "正在下载并校验 v\(release.version)…"
+        statusMessage = excludeSources.isEmpty
+            ? "正在测速优选下载节点…"
+            : "正在切换更快的下载节点…"
 
         let updater = self.updater
         activeTask = Task { @MainActor [weak self] in
-            defer { self?.isInstalling = false }
             do {
-                _ = try await updater.installInPlace(release)
-                self?.statusMessage = "更新完成，正在重新启动…"
+                _ = try await updater.installInPlace(
+                    release,
+                    excludeSources: excludeSources,
+                    onProgress: { [weak self] prog in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isInstalling else { return }
+                            self.downloadProgress = prog
+                            self.statusMessage = prog.formatStatusLine()
+                        }
+                    }
+                )
+                guard let self else { return }
+                self.statusMessage = "更新完成，正在重新启动…"
+                self.isInstalling = false
                 VelaUpdater.relaunchBundle(at: updater.bundleURL)
+            } catch is CancellationError {
+                return
             } catch {
-                self?.errorMessage = error.localizedDescription
-                self?.statusMessage = nil
+                guard let self else { return }
+                self.errorMessage = error.localizedDescription
+                self.statusMessage = nil
+                self.isInstalling = false
             }
         }
+    }
+
+    public func switchDownloadSource() {
+        guard isInstalling else { return }
+        var next = skippedDownloadSources
+        if let currentId = downloadProgress?.sourceId, !currentId.isEmpty {
+            next.insert(currentId)
+        }
+        installOrOpenDownload(excludeSources: next)
     }
 
     public func openReleasePage() {

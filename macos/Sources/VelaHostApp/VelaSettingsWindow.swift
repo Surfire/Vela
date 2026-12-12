@@ -970,7 +970,24 @@ struct VelaAboutSettingsTab: View {
 
     @ViewBuilder
     private var updateStatusView: some View {
-        if let release = updateStore.availableRelease {
+        if updateStore.isInstalling {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini)
+                Text(updateStore.statusMessage ?? "正在下载更新…")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(1)
+                Button("换源") {
+                    updateStore.switchDownloadSource()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5.5)
+            .background(palette.cardBg, in: Capsule(style: .continuous))
+        } else if let release = updateStore.availableRelease {
             HStack(spacing: 7) {
                 Image(systemName: "sparkles")
                     .font(.system(size: 11, weight: .semibold))

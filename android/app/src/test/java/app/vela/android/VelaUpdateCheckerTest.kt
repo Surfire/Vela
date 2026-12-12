@@ -378,4 +378,230 @@ class VelaUpdateCheckerTest {
         assertFalse(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, ""))
         assertFalse(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, "b".repeat(64)))
     }
+
+    @Test
+    fun watchdogDetectsSlowTrickleAndStallYetAllowsFinalCandidateToFinish() {
+        val start = 1_000L
+        val wd = app.vela.android.update.DownloadSpeedWatchdog(
+            startedAtMs = start,
+            minThroughputBytesPerSec = 100L * 1024L,
+            warmupMs = 4_000L,
+            stallTimeoutMs = 6_000L,
+            enforceMinThroughput = true
+        )
+        // Within warmup grace period: 30 KB/s must NOT trigger abort yet.
+        assertNull(wd.onChunk(start + 2_000L, 60 * 1024))
+        // After warmup (4.5s total, 90 KB total = 20 KB/s < 100 KB/s): MUST trigger abort!
+        val slowReason = wd.onChunk(start + 4_500L, 30 * 1024)
+        assertNotNull(slowReason)
+        assertTrue(slowReason!!.contains("速度过慢"))
+
+        // Final candidate (`enforceMinThroughput = false`): low speed is tolerated, only full stall aborts.
+        val lastWd = app.vela.android.update.DownloadSpeedWatchdog(
+            startedAtMs = start,
+            minThroughputBytesPerSec = 100L * 1024L,
+            warmupMs = 4_000L,
+            stallTimeoutMs = 6_000L,
+            enforceMinThroughput = false
+        )
+        assertNull(lastWd.onChunk(start + 5_000L, 20 * 1024))
+        assertNull(lastWd.evaluate(start + 10_500L))
+        val stallReason = lastWd.evaluate(start + 11_100L)
+        assertNotNull(stallReason)
+        assertTrue(stallReason!!.contains("停滞"))
+    }
+
+    @Test
+    fun detectsChinaNetworkHintAndRanksDownloadCandidatesWithSkipsAndProbeScores() {
+        assertTrue(VelaUpdateChecker.isChinaNetworkHint("CN", "UTC"))
+        assertTrue(VelaUpdateChecker.isChinaNetworkHint("US", "Asia/Shanghai"))
+        assertFalse(VelaUpdateChecker.isChinaNetworkHint("US", "America/Los_Angeles"))
+
+        val releaseUrl = "https://github.com/Surfire/Vela/releases/download/v0.6.2-rc.1/Vela-android-arm64.apk"
+        val mirrors = listOf("https://gh-proxy.org/", "https://ghfast.top/", "https://hk.gh-proxy.com/")
+
+        // CN preference puts last fastest mirror first, then remaining mirrors, then direct at tail.
+        val cnOrder = VelaUpdateChecker.buildDownloadCandidates(
+            releaseUrl = releaseUrl,
+            mirrors = mirrors,
+            preferMirrors = true,
+            lastFastestMirror = "https://ghfast.top/",
+            excludeSourceIds = emptySet()
+        )
+        assertEquals(
+            listOf("https://ghfast.top/", "https://gh-proxy.org/", "https://hk.gh-proxy.com/", "direct"),
+            cnOrder.map { it.id }
+        )
+
+        // Manual "换源" excludes the slow source without losing remaining sources.
+        val afterSwitch = VelaUpdateChecker.buildDownloadCandidates(
+            releaseUrl = releaseUrl,
+            mirrors = mirrors,
+            preferMirrors = true,
+            lastFastestMirror = "https://ghfast.top/",
+            excludeSourceIds = setOf("https://ghfast.top/")
+        )
+        assertEquals(
+            listOf("https://gh-proxy.org/", "https://hk.gh-proxy.com/", "direct"),
+            afterSwitch.map { it.id }
+        )
+
+        // Probe ranking orders passing mirrors by measured throughput descending and pushes failed ones to the tail.
+        val ranked = VelaUpdateChecker.rankCandidatesWithProbeScores(
+            candidates = cnOrder,
+            scores = mapOf(
+                "https://gh-proxy.org/" to app.vela.android.update.ProbeScore("https://gh-proxy.org/", 160_000L, 400L),
+                "https://hk.gh-proxy.com/" to app.vela.android.update.ProbeScore("https://hk.gh-proxy.com/", 320_000L, 200L)
+            ),
+            failedProbeIds = setOf("direct")
+        )
+        assertEquals(
+            listOf("https://hk.gh-proxy.com/", "https://gh-proxy.org/", "https://ghfast.top/", "direct"),
+            ranked.map { it.id }
+        )
+
+        assertEquals("260 KB/s", VelaUpdateChecker.formatTransferSpeed(260L * 1024L))
+        assertEquals("1.5 MB/s", VelaUpdateChecker.formatTransferSpeed(1536L * 1024L))
+    }
+
+    @Test
+    fun raceFirstVerifiedPicksFastestWinnerAndPropagatesSecurityException() = kotlinx.coroutines.runBlocking {
+        val winner = VelaUpdateChecker.raceFirstVerified(
+            listOf(
+                { _ ->
+                    kotlinx.coroutines.delay(500)
+                    "slow"
+                },
+                { _ ->
+                    kotlinx.coroutines.delay(30)
+                    "fast-cdn"
+                }
+            )
+        )
+        assertEquals("fast-cdn", winner)
+
+        var caughtSecurity = false
+        try {
+            VelaUpdateChecker.raceFirstVerified(
+                listOf(
+                    { _ -> throw SecurityException("bad ed25519") },
+                    { _ ->
+                        kotlinx.coroutines.delay(250)
+                        "fallback"
+                    }
+                )
+            )
+        } catch (e: SecurityException) {
+            caughtSecurity = e.message?.contains("bad ed25519") == true
+        }
+        assertTrue(caughtSecurity)
+    }
+
+    @Test
+    fun streamingWatchdogAbortsRealSlowLoopbackServerAndVerifiesFastServer() = kotlinx.coroutines.runBlocking {
+        val payload = ByteArray(128 * 1024) { (it % 251).toByte() }
+        val expectedSha = VelaUpdateChecker.computeSha256Hex(
+            File.createTempFile("vela-sha-", ".bin").apply {
+                writeBytes(payload)
+                deleteOnExit()
+            }
+        )
+        val server = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val pool = java.util.concurrent.Executors.newCachedThreadPool()
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                pool.execute {
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: return@execute
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = s.getOutputStream()
+                        val headers = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                        out.write(headers.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        if (reqLine.startsWith("GET /slow ")) {
+                            // Drip 2 KB every 120ms (~16 KB/s) so socket never times out, testing watchdog abort.
+                            var off = 0
+                            while (off < payload.size) {
+                                val len = minOf(2048, payload.size - off)
+                                try {
+                                    out.write(payload, off, len)
+                                    out.flush()
+                                } catch (_: Throwable) {
+                                    break
+                                }
+                                off += len
+                                Thread.sleep(120)
+                            }
+                        } else {
+                            out.write(payload)
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val port = server.localPort
+            val tmpDir = kotlin.io.path.createTempDirectory("vela-dl-test").toFile().apply { deleteOnExit() }
+            val part = File(tmpDir, "a.apk.part")
+            val target = File(tmpDir, "a.apk")
+
+            // 1. Slow trickle MUST trip SlowDownloadException when fallback exists.
+            var trippedSlow = false
+            try {
+                VelaUpdateChecker.streamAndVerifyApkAttempt(
+                    downloadUrl = "http://127.0.0.1:$port/slow",
+                    userAgent = "VelaTest",
+                    urlValidator = { it.startsWith("http://127.0.0.1:$port/") },
+                    expectedHash = expectedSha,
+                    partFile = part,
+                    targetFile = target,
+                    sourceId = "slow",
+                    sourceLabel = "slow.test",
+                    enforceMinThroughput = true,
+                    minThroughputBytesPerSec = 100L * 1024L,
+                    warmupMs = 350L,
+                    stallTimeoutMs = 3_000L,
+                    onProgress = {}
+                )
+            } catch (_: app.vela.android.update.SlowDownloadException) {
+                trippedSlow = true
+            }
+            assertTrue("Expected slow trickle to trigger SlowDownloadException", trippedSlow)
+            assertFalse(part.exists())
+
+            // 2. Fast fallback completes and passes SHA-256 verification.
+            val progressReports = mutableListOf<app.vela.android.update.VelaDownloadProgress>()
+            val out = VelaUpdateChecker.streamAndVerifyApkAttempt(
+                downloadUrl = "http://127.0.0.1:$port/fast",
+                userAgent = "VelaTest",
+                urlValidator = { it.startsWith("http://127.0.0.1:$port/") },
+                expectedHash = expectedSha,
+                partFile = part,
+                targetFile = target,
+                sourceId = "fast",
+                sourceLabel = "fast.test",
+                enforceMinThroughput = true,
+                onProgressDetail = { progressReports.add(it) },
+                onProgress = {}
+            )
+            assertTrue(out.isFile)
+            assertEquals(payload.size.toLong(), out.length())
+            assertTrue(VelaUpdateChecker.verifyFileSha256(out, expectedSha))
+            assertTrue(progressReports.any { it.sourceLabel == "fast.test" && it.fraction == 1f })
+        } finally {
+            server.close()
+            pool.shutdownNow()
+            acceptThread.interrupt()
+        }
+    }
 }

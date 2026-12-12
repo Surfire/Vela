@@ -67,9 +67,12 @@ import app.vela.android.ui.VelaQrScannerOverlay
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaEdgeToEdge
 import app.vela.android.update.VelaAndroidRelease
+import app.vela.android.update.VelaDownloadProgress
 import app.vela.android.update.VelaUpdateChannel
 import app.vela.android.update.VelaUpdateChecker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -326,7 +329,10 @@ private fun VelaHomeScreen(
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
     var updateStatusIsError by remember { mutableStateOf(false) }
     var isDownloadingUpdate by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var downloadProgress by remember { mutableFloatStateOf(-1f) }
+    var activeDownloadDetail by remember { mutableStateOf<VelaDownloadProgress?>(null) }
+    var skippedDownloadSources by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
 
     LaunchedEffect(isInitialLoadComplete) {
@@ -381,30 +387,60 @@ private fun VelaHomeScreen(
         }
     }
 
-    fun downloadUpdate(release: VelaAndroidRelease) {
-        if (isDownloadingUpdate) return
+    fun downloadUpdate(release: VelaAndroidRelease, excludeSources: Set<String> = emptySet()) {
+        downloadJob?.cancel()
         isDownloadingUpdate = true
-        downloadProgress = 0f
-        updateStatusMessage = "正在下载 v${release.version} 并校验 SHA-256…"
+        downloadProgress = -1f
+        activeDownloadDetail = null
+        skippedDownloadSources = excludeSources
+        updateStatusMessage = if (excludeSources.isEmpty()) {
+            "正在测速优选下载节点…"
+        } else {
+            "正在切换更快的下载节点…"
+        }
         updateStatusIsError = false
-        coroutineScope.launch {
+        val job = coroutineScope.launch {
             try {
                 val apkFile = VelaUpdateChecker.downloadAndVerifyApk(
                     context = context,
                     release = release,
+                    excludeSources = excludeSources,
+                    onProgressDetail = { detail ->
+                        activeDownloadDetail = detail
+                        downloadProgress = detail.fraction
+                        updateStatusMessage = detail.formatStatusLine()
+                    },
                     onProgress = { progress -> downloadProgress = progress }
                 )
                 downloadedApk = apkFile
-                updateStatusMessage = "校验通过，点击安装更新"
+                val doneSource = activeDownloadDetail?.sourceLabel?.takeIf { it.isNotBlank() }
+                updateStatusMessage = if (doneSource != null) {
+                    "校验通过（$doneSource），点击安装更新"
+                } else {
+                    "校验通过，点击安装更新"
+                }
                 updateStatusIsError = false
+                isDownloadingUpdate = false
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 downloadedApk = null
                 updateStatusMessage = t.message ?: "下载或校验失败"
                 updateStatusIsError = true
-            } finally {
                 isDownloadingUpdate = false
             }
         }
+        downloadJob = job
+    }
+
+    fun switchDownloadSource(release: VelaAndroidRelease) {
+        val currentId = activeDownloadDetail?.sourceId?.takeIf { it.isNotBlank() }
+        val nextExcluded = if (currentId != null) {
+            skippedDownloadSources + currentId
+        } else {
+            skippedDownloadSources
+        }
+        downloadUpdate(release, excludeSources = nextExcluded)
     }
 
     fun installDownloadedApk(apkFile: File) {
@@ -1678,6 +1714,17 @@ private fun VelaHomeScreen(
 
                                 val readyApk = downloadedApk
                                 when {
+                                    isDownloadingUpdate && release != null -> {
+                                        OutlinedButton(
+                                            onClick = { switchDownloadSource(release) },
+                                            shape = RoundedCornerShape(16.dp),
+                                            border = BorderStroke(1.dp, VelaColors.HairlineStrong),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Text("换源", fontSize = 12.sp, color = VelaColors.TextPrimary)
+                                        }
+                                    }
                                     isDownloadingUpdate -> {
                                         CircularProgressIndicator(
                                             color = VelaColors.AccentBlue,
