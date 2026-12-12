@@ -22,9 +22,58 @@ use vela_protocol::{
 };
 use vela_transport::{ReceivedMedia, VelaSession};
 
+/// Semantic category for a Viewer client slot disconnect / handshake failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisconnectKind {
+    /// Local user explicitly closed or disconnected the slot.
+    UserRequested,
+    /// Host rejected the pairing token or mTLS client certificate (`401: unauthorized`).
+    PairingRejected,
+    /// Transient network drop, dial error, or handshake timeout — user can retry immediately.
+    NetworkLost,
+    /// Remote host explicitly sent `ControlMessage::Disconnect`.
+    RemoteClosed,
+}
+
+impl DisconnectKind {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::UserRequested => "user_requested",
+            Self::PairingRejected => "pairing_rejected",
+            Self::NetworkLost => "network_lost",
+            Self::RemoteClosed => "remote_closed",
+        }
+    }
+}
+
+/// Classifies a transport / handshake error string into a typed [`DisconnectKind`].
+pub fn classify_disconnect_reason(reason: &str, user_closed: bool) -> DisconnectKind {
+    if user_closed {
+        return DisconnectKind::UserRequested;
+    }
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return DisconnectKind::UserRequested;
+    }
+    if lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("pairing_token")
+        || lower.contains("pairing token")
+        || lower.contains("配对码")
+        || lower.contains("未授权")
+    {
+        return DisconnectKind::PairingRejected;
+    }
+    if reason.contains("远程主机主动断开") || lower.contains("remote host disconnected") {
+        return DisconnectKind::RemoteClosed;
+    }
+    DisconnectKind::NetworkLost
+}
+
 /// Media or control event emitted by a live [`ViewerClientSlot`].
 #[derive(Debug)]
 pub enum ClientSlotEvent {
+    /// Emitted ONLY after the remote host confirms application-layer authentication via `HelloAck`.
     Connected {
         slot_id: String,
         remote_label: String,
@@ -32,6 +81,7 @@ pub enum ClientSlotEvent {
     },
     Disconnected {
         slot_id: String,
+        kind: DisconnectKind,
         reason: String,
     },
     Control {
@@ -200,21 +250,18 @@ where
         let (session, remote_label, observed_fp) = match connect_res {
             Ok(tuple) => tuple,
             Err(err) => {
+                let reason = format!("{err}");
+                let kind = classify_disconnect_reason(&reason, closed_bg.load(Ordering::Relaxed));
                 cb(ClientSlotEvent::Disconnected {
                     slot_id,
-                    reason: format!("{err}"),
+                    kind,
+                    reason,
                 });
                 return;
             }
         };
 
         let session = Arc::new(session);
-        cb(ClientSlotEvent::Connected {
-            slot_id: slot_id.clone(),
-            remote_label,
-            fingerprint: observed_fp,
-        });
-
         let local_name = crate::pairing::detect_host_name();
         let client_id = format!("windows-{local_name}");
         let prefer_codec = preferred_client_video_codec();
@@ -233,11 +280,98 @@ where
         };
         if let Err(err) = session.send_control(&hello).await {
             session.close();
+            let reason = format!("Hello failed: {err}");
+            let kind = classify_disconnect_reason(&reason, closed_bg.load(Ordering::Relaxed));
             cb(ClientSlotEvent::Disconnected {
                 slot_id,
-                reason: format!("Hello failed: {err}"),
+                kind,
+                reason,
             });
             return;
+        }
+
+        // Wait for explicit application-layer `HelloAck` from the remote host BEFORE emitting
+        // `ClientSlotEvent::Connected` so rejected pairing tokens (`401: unauthorized`) or broken
+        // handshakes NEVER flash "Connected" or persist unauthorized hosts.
+        let mut pre_ack_controls = Vec::new();
+        let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let hello_ack = loop {
+            if closed_bg.load(Ordering::SeqCst) {
+                session.close();
+                return;
+            }
+            let wait_res = tokio::select! {
+                ctrl = tokio::time::timeout_at(handshake_deadline, session.recv_control()) => ctrl,
+                cmd = rx.recv() => {
+                    if matches!(cmd, Some(OutboundCmd::Disconnect) | None) {
+                        closed_bg.store(true, Ordering::SeqCst);
+                        session.close();
+                        return;
+                    }
+                    continue;
+                }
+            };
+            match wait_res {
+                Ok(Ok(ack @ ControlMessage::HelloAck { .. })) => break ack,
+                Ok(Ok(ControlMessage::Disconnect)) => {
+                    session.close();
+                    cb(ClientSlotEvent::Disconnected {
+                        slot_id,
+                        kind: DisconnectKind::RemoteClosed,
+                        reason: "远程主机主动断开".to_string(),
+                    });
+                    return;
+                }
+                Ok(Ok(other)) => {
+                    if pre_ack_controls.len() < 4 {
+                        pre_ack_controls.push(other);
+                    }
+                }
+                Ok(Err(err)) => {
+                    session.close();
+                    let reason = format!("{err}");
+                    let kind =
+                        classify_disconnect_reason(&reason, closed_bg.load(Ordering::Relaxed));
+                    cb(ClientSlotEvent::Disconnected {
+                        slot_id,
+                        kind,
+                        reason,
+                    });
+                    return;
+                }
+                Err(_) => {
+                    session.close();
+                    cb(ClientSlotEvent::Disconnected {
+                        slot_id,
+                        kind: DisconnectKind::NetworkLost,
+                        reason: "应用层握手超时（未收到远程主机确认）".to_string(),
+                    });
+                    return;
+                }
+            }
+        };
+
+        if closed_bg.load(Ordering::SeqCst) {
+            session.close();
+            return;
+        }
+
+        // Application-layer peer confirmation (`HelloAck`) succeeded: now announce `Connected`
+        // and deliver `HelloAck` + any pre-ack control frames.
+        cb(ClientSlotEvent::Connected {
+            slot_id: slot_id.clone(),
+            remote_label,
+            fingerprint: observed_fp,
+        });
+        cb(ClientSlotEvent::Control {
+            slot_id: slot_id.clone(),
+            msg: hello_ack,
+        });
+        for extra in pre_ack_controls {
+            cb(ClientSlotEvent::Control {
+                slot_id: slot_id.clone(),
+                msg: extra,
+            });
         }
 
         let caps = ControlMessage::ClientCapabilities {
@@ -254,10 +388,11 @@ where
         };
         let _ = session.send_control(&caps).await;
 
-        let disconnect_reason =
+        let (disconnect_kind, disconnect_reason) =
             run_session_pumps(session, slot_id.clone(), &mut rx, closed_bg, &cb).await;
         cb(ClientSlotEvent::Disconnected {
             slot_id,
+            kind: disconnect_kind,
             reason: disconnect_reason,
         });
     });
@@ -271,7 +406,7 @@ async fn run_session_pumps<F>(
     rx: &mut mpsc::Receiver<OutboundCmd>,
     closed: Arc<AtomicBool>,
     cb: &Arc<F>,
-) -> String
+) -> (DisconnectKind, String)
 where
     F: Fn(ClientSlotEvent) + Send + Sync + 'static,
 {
@@ -322,7 +457,7 @@ where
     let mut ping_ticker = tokio::time::interval(Duration::from_secs(2));
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let reason = loop {
+    let (kind, reason) = loop {
         tokio::select! {
             ctrl_res = session.recv_control() => {
                 match ctrl_res {
@@ -333,15 +468,16 @@ where
                             msg,
                         });
                         if is_bye {
-                            break "远程主机主动断开".to_string();
+                            break (DisconnectKind::RemoteClosed, "远程主机主动断开".to_string());
                         }
                     }
                     Err(err) => {
-                        break if closed.load(Ordering::Relaxed) {
-                            String::new()
-                        } else {
-                            format!("{err}")
-                        };
+                        if closed.load(Ordering::Relaxed) {
+                            break (DisconnectKind::UserRequested, String::new());
+                        }
+                        let reason = format!("{err}");
+                        let kind = classify_disconnect_reason(&reason, false);
+                        break (kind, reason);
                     }
                 }
             }
@@ -349,17 +485,19 @@ where
                 match cmd {
                     Some(OutboundCmd::Control(msg)) => {
                         if let Err(err) = session.send_control(&msg).await {
-                            break format!("{err}");
+                            let reason = format!("{err}");
+                            let kind = classify_disconnect_reason(&reason, closed.load(Ordering::Relaxed));
+                            break (kind, reason);
                         }
                     }
                     Some(OutboundCmd::FastInput(pkt)) => {
                         if session.send_fast_input(pkt).await.is_err() {
-                            break "输入通道已关闭".to_string();
+                            break (DisconnectKind::NetworkLost, "输入通道已关闭".to_string());
                         }
                     }
                     Some(OutboundCmd::Disconnect) | None => {
                         let _ = session.send_control(&ControlMessage::Disconnect).await;
-                        break String::new();
+                        break (DisconnectKind::UserRequested, String::new());
                     }
                 }
             }
@@ -375,12 +513,14 @@ where
     session.close();
     media_task.abort();
     cursor_task.abort();
-    reason
+    (kind, reason)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::viewer::display_planner::ViewerDisplayMode;
+    use std::sync::Mutex;
 
     #[test]
     fn classifies_lan_vs_wan_remote_labels() {
@@ -391,5 +531,193 @@ mod tests {
         assert!(is_likely_wan_remote("100.95.127.57:47890"));
         assert!(is_likely_wan_remote("p2p:abcdef123456"));
         assert!(is_likely_wan_remote("8.8.8.8:47890"));
+    }
+
+    #[test]
+    fn classifies_disconnect_reasons_accurately() {
+        assert_eq!(
+            classify_disconnect_reason(
+                "control closed: unauthorized peer (401: unauthorized)",
+                false
+            ),
+            DisconnectKind::PairingRejected
+        );
+        assert_eq!(
+            classify_disconnect_reason("远程主机主动断开", false),
+            DisconnectKind::RemoteClosed
+        );
+        assert_eq!(
+            classify_disconnect_reason("connection lost: idle timeout", false),
+            DisconnectKind::NetworkLost
+        );
+        assert_eq!(
+            classify_disconnect_reason("anything", true),
+            DisconnectKind::UserRequested
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_viewer_slot_gates_connected_on_hello_ack_and_surfaces_pairing_rejection() {
+        use vela_protocol::{Orientation, VideoCodec};
+        use vela_transport::VelaServer;
+
+        let dir =
+            std::env::temp_dir().join(format!("vela-client-conn-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let server =
+            Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), Some(&dir)).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let valid_token = server.pairing_token();
+
+        let srv = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            // Connection 1 (wrong token) is automatically rejected with 401: unauthorized inside
+            // `VelaServer::accept()`. Only Connection 2 (valid token) yields `Some(sess)`!
+            if let Some(sess) = srv.accept().await
+                && let Ok(ControlMessage::Hello { prefer_codec, .. }) = sess.recv_control().await
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = sess
+                    .send_control(&ControlMessage::HelloAck {
+                        protocol_version: PROTOCOL_VERSION,
+                        host_name: "AuthHost".to_string(),
+                        display_width: 1920,
+                        display_height: 1080,
+                        scale: 1,
+                        orientation: Orientation::Landscape,
+                        active_codec: prefer_codec,
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                sess.close();
+            }
+        });
+
+        let target = ViewerDisplayTarget {
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            orientation: Orientation::Landscape,
+        };
+
+        // 1. Wrong pairing token MUST emit Disconnected(PairingRejected) and NEVER emit Connected.
+        let events1 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev1_cb = Arc::clone(&events1);
+        let (d1_tx, d1_rx) = tokio::sync::oneshot::channel::<DisconnectKind>();
+        let d1_tx = Arc::new(Mutex::new(Some(d1_tx)));
+        let host_bad = SavedHost {
+            id: "bad-tok".into(),
+            name: "AuthHost".into(),
+            host_os: "windows".into(),
+            lan_ip: "127.0.0.1".into(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp.clone(),
+            p2p_endpoint_id: String::new(),
+            pairing_token: "wrong-token-0000".into(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        };
+        let _h1 = spawn_viewer_slot(
+            &tokio::runtime::Handle::current(),
+            "bad-tok".into(),
+            host_bad,
+            target,
+            60,
+            None,
+            move |ev| match ev {
+                ClientSlotEvent::Connected { .. } => {
+                    ev1_cb.lock().unwrap().push("Connected".into());
+                }
+                ClientSlotEvent::Disconnected { kind, .. } => {
+                    ev1_cb
+                        .lock()
+                        .unwrap()
+                        .push(format!("Disconnected:{kind:?}"));
+                    if let Some(tx) = d1_tx.lock().unwrap().take() {
+                        let _ = tx.send(kind);
+                    }
+                }
+                _ => {}
+            },
+        );
+        let kind1 = tokio::time::timeout(Duration::from_secs(5), d1_rx)
+            .await
+            .expect("bad token disconnect within 5s")
+            .unwrap();
+        assert_eq!(kind1, DisconnectKind::PairingRejected);
+        let log1 = events1.lock().unwrap().clone();
+        assert!(
+            !log1.iter().any(|e| e == "Connected"),
+            "Must NEVER emit Connected before HelloAck / on 401 rejection; got {log1:?}"
+        );
+
+        // 2. Valid token -> Connected must arrive ONLY after HelloAck (not before ~250ms),
+        //    followed by NetworkLost when server closes the session.
+        let connected_at = Arc::new(Mutex::new(None::<tokio::time::Instant>));
+        let conn_cb = Arc::clone(&connected_at);
+        let (d2_tx, d2_rx) = tokio::sync::oneshot::channel::<DisconnectKind>();
+        let d2_tx = Arc::new(Mutex::new(Some(d2_tx)));
+        let t_start = tokio::time::Instant::now();
+        let host_ok = SavedHost {
+            id: "good-tok".into(),
+            name: "AuthHost".into(),
+            host_os: "windows".into(),
+            lan_ip: "127.0.0.1".into(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: valid_token,
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        };
+        let _h2 = spawn_viewer_slot(
+            &tokio::runtime::Handle::current(),
+            "good-tok".into(),
+            host_ok,
+            target,
+            60,
+            None,
+            move |ev| match ev {
+                ClientSlotEvent::Connected { .. } => {
+                    *conn_cb.lock().unwrap() = Some(tokio::time::Instant::now());
+                }
+                ClientSlotEvent::Disconnected { kind, .. } => {
+                    if let Some(tx) = d2_tx.lock().unwrap().take() {
+                        let _ = tx.send(kind);
+                    }
+                }
+                _ => {}
+            },
+        );
+        let kind2 = tokio::time::timeout(Duration::from_secs(5), d2_rx)
+            .await
+            .expect("valid session disconnect within 5s")
+            .unwrap();
+        let conn_ts = connected_at
+            .lock()
+            .unwrap()
+            .expect("Connected should fire after HelloAck");
+        assert!(
+            conn_ts.duration_since(t_start) >= Duration::from_millis(200),
+            "Connected fired prematurely before delayed HelloAck ({:?})",
+            conn_ts.duration_since(t_start)
+        );
+        assert_eq!(kind2, DisconnectKind::NetworkLost);
+
+        let _ = VideoCodec::Hevc;
+        srv_task.abort();
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
