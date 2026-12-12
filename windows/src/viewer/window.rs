@@ -15,6 +15,10 @@ pub struct ViewerActiveSlotSummary {
     pub is_active: bool,
     pub is_connected: bool,
     pub is_connecting: bool,
+    pub is_disconnected: bool,
+    pub has_received_first_frame: bool,
+    pub disconnect_kind: String,
+    pub status_text: String,
     pub live_fps: u32,
     pub live_rtt_ms: Option<u32>,
 }
@@ -24,6 +28,7 @@ pub struct ViewerActiveSlotSummary {
 pub enum ViewerControlMsg {
     ConnectHost(Box<SavedHost>),
     SwitchSlot(String),
+    ReconnectSlot(String),
     DisconnectSlot(String),
     DisconnectAll,
     BringToFront,
@@ -86,6 +91,10 @@ impl ViewerWindowController {
 
     pub fn switch_slot(&self, slot_id: String) {
         self.send_if_running(ViewerControlMsg::SwitchSlot(slot_id));
+    }
+
+    pub fn reconnect_slot(&self, slot_id: String) {
+        self.send_if_running(ViewerControlMsg::ReconnectSlot(slot_id));
     }
 
     pub fn disconnect_slot(&self, slot_id: String) {
@@ -227,7 +236,7 @@ mod win32 {
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
     use crate::viewer::client_conn::{
-        ClientSlotEvent, ViewerSlotHandle, is_likely_wan_remote, spawn_viewer_slot,
+        ClientSlotEvent, DisconnectKind, ViewerSlotHandle, is_likely_wan_remote, spawn_viewer_slot,
     };
     use crate::viewer::display_planner::{
         ViewerDisplayMode, ViewerDisplayTarget, corrective_fallback_target, plan_display_target,
@@ -246,7 +255,7 @@ mod win32 {
     };
     use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
     use bytes::Bytes;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
     use std::sync::{
@@ -351,6 +360,8 @@ mod win32 {
     enum ToolbarHitAction {
         SwitchSlot(String),
         CloseSlot(String),
+        ReconnectSlot(String),
+        ReconnectLast,
         AddHost,
         DisplayTargetMenu(RECT),
         DisplayModeMenu(RECT),
@@ -399,15 +410,19 @@ mod win32 {
     enum NetUiMsg {
         Connected {
             slot_id: String,
+            conn_gen: u64,
             remote_label: String,
             fingerprint: String,
         },
         Disconnected {
             slot_id: String,
+            conn_gen: u64,
+            kind: DisconnectKind,
             reason: String,
         },
         Control {
             slot_id: String,
+            conn_gen: u64,
             msg: ControlMessage,
         },
     }
@@ -614,6 +629,8 @@ mod win32 {
 
         pool: Arc<ViewerSessionPool>,
         slots: RefCell<HashMap<String, ViewerSlotHandle>>,
+        next_conn_gen: Cell<u64>,
+        slot_generations: RefCell<HashMap<String, u64>>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
         audio: Arc<ViewerAudioPlayer>,
@@ -630,6 +647,7 @@ mod win32 {
         saved_window_ex_style: RefCell<i32>,
         saved_window_rect: RefCell<RECT>,
         hit_boxes: RefCell<Vec<ToolbarHitBox>>,
+        last_disconnected_host: RefCell<Option<SavedHost>>,
     }
 
     impl ViewerState {
@@ -679,11 +697,31 @@ mod win32 {
                     host_os: s.host_os,
                     is_connected: s.is_connected,
                     is_connecting: s.is_connecting,
+                    is_disconnected: s.is_disconnected,
+                    has_received_first_frame: s.has_received_first_frame,
+                    disconnect_kind: s
+                        .disconnect_kind
+                        .map(|k| k.as_wire_str().to_string())
+                        .unwrap_or_default(),
+                    status_text: s.status_text,
                     live_fps: s.live_fps,
                     live_rtt_ms: s.live_rtt_ms,
                 })
                 .collect();
             (self.on_slots_changed)(list);
+        }
+
+        /// Shows the D3D11 video canvas only when the active slot has both completed `HelloAck`
+        /// handshake AND rendered its first video frame; otherwise keeps `canvas_hwnd` hidden so
+        /// `root_hwnd` paints a clean status / pairing-rejected / reconnect overlay card.
+        fn sync_canvas_visibility(&self) {
+            let show_video = self
+                .pool
+                .active_slot()
+                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+            unsafe {
+                let _ = ShowWindow(self.canvas_hwnd, if show_video { SW_SHOW } else { SW_HIDE });
+            }
         }
 
         fn layout_children(&self) {
@@ -872,10 +910,38 @@ mod win32 {
                 return;
             }
 
+            if open.did_reopen_disconnected
+                && let Some(prev) = self.slots.borrow_mut().remove(&open.slot_id)
+            {
+                prev.disconnect();
+            }
+
             self.execute_slot_commands(&open.commands);
             self.reset_shared_pipeline();
+            *self.last_disconnected_host.borrow_mut() = None;
+            self.spawn_slot_connection(open.slot_id, host);
+        }
 
-            let slot_id = open.slot_id.clone();
+        fn reconnect_slot(&self, slot_id: &str) {
+            if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
+                prev.disconnect();
+            }
+            let Some(host) = self.pool.mark_slot_reconnecting(slot_id) else {
+                return;
+            };
+            if self.pool.is_slot_active(slot_id) {
+                self.reset_shared_pipeline();
+            }
+            self.spawn_slot_connection(slot_id.to_string(), host);
+        }
+
+        fn spawn_slot_connection(&self, slot_id: String, host: SavedHost) {
+            let conn_gen = self.next_conn_gen.get().wrapping_add(1);
+            self.next_conn_gen.set(conn_gen);
+            self.slot_generations
+                .borrow_mut()
+                .insert(slot_id.clone(), conn_gen);
+
             let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
             let target_hz = self.effective_refresh_hz(host.preferred_refresh_hz, None, false);
             self.pool.update_slot(&slot_id, |s| {
@@ -980,6 +1046,7 @@ mod win32 {
                     } => {
                         let _ = net_tx_cb.send(NetUiMsg::Connected {
                             slot_id,
+                            conn_gen,
                             remote_label,
                             fingerprint,
                         });
@@ -993,8 +1060,17 @@ mod win32 {
                             );
                         }
                     }
-                    ClientSlotEvent::Disconnected { slot_id, reason } => {
-                        let _ = net_tx_cb.send(NetUiMsg::Disconnected { slot_id, reason });
+                    ClientSlotEvent::Disconnected {
+                        slot_id,
+                        kind,
+                        reason,
+                    } => {
+                        let _ = net_tx_cb.send(NetUiMsg::Disconnected {
+                            slot_id,
+                            conn_gen,
+                            kind,
+                            reason,
+                        });
                         let target = HWND(root_raw as *mut core::ffi::c_void);
                         unsafe {
                             let _ = PostMessageW(
@@ -1006,7 +1082,11 @@ mod win32 {
                         }
                     }
                     ClientSlotEvent::Control { slot_id, msg } => {
-                        let _ = net_tx_cb.send(NetUiMsg::Control { slot_id, msg });
+                        let _ = net_tx_cb.send(NetUiMsg::Control {
+                            slot_id,
+                            conn_gen,
+                            msg,
+                        });
                         let target = HWND(root_raw as *mut core::ffi::c_void);
                         unsafe {
                             let _ = PostMessageW(
@@ -1022,6 +1102,7 @@ mod win32 {
 
             self.slots.borrow_mut().insert(slot_id, handle);
             self.sync_active_kf_handle();
+            self.sync_canvas_visibility();
             self.repaint_toolbar();
             self.notify_slots_changed();
         }
@@ -1031,10 +1112,17 @@ mod win32 {
             self.execute_slot_commands(cmds);
             self.sync_active_kf_handle();
             self.apply_local_audio_state();
+            self.sync_canvas_visibility();
             self.repaint_toolbar();
             self.notify_slots_changed();
-            unsafe {
-                let _ = SetFocus(Some(self.canvas_hwnd));
+            if self
+                .pool
+                .active_slot()
+                .is_some_and(|s| s.is_connected && s.has_received_first_frame)
+            {
+                unsafe {
+                    let _ = SetFocus(Some(self.canvas_hwnd));
+                }
             }
         }
 
@@ -1046,20 +1134,26 @@ mod win32 {
         }
 
         fn disconnect_slot(&self, slot_id: &str) {
+            let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
+            self.slot_generations.borrow_mut().remove(slot_id);
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
                 h.disconnect();
             }
             let rem = self.pool.remove_slot(slot_id);
             self.sync_active_kf_handle();
             if rem.next_active_slot_id.is_none() {
+                if let Some(host) = closing_host {
+                    *self.last_disconnected_host.borrow_mut() = Some(host);
+                }
                 self.reset_shared_pipeline();
                 self.audio.stop();
                 if *self.is_fullscreen.borrow() {
                     self.set_fullscreen(false);
                 }
-                unsafe {
-                    let _ = ShowWindow(self.root_hwnd, SW_HIDE);
-                }
+                // Keep the Viewer window visible when the last slot is closed so users see a
+                // clear disconnected state with 1-click Reconnect / Add Host actions instead of
+                // the window vanishing silently (closing via window X still hides via WM_CLOSE).
+                self.sync_canvas_visibility();
             } else {
                 self.activate_switched_slot(&rem.commands);
             }
@@ -1069,6 +1163,7 @@ mod win32 {
 
         fn disconnect_all(&self) {
             let ids = self.pool.clear_all();
+            self.slot_generations.borrow_mut().clear();
             let mut slots = self.slots.borrow_mut();
             for id in ids {
                 if let Some(h) = slots.remove(&id) {
@@ -1096,9 +1191,14 @@ mod win32 {
                 match ev {
                     NetUiMsg::Connected {
                         slot_id,
+                        conn_gen,
                         remote_label,
                         fingerprint,
                     } => {
+                        if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
+                            continue;
+                        }
+                        // Only reached AFTER the remote host confirmed authentication via HelloAck.
                         let is_wan = is_likely_wan_remote(&remote_label);
                         let final_id =
                             self.persist_connected_host(&slot_id, &remote_label, &fingerprint);
@@ -1113,41 +1213,75 @@ mod win32 {
                                         enabled: outcome.audio_enabled,
                                     });
                                 }
-                                unsafe {
-                                    let _ = SetFocus(Some(self.canvas_hwnd));
-                                }
                             } else if let Some(h) = self.slots.borrow().get(&final_id) {
                                 h.send_control(ControlMessage::AudioControl { enabled: false });
                             }
                         }
+                        self.sync_canvas_visibility();
                         self.repaint_toolbar();
                         self.notify_slots_changed();
                     }
-                    NetUiMsg::Disconnected { slot_id, reason } => {
+                    NetUiMsg::Disconnected {
+                        slot_id,
+                        conn_gen,
+                        kind,
+                        reason,
+                    } => {
+                        if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
+                            continue;
+                        }
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
                         }
-                        let rem = self.pool.remove_slot(&slot_id);
-                        self.sync_active_kf_handle();
-                        if rem.next_active_slot_id.is_none() {
-                            self.reset_shared_pipeline();
-                            self.audio.stop();
-                            if !reason.is_empty() {
-                                tracing::info!("Viewer disconnected: {reason}");
-                            }
-                            if *self.is_fullscreen.borrow() {
-                                self.set_fullscreen(false);
-                            }
-                            unsafe {
-                                let _ = ShowWindow(self.root_hwnd, SW_HIDE);
+                        if kind == DisconnectKind::UserRequested {
+                            self.slot_generations.borrow_mut().remove(&slot_id);
+                            // Explicit local disconnect already removed the slot in disconnect_slot.
+                            if self.pool.slot(&slot_id).is_some() {
+                                let rem = self.pool.remove_slot(&slot_id);
+                                self.sync_active_kf_handle();
+                                if rem.next_active_slot_id.is_none() {
+                                    self.reset_shared_pipeline();
+                                    self.audio.stop();
+                                    if *self.is_fullscreen.borrow() {
+                                        self.set_fullscreen(false);
+                                    }
+                                } else {
+                                    self.activate_switched_slot(&rem.commands);
+                                }
                             }
                         } else {
-                            self.activate_switched_slot(&rem.commands);
+                            // Keep slot and window visible so pairing rejection (`401`) or
+                            // transient network drops are clearly surfaced with Re-pair / Reconnect.
+                            if !reason.is_empty() {
+                                tracing::info!(
+                                    "Viewer slot '{slot_id}' disconnected ({kind:?}): {reason}"
+                                );
+                            }
+                            let was_active = self
+                                .pool
+                                .mark_slot_disconnected(&slot_id, kind, reason)
+                                .unwrap_or(false);
+                            self.sync_active_kf_handle();
+                            if was_active {
+                                self.reset_shared_pipeline();
+                                self.audio.stop();
+                                if *self.is_fullscreen.borrow() {
+                                    self.set_fullscreen(false);
+                                }
+                            }
                         }
+                        self.sync_canvas_visibility();
                         self.repaint_toolbar();
                         self.notify_slots_changed();
                     }
-                    NetUiMsg::Control { slot_id, msg } => {
+                    NetUiMsg::Control {
+                        slot_id,
+                        conn_gen,
+                        msg,
+                    } => {
+                        if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
+                            continue;
+                        }
                         self.handle_host_control(&slot_id, msg);
                     }
                 }
@@ -1179,6 +1313,9 @@ mod win32 {
                 }
                 draft.port = sock.port();
             }
+            // Single-use pairing token has now been consumed for mTLS cert enrollment; do not
+            // persist stale one-time tokens on disk.
+            draft.pairing_token.clear();
             draft.last_connected_at = now_unix_secs();
             let saved = self.saved_store.upsert(draft);
             let (final_id, dup_id) = self.pool.reconcile_persisted_host(slot_id, saved);
@@ -1620,7 +1757,7 @@ mod win32 {
                         s.did_apply_initial_display_target = true;
                     });
                     let _ = self.saved_store.update_preferences(
-                        &slot.id,
+                        &slot.saved_host.id,
                         None,
                         None,
                         None,
@@ -1670,9 +1807,13 @@ mod win32 {
                         s.saved_host.display_mode = mode;
                         s.did_auto_correct_dpi = false;
                     });
-                    let _ =
-                        self.saved_store
-                            .update_preferences(&slot.id, Some(mode), None, None, None);
+                    let _ = self.saved_store.update_preferences(
+                        &slot.saved_host.id,
+                        Some(mode),
+                        None,
+                        None,
+                        None,
+                    );
                     self.apply_display_target_to_remote(true);
                     self.repaint_toolbar();
                 }
@@ -1744,9 +1885,13 @@ mod win32 {
                     s.saved_host.preferred_refresh_hz = hz;
                     s.last_applied_refresh_hz = eff;
                 });
-                let _ = self
-                    .saved_store
-                    .update_preferences(&slot.id, None, Some(hz), None, None);
+                let _ = self.saved_store.update_preferences(
+                    &slot.saved_host.id,
+                    None,
+                    Some(hz),
+                    None,
+                    None,
+                );
                 if let Some(h) = self.slots.borrow().get(&slot.id) {
                     h.send_control(ControlMessage::RefreshRateControl { target_hz: eff });
                 }
@@ -1898,7 +2043,9 @@ mod win32 {
                 draw_pill(hdc, tab_rc, fill, border, scale_px(7, dpi));
 
                 // Status dot
-                let dot_color = if slot.is_connecting {
+                let dot_color = if slot.is_disconnected {
+                    rgb(0xEF, 0x44, 0x44)
+                } else if slot.is_connecting {
                     rgb(0xF5, 0x9E, 0x0B)
                 } else if is_active {
                     rgb(0x22, 0xC5, 0x5E)
@@ -2157,7 +2304,21 @@ mod win32 {
                         SelectObject(hdc, HGDIOBJ(font_small.0));
                     }
                     let mut parts: Vec<String> = Vec::new();
-                    if slot.focus_notice_text.is_some() {
+                    if slot.is_disconnected {
+                        parts.push(slot.status_text.clone());
+                    } else if slot.is_connecting {
+                        parts.push(if zh {
+                            "正在握手验证…".into()
+                        } else {
+                            "Handshaking…".into()
+                        });
+                    } else if !slot.has_received_first_frame {
+                        parts.push(if zh {
+                            "已连接 · 等待首帧…".into()
+                        } else {
+                            "Connected · Waiting for frame…".into()
+                        });
+                    } else if slot.focus_notice_text.is_some() {
                         parts.push(if zh {
                             "点击接管焦点".into()
                         } else {
@@ -2188,7 +2349,9 @@ mod win32 {
                             right: rx - scale_px(4, dpi),
                             bottom: btn_y + btn_h,
                         };
-                        let color = if slot.focus_notice_text.is_some() {
+                        let color = if slot.is_disconnected {
+                            rgb(0xFF, 0x8A, 0x80)
+                        } else if slot.is_connecting || slot.focus_notice_text.is_some() {
                             rgb(0xFB, 0xBF, 0x24)
                         } else {
                             rgb(0x7A, 0xF0, 0xFA)
@@ -2200,13 +2363,248 @@ mod win32 {
                             color,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                         );
-                        if slot.focus_notice_text.is_some() {
+                        if slot.focus_notice_text.is_some() && !slot.is_disconnected {
                             hit_boxes.push(ToolbarHitBox {
                                 rect: tel_rc,
                                 action: ToolbarHitAction::ConfirmFocusBorrow,
                             });
                         }
                     }
+                }
+            }
+
+            // When video canvas is hidden (handshaking, waiting for first frame, pairing rejected,
+            // network lost, or idle after last disconnect), paint a clean dark status card below
+            // the toolbar with 1-click Re-pair / Reconnect / Add Host action buttons.
+            let show_overlay = !active_slot
+                .as_ref()
+                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+            if show_overlay && client_rc.bottom > tb_h {
+                let body_rc = RECT {
+                    left: 0,
+                    top: tb_h,
+                    right: client_rc.right,
+                    bottom: client_rc.bottom,
+                };
+                let body_bg = unsafe { CreateSolidBrush(rgb(0x0D, 0x0F, 0x14)) };
+                unsafe {
+                    FillRect(hdc, &body_rc, body_bg);
+                    let _ = DeleteObject(HGDIOBJ(body_bg.0));
+                }
+
+                let cx = (body_rc.left + body_rc.right) / 2;
+                let cy = (body_rc.top + body_rc.bottom) / 2;
+                let card_w =
+                    scale_px(480, dpi).min((body_rc.right - body_rc.left) - scale_px(32, dpi));
+                let card_h = scale_px(180, dpi);
+                let card_rc = RECT {
+                    left: cx - card_w / 2,
+                    top: (cy - card_h / 2).max(tb_h + scale_px(16, dpi)),
+                    right: cx + card_w / 2,
+                    bottom: (cy + card_h / 2).max(tb_h + scale_px(16, dpi) + card_h),
+                };
+
+                let (headline, detail, accent, primary_btn): (
+                    String,
+                    String,
+                    COLORREF,
+                    Option<(String, ToolbarHitAction)>,
+                ) = match active_slot {
+                    Some(ref slot) if slot.is_disconnected => match slot.disconnect_kind {
+                        Some(DisconnectKind::PairingRejected) => (
+                            if zh {
+                                "配对被拒绝（配对码无效或已过期）".to_string()
+                            } else {
+                                "Pairing Rejected (Invalid or Expired Code)".to_string()
+                            },
+                            if zh {
+                                "请前往主界面重新扫码或粘贴目标电脑最新的配对码。".to_string()
+                            } else {
+                                "Return to Vela Hub and scan/paste a fresh pairing code."
+                                    .to_string()
+                            },
+                            rgb(0xEF, 0x44, 0x44),
+                            Some((
+                                if zh { "重新配对" } else { "Re-pair" }.to_string(),
+                                ToolbarHitAction::AddHost,
+                            )),
+                        ),
+                        Some(DisconnectKind::RemoteClosed) => (
+                            if zh {
+                                format!("{} 已断开连接", slot.host_name)
+                            } else {
+                                format!("{} Disconnected", slot.host_name)
+                            },
+                            if !slot.disconnect_reason.is_empty() {
+                                slot.disconnect_reason.clone()
+                            } else if zh {
+                                "远程主机结束了当前会话，可随时重新连接。".to_string()
+                            } else {
+                                "The remote host ended the session. Click Reconnect to resume."
+                                    .to_string()
+                            },
+                            rgb(0xF5, 0x9E, 0x0B),
+                            Some((
+                                if zh { "重新连接" } else { "Reconnect" }.to_string(),
+                                ToolbarHitAction::ReconnectSlot(slot.id.clone()),
+                            )),
+                        ),
+                        _ => (
+                            if zh {
+                                format!("与 {} 的网络连接中断", slot.host_name)
+                            } else {
+                                format!("Connection to {} Lost", slot.host_name)
+                            },
+                            if !slot.disconnect_reason.is_empty() {
+                                slot.disconnect_reason.clone()
+                            } else if zh {
+                                "请检查网络或点击下方按钮立即重试连接。".to_string()
+                            } else {
+                                "Check network connectivity and click Reconnect.".to_string()
+                            },
+                            rgb(0xF5, 0x9E, 0x0B),
+                            Some((
+                                if zh { "重新连接" } else { "Reconnect" }.to_string(),
+                                ToolbarHitAction::ReconnectSlot(slot.id.clone()),
+                            )),
+                        ),
+                    },
+                    Some(ref slot) if slot.is_connecting => (
+                        if zh {
+                            format!("正在连接 {}…", slot.host_name)
+                        } else {
+                            format!("Connecting to {}…", slot.host_name)
+                        },
+                        if zh {
+                            "正在建立 mTLS 1.3 QUIC 通道并等待对端确认握手…".to_string()
+                        } else {
+                            "Establishing mTLS 1.3 QUIC tunnel and awaiting HelloAck…".to_string()
+                        },
+                        rgb(0x17, 0xC2, 0xD6),
+                        None,
+                    ),
+                    Some(ref slot) => (
+                        if zh {
+                            format!("已与 {} 握手成功", slot.host_name)
+                        } else {
+                            format!("Connected to {}", slot.host_name)
+                        },
+                        if zh {
+                            "正在等待远程主机推送首帧画面…".to_string()
+                        } else {
+                            "Waiting for the first video frame…".to_string()
+                        },
+                        rgb(0x22, 0xC5, 0x5E),
+                        None,
+                    ),
+                    None => {
+                        let last_name = self
+                            .last_disconnected_host
+                            .borrow()
+                            .as_ref()
+                            .map(|h| h.name.clone());
+                        let btn = if let Some(ref name) = last_name {
+                            Some((
+                                if zh {
+                                    format!("重新连接 {name}")
+                                } else {
+                                    format!("Reconnect {name}")
+                                },
+                                ToolbarHitAction::ReconnectLast,
+                            ))
+                        } else {
+                            Some((
+                                if zh {
+                                    "+ 连接其他电脑"
+                                } else {
+                                    "+ Connect PC"
+                                }
+                                .to_string(),
+                                ToolbarHitAction::AddHost,
+                            ))
+                        };
+                        (
+                            if zh {
+                                "已断开所有远程会话".to_string()
+                            } else {
+                                "All Remote Sessions Disconnected".to_string()
+                            },
+                            if zh {
+                                "可一键重新连接上一台电脑，或点击「+」选择其他电脑。".to_string()
+                            } else {
+                                "Reconnect your previous host or click + to connect another PC."
+                                    .to_string()
+                            },
+                            rgb(0x64, 0x74, 0x8B),
+                            btn,
+                        )
+                    }
+                };
+
+                draw_pill(
+                    hdc,
+                    card_rc,
+                    rgb(0x16, 0x19, 0x22),
+                    accent,
+                    scale_px(12, dpi),
+                );
+                unsafe {
+                    SelectObject(hdc, HGDIOBJ(font.0));
+                }
+                let title_rc = RECT {
+                    left: card_rc.left + scale_px(20, dpi),
+                    top: card_rc.top + scale_px(24, dpi),
+                    right: card_rc.right - scale_px(20, dpi),
+                    bottom: card_rc.top + scale_px(56, dpi),
+                };
+                draw_text_aligned(
+                    hdc,
+                    &headline,
+                    title_rc,
+                    rgb(0xF5, 0xF7, 0xFA),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                unsafe {
+                    SelectObject(hdc, HGDIOBJ(font_small.0));
+                }
+                let desc_rc = RECT {
+                    left: card_rc.left + scale_px(20, dpi),
+                    top: title_rc.bottom + scale_px(6, dpi),
+                    right: card_rc.right - scale_px(20, dpi),
+                    bottom: title_rc.bottom + scale_px(42, dpi),
+                };
+                draw_text_aligned(
+                    hdc,
+                    &detail,
+                    desc_rc,
+                    rgb(0x9E, 0xA5, 0xB5),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+
+                if let Some((btn_label, btn_action)) = primary_btn {
+                    unsafe {
+                        SelectObject(hdc, HGDIOBJ(font.0));
+                    }
+                    let bw = scale_px(164, dpi);
+                    let bh = scale_px(34, dpi);
+                    let b_rc = RECT {
+                        left: cx - bw / 2,
+                        top: card_rc.bottom - bh - scale_px(22, dpi),
+                        right: cx + bw / 2,
+                        bottom: card_rc.bottom - scale_px(22, dpi),
+                    };
+                    draw_pill(hdc, b_rc, rgb(0x10, 0x2E, 0x38), accent, scale_px(8, dpi));
+                    draw_text_aligned(
+                        hdc,
+                        &btn_label,
+                        b_rc,
+                        rgb(0xF5, 0xF7, 0xFA),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    hit_boxes.push(ToolbarHitBox {
+                        rect: b_rc,
+                        action: btn_action,
+                    });
                 }
             }
 
@@ -2231,6 +2629,15 @@ mod win32 {
             match action {
                 ToolbarHitAction::SwitchSlot(id) => self.switch_slot(&id),
                 ToolbarHitAction::CloseSlot(id) => self.disconnect_slot(&id),
+                ToolbarHitAction::ReconnectSlot(id) => self.reconnect_slot(&id),
+                ToolbarHitAction::ReconnectLast => {
+                    let host = self.last_disconnected_host.borrow_mut().take();
+                    if let Some(h) = host {
+                        self.connect_host(h);
+                    } else {
+                        (self.on_request_add_host)();
+                    }
+                }
                 ToolbarHitAction::AddHost => (self.on_request_add_host)(),
                 ToolbarHitAction::DisplayTargetMenu(rc) => self.show_display_target_menu(rc),
                 ToolbarHitAction::DisplayModeMenu(rc) => self.show_display_mode_menu(rc),
@@ -2243,7 +2650,7 @@ mod win32 {
                             s.saved_host.audio_enabled = next;
                         });
                         let _ = self.saved_store.update_preferences(
-                            &slot.id,
+                            &slot.saved_host.id,
                             None,
                             None,
                             Some(next),
@@ -2491,6 +2898,8 @@ mod win32 {
             cursor_queue,
             pool: Arc::new(ViewerSessionPool::new()),
             slots: RefCell::new(HashMap::new()),
+            next_conn_gen: Cell::new(0),
+            slot_generations: RefCell::new(HashMap::new()),
             active_kf_slot,
             media: RefCell::new(Some(media)),
             audio: Arc::new(ViewerAudioPlayer::new()),
@@ -2505,6 +2914,7 @@ mod win32 {
             saved_window_ex_style: RefCell::new(0),
             saved_window_rect: RefCell::new(RECT::default()),
             hit_boxes: RefCell::new(Vec::new()),
+            last_disconnected_host: RefCell::new(None),
         });
 
         let raw_ptr = Rc::as_ptr(&state) as isize;
@@ -2556,6 +2966,7 @@ mod win32 {
                     match cmd {
                         ViewerControlMsg::ConnectHost(h) => state.connect_host(*h),
                         ViewerControlMsg::SwitchSlot(id) => state.switch_slot(&id),
+                        ViewerControlMsg::ReconnectSlot(id) => state.reconnect_slot(&id),
                         ViewerControlMsg::DisconnectSlot(id) => state.disconnect_slot(&id),
                         ViewerControlMsg::DisconnectAll => state.disconnect_all(),
                         ViewerControlMsg::BringToFront => state.bring_to_front(),
@@ -2577,15 +2988,24 @@ mod win32 {
                 if let Some(st) = stats
                     && let Some(active_id) = state.pool.active_slot_id()
                 {
-                    state.pool.update_slot(&active_id, |s| {
-                        s.live_fps = st.fps;
-                        if st.width > 0 && st.height > 0 {
-                            s.remote_video_size = (st.width, st.height);
-                            let hw = if st.hw_accel { "HW" } else { "SW" };
-                            s.remote_resolution_text =
-                                format!("{}x{} · {} {}", st.width, st.height, st.codec_label, hw);
+                    let was_first = state
+                        .pool
+                        .slot(&active_id)
+                        .is_some_and(|s| !s.has_received_first_frame);
+                    state.pool.mark_slot_media_stats(
+                        &active_id,
+                        st.fps,
+                        st.width,
+                        st.height,
+                        st.codec_label,
+                        st.hw_accel,
+                    );
+                    if was_first {
+                        state.sync_canvas_visibility();
+                        unsafe {
+                            let _ = SetFocus(Some(state.canvas_hwnd));
                         }
-                    });
+                    }
                     state.repaint_toolbar();
                     state.notify_slots_changed();
                 }
@@ -2904,8 +3324,8 @@ mod tests {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GetClientRect, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-        WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+        FindWindowExW, GetClientRect, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
     };
     use windows::core::w;
 
@@ -3157,7 +3577,47 @@ mod tests {
             );
         };
 
-        // 1. Connect Host 1 (Mac) -> verify zero deadlock, first frame, real input.
+        // 0. (Optional) Verify wrong pairing token against live Host 1 before valid enrollment.
+        if std::env::var("VELA_GUI_E2E_VERIFY_BAD_TOKEN").as_deref() == Ok("1") {
+            println!(
+                "[gui-e2e] 0) Testing wrong pairing token against live Host 1 ({})...",
+                h1.name
+            );
+            let mut bad_h1 = h1.clone();
+            bad_h1.pairing_token = "invalid-token-live-e2e-check".to_string();
+            controller.connect_host(bad_h1);
+            let s0 = wait_for(
+                &|slots, _| {
+                    slots.iter().any(|s| {
+                        s.id == "live-host-1"
+                            && s.is_disconnected
+                            && !s.is_connected
+                            && s.disconnect_kind == "pairing_rejected"
+                    })
+                },
+                Duration::from_secs(10),
+                "Host 1 rejects invalid pairing token visibly",
+            );
+            let root_hwnd0 = assert_gui_responsive(&controller, "host1-pairing-rejected");
+            assert!(
+                unsafe { IsWindowVisible(root_hwnd0) }.as_bool(),
+                "Viewer window must remain visible on live pairing rejection"
+            );
+            assert!(
+                store.list().is_empty(),
+                "Rejected live host MUST NOT be persisted to saved-hosts.json"
+            );
+            assert!(
+                s0.iter()
+                    .any(|s| s.id == "live-host-1" && s.status_text.contains("重新配对")),
+                "Expected re-pair guidance in status_text, got: {s0:?}"
+            );
+            println!(
+                "[gui-e2e] Host 1 rejected wrong token cleanly (not saved, window visible): {s0:?}"
+            );
+        }
+
+        // 1. Connect Host 1 (Mac) -> verify zero deadlock, HelloAck, first frame, real input.
         println!(
             "[gui-e2e] 1) Connecting Host 1 ({} / {})...",
             h1.name, h1.host_os
@@ -3166,11 +3626,20 @@ mod tests {
         let s1 = wait_for(
             &|slots, _| {
                 slots.iter().any(|s| {
-                    s.id == "live-host-1" && s.is_active && s.is_connected && s.live_fps > 0
+                    s.id == "live-host-1"
+                        && s.is_active
+                        && s.is_connected
+                        && s.has_received_first_frame
+                        && s.live_fps > 0
                 })
             },
             Duration::from_secs(12),
-            "Host 1 connected + first frame (live_fps > 0)",
+            "Host 1 connected + first frame (has_received_first_frame && live_fps > 0)",
+        );
+        let saved_after_h1 = store.list();
+        assert!(
+            saved_after_h1.len() == 1 && saved_after_h1[0].pairing_token.is_empty(),
+            "Host 1 should be saved after HelloAck without retaining raw pairing_token: {saved_after_h1:?}"
         );
         let root_hwnd = assert_gui_responsive(&controller, "host1-connected");
         println!("[gui-e2e] Host 1 live: {s1:?}");
@@ -3190,7 +3659,11 @@ mod tests {
                         .iter()
                         .any(|s| s.id == "live-host-1" && !s.is_active && s.is_connected)
                     && slots.iter().any(|s| {
-                        s.id == "live-host-2" && s.is_active && s.is_connected && s.live_fps > 0
+                        s.id == "live-host-2"
+                            && s.is_active
+                            && s.is_connected
+                            && s.has_received_first_frame
+                            && s.live_fps > 0
                     })
             },
             Duration::from_secs(12),
@@ -3251,9 +3724,280 @@ mod tests {
             Duration::from_secs(5),
             "All slots disconnected cleanly",
         );
-        println!("[gui-e2e] After Host 1 disconnect: {s6:?}");
+        assert!(
+            unsafe { IsWindowVisible(root_hwnd) }.as_bool(),
+            "Viewer window must remain visible after disconnecting the last host"
+        );
+        println!("[gui-e2e] After Host 1 disconnect (window still visible): {s6:?}");
         shutdown_with_timeout(controller, Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         println!("[gui-e2e] ALL LIVE WINDOWS GUI E2E CHECKS PASSED!");
+    }
+
+    #[test]
+    fn viewer_gui_rejects_wrong_pairing_token_without_saving_or_hiding_window() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vela-viewer-gui-bad-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cert_dir = tmp_dir.join("server-certs");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+
+        let server = Arc::new(
+            rt.block_on(async {
+                vela_transport::VelaServer::bind("127.0.0.1:0".parse().unwrap(), Some(&cert_dir))
+            })
+            .expect("bind auth-enforced VelaServer"),
+        );
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex();
+
+        let srv = Arc::clone(&server);
+        let srv_task = rt.spawn(async move {
+            // Unauthorized client is rejected with `401: unauthorized` inside `accept()`.
+            let _ = srv.accept().await;
+        });
+
+        let store = Arc::new(SavedHostsStore::open(tmp_dir.join("saved-hosts.json")));
+        let ever_connected = Arc::new(AtomicBool::new(false));
+        let ever_conn_cb = Arc::clone(&ever_connected);
+        let (rejected_tx, rejected_rx) = mpsc::channel::<ViewerActiveSlotSummary>();
+        let rejected_tx = Arc::new(Mutex::new(Some(rejected_tx)));
+        let rej_cb = Arc::clone(&rejected_tx);
+
+        let controller = ViewerWindowController::new(
+            rt.handle().clone(),
+            Arc::clone(&store),
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(|| {}),
+            Arc::new(move |slots| {
+                if slots.iter().any(|s| s.is_connected) {
+                    ever_conn_cb.store(true, Ordering::SeqCst);
+                }
+                if let Some(rej) = slots.iter().find(|s| s.is_disconnected)
+                    && let Ok(mut g) = rej_cb.lock()
+                    && let Some(tx) = g.take()
+                {
+                    let _ = tx.send(rej.clone());
+                }
+            }),
+        );
+
+        let bad_host = SavedHost {
+            id: "wrong-token-slot".to_string(),
+            name: "ProtectedHost".to_string(),
+            host_os: "windows".to_string(),
+            lan_ip: "127.0.0.1".to_string(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: "invalid-token-9999".to_string(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".to_string()),
+            last_connected_at: 0,
+        };
+        controller.connect_host(bad_host);
+
+        let rejected = rejected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected visible PairingRejected slot within 5s");
+        assert!(
+            !ever_connected.load(Ordering::SeqCst),
+            "Viewer MUST NOT report is_connected=true before HelloAck / on wrong pairing token"
+        );
+        assert!(rejected.is_disconnected);
+        assert!(!rejected.is_connected);
+        assert_eq!(rejected.disconnect_kind, "pairing_rejected");
+        assert!(
+            rejected.status_text.contains("重新配对"),
+            "Expected re-pair guidance in status_text, got: {}",
+            rejected.status_text
+        );
+        assert!(
+            store.list().is_empty(),
+            "Rejected host MUST NOT be saved into saved-hosts.json"
+        );
+
+        let hwnd = assert_gui_responsive(&controller, "pairing-rejected");
+        assert!(
+            unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            "Viewer window must remain visible on pairing rejection so user sees re-pair prompt"
+        );
+
+        shutdown_with_timeout(controller, Duration::from_secs(3));
+        srv_task.abort();
+        server.close();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn viewer_gui_network_drop_recovers_on_reconnect_and_last_disconnect_keeps_window_visible() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vela-viewer-gui-net-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let server = Arc::new(
+            rt.block_on(async {
+                vela_transport::VelaServer::bind("127.0.0.1:0".parse().unwrap(), None)
+            })
+            .expect("bind loopback VelaServer"),
+        );
+        let addr = server.local_addr().expect("local_addr");
+        let fp = server.fingerprint_hex();
+
+        let (drop_now_tx, drop_now_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = Arc::clone(&server);
+        let srv_task = rt.spawn(async move {
+            // Session 1: accept, confirm HelloAck, then abruptly close when signaled (transient drop)
+            if let Some(sess) = srv.accept().await
+                && let Ok(vela_protocol::ControlMessage::Hello { prefer_codec, .. }) =
+                    sess.recv_control().await
+            {
+                let _ = sess
+                    .send_control(&vela_protocol::ControlMessage::HelloAck {
+                        protocol_version: vela_protocol::PROTOCOL_VERSION,
+                        host_name: "FlakyHost".to_string(),
+                        display_width: 1920,
+                        display_height: 1080,
+                        scale: 1,
+                        orientation: vela_protocol::Orientation::Landscape,
+                        active_codec: prefer_codec,
+                    })
+                    .await;
+                let _ = drop_now_rx.await;
+                sess.close();
+            }
+            // Session 2 (after reconnect): accept, confirm HelloAck, stay open until client closes
+            if let Some(sess) = srv.accept().await
+                && let Ok(vela_protocol::ControlMessage::Hello { prefer_codec, .. }) =
+                    sess.recv_control().await
+            {
+                let _ = sess
+                    .send_control(&vela_protocol::ControlMessage::HelloAck {
+                        protocol_version: vela_protocol::PROTOCOL_VERSION,
+                        host_name: "FlakyHost".to_string(),
+                        display_width: 1920,
+                        display_height: 1080,
+                        scale: 1,
+                        orientation: vela_protocol::Orientation::Landscape,
+                        active_codec: prefer_codec,
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                sess.close();
+            }
+        });
+
+        let store = Arc::new(SavedHostsStore::open(tmp_dir.join("saved-hosts.json")));
+        let snapshots = Arc::new(Mutex::new(Vec::<ViewerActiveSlotSummary>::new()));
+        let snaps_cb = Arc::clone(&snapshots);
+        let controller = ViewerWindowController::new(
+            rt.handle().clone(),
+            Arc::clone(&store),
+            Arc::new(RwLock::new(String::new())),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(|| {}),
+            Arc::new(move |slots| {
+                if let Ok(mut g) = snaps_cb.lock() {
+                    *g = slots;
+                }
+            }),
+        );
+
+        let wait_for = |pred: &dyn Fn(&[ViewerActiveSlotSummary]) -> bool, desc: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let cur = snapshots.lock().unwrap().clone();
+                if pred(&cur) {
+                    return cur;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            panic!(
+                "Timed out waiting for {desc}; last={:?}",
+                snapshots.lock().unwrap()
+            );
+        };
+
+        let host = SavedHost {
+            id: "flaky-slot".to_string(),
+            name: "FlakyHost".to_string(),
+            host_os: "windows".to_string(),
+            lan_ip: "127.0.0.1".to_string(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".to_string()),
+            last_connected_at: 0,
+        };
+        controller.connect_host(host);
+
+        // 1. Handshake confirms Connected (has_received_first_frame=false since no video sent yet),
+        //    and host IS now persisted in saved-hosts.json.
+        let s_conn = wait_for(
+            &|slots| slots.iter().any(|s| s.id == "flaky-slot" && s.is_connected),
+            "initial HelloAck connected",
+        );
+        assert!(!s_conn[0].has_received_first_frame);
+        assert_eq!(store.list().len(), 1);
+        let hwnd = assert_gui_responsive(&controller, "initial-connected");
+
+        // 2. Simulate transient network drop -> slot stays visible with NetworkLost & Reconnect CTA
+        let _ = drop_now_tx.send(());
+        let s_drop = wait_for(
+            &|slots| {
+                slots
+                    .iter()
+                    .any(|s| s.id == "flaky-slot" && s.is_disconnected && !s.is_connected)
+            },
+            "visible network drop state",
+        );
+        assert_eq!(s_drop[0].disconnect_kind, "network_lost");
+        assert!(
+            unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            "Viewer window must remain visible on transient network drop"
+        );
+
+        // 3. Reconnect in place -> recovers to is_connected=true cleanly
+        controller.reconnect_slot("flaky-slot".to_string());
+        let _s_rec = wait_for(
+            &|slots| {
+                slots
+                    .iter()
+                    .any(|s| s.id == "flaky-slot" && s.is_connected && !s.is_disconnected)
+            },
+            "recovered connection after reconnect_slot",
+        );
+        assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+
+        // 4. Explicitly disconnect the LAST host -> slot clears AND window remains visible!
+        controller.disconnect_slot("flaky-slot".to_string());
+        let _s_empty = wait_for(&|slots| slots.is_empty(), "last host disconnected");
+        let _ = assert_gui_responsive(&controller, "after-last-disconnect");
+        assert!(
+            unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            "Viewer window must NOT silently hide when disconnecting the last host"
+        );
+
+        shutdown_with_timeout(controller, Duration::from_secs(3));
+        srv_task.abort();
+        server.close();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
