@@ -5,6 +5,23 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-12
+
+> **全平台正式版 GA：Windows 原生桌面客户端、配对安全体系、全端稳定性/性能大加固、多主机跨屏一步直达与键入/切屏体验精修**——整合 `v0.6.1-rc.1` 至 `rc.3` 及最终真机实测收口改动，正式面向 macOS / Windows / Android 全端及 Homebrew 稳定通道发布。
+
+### Highlights（相对 `v0.6.0` 核心升级）
+
+- **Windows 原生桌面客户端与互控齐平**：新增 `windows/src/viewer/`（D3D11 + Media Foundation DXVA 零拷贝硬件解码渲染、系统自带 `MSOpusDecoder.dll` + WASAPI 低延迟音频、4 主机热待机秒切、建连即时取消与 `F11`/`Ctrl+Alt+F` 键盘退全屏），补齐 `WindowsNative` 独立 `Win` 键与热键直通，并扩展 `OrayIddDriver` / `MTT Virtual` 虚拟屏识别与多屏关机还屏恢复。
+- **全端配对二维码安全加固**：上线一次性配对码自动轮换、已配设备默认 QR 模糊防截屏遮罩、一键刷新配对码与二次确认「撤销全部授权」熔断机制（Windows Service 伴随界面零 UAC 安全触发）。
+- **根治多端死锁、失步与假状态**：消除 macOS / Windows 桌面客户端主线程锁重入死锁；Rust `vela-transport` 引入取消安全 `ControlFrameReader`；macOS/Windows 解锁态 `TextCommit` 接入 1.5s 本机 HID 单席位护栏与终端多行安全；Android 严控 `HelloAck` 建连态与真实解码首帧门控，引入 `vela_server_send_video_ex` 满队防抖 IDR 恢复，并如实对齐 RFC 9000 `1200 B` QUIC 载荷地板。
+- **热路径性能与无感切屏/输入体验升级**：
+  - macOS `VideoEncoder` 单拷贝 Annex-B 封装（Release 基准 `2.31x` 提速）、会话期暖保留 `CGVirtualDisplay` 与 `SCStream` 原地热切屏（不中断音频）、修复键入文本后光标隐身/零增量漂移及 Android 逻辑点缩放偏差。
+  - **macOS 自动弹出键盘精准兼容 Electron/Chromium**：新增 `shouldAllowIBeamFallbackForOpaqueAX` 精准门控，在不开启 `AXManualAccessibility`（零渲染卡顿）且零误弹原生只读文本/旧焦点/标题栏的前提下，恢复 Antigravity / VS Code / Chrome / Codex 等透明 WebView 输入框点击自动弹出手机输入法。
+  - **Android 多主机跨屏一步直达**：后台重控制 JSON 卸载与有界 LRU 缩略图缓存、首页一键续接、全端 WCAG AA 对比度与 `>=48dp` 触控热区、快切器与更多面板完整展开所有在线/暖待机 `v0.6` 主机的全部实体屏与虚拟屏并支持一步直切（`SetOrientation → DisplayTargetControl → VideoStreamControl(false)` 零旧屏闪帧）。
+- **可选脱敏遥测、真实能力官网与 CI 门禁**：macOS / Windows 新增 `VELA_DIAGNOSTICS=1` 脱敏导出与 `scripts/collect-baseline.py`；官网与 README 升级角色分流与如实架构说明，并将设计令牌、双份 `vela_ffi.h` 零差异与官网检查接入 CI。
+
+---
+
 ## [0.6.1-rc.3] - 2026-12-12
 
 > **M3–M5 全端性能、信息层级重构、多主机跨屏秒切与输入/切屏手感全面打磨（预发布候选版）**——落地 macOS 单拷贝 Annex-B 硬件编码与无感热切屏、Android 主线程卸载/一键续接/全主机跨屏一步直达、Windows 虚拟屏驱动（MTT VDD / SudoVDA / OrayIddDriver）识别与主界面分层重构、桌面客户端取消建连与键盘退出全屏，以及真实能力官网与端到端基线遥测采集工具。
