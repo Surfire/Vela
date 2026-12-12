@@ -430,7 +430,16 @@ impl LiveWindowsPlatform {
             cursor: CursorTrackerController::new(),
             host_clip_tx,
             workspace_profiles: Arc::new(session::WorkspaceProfileStore::load_default()),
-            telemetry: Arc::new(session::SessionTelemetry::default()),
+            telemetry: {
+                let t = Arc::new(session::SessionTelemetry::from_env());
+                if t.is_enabled() {
+                    info!(
+                        "[vela-diagnostics] Opt-in telemetry enabled via {}=1 (redacted zero-PII export active)",
+                        session::DIAGNOSTICS_ENV_VAR
+                    );
+                }
+                t
+            },
             client_mic: Arc::new(session::ClientMicReceiver::new()),
         }
     }
@@ -1061,8 +1070,9 @@ fn wait_session_agent_with_clipboard(
         );
     }
     let security_events = service::create_current_session_security_events();
-    if security_events.is_some() {
-        info!("Session agent registered ACL-hardened rotate/revoke security events.");
+    let disconnect_event = service::create_current_session_disconnect_event();
+    if security_events.is_some() || disconnect_event.is_some() {
+        info!("Session agent registered ACL-hardened disconnect/rotate/revoke security events.");
     }
 
     let hwnd_raw = hwnd.0 as isize;
@@ -1074,7 +1084,7 @@ fn wait_session_agent_with_clipboard(
         }
     });
 
-    let mut wait_handles: Vec<windows::Win32::Foundation::HANDLE> = Vec::with_capacity(3);
+    let mut wait_handles: Vec<windows::Win32::Foundation::HANDLE> = Vec::with_capacity(4);
     let stop_idx = stop_event.map(|(_, ev)| {
         let idx = wait_handles.len();
         wait_handles.push(ev);
@@ -1090,6 +1100,11 @@ fn wait_session_agent_with_clipboard(
         }
         None => (None, None),
     };
+    let disconnect_idx = disconnect_event.map(|ev| {
+        let idx = wait_handles.len();
+        wait_handles.push(ev);
+        idx
+    });
 
     let mut running = true;
     while running {
@@ -1130,6 +1145,13 @@ fn wait_session_agent_with_clipboard(
                 Err(err) => warn!("Session agent revoke_all_authorized_peers failed: {err}"),
             }
         }
+        if let Some(idx) = disconnect_idx
+            && wait_res.0 == WAIT_OBJECT_0.0 + (idx as u32)
+        {
+            let closed = session_control.disconnect_active();
+            info!("Session agent handled non-destructive disconnect request (closed={closed}).");
+            state_refresh_notify.notify_one();
+        }
 
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
@@ -1161,6 +1183,11 @@ fn wait_session_agent_with_clipboard(
             if !rev.is_invalid() {
                 let _ = CloseHandle(rev);
             }
+        }
+        if let Some(disc) = disconnect_event
+            && !disc.is_invalid()
+        {
+            let _ = CloseHandle(disc);
         }
     }
     drop(clip_box);
@@ -1960,6 +1987,12 @@ mod windows_shell {
                 .map(|g| g.clone())
                 .unwrap_or_default();
             let can_manage_security = self.server.is_some() || self.companion_state.is_some();
+            let serving_display_mode = if disp.has_virtual_display {
+                "virtual"
+            } else {
+                "primary"
+            }
+            .to_string();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
                 host_name: id.host_name,
@@ -1973,11 +2006,15 @@ mod windows_shell {
                 config: cfg,
                 display: disp,
                 session: id.session,
+                control_mode: "full_control".to_string(),
+                serving_display_mode,
                 virtual_display_guide_url: vdd_kind.guide_url().to_string(),
                 vdd_driver: id.vdd_driver,
                 service_mode_active: id.service_mode_active,
                 update_available_version: self.update_available_version.borrow().clone(),
-                session_controls_available: self.session_control.is_some(),
+                session_controls_available: self.session_control.is_some()
+                    || self.companion_state.is_some(),
+                can_return_windows: self.platform.is_some(),
                 can_rotate_pairing_token: can_manage_security,
                 can_revoke_authorized_peers: can_manage_security,
                 saved_hosts: self.saved_hosts.list(),
@@ -2330,13 +2367,31 @@ mod windows_shell {
                 UiToHost::DisconnectSession => {
                     if let Some(ref ctrl) = self.session_control {
                         let closed = ctrl.disconnect_active();
+                        self.ui_window.send_to_ui(&self.build_snapshot());
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message: if closed {
-                                "已断开当前连接 / Session disconnected".to_string()
+                                "已停止控制并断开当前连接 / Stopped control & disconnected"
+                                    .to_string()
                             } else {
                                 "当前无活动连接 / No active session".to_string()
                             },
                             is_error: false,
+                        });
+                    } else if service::signal_service_disconnect_session() {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        self.refresh_companion_state_now();
+                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "已停止控制并断开当前连接 / Stopped control & disconnected"
+                                .to_string(),
+                            is_error: false,
+                        });
+                    } else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message:
+                                "无法通知后台服务断开当前连接 / Could not signal service to disconnect"
+                                    .to_string(),
+                            is_error: true,
                         });
                     }
                 }

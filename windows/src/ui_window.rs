@@ -54,11 +54,14 @@ pub enum HostToUi {
         config: HostConfig,
         display: DisplayModeStatus,
         session: SessionStatusSnapshot,
+        control_mode: String,
+        serving_display_mode: String,
         virtual_display_guide_url: String,
         vdd_driver: String,
         service_mode_active: bool,
         update_available_version: Option<String>,
         session_controls_available: bool,
+        can_return_windows: bool,
         can_rotate_pairing_token: bool,
         can_revoke_authorized_peers: bool,
         saved_hosts: Vec<SavedHost>,
@@ -1156,11 +1159,14 @@ mod tests {
             config: HostConfig::default(),
             display: DisplayModeStatus::default(),
             session: SessionStatusSnapshot::default(),
+            control_mode: "full_control".into(),
+            serving_display_mode: "primary".into(),
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::SudoVda).into(),
             service_mode_active: true,
             update_available_version: Some("0.5.0".into()),
             session_controls_available: true,
+            can_return_windows: true,
             can_rotate_pairing_token: true,
             can_revoke_authorized_peers: true,
             saved_hosts: Vec::new(),
@@ -1170,9 +1176,12 @@ mod tests {
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"vdd_driver\":\"SudoVDA\""));
         assert!(json.contains("\"pairing_token\":\"tok-win-123\""));
+        assert!(json.contains("\"control_mode\":\"full_control\""));
+        assert!(json.contains("\"serving_display_mode\":\"primary\""));
         assert!(json.contains("\"service_mode_active\":true"));
         assert!(json.contains("\"update_available_version\":\"0.5.0\""));
         assert!(json.contains("\"session_controls_available\":true"));
+        assert!(json.contains("\"can_return_windows\":true"));
         assert!(json.contains("\"can_rotate_pairing_token\":true"));
 
         let snap_without_token = HostToUi::StateSnapshot {
@@ -1188,11 +1197,14 @@ mod tests {
             config: HostConfig::default(),
             display: DisplayModeStatus::default(),
             session: SessionStatusSnapshot::default(),
+            control_mode: "full_control".into(),
+            serving_display_mode: "virtual".into(),
             virtual_display_guide_url: crate::display::VIRTUAL_DISPLAY_GUIDE_URL.into(),
             vdd_driver: format_vdd_driver_label(VddDriverKind::None).into(),
             service_mode_active: false,
             update_available_version: None,
             session_controls_available: false,
+            can_return_windows: false,
             can_rotate_pairing_token: false,
             can_revoke_authorized_peers: false,
             saved_hosts: Vec::new(),
