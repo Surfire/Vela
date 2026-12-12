@@ -147,6 +147,12 @@ public final class InputAndAXEngine: @unchecked Sendable {
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
+    /// Main-thread cached system I-Beam cursor signatures used ONLY as an on-demand fallback
+    /// for opaque Electron/Chromium containers where DOM accessibility is intentionally off.
+    private var cachedIBeamTiff: Data?
+    private var cachedIBeamSize: CGSize = .zero
+    private var cachedIBeamHotSpot: CGPoint = .zero
+    private var cachedIBeamShapeHashes: Set<UInt64> = []
 
     /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
@@ -1382,6 +1388,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "AXUnknown",
     ]
 
+    /// Roles returned by opaque Chromium/Electron/WebView/Qt containers when DOM accessibility
+    /// is intentionally left off (never forcing `AXManualAccessibility`).
+    public static let opaqueContainerAXRoles: Set<String> = [
+        "",
+        "AXScrollArea",
+        "AXWebArea",
+        "AXGroup",
+        "AXWindow",
+        "AXApplication",
+        "AXUnknown",
+    ]
+
     /// Pure testable check determining whether an AX element is genuinely an editable input control.
     public static func isEditableAXElement(
         role: String,
@@ -1429,6 +1447,83 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    /// Pure testable gate determining when an app's AX tree is opaque (e.g. Electron/Chromium apps
+    /// like Antigravity, VS Code, Chrome, Codex, Slack, or Qt WebViews where DOM AX is lazily off)
+    /// so on-demand WindowServer I-Beam cursor detection can recover auto-IME WITHOUT forcing
+    /// `AXManualAccessibility` or breaking stale-focus / read-only AX precision on accessible apps.
+    public static func shouldAllowIBeamFallbackForOpaqueAX(
+        clickPoint: CGPoint,
+        windowBounds: CGRect,
+        focusedPid: pid_t,
+        hitPid: pid_t,
+        focusedRole: String,
+        focusedIsEditable: Bool,
+        directHitRole: String,
+        directHitHasChildren: Bool
+    ) -> Bool {
+        // Never trigger on window titlebar / traffic lights / top drag strip.
+        guard clickPoint.y >= windowBounds.minY + 34 else {
+            return false
+        }
+        // If AX already proved this window has an editable focused field whose rect did NOT contain
+        // the click (e.g. tapping top chat messages while bottom input holds stale focus), never override AX.
+        if focusedPid == hitPid && focusedIsEditable {
+            return false
+        }
+        // If AX focused element belongs to this app and is a concrete semantic role (e.g. AXStaticText,
+        // AXOutline, AXList, AXButton), the app's AX tree is live — trust AX instead of I-Beam.
+        if focusedPid == hitPid && !opaqueContainerAXRoles.contains(focusedRole) {
+            return false
+        }
+        // Direct hit-test must have landed on an opaque container stub with zero exposed AX children
+        // (e.g. Electron's bare `AXScrollArea` where `AXChildren` returns kAXErrorNoValue / empty).
+        guard opaqueContainerAXRoles.contains(directHitRole), !directHitHasChildren else {
+            return false
+        }
+        return true
+    }
+
+    /// Lightweight on-demand WindowServer I-Beam cursor check (zero `AXManualAccessibility` overhead,
+    /// zero hot-path polling). Matches both fast exact TIFF/hotspot and normalized rasterized shape hash
+    /// (covering horizontal & vertical system I-Beam sprites across macOS 15–27+ CoreUI/WindowServer reps).
+    private func checkSystemCursorIsIBeamAsync(completion: @escaping @Sendable (Bool) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, NSApp != nil, let cur = NSCursor.currentSystem else {
+                completion(false)
+                return
+            }
+            if self.cachedIBeamTiff == nil {
+                let ib = NSCursor.iBeam
+                self.cachedIBeamSize = ib.image.size
+                self.cachedIBeamHotSpot = ib.hotSpot
+                self.cachedIBeamTiff = ib.image.tiffRepresentation
+                var hashes: Set<UInt64> = []
+                if let snap = CursorOverlayTracker.rasterizeCursorImage(ib.image, hotSpot: ib.hotSpot) {
+                    hashes.insert(snap.shapeHash)
+                }
+                let verticalIB = NSCursor.iBeamCursorForVerticalLayout
+                if let snapV = CursorOverlayTracker.rasterizeCursorImage(verticalIB.image, hotSpot: verticalIB.hotSpot) {
+                    hashes.insert(snapV.shapeHash)
+                }
+                self.cachedIBeamShapeHashes = hashes
+            }
+            if let ibTiff = self.cachedIBeamTiff,
+               cur.image.size == self.cachedIBeamSize,
+               cur.hotSpot == self.cachedIBeamHotSpot,
+               cur.image.tiffRepresentation == ibTiff {
+                completion(true)
+                return
+            }
+            if !self.cachedIBeamShapeHashes.isEmpty,
+               let curSnap = CursorOverlayTracker.rasterizeCursorImage(cur.image, hotSpot: cur.hotSpot),
+               self.cachedIBeamShapeHashes.contains(curSnap.shapeHash) {
+                completion(true)
+                return
+            }
+            completion(false)
+        }
     }
 
     private static let nonInteractiveWindowBundleIds: Set<String> = [
@@ -1487,7 +1582,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func queryElementEditability(_ el: AXUIElement) -> (isEditable: Bool, rect: CGRect?) {
+    private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, rect: CGRect?) {
         AXUIElementSetMessagingTimeout(el, 0.08)
 
         var roleRef: CFTypeRef?
@@ -1530,13 +1625,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
             isSelectedTextSettable: selectedSettable.boolValue,
             hasInsertionLine: hasInsertionLine
         )
-        return (isEditable, elRect)
+        return (role, isEditable, elRect)
     }
 
     /// On-demand 80ms-fused AX check run after a left tap (never after a drag) to determine whether
     /// the user specifically tapped an editable text box or terminal body on `displayBounds`.
-    /// Precision-first: never falls back to `NSCursor.iBeam` (which triggers on read-only text in
-    /// Electron/Chrome/Antigravity) and requires spatial containment so stale focus never false-pops.
+    /// Precision-first: trusts live AX trees (preventing stale-focus and read-only `AXStaticText`
+    /// false pops), and uses an on-demand WindowServer I-Beam fallback strictly when an app's AX
+    /// tree is opaque (e.g. Electron/Chromium with `AXManualAccessibility` intentionally off).
     public func detectEditableFocusAfterClick(
         clickPoint: CGPoint,
         fallbackYNorm: Double,
@@ -1566,6 +1662,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             // 2. Query currently focused AX element (80ms fused).
             let sys = self.makeFusedSystemElement()
             var focusedPid: pid_t = 0
+            var focusedRole = ""
             var focusedIsEditable = false
             var focusedRect: CGRect?
 
@@ -1577,14 +1674,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 AXUIElementGetPid(el, &focusedPid)
                 if focusedPid == hitPid {
                     let info = self.queryElementEditability(el)
+                    focusedRole = info.role
                     focusedIsEditable = info.isEditable
                     focusedRect = info.rect
                 }
             }
 
             // 3. Direct O(1) AX hit-test at clickPoint on the target app if focused element didn't match spatially.
+            var directHitRole = ""
             var directHitIsEditable = false
             var directHitRect: CGRect?
+            var directHitHasChildren = false
             let focusedCoversClick = focusedIsEditable &&
                 focusedPid == hitPid &&
                 (focusedRect.map { $0.width > 4 && $0.height > 4 && $0.insetBy(dx: -18, dy: -18).contains(clickPoint) } ?? false)
@@ -1596,8 +1696,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 if AXUIElementCopyElementAtPosition(appEl, Float(clickPoint.x), Float(clickPoint.y), &hitElRef) == .success,
                    let hitEl = hitElRef {
                     let info = self.queryElementEditability(hitEl)
+                    directHitRole = info.role
                     directHitIsEditable = info.isEditable
                     directHitRect = info.rect
+                    if !directHitIsEditable && Self.opaqueContainerAXRoles.contains(directHitRole) {
+                        var childrenRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(hitEl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                           let children = childrenRef as? [AXUIElement],
+                           !children.isEmpty {
+                            directHitHasChildren = true
+                        }
+                    }
                 }
             }
 
@@ -1612,7 +1721,22 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 directHitIsEditable: directHitIsEditable
             )
             guard shouldPop else {
-                completion(false, clampedFallback)
+                if Self.shouldAllowIBeamFallbackForOpaqueAX(
+                    clickPoint: clickPoint,
+                    windowBounds: windowBounds,
+                    focusedPid: focusedPid,
+                    hitPid: hitPid,
+                    focusedRole: focusedRole,
+                    focusedIsEditable: focusedIsEditable,
+                    directHitRole: directHitRole,
+                    directHitHasChildren: directHitHasChildren
+                ) {
+                    self.checkSystemCursorIsIBeamAsync { isIBeam in
+                        completion(isIBeam, clampedFallback)
+                    }
+                } else {
+                    completion(false, clampedFallback)
+                }
                 return
             }
 

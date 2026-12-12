@@ -535,6 +535,83 @@ final class VelaHostCoreTests: XCTestCase {
         ))
     }
 
+    func testAutoShowKeyboardOpaqueElectronIBeamFallbackGatesPrecisionCleanly() {
+        let winBounds = CGRect(x: 0, y: 39, width: 1800, height: 1068)
+
+        // 1. Electron/Chromium (Antigravity, VS Code, Codex) with DOM AX lazily off:
+        //    focusedPid=0, directHitRole="AXScrollArea" with 0 children -> allow I-Beam check.
+        XCTAssertTrue(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 900, y: 980),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 33780,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 2. Chromium browser where AXFocusedUIElement is opaque AXGroup wrapper and hit is empty AXScrollArea -> allow.
+        XCTAssertTrue(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 600, y: 400),
+            windowBounds: winBounds,
+            focusedPid: 52477,
+            hitPid: 52477,
+            focusedRole: "AXGroup",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 3. Titlebar click inside opaque Electron app -> MUST reject (never pop while dragging window).
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 900, y: 55),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 33780,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 4. Accessible app stale-focus rejection (e.g. WeChat top chat click while bottom input still focused) -> MUST reject.
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 300, y: 260),
+            windowBounds: winBounds,
+            focusedPid: 42,
+            hitPid: 42,
+            focusedRole: "AXTextArea",
+            focusedIsEditable: true,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 5. Accessible app tapping read-only AXStaticText (or AXButton/AXLink) -> MUST reject!
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 300, y: 400),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 88,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXStaticText",
+            directHitHasChildren: false
+        ))
+
+        // 6. Populated AXWebArea / AXScrollArea (live AX tree with children) -> MUST reject!
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 300, y: 400),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 88,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXWebArea",
+            directHitHasChildren: true
+        ))
+    }
+
     func testFindWindowOwnerPidSkipsEmptyDesktopAndSystemChrome() {
         let windows: [[String: Any]] = [
             [
