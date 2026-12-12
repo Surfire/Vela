@@ -260,7 +260,7 @@ mod win32 {
     use std::rc::Rc;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError},
     };
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -380,10 +380,12 @@ mod win32 {
 
     enum MediaWorkerCmd {
         VideoFrame {
+            conn_gen: u64,
             header: VideoFrameHeader,
             payload: Bytes,
         },
         StillFrame {
+            conn_gen: u64,
             header: StillFrameHeader,
             payload: Bytes,
         },
@@ -394,6 +396,7 @@ mod win32 {
 
     #[derive(Clone, Debug)]
     struct MediaStatsMsg {
+        conn_gen: u64,
         fps: u32,
         width: u32,
         height: u32,
@@ -403,6 +406,7 @@ mod win32 {
 
     struct PendingCursorMsg {
         slot_id: String,
+        conn_gen: u64,
         header: CursorUpdateHeader,
         png: Bytes,
     }
@@ -438,6 +442,7 @@ mod win32 {
             canvas_hwnd: HWND,
             root_hwnd: HWND,
             stats_out: Arc<Mutex<Option<MediaStatsMsg>>>,
+            active_conn_gen: Arc<AtomicU64>,
             on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
         ) -> Self {
             let (tx, rx) = std::sync::mpsc::sync_channel::<MediaWorkerCmd>(32);
@@ -498,7 +503,14 @@ mod win32 {
                                 last_stats = Instant::now();
                                 renderer.clear_black();
                             }
-                            MediaWorkerCmd::StillFrame { header, payload } => {
+                            MediaWorkerCmd::StillFrame {
+                                conn_gen,
+                                header,
+                                payload,
+                            } => {
+                                if active_conn_gen.load(Ordering::Acquire) != conn_gen {
+                                    continue;
+                                }
                                 if latest_anchor.0 > header.gop_id
                                     || (latest_anchor.0 == header.gop_id
                                         && latest_anchor.1 > header.frame_id)
@@ -509,9 +521,19 @@ mod win32 {
                                     let _ = renderer.present_still_bgra(w, h, &bgra);
                                 }
                             }
-                            MediaWorkerCmd::VideoFrame { header, payload } => {
+                            MediaWorkerCmd::VideoFrame {
+                                conn_gen,
+                                header,
+                                payload,
+                            } => {
+                                if active_conn_gen.load(Ordering::Acquire) != conn_gen {
+                                    continue;
+                                }
                                 match decoder.decode(&header, &payload) {
                                     DecodeOutcome::Decoded(frame) => {
+                                        if active_conn_gen.load(Ordering::Acquire) != conn_gen {
+                                            continue;
+                                        }
                                         let _ = renderer.present_video_texture(
                                             &frame.texture,
                                             frame.subresource,
@@ -542,6 +564,7 @@ mod win32 {
                                             };
                                             if let Ok(mut slot) = stats_out.lock() {
                                                 *slot = Some(MediaStatsMsg {
+                                                    conn_gen,
                                                     fps,
                                                     width: frame.width,
                                                     height: frame.height,
@@ -631,6 +654,7 @@ mod win32 {
         slots: RefCell<HashMap<String, ViewerSlotHandle>>,
         next_conn_gen: Cell<u64>,
         slot_generations: RefCell<HashMap<String, u64>>,
+        active_conn_gen: Arc<AtomicU64>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
         audio: Arc<ViewerAudioPlayer>,
@@ -677,11 +701,21 @@ mod win32 {
             self.slots.borrow().get(&id).cloned()
         }
 
+        fn sync_active_conn_gen(&self) {
+            let active_gen = self
+                .pool
+                .active_slot_id()
+                .and_then(|id| self.slot_generations.borrow().get(&id).copied())
+                .unwrap_or(0);
+            self.active_conn_gen.store(active_gen, Ordering::Release);
+        }
+
         fn sync_active_kf_handle(&self) {
             let handle = self.active_handle();
             if let Ok(mut g) = self.active_kf_slot.lock() {
                 *g = handle;
             }
+            self.sync_active_conn_gen();
         }
 
         fn notify_slots_changed(&self) {
@@ -784,6 +818,12 @@ mod win32 {
         }
 
         fn reset_shared_pipeline(&self) {
+            if let Ok(mut q) = self.cursor_queue.lock() {
+                q.clear();
+            }
+            if let Ok(mut st) = self.stats_slot.lock() {
+                *st = None;
+            }
             if let Some(ref media) = *self.media.borrow() {
                 media.reset();
             }
@@ -910,12 +950,14 @@ mod win32 {
                 return;
             }
 
-            if open.did_reopen_disconnected
-                && let Some(prev) = self.slots.borrow_mut().remove(&open.slot_id)
-            {
-                prev.disconnect();
+            if open.did_reopen_disconnected {
+                self.slot_generations.borrow_mut().remove(&open.slot_id);
+                if let Some(prev) = self.slots.borrow_mut().remove(&open.slot_id) {
+                    prev.disconnect();
+                }
             }
 
+            self.active_conn_gen.store(0, Ordering::Release);
             self.execute_slot_commands(&open.commands);
             self.reset_shared_pipeline();
             *self.last_disconnected_host.borrow_mut() = None;
@@ -923,6 +965,8 @@ mod win32 {
         }
 
         fn reconnect_slot(&self, slot_id: &str) {
+            self.slot_generations.borrow_mut().remove(slot_id);
+            self.sync_active_conn_gen();
             if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
                 prev.disconnect();
             }
@@ -936,11 +980,15 @@ mod win32 {
         }
 
         fn spawn_slot_connection(&self, slot_id: String, host: SavedHost) {
-            let conn_gen = self.next_conn_gen.get().wrapping_add(1);
+            let mut conn_gen = self.next_conn_gen.get().wrapping_add(1);
+            if conn_gen == 0 {
+                conn_gen = 1;
+            }
             self.next_conn_gen.set(conn_gen);
             self.slot_generations
                 .borrow_mut()
                 .insert(slot_id.clone(), conn_gen);
+            self.sync_active_conn_gen();
 
             let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
             let target_hz = self.effective_refresh_hz(host.preferred_refresh_hz, None, false);
@@ -958,6 +1006,7 @@ mod win32 {
                 .filter(|s| !s.trim().is_empty());
 
             let pool_cb = Arc::clone(&self.pool);
+            let active_conn_gen_cb = Arc::clone(&self.active_conn_gen);
             let audio_cb = Arc::clone(&self.audio);
             let media_tx_opt = self.media.borrow().as_ref().map(|m| m.tx.clone());
             let cursor_q_cb = Arc::clone(&self.cursor_queue);
@@ -977,17 +1026,28 @@ mod win32 {
                         header,
                         payload,
                     } => {
-                        if !pool_cb.is_slot_active(&slot_id) {
+                        if active_conn_gen_cb.load(Ordering::Acquire) != conn_gen
+                            || !pool_cb.is_slot_active(&slot_id)
+                        {
                             return;
                         }
                         if let Some(ref tx) = media_tx_opt
                             && let Err(TrySendError::Full(MediaWorkerCmd::VideoFrame {
+                                conn_gen,
                                 header,
                                 payload,
-                            })) = tx.try_send(MediaWorkerCmd::VideoFrame { header, payload })
+                            })) = tx.try_send(MediaWorkerCmd::VideoFrame {
+                                conn_gen,
+                                header,
+                                payload,
+                            })
                             && !(header.is_disposable() && !header.is_keyframe())
                         {
-                            let _ = tx.send(MediaWorkerCmd::VideoFrame { header, payload });
+                            let _ = tx.send(MediaWorkerCmd::VideoFrame {
+                                conn_gen,
+                                header,
+                                payload,
+                            });
                         }
                     }
                     ClientSlotEvent::StillFrame {
@@ -995,11 +1055,17 @@ mod win32 {
                         header,
                         payload,
                     } => {
-                        if !pool_cb.is_slot_active(&slot_id) {
+                        if active_conn_gen_cb.load(Ordering::Acquire) != conn_gen
+                            || !pool_cb.is_slot_active(&slot_id)
+                        {
                             return;
                         }
                         if let Some(ref tx) = media_tx_opt {
-                            let _ = tx.try_send(MediaWorkerCmd::StillFrame { header, payload });
+                            let _ = tx.try_send(MediaWorkerCmd::StillFrame {
+                                conn_gen,
+                                header,
+                                payload,
+                            });
                         }
                     }
                     ClientSlotEvent::AudioFrame {
@@ -1007,7 +1073,9 @@ mod win32 {
                         header,
                         payload,
                     } => {
-                        if !pool_cb.is_slot_active(&slot_id) {
+                        if active_conn_gen_cb.load(Ordering::Acquire) != conn_gen
+                            || !pool_cb.is_slot_active(&slot_id)
+                        {
                             return;
                         }
                         audio_cb.enqueue(header, payload);
@@ -1017,7 +1085,9 @@ mod win32 {
                         header,
                         png,
                     } => {
-                        if !pool_cb.is_slot_active(&slot_id) {
+                        if active_conn_gen_cb.load(Ordering::Acquire) != conn_gen
+                            || !pool_cb.is_slot_active(&slot_id)
+                        {
                             return;
                         }
                         if let Ok(mut q) = cursor_q_cb.lock()
@@ -1025,6 +1095,7 @@ mod win32 {
                         {
                             q.push(PendingCursorMsg {
                                 slot_id,
+                                conn_gen,
                                 header,
                                 png,
                             });
@@ -1108,6 +1179,7 @@ mod win32 {
         }
 
         fn activate_switched_slot(&self, cmds: &[ViewerSlotCommand]) {
+            self.active_conn_gen.store(0, Ordering::Release);
             self.reset_shared_pipeline();
             self.execute_slot_commands(cmds);
             self.sync_active_kf_handle();
@@ -1230,11 +1302,11 @@ mod win32 {
                         if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
                             continue;
                         }
+                        self.slot_generations.borrow_mut().remove(&slot_id);
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
                         }
                         if kind == DisconnectKind::UserRequested {
-                            self.slot_generations.borrow_mut().remove(&slot_id);
                             // Explicit local disconnect already removed the slot in disconnect_slot.
                             if self.pool.slot(&slot_id).is_some() {
                                 let rem = self.pool.remove_slot(&slot_id);
@@ -1319,14 +1391,20 @@ mod win32 {
             draft.last_connected_at = now_unix_secs();
             let saved = self.saved_store.upsert(draft);
             let (final_id, dup_id) = self.pool.reconcile_persisted_host(slot_id, saved);
-            if final_id != slot_id
-                && let Some(moved) = self.slots.borrow_mut().remove(slot_id)
-            {
-                self.slots.borrow_mut().insert(final_id.clone(), moved);
+            if final_id != slot_id {
+                if let Some(moved) = self.slots.borrow_mut().remove(slot_id) {
+                    self.slots.borrow_mut().insert(final_id.clone(), moved);
+                }
+                if let Some(moved_gen) = self.slot_generations.borrow_mut().remove(slot_id) {
+                    self.slot_generations
+                        .borrow_mut()
+                        .insert(final_id.clone(), moved_gen);
+                }
             }
             if let Some(dup) = dup_id
                 && dup != final_id
             {
+                self.slot_generations.borrow_mut().remove(&dup);
                 if let Some(h) = self.slots.borrow_mut().remove(&dup) {
                     h.disconnect();
                 }
@@ -2868,11 +2946,13 @@ mod win32 {
         let stats_slot = Arc::new(Mutex::new(None));
         let cursor_queue = Arc::new(Mutex::new(Vec::new()));
         let active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>> = Arc::new(Mutex::new(None));
+        let active_conn_gen = Arc::new(AtomicU64::new(0));
         let kf_ref = Arc::clone(&active_kf_slot);
         let media = MediaWorkerHandle::spawn(
             canvas_hwnd,
             root_hwnd,
             Arc::clone(&stats_slot),
+            Arc::clone(&active_conn_gen),
             Arc::new(move || {
                 if let Ok(g) = kf_ref.lock()
                     && let Some(ref h) = *g
@@ -2900,6 +2980,7 @@ mod win32 {
             slots: RefCell::new(HashMap::new()),
             next_conn_gen: Cell::new(0),
             slot_generations: RefCell::new(HashMap::new()),
+            active_conn_gen,
             active_kf_slot,
             media: RefCell::new(Some(media)),
             audio: Arc::new(ViewerAudioPlayer::new()),
@@ -2985,7 +3066,9 @@ mod win32 {
             }
             WM_VIEWER_MEDIA_STATS => {
                 let stats = state.stats_slot.lock().ok().and_then(|mut g| g.take());
+                let expected_gen = state.active_conn_gen.load(Ordering::Acquire);
                 if let Some(st) = stats
+                    && st.conn_gen == expected_gen
                     && let Some(active_id) = state.pool.active_slot_id()
                 {
                     let was_first = state
@@ -3018,9 +3101,12 @@ mod win32 {
                     .map(|mut q| std::mem::take(&mut *q))
                     .unwrap_or_default();
                 let active_id = state.pool.active_slot_id();
+                let expected_gen = state.active_conn_gen.load(Ordering::Acquire);
                 let mut updated = false;
                 for item in batch {
-                    if active_id.as_deref() != Some(item.slot_id.as_str()) {
+                    if active_id.as_deref() != Some(item.slot_id.as_str())
+                        || item.conn_gen != expected_gen
+                    {
                         continue;
                     }
                     let _ = state.cursor_cache.borrow_mut().apply(

@@ -1212,28 +1212,33 @@ async fn handle_session_with_grace(
     };
 
     let session_result: Result<()> = async {
-        loop {
-            let msg = tokio::select! {
-                biased;
-                recv_res = session.recv_control() => match recv_res {
-                    Ok(m) => m,
-                    Err(_) => break,
-                },
-                _ = async {
-                    match warm_pause_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
+        'session_loop: loop {
+            let msg = {
+                let recv_fut = session.recv_control();
+                tokio::pin!(recv_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        recv_res = &mut recv_fut => match recv_res {
+                            Ok(m) => break m,
+                            Err(_) => break 'session_loop,
+                        },
+                        _ = async {
+                            match warm_pause_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            warm_pause_deadline = None;
+                            if video_paused {
+                                info!(
+                                    "Warm-pause grace ({:.1}s) expired while still paused; tearing down capture for 0 idle footprint",
+                                    warm_pause_grace.as_secs_f32()
+                                );
+                                video_handles.stop().await;
+                            }
+                        }
                     }
-                } => {
-                    warm_pause_deadline = None;
-                    if video_paused {
-                        info!(
-                            "Warm-pause grace ({:.1}s) expired while still paused; tearing down capture for 0 idle footprint",
-                            warm_pause_grace.as_secs_f32()
-                        );
-                        video_handles.stop().await;
-                    }
-                    continue;
                 }
             };
 

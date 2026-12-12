@@ -315,7 +315,14 @@
     if (activeCard && activeList) {
       activeCard.hidden = slots.length === 0;
       if (activeCount) {
-        activeCount.textContent = zh ? `${slots.length} 台活跃` : `${slots.length} Active`;
+        const liveCount = slots.filter((x) => !x.is_disconnected).length;
+        if (liveCount === slots.length) {
+          activeCount.textContent = zh ? `${slots.length} 台活跃` : `${slots.length} Active`;
+        } else {
+          activeCount.textContent = zh
+            ? `${liveCount}/${slots.length} 台在线`
+            : `${liveCount}/${slots.length} Online`;
+        }
       }
       activeList.replaceChildren();
       slots.forEach((slot) => {
@@ -332,33 +339,67 @@
         osBadge.className = "badge subtle";
         osBadge.textContent = formatHostOsBadge(slot.host_os);
         const stateBadge = document.createElement("span");
-        stateBadge.className = slot.is_active ? "badge green" : "badge";
-        stateBadge.textContent = slot.is_connecting
-          ? (zh ? "连接中" : "Connecting")
-          : (slot.is_active ? (zh ? "当前前台" : "Active") : (zh ? "后台温备" : "Standby"));
+        if (slot.is_disconnected) {
+          stateBadge.className = "badge amber";
+          if (slot.disconnect_kind === "pairing_rejected") {
+            stateBadge.textContent = zh ? "配对被拒" : "Pairing Rejected";
+          } else if (slot.disconnect_kind === "remote_closed") {
+            stateBadge.textContent = zh ? "对端已断开" : "Remote Closed";
+          } else if (slot.disconnect_kind === "network_lost") {
+            stateBadge.textContent = zh ? "网络中断" : "Network Lost";
+          } else {
+            stateBadge.textContent = zh ? "已断开" : "Disconnected";
+          }
+        } else if (slot.is_connecting) {
+          stateBadge.className = "badge";
+          stateBadge.textContent = zh ? "连接中" : "Connecting";
+        } else if (slot.is_active) {
+          stateBadge.className = "badge green";
+          stateBadge.textContent = zh ? "当前前台" : "Active";
+        } else {
+          stateBadge.className = "badge subtle";
+          stateBadge.textContent = zh ? "后台温备" : "Standby";
+        }
         titleRow.append(nameEl, osBadge, stateBadge);
 
         const sub = document.createElement("div");
         sub.className = "viewer-host-sub";
-        const tel = [];
-        if (slot.live_fps > 0) tel.push(`${slot.live_fps} FPS`);
-        if (slot.live_rtt_ms) tel.push(`${slot.live_rtt_ms} ms`);
-        sub.textContent = tel.join(" · ") || (zh ? "已建立 mTLS 1.3 QUIC 加密隧道" : "Encrypted QUIC session");
+        if (slot.is_disconnected) {
+          sub.textContent = slot.status_text || (
+            slot.disconnect_kind === "pairing_rejected"
+              ? (zh ? "配对码无效或已过期，请重新配对" : "Pairing token rejected or expired; please re-pair")
+              : (zh ? "连接已断开 · 点击「重新连接」恢复" : "Disconnected · Click Reconnect to resume")
+          );
+        } else if (slot.is_connecting) {
+          sub.textContent = slot.status_text || (zh ? "正在建立 mTLS 1.3 QUIC 通道并等待确认…" : "Connecting & awaiting HelloAck…");
+        } else {
+          const tel = [];
+          if (slot.live_fps > 0) tel.push(`${slot.live_fps} FPS`);
+          if (slot.live_rtt_ms) tel.push(`${slot.live_rtt_ms} ms`);
+          sub.textContent = tel.join(" · ") || (zh ? "已建立 mTLS 1.3 QUIC 加密隧道" : "Encrypted QUIC session");
+        }
         left.append(titleRow, sub);
 
         const right = document.createElement("div");
         right.className = "inline-actions";
         const btnSwitch = document.createElement("button");
         btnSwitch.type = "button";
-        btnSwitch.className = "btn secondary btn-xs";
-        btnSwitch.textContent = slot.is_active ? (zh ? "切回窗口" : "Focus") : (zh ? "切换到此主机" : "Switch");
+        if (slot.is_disconnected) {
+          btnSwitch.className = "btn primary btn-xs";
+          btnSwitch.textContent = zh ? "重新连接" : "Reconnect";
+        } else {
+          btnSwitch.className = "btn secondary btn-xs";
+          btnSwitch.textContent = slot.is_active ? (zh ? "切回窗口" : "Focus") : (zh ? "切换到此主机" : "Switch");
+        }
         btnSwitch.addEventListener("click", () => {
           postToHost({ type: "viewer_switch_slot", slot_id: slot.id });
         });
         const btnDisc = document.createElement("button");
         btnDisc.type = "button";
         btnDisc.className = "btn danger btn-xs";
-        btnDisc.textContent = zh ? "断开" : "End";
+        btnDisc.textContent = slot.is_disconnected
+          ? (zh ? "移除" : "Remove")
+          : (zh ? "断开" : "End");
         btnDisc.addEventListener("click", () => {
           postToHost({ type: "viewer_disconnect_slot", slot_id: slot.id });
         });

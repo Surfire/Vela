@@ -16,8 +16,10 @@ use crate::display::{
     MonitorDescriptor, VIRTUAL_DISPLAY_GUIDE_URL, enumerate_monitors, find_primary_monitor,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use tracing::info;
 use tracing::warn;
@@ -254,36 +256,46 @@ pub struct SnapshotRestoreAttempt {
     pub remaining: Option<DisplaySnapshot>,
 }
 
-/// Persists a pre-session [`DisplaySnapshot`] atomically to `path` for crash recovery.
-pub fn save_recovery_snapshot_to(path: &Path, snapshot: &DisplaySnapshot) -> anyhow::Result<()> {
-    let json = serde_json::to_string_pretty(snapshot)?;
-    config::write_file_atomic_hardened(path, format!("{json}\n").as_bytes())
+/// Schema version for the multi-device keyed `vdd-recovery-snapshot.json` file.
+const RECOVERY_SNAPSHOT_STORE_VERSION: u32 = 2;
+
+/// Normalizes a Win32 GDI device name (e.g. `\\.\DISPLAY2`) to a canonical case-insensitive key.
+fn normalize_device_key(device_name: &str) -> String {
+    device_name.trim().to_ascii_uppercase()
 }
 
-/// Reads an orphaned crash-recovery [`DisplaySnapshot`] from `path`, if present and valid.
-pub fn load_recovery_snapshot_from(path: &Path) -> Option<DisplaySnapshot> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+/// Versioned per-device crash-recovery snapshot store persisted in `vdd-recovery-snapshot.json`.
+///
+/// Keyed by normalized uppercase device name so mutating display B never overwrites an
+/// un-restored pending baseline for display A.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySnapshotStore {
+    pub version: u32,
+    pub devices: BTreeMap<String, DisplaySnapshot>,
 }
 
-/// Removes a persisted crash-recovery snapshot at `path` (best-effort).
-pub fn clear_recovery_snapshot_at(path: &Path) {
-    let _ = std::fs::remove_file(path);
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PersistedRecoveryFile {
+    Store(RecoverySnapshotStore),
+    LegacySingle(DisplaySnapshot),
 }
 
-/// Shared recovery state machine used by both exit restore (`restore_and_release`) and startup
-/// crash recovery (`recover_orphaned_snapshot_detailed`). Distinguishes complete, partial, and
-/// failed recovery, clearing `path` ONLY when every pending component succeeds and persisting
-/// remaining un-restored fields atomically otherwise.
-pub fn execute_snapshot_restore_at<FMode, FDpi>(
-    path: &Path,
+struct EntryRestoreOutcome {
+    status: SnapshotRestoreStatus,
+    remaining: Option<DisplaySnapshot>,
+    mode_restored: bool,
+    dpi_restored: bool,
+}
+
+fn restore_snapshot_entry<FMode, FDpi>(
     snap: &DisplaySnapshot,
-    restore_mode: FMode,
-    restore_dpi: FDpi,
-) -> SnapshotRestoreAttempt
+    restore_mode: &mut FMode,
+    restore_dpi: &mut FDpi,
+) -> EntryRestoreOutcome
 where
-    FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
-    FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
 {
     let mut next = snap.clone();
     if next.dpi_scale_rel.is_none() {
@@ -294,10 +306,11 @@ where
     let need_dpi = next.needs_dpi_restore();
 
     if !need_mode && !need_dpi {
-        clear_recovery_snapshot_at(path);
-        return SnapshotRestoreAttempt {
+        return EntryRestoreOutcome {
             status: SnapshotRestoreStatus::Complete,
             remaining: None,
+            mode_restored: false,
+            dpi_restored: false,
         };
     }
 
@@ -337,18 +350,12 @@ where
     }
 
     if !next.has_pending_restore() {
-        clear_recovery_snapshot_at(path);
-        return SnapshotRestoreAttempt {
+        return EntryRestoreOutcome {
             status: SnapshotRestoreStatus::Complete,
             remaining: None,
+            mode_restored,
+            dpi_restored,
         };
-    }
-
-    if let Err(err) = save_recovery_snapshot_to(path, &next) {
-        warn!(
-            "Failed to persist remaining VDD recovery snapshot to {}: {err:#}",
-            path.display()
-        );
     }
 
     let status = if mode_restored || dpi_restored {
@@ -360,34 +367,269 @@ where
         SnapshotRestoreStatus::Failed
     };
 
-    SnapshotRestoreAttempt {
+    EntryRestoreOutcome {
         status,
         remaining: Some(next),
+        mode_restored,
+        dpi_restored,
     }
 }
 
-/// Checks for an orphaned pre-session `DisplaySnapshot` at `path` and executes recovery using the
-/// provided restore callbacks, returning `None` if no snapshot exists.
+/// Reads all persisted per-device crash-recovery snapshots from `path`.
+///
+/// Transparently migrates legacy single-`DisplaySnapshot` JSON files into a single-entry map.
+pub fn load_recovery_snapshots_from(path: &Path) -> BTreeMap<String, DisplaySnapshot> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    match serde_json::from_str::<PersistedRecoveryFile>(&raw) {
+        Ok(PersistedRecoveryFile::Store(store)) => {
+            let mut normalized = BTreeMap::new();
+            for (k, snap) in store.devices {
+                let key = if !snap.device_name.trim().is_empty() {
+                    normalize_device_key(&snap.device_name)
+                } else {
+                    normalize_device_key(&k)
+                };
+                if !key.is_empty() {
+                    normalized.insert(key, snap);
+                }
+            }
+            normalized
+        }
+        Ok(PersistedRecoveryFile::LegacySingle(snap)) => {
+            let mut map = BTreeMap::new();
+            let key = normalize_device_key(&snap.device_name);
+            if !key.is_empty() {
+                map.insert(key, snap);
+            }
+            map
+        }
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// Persists the entire per-device recovery snapshot map atomically to `path`, removing the file
+/// when `snapshots` is empty.
+pub fn save_recovery_snapshots_to(
+    path: &Path,
+    snapshots: &BTreeMap<String, DisplaySnapshot>,
+) -> anyhow::Result<()> {
+    if snapshots.is_empty() {
+        clear_recovery_snapshot_at(path);
+        return Ok(());
+    }
+    let store = RecoverySnapshotStore {
+        version: RECOVERY_SNAPSHOT_STORE_VERSION,
+        devices: snapshots.clone(),
+    };
+    let json = serde_json::to_string_pretty(&store)?;
+    config::write_file_atomic_hardened(path, format!("{json}\n").as_bytes())
+}
+
+/// Atomically upserts a single device's pre-session [`DisplaySnapshot`] into `path` without
+/// overwriting pending snapshots for other display devices.
+///
+/// If `path` currently holds a legacy single-snapshot JSON file, its entry is transparently
+/// migrated and preserved alongside `snapshot`.
+pub fn save_recovery_snapshot_to(path: &Path, snapshot: &DisplaySnapshot) -> anyhow::Result<()> {
+    let mut snapshots = load_recovery_snapshots_from(path);
+    let key = normalize_device_key(&snapshot.device_name);
+    if !key.is_empty() {
+        snapshots.insert(key, snapshot.clone());
+    }
+    save_recovery_snapshots_to(path, &snapshots)
+}
+
+/// Reads the first persisted crash-recovery [`DisplaySnapshot`] from `path`, if present and valid.
+pub fn load_recovery_snapshot_from(path: &Path) -> Option<DisplaySnapshot> {
+    load_recovery_snapshots_from(path).into_values().next()
+}
+
+/// Removes a single device's recovery snapshot from `path`, preserving any other pending devices
+/// and deleting the file once no devices remain.
+pub fn remove_recovery_snapshot_device_at(path: &Path, device_name: &str) {
+    let mut snapshots = load_recovery_snapshots_from(path);
+    let key = normalize_device_key(device_name);
+    if snapshots.remove(&key).is_none() {
+        if snapshots.is_empty() {
+            clear_recovery_snapshot_at(path);
+        }
+        return;
+    }
+    if let Err(err) = save_recovery_snapshots_to(path, &snapshots) {
+        warn!(
+            "Failed to update VDD recovery snapshot store at {}: {err:#}",
+            path.display()
+        );
+    }
+}
+
+/// Removes the persisted crash-recovery snapshot file at `path` (best-effort).
+pub fn clear_recovery_snapshot_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Fast check for whether `path` currently has at least one pending display recovery snapshot.
+pub fn has_pending_recovery_snapshots_at(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    load_recovery_snapshots_from(path)
+        .values()
+        .any(DisplaySnapshot::has_pending_restore)
+}
+
+/// Fast check for whether the active process recovery file has any pending display snapshots.
+pub fn has_pending_recovery_snapshots() -> bool {
+    let path = config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+    has_pending_recovery_snapshots_at(&path)
+}
+
+/// Shared recovery state machine used by exit restore (`restore_and_release`).
+/// Distinguishes complete, partial, and failed recovery for a single device, removing ONLY that
+/// device's entry from `path` on complete success while preserving other devices' pending entries.
+pub fn execute_snapshot_restore_at<FMode, FDpi>(
+    path: &Path,
+    snap: &DisplaySnapshot,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+) -> SnapshotRestoreAttempt
+where
+    FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+{
+    let mut mode_once = Some(restore_mode);
+    let mut dpi_once = Some(restore_dpi);
+    let outcome = restore_snapshot_entry(
+        snap,
+        &mut |s| match mode_once.take() {
+            Some(f) => f(s),
+            None => Ok(()),
+        },
+        &mut |s, rel| match dpi_once.take() {
+            Some(f) => f(s, rel),
+            None => true,
+        },
+    );
+
+    match outcome.remaining {
+        None => {
+            remove_recovery_snapshot_device_at(path, &snap.device_name);
+            SnapshotRestoreAttempt {
+                status: SnapshotRestoreStatus::Complete,
+                remaining: None,
+            }
+        }
+        Some(next) => {
+            if let Err(err) = save_recovery_snapshot_to(path, &next) {
+                warn!(
+                    "Failed to persist remaining VDD recovery snapshot to {}: {err:#}",
+                    path.display()
+                );
+            }
+            SnapshotRestoreAttempt {
+                status: outcome.status,
+                remaining: Some(next),
+            }
+        }
+    }
+}
+
+/// Checks for orphaned pre-session `DisplaySnapshot` entries at `path` and executes recovery
+/// across all non-excluded devices using the provided restore callbacks.
+///
+/// Devices matching `exclude_device` (e.g. a display actively owned by a live session during
+/// `WM_DISPLAYCHANGE`) are left untouched in `path`. Returns `None` when no non-excluded
+/// snapshots exist.
+pub fn recover_orphaned_snapshots_at_with_ops_excluding<FMode, FDpi>(
+    path: &Path,
+    exclude_device: Option<&str>,
+    mut restore_mode: FMode,
+    mut restore_dpi: FDpi,
+) -> Option<SnapshotRestoreStatus>
+where
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
+{
+    let snapshots = load_recovery_snapshots_from(path);
+    if snapshots.is_empty() {
+        return None;
+    }
+    let excluded_key = exclude_device.map(normalize_device_key);
+
+    let mut remaining_map = BTreeMap::new();
+    let mut attempted = 0usize;
+    let mut any_pending_after = false;
+    let mut any_mode_restored = false;
+    let mut any_dpi_restored = false;
+    let mut any_completed = false;
+
+    for (key, snap) in snapshots {
+        if excluded_key.as_deref() == Some(key.as_str()) {
+            remaining_map.insert(key, snap);
+            continue;
+        }
+        attempted += 1;
+        let outcome = restore_snapshot_entry(&snap, &mut restore_mode, &mut restore_dpi);
+        any_mode_restored |= outcome.mode_restored;
+        any_dpi_restored |= outcome.dpi_restored;
+        if let Some(rem) = outcome.remaining {
+            any_pending_after = true;
+            remaining_map.insert(key, rem);
+        } else {
+            any_completed = true;
+        }
+    }
+
+    if attempted == 0 {
+        return None;
+    }
+
+    if let Err(err) = save_recovery_snapshots_to(path, &remaining_map) {
+        warn!(
+            "Failed to persist updated VDD recovery snapshot store to {}: {err:#}",
+            path.display()
+        );
+    }
+
+    let status = if !any_pending_after {
+        SnapshotRestoreStatus::Complete
+    } else if any_mode_restored || any_dpi_restored || any_completed {
+        SnapshotRestoreStatus::Partial {
+            mode_restored: any_mode_restored,
+            dpi_restored: any_dpi_restored,
+        }
+    } else {
+        SnapshotRestoreStatus::Failed
+    };
+    Some(status)
+}
+
+/// Checks for orphaned pre-session `DisplaySnapshot` entries at `path` and executes recovery using
+/// the provided restore callbacks, returning `None` if no snapshots exist.
 pub fn recover_orphaned_snapshot_at_with_ops<FMode, FDpi>(
     path: &Path,
     restore_mode: FMode,
     restore_dpi: FDpi,
 ) -> Option<SnapshotRestoreStatus>
 where
-    FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
-    FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
 {
-    let snap = load_recovery_snapshot_from(path)?;
-    Some(execute_snapshot_restore_at(path, &snap, restore_mode, restore_dpi).status)
+    recover_orphaned_snapshots_at_with_ops_excluding(path, None, restore_mode, restore_dpi)
 }
 
-/// Checks for an orphaned pre-session `DisplaySnapshot` persisted before an unclean exit / crash
-/// or a previous partial/failed restore, attempts to restore only remaining pending components,
-/// and removes the recovery file ONLY upon complete success.
-pub fn recover_orphaned_snapshot_detailed() -> Option<SnapshotRestoreStatus> {
+/// Checks for orphaned pre-session `DisplaySnapshot` entries persisted before an unclean exit /
+/// crash or a previous partial/failed restore, skipping `exclude_device` if provided, and removes
+/// each recovered device entry ONLY upon complete success.
+pub fn recover_orphaned_snapshot_detailed_excluding(
+    exclude_device: Option<&str>,
+) -> Option<SnapshotRestoreStatus> {
     let path = config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
-    recover_orphaned_snapshot_at_with_ops(
+    recover_orphaned_snapshots_at_with_ops_excluding(
         &path,
+        exclude_device,
         |snap| {
             #[cfg(windows)]
             {
@@ -434,6 +676,13 @@ pub fn recover_orphaned_snapshot_detailed() -> Option<SnapshotRestoreStatus> {
             }
         },
     )
+}
+
+/// Checks for orphaned pre-session `DisplaySnapshot` entries persisted before an unclean exit /
+/// crash or a previous partial/failed restore, attempts to restore only remaining pending
+/// components, and removes each device entry ONLY upon complete success.
+pub fn recover_orphaned_snapshot_detailed() -> Option<SnapshotRestoreStatus> {
+    recover_orphaned_snapshot_detailed_excluding(None)
 }
 
 /// Convenience wrapper returning `true` ONLY when an orphaned snapshot existed and was
@@ -774,15 +1023,18 @@ struct ManagerState {
     active_driver: VddDriverKind,
     active_is_virtual: bool,
     simulated_only: bool,
-    original_snapshot: Option<DisplaySnapshot>,
+    /// Pre-mutation baselines keyed by normalized uppercase Win32 device name so mutating display B
+    /// never overwrites an un-restored pending baseline for display A.
+    snapshots: BTreeMap<String, DisplaySnapshot>,
     #[cfg(windows)]
-    original_devmode: Option<windows::Win32::Graphics::Gdi::DEVMODEW>,
+    original_devmodes: BTreeMap<String, windows::Win32::Graphics::Gdi::DEVMODEW>,
 }
 
 /// Thread-safe Windows Virtual Display controller with automatic RAII restoration on `Drop`.
 pub struct VirtualDisplayManager {
     allow_physical_resize: bool,
     state: Mutex<ManagerState>,
+    recovery_in_progress: AtomicBool,
 }
 
 impl Default for VirtualDisplayManager {
@@ -803,6 +1055,7 @@ impl VirtualDisplayManager {
         Self {
             allow_physical_resize,
             state: Mutex::new(ManagerState::default()),
+            recovery_in_progress: AtomicBool::new(false),
         }
     }
 
@@ -816,12 +1069,24 @@ impl VirtualDisplayManager {
         detect_installed_vdd_driver()
     }
 
-    /// Returns a copy of the saved pre-mutation display snapshot, if a display is currently managed.
+    /// Returns a copy of the saved pre-mutation display snapshot for the active managed display
+    /// (or the first retained un-restored snapshot when idle).
     pub fn active_snapshot(&self) -> Option<DisplaySnapshot> {
+        let guard = self.state.lock().ok()?;
+        if let Some(ref active) = guard.active_device
+            && let Some(snap) = guard.snapshots.get(&normalize_device_key(active))
+        {
+            return Some(snap.clone());
+        }
+        guard.snapshots.values().next().cloned()
+    }
+
+    /// Returns all pre-mutation snapshots currently retained in memory across all mutated devices.
+    pub fn pending_snapshots(&self) -> Vec<DisplaySnapshot> {
         self.state
             .lock()
-            .ok()
-            .and_then(|g| g.original_snapshot.clone())
+            .map(|g| g.snapshots.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Returns the currently managed Win32 device name (e.g. `\\.\DISPLAY2`), if active.
@@ -943,8 +1208,11 @@ impl VirtualDisplayManager {
         };
 
         if let Ok(mut guard) = self.state.lock() {
-            if guard.original_snapshot.is_none() {
-                guard.original_snapshot = Some(DisplaySnapshot {
+            let dev_key = normalize_device_key(&target.device_name);
+            guard
+                .snapshots
+                .entry(dev_key)
+                .or_insert_with(|| DisplaySnapshot {
                     device_name: target.device_name.clone(),
                     width: u32::from(target.width),
                     height: u32::from(target.height),
@@ -960,7 +1228,6 @@ impl VirtualDisplayManager {
                     pending_mode_restore: true,
                     pending_dpi_restore: false,
                 });
-            }
             guard.active_device = Some(target.device_name.clone());
             guard.active_spec = Some(applied_spec);
             guard.active_driver = driver;
@@ -1018,10 +1285,10 @@ impl VirtualDisplayManager {
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
-        let snapshot = guard.original_snapshot.take();
+        let snapshots = std::mem::take(&mut guard.snapshots);
         let simulated = guard.simulated_only;
         #[cfg(windows)]
-        let saved_devmode = guard.original_devmode.take();
+        let mut saved_devmodes = std::mem::take(&mut guard.original_devmodes);
 
         guard.active_device = None;
         guard.active_spec = None;
@@ -1030,123 +1297,214 @@ impl VirtualDisplayManager {
         guard.simulated_only = false;
         drop(guard);
 
-        let snap = snapshot?;
+        if snapshots.is_empty() {
+            return None;
+        }
 
         if simulated {
             return Some(SnapshotRestoreStatus::Complete);
         }
 
+        let mut remaining_snaps = BTreeMap::new();
         #[cfg(windows)]
-        let attempt = {
-            let dm_ref = saved_devmode.as_ref();
-            execute_snapshot_restore_at(
-                recovery_path,
-                &snap,
-                |s| {
-                    if let Some(dm) = dm_ref {
-                        windows_impl::restore_devmode_win32(&s.device_name, dm)
-                    } else if s.width >= 360
-                        && s.height >= 360
-                        && let (Ok(w), Ok(h), Ok(hz)) = (
-                            u16::try_from(s.width),
-                            u16::try_from(s.height),
-                            u16::try_from(s.refresh_hz.clamp(24, 480)),
-                        )
-                    {
-                        windows_impl::apply_devmode_win32(
-                            &s.device_name,
-                            w,
-                            h,
-                            hz,
-                            s.pos_x,
-                            s.pos_y,
-                            s.orientation_raw,
-                        )
-                    } else {
-                        Err(-2)
-                    }
-                },
-                |s, orig_dpi_rel| {
-                    windows_impl::set_dpi_scale_rel_win32(&s.device_name, orig_dpi_rel)
-                },
-            )
-        };
+        let mut remaining_devmodes = BTreeMap::new();
+        let mut any_mode_restored = false;
+        let mut any_dpi_restored = false;
+        let mut any_completed = false;
 
-        #[cfg(not(windows))]
-        let attempt = {
-            let _ = (recovery_path, &snap);
-            SnapshotRestoreAttempt {
-                status: SnapshotRestoreStatus::Complete,
-                remaining: None,
-            }
-        };
+        for (key, snap) in snapshots {
+            #[cfg(windows)]
+            let saved_devmode = saved_devmodes.remove(&key);
+            #[cfg(windows)]
+            let attempt = {
+                let dm_ref = saved_devmode.as_ref();
+                execute_snapshot_restore_at(
+                    recovery_path,
+                    &snap,
+                    |s| {
+                        if let Some(dm) = dm_ref {
+                            windows_impl::restore_devmode_win32(&s.device_name, dm)
+                        } else if s.width >= 360
+                            && s.height >= 360
+                            && let (Ok(w), Ok(h), Ok(hz)) = (
+                                u16::try_from(s.width),
+                                u16::try_from(s.height),
+                                u16::try_from(s.refresh_hz.clamp(24, 480)),
+                            )
+                        {
+                            windows_impl::apply_devmode_win32(
+                                &s.device_name,
+                                w,
+                                h,
+                                hz,
+                                s.pos_x,
+                                s.pos_y,
+                                s.orientation_raw,
+                            )
+                        } else {
+                            Err(-2)
+                        }
+                    },
+                    |s, orig_dpi_rel| {
+                        windows_impl::set_dpi_scale_rel_win32(&s.device_name, orig_dpi_rel)
+                    },
+                )
+            };
 
-        match attempt.status {
-            SnapshotRestoreStatus::Complete => {
-                #[cfg(windows)]
-                info!(
-                    "Restored Windows display '{}' to {}x{}@{}Hz at ({}, {})",
-                    snap.device_name,
-                    snap.width,
-                    snap.height,
-                    snap.refresh_hz,
-                    snap.pos_x,
-                    snap.pos_y
-                );
-            }
-            SnapshotRestoreStatus::Partial {
-                mode_restored,
-                dpi_restored,
-            } => {
-                warn!(
-                    "Partially restored Windows display '{}' (mode_restored={mode_restored}, dpi_restored={dpi_restored}); keeping pending recovery snapshot for retry",
-                    snap.device_name
-                );
-                if let Some(rem) = attempt.remaining
-                    && let Ok(mut guard) = self.state.lock()
-                {
-                    #[cfg(windows)]
-                    if rem.needs_mode_restore() {
-                        guard.original_devmode = saved_devmode;
-                    }
-                    guard.original_snapshot = Some(rem);
+            #[cfg(not(windows))]
+            let attempt = {
+                let _ = (recovery_path, &snap);
+                SnapshotRestoreAttempt {
+                    status: SnapshotRestoreStatus::Complete,
+                    remaining: None,
                 }
-            }
-            SnapshotRestoreStatus::Failed => {
-                warn!(
-                    "Failed to restore Windows display '{}'; keeping recovery snapshot intact for retry",
-                    snap.device_name
-                );
-                if let Some(rem) = attempt.remaining
-                    && let Ok(mut guard) = self.state.lock()
-                {
+            };
+
+            match attempt.status {
+                SnapshotRestoreStatus::Complete => {
+                    any_completed = true;
+                    any_mode_restored |= snap.needs_mode_restore();
+                    any_dpi_restored |= snap.needs_dpi_restore();
                     #[cfg(windows)]
-                    if rem.needs_mode_restore() {
-                        guard.original_devmode = saved_devmode;
+                    info!(
+                        "Restored Windows display '{}' to {}x{}@{}Hz at ({}, {})",
+                        snap.device_name,
+                        snap.width,
+                        snap.height,
+                        snap.refresh_hz,
+                        snap.pos_x,
+                        snap.pos_y
+                    );
+                }
+                SnapshotRestoreStatus::Partial {
+                    mode_restored,
+                    dpi_restored,
+                } => {
+                    any_mode_restored |= mode_restored;
+                    any_dpi_restored |= dpi_restored;
+                    warn!(
+                        "Partially restored Windows display '{}' (mode_restored={mode_restored}, dpi_restored={dpi_restored}); keeping pending recovery snapshot for retry",
+                        snap.device_name
+                    );
+                    if let Some(rem) = attempt.remaining {
+                        #[cfg(windows)]
+                        if rem.needs_mode_restore()
+                            && let Some(dm) = saved_devmode
+                        {
+                            remaining_devmodes.insert(key.clone(), dm);
+                        }
+                        remaining_snaps.insert(key, rem);
                     }
-                    guard.original_snapshot = Some(rem);
+                }
+                SnapshotRestoreStatus::Failed => {
+                    warn!(
+                        "Failed to restore Windows display '{}'; keeping recovery snapshot intact for retry",
+                        snap.device_name
+                    );
+                    if let Some(rem) = attempt.remaining {
+                        #[cfg(windows)]
+                        if rem.needs_mode_restore()
+                            && let Some(dm) = saved_devmode
+                        {
+                            remaining_devmodes.insert(key.clone(), dm);
+                        }
+                        remaining_snaps.insert(key, rem);
+                    }
                 }
             }
         }
 
-        Some(attempt.status)
+        let has_remaining = !remaining_snaps.is_empty();
+        if has_remaining && let Ok(mut guard) = self.state.lock() {
+            for (k, v) in remaining_snaps {
+                guard.snapshots.entry(k).or_insert(v);
+            }
+            #[cfg(windows)]
+            for (k, dm) in remaining_devmodes {
+                guard.original_devmodes.entry(k).or_insert(dm);
+            }
+        }
+
+        let status = if !has_remaining {
+            SnapshotRestoreStatus::Complete
+        } else if any_mode_restored || any_dpi_restored || any_completed {
+            SnapshotRestoreStatus::Partial {
+                mode_restored: any_mode_restored,
+                dpi_restored: any_dpi_restored,
+            }
+        } else {
+            SnapshotRestoreStatus::Failed
+        };
+
+        Some(status)
+    }
+
+    /// Retries any pending orphaned recovery snapshots upon a `WM_DISPLAYCHANGE` notification
+    /// (e.g. a previously detached display just reattached), while skipping any display currently
+    /// owned by an active remote session and guarding against re-entrant `WM_DISPLAYCHANGE`.
+    pub fn retry_pending_recovery_on_display_change(&self) -> Option<SnapshotRestoreStatus> {
+        if self
+            .recovery_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetFlag(&self.recovery_in_progress);
+
+        let active_dev = self.active_device_name();
+        let status = recover_orphaned_snapshot_detailed_excluding(active_dev.as_deref());
+
+        // Prune any non-active in-memory snapshots that have now been cleared from disk.
+        if status.is_some() {
+            let recovery_path =
+                config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+            let disk_snaps = load_recovery_snapshots_from(&recovery_path);
+            let active_key = active_dev.as_deref().map(normalize_device_key);
+            if let Ok(mut state_guard) = self.state.lock() {
+                let mut completed_keys = Vec::new();
+                for (k, v) in &mut state_guard.snapshots {
+                    if active_key.as_deref() == Some(k.as_str()) {
+                        continue;
+                    }
+                    if let Some(updated) = disk_snaps.get(k) {
+                        *v = updated.clone();
+                    } else {
+                        completed_keys.push(k.clone());
+                    }
+                }
+                for k in completed_keys {
+                    state_guard.snapshots.remove(&k);
+                    #[cfg(windows)]
+                    state_guard.original_devmodes.remove(&k);
+                }
+            }
+        }
+
+        status
     }
 
     #[cfg(test)]
     fn restore_and_release_with_ops<FMode, FDpi>(
         &self,
         recovery_path: &Path,
-        restore_mode: FMode,
-        restore_dpi: FDpi,
+        mut restore_mode: FMode,
+        mut restore_dpi: FDpi,
     ) -> Option<SnapshotRestoreStatus>
     where
-        FMode: FnOnce(&DisplaySnapshot) -> Result<(), i32>,
-        FDpi: FnOnce(&DisplaySnapshot, i32) -> bool,
+        FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+        FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
     {
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
-        let snapshot = guard.original_snapshot.take()?;
+        let snapshots = std::mem::take(&mut guard.snapshots);
         guard.active_device = None;
         guard.active_spec = None;
         guard.active_driver = VddDriverKind::None;
@@ -1154,14 +1512,60 @@ impl VirtualDisplayManager {
         guard.simulated_only = false;
         drop(guard);
 
-        let attempt =
-            execute_snapshot_restore_at(recovery_path, &snapshot, restore_mode, restore_dpi);
-        if let Some(rem) = attempt.remaining
-            && let Ok(mut guard) = self.state.lock()
-        {
-            guard.original_snapshot = Some(rem);
+        if snapshots.is_empty() {
+            return None;
         }
-        Some(attempt.status)
+
+        let mut remaining_snaps = BTreeMap::new();
+        let mut any_mode_restored = false;
+        let mut any_dpi_restored = false;
+        let mut any_completed = false;
+
+        for (key, snapshot) in snapshots {
+            let attempt = execute_snapshot_restore_at(
+                recovery_path,
+                &snapshot,
+                &mut restore_mode,
+                &mut restore_dpi,
+            );
+            match attempt.status {
+                SnapshotRestoreStatus::Complete => {
+                    any_completed = true;
+                    any_mode_restored |= snapshot.needs_mode_restore();
+                    any_dpi_restored |= snapshot.needs_dpi_restore();
+                }
+                SnapshotRestoreStatus::Partial {
+                    mode_restored,
+                    dpi_restored,
+                } => {
+                    any_mode_restored |= mode_restored;
+                    any_dpi_restored |= dpi_restored;
+                }
+                SnapshotRestoreStatus::Failed => {}
+            }
+            if let Some(rem) = attempt.remaining {
+                remaining_snaps.insert(key, rem);
+            }
+        }
+
+        let has_remaining = !remaining_snaps.is_empty();
+        if has_remaining && let Ok(mut guard) = self.state.lock() {
+            for (k, v) in remaining_snaps {
+                guard.snapshots.entry(k).or_insert(v);
+            }
+        }
+
+        let status = if !has_remaining {
+            SnapshotRestoreStatus::Complete
+        } else if any_mode_restored || any_dpi_restored || any_completed {
+            SnapshotRestoreStatus::Partial {
+                mode_restored: any_mode_restored,
+                dpi_restored: any_dpi_restored,
+            }
+        } else {
+            SnapshotRestoreStatus::Failed
+        };
+        Some(status)
     }
 
     #[cfg(windows)]
@@ -1200,33 +1604,28 @@ impl VirtualDisplayManager {
         };
 
         // Snapshot original DEVMODEW & DPI scale before the first mutation of this target,
-        // and persist to disk for crash/power-loss recovery on next boot.
+        // and persist per-device to disk for crash/power-loss recovery on next boot.
         // If a prior un-restored recovery snapshot for the SAME device already exists on disk or
         // in memory (e.g. previous restore failed while monitor was detached), preserve that true
-        // pre-session baseline rather than overwriting it with a stuck session resolution.
+        // pre-session baseline rather than overwriting it with a stuck session resolution, while
+        // NEVER clobbering pending snapshots for any other display device.
         {
             let recovery_path =
                 config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
+            let dev_key = normalize_device_key(&target.device_name);
             if let Ok(mut guard) = self.state.lock() {
-                if let Some(ref mut existing) = guard.original_snapshot {
-                    if existing
-                        .device_name
-                        .eq_ignore_ascii_case(&target.device_name)
-                    {
-                        existing.pending_mode_restore = true;
-                        existing.pending_dpi_restore = existing.dpi_scale_rel.is_some();
-                        let _ = save_recovery_snapshot_to(&recovery_path, existing);
-                    }
-                } else if let Some(mut persisted) = load_recovery_snapshot_from(&recovery_path)
-                    && persisted
-                        .device_name
-                        .eq_ignore_ascii_case(&target.device_name)
+                if let Some(existing) = guard.snapshots.get_mut(&dev_key) {
+                    existing.pending_mode_restore = true;
+                    existing.pending_dpi_restore = existing.dpi_scale_rel.is_some();
+                    let _ = save_recovery_snapshot_to(&recovery_path, existing);
+                } else if let Some(mut persisted) =
+                    load_recovery_snapshots_from(&recovery_path).remove(&dev_key)
                     && persisted.has_pending_restore()
                 {
                     persisted.pending_mode_restore = true;
                     persisted.pending_dpi_restore = persisted.dpi_scale_rel.is_some();
                     let _ = save_recovery_snapshot_to(&recovery_path, &persisted);
-                    guard.original_snapshot = Some(persisted);
+                    guard.snapshots.insert(dev_key, persisted);
                 } else if let Some((orig_dm, mut orig_snap)) =
                     windows_impl::snapshot_devmode_win32(&target.device_name)
                 {
@@ -1241,8 +1640,8 @@ impl VirtualDisplayManager {
                             recovery_path.display()
                         );
                     }
-                    guard.original_devmode = Some(orig_dm);
-                    guard.original_snapshot = Some(orig_snap);
+                    guard.original_devmodes.insert(dev_key.clone(), orig_dm);
+                    guard.snapshots.insert(dev_key, orig_snap);
                 }
             }
         }
@@ -2455,7 +2854,10 @@ mod tests {
         let mgr = VirtualDisplayManager::new();
         {
             let mut g = mgr.state.lock().unwrap();
-            g.original_snapshot = Some(base_snap.clone());
+            g.snapshots.insert(
+                normalize_device_key(&base_snap.device_name),
+                base_snap.clone(),
+            );
             g.simulated_only = false;
         }
         save_recovery_snapshot_to(&path, &base_snap).unwrap();
@@ -2495,6 +2897,195 @@ mod tests {
             mgr.restore_and_release_with_ops(&path, |_| Ok(()), |_, _| true),
             None
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_device_snapshots_preserve_pending_display_a_and_migrate_legacy_single_json() {
+        let dir = std::env::temp_dir().join(format!("vela-vdd-multi-dev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vdd-recovery-snapshot.json");
+
+        // 1. Start from a legacy single-snapshot JSON for Display A (`\\.\DISPLAY1`).
+        let legacy_a = r#"{
+            "device_name": "\\\\.\\DISPLAY1",
+            "width": 3840,
+            "height": 2160,
+            "refresh_hz": 60,
+            "pos_x": 0,
+            "pos_y": 0,
+            "orientation_raw": 0,
+            "dpi_scale_rel": -1
+        }"#;
+        std::fs::write(&path, legacy_a).unwrap();
+        assert!(has_pending_recovery_snapshots_at(&path));
+
+        // 2. Mutating Display B (`\\.\DISPLAY2`) MUST migrate the file to v2 per-device JSON
+        //    WITHOUT overwriting Display A's pending baseline!
+        let snap_b = DisplaySnapshot {
+            device_name: r"\\.\DISPLAY2".to_string(),
+            width: 2560,
+            height: 1600,
+            refresh_hz: 120,
+            pos_x: 3840,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: Some(0),
+            pending_mode_restore: true,
+            pending_dpi_restore: true,
+        };
+        save_recovery_snapshot_to(&path, &snap_b).unwrap();
+
+        let all = load_recovery_snapshots_from(&path);
+        assert_eq!(
+            all.len(),
+            2,
+            "both Display A and Display B must be retained"
+        );
+        let a_loaded = all.get(r"\\.\DISPLAY1").expect("Display A migrated intact");
+        assert_eq!((a_loaded.width, a_loaded.height), (3840, 2160));
+        assert!(a_loaded.pending_mode_restore);
+        assert!(a_loaded.pending_dpi_restore);
+        assert_eq!(all.get(r"\\.\DISPLAY2"), Some(&snap_b));
+
+        // Verify persisted JSON uses the versioned multi-device envelope.
+        let raw_v2 = std::fs::read_to_string(&path).unwrap();
+        let store: RecoverySnapshotStore = serde_json::from_str(&raw_v2).unwrap();
+        assert_eq!(store.version, RECOVERY_SNAPSHOT_STORE_VERSION);
+        assert_eq!(store.devices.len(), 2);
+
+        // 3. Restoring Display B completely MUST remove ONLY Display B and leave Display A intact!
+        let b_attempt = execute_snapshot_restore_at(&path, &snap_b, |_| Ok(()), |_, _| true);
+        assert_eq!(b_attempt.status, SnapshotRestoreStatus::Complete);
+        assert!(b_attempt.remaining.is_none());
+        let after_b = load_recovery_snapshots_from(&path);
+        assert_eq!(after_b.len(), 1);
+        assert!(after_b.contains_key(r"\\.\DISPLAY1"));
+        assert!(!after_b.contains_key(r"\\.\DISPLAY2"));
+        assert!(has_pending_recovery_snapshots_at(&path));
+
+        // 4. Re-add Display B and test WM_DISPLAYCHANGE-style recovery while Display B is active:
+        //    Display B is excluded (live session), Display A recovers cleanly & is removed!
+        save_recovery_snapshot_to(&path, &snap_b).unwrap();
+        let mut restored_devs = Vec::new();
+        let excl_status = recover_orphaned_snapshots_at_with_ops_excluding(
+            &path,
+            Some(r"\\.\display2"), // case-insensitive match!
+            |s| {
+                restored_devs.push(s.device_name.clone());
+                Ok(())
+            },
+            |_, _| true,
+        );
+        assert_eq!(excl_status, Some(SnapshotRestoreStatus::Complete));
+        assert_eq!(restored_devs, vec![r"\\.\DISPLAY1".to_string()]);
+        let after_excl = load_recovery_snapshots_from(&path);
+        assert_eq!(after_excl.len(), 1);
+        assert!(
+            after_excl.contains_key(r"\\.\DISPLAY2"),
+            "active Display B snapshot must remain protected during excluded recovery"
+        );
+
+        // 5. Partial multi-device recovery: add detached Display C (`\\.\DISPLAY9`) alongside
+        //    Display B; Display B recovers while Display C fails -> Partial, only Display C remains.
+        let snap_c = DisplaySnapshot {
+            device_name: r"\\.\DISPLAY9".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            pos_x: -1920,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: None,
+            pending_mode_restore: true,
+            pending_dpi_restore: false,
+        };
+        save_recovery_snapshot_to(&path, &snap_c).unwrap();
+        let partial = recover_orphaned_snapshot_at_with_ops(
+            &path,
+            |s| {
+                if s.device_name.eq_ignore_ascii_case(r"\\.\DISPLAY2") {
+                    Ok(())
+                } else {
+                    Err(-2)
+                }
+            },
+            |_, _| true,
+        );
+        assert_eq!(
+            partial,
+            Some(SnapshotRestoreStatus::Partial {
+                mode_restored: true,
+                dpi_restored: true,
+            })
+        );
+        let after_partial = load_recovery_snapshots_from(&path);
+        assert_eq!(after_partial.len(), 1);
+        assert!(after_partial.contains_key(r"\\.\DISPLAY9"));
+
+        // 6. Final recovery succeeds for Display C -> Complete and file is removed!
+        let final_res = recover_orphaned_snapshot_at_with_ops(&path, |_| Ok(()), |_, _| true);
+        assert_eq!(final_res, Some(SnapshotRestoreStatus::Complete));
+        assert!(!has_pending_recovery_snapshots_at(&path));
+        assert!(
+            !path.exists(),
+            "snapshot file must be deleted when all devices finish"
+        );
+
+        // 7. VirtualDisplayManager in-memory multi-device retention: Display B restores while
+        //    Display A fails -> Display A stays retained in manager & on disk for next retry.
+        let snap_a = DisplaySnapshot {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            pos_x: 0,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: Some(-1),
+            pending_mode_restore: true,
+            pending_dpi_restore: true,
+        };
+        save_recovery_snapshot_to(&path, &snap_a).unwrap();
+        save_recovery_snapshot_to(&path, &snap_b).unwrap();
+        let mgr = VirtualDisplayManager::new();
+        {
+            let mut g = mgr.state.lock().unwrap();
+            g.snapshots
+                .insert(normalize_device_key(&snap_a.device_name), snap_a.clone());
+            g.snapshots
+                .insert(normalize_device_key(&snap_b.device_name), snap_b.clone());
+            g.simulated_only = false;
+        }
+        let mgr_partial = mgr.restore_and_release_with_ops(
+            &path,
+            |s| {
+                if s.device_name.eq_ignore_ascii_case(r"\\.\DISPLAY2") {
+                    Ok(())
+                } else {
+                    Err(-2)
+                }
+            },
+            |s, _| s.device_name.eq_ignore_ascii_case(r"\\.\DISPLAY2"),
+        );
+        assert_eq!(
+            mgr_partial,
+            Some(SnapshotRestoreStatus::Partial {
+                mode_restored: true,
+                dpi_restored: true,
+            })
+        );
+        assert_eq!(mgr.pending_snapshots(), vec![snap_a.clone()]);
+        assert_eq!(
+            load_recovery_snapshots_from(&path),
+            BTreeMap::from([(normalize_device_key(&snap_a.device_name), snap_a)])
+        );
+        let mgr_final = mgr.restore_and_release_with_ops(&path, |_| Ok(()), |_, _| true);
+        assert_eq!(mgr_final, Some(SnapshotRestoreStatus::Complete));
+        assert!(mgr.pending_snapshots().is_empty());
+        assert!(!path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
