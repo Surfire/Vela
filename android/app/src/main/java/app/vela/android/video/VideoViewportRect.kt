@@ -151,3 +151,127 @@ data class VideoViewportRect(
         }
     }
 }
+
+/**
+ * Pure JVM-testable lifecycle tracker for Android `WindowInsetsAnimationCompat` + `onApplyWindowInsets`.
+ *
+ * Solves three OEM ROM / Android 14–17 races that previously left `SurfaceView` or viewport touch
+ * mapping shifted after closing the soft keyboard:
+ * 1. Overlapping IME animations (`PHASE_CLIENT_ON_CONTROLS_CHANGED` cancellations) tracked by
+ *    per-animation token identity instead of a single boolean.
+ * 2. Dropped `onEnd` callbacks recovered deterministically after [ANIM_STALE_TIMEOUT_MS] both via
+ *    a scheduled watchdog and via zero-cost touch-time self-healing.
+ * 3. `onApplyWindowInsets(ime=0)` delivered between `onPrepare` and `onStart` followed by a stale
+ *    `rootWindowInsets` read in `onEnd`, resolved by post-end settle checks.
+ */
+internal class ImeViewportSyncState {
+    enum class ApplyDecision {
+        APPLY_ANIMATE,
+        APPLY_IMMEDIATE,
+        DEFER_TO_ANIMATION
+    }
+
+    private val activeAnimTokens = LinkedHashSet<Int>()
+    private var lastAnimEventMs: Long = Long.MIN_VALUE
+
+    val isAnimationActive: Boolean
+        get() = activeAnimTokens.isNotEmpty()
+
+    fun isAnimationFresh(nowMs: Long): Boolean {
+        if (activeAnimTokens.isEmpty()) return false
+        val last = lastAnimEventMs
+        if (last == Long.MIN_VALUE) return false
+        return (nowMs - last) in 0L..ANIM_STALE_TIMEOUT_MS
+    }
+
+    fun onAnimationPrepare(token: Int, nowMs: Long) {
+        activeAnimTokens.add(token)
+        lastAnimEventMs = nowMs
+    }
+
+    fun onAnimationProgress(nowMs: Long) {
+        if (activeAnimTokens.isNotEmpty()) {
+            lastAnimEventMs = nowMs
+        }
+    }
+
+    /**
+     * Marks an IME animation finished. Returns `true` when all active IME animations have finished
+     * and the caller should reconcile against authoritative `rootWindowInsets` + schedule settle.
+     */
+    fun onAnimationEnd(token: Int, nowMs: Long): Boolean {
+        activeAnimTokens.remove(token)
+        lastAnimEventMs = nowMs
+        return activeAnimTokens.isEmpty()
+    }
+
+    /**
+     * Clears any stale animation tokens whose `onEnd` was dropped by the OS/OEM IME controller.
+     * Returns `true` if stale tokens were cleared.
+     */
+    fun expireStaleAnimations(nowMs: Long): Boolean {
+        if (activeAnimTokens.isEmpty()) return false
+        if (!isAnimationFresh(nowMs)) {
+            activeAnimTokens.clear()
+            return true
+        }
+        return false
+    }
+
+    fun onApplyWindowInsets(imeReportedVisible: Boolean, rawImeBottomPx: Int, nowMs: Long): ApplyDecision {
+        expireStaleAnimations(nowMs)
+        if (activeAnimTokens.isNotEmpty()) {
+            return ApplyDecision.DEFER_TO_ANIMATION
+        }
+        return if (!imeReportedVisible && rawImeBottomPx <= 0) {
+            ApplyDecision.APPLY_IMMEDIATE
+        } else {
+            ApplyDecision.APPLY_ANIMATE
+        }
+    }
+
+    fun resolveRawImeBottomPx(
+        apiAtLeastR: Boolean,
+        imeReportedVisible: Boolean,
+        rawInsetsBottomPx: Int,
+        nowMs: Long
+    ): Int {
+        expireStaleAnimations(nowMs)
+        return if (apiAtLeastR && activeAnimTokens.isEmpty() && !imeReportedVisible) {
+            0
+        } else {
+            rawInsetsBottomPx.coerceAtLeast(0)
+        }
+    }
+
+    /**
+     * Touch-time self-healing predicate: when the OS reports the IME hidden (`!rootImeVisible`)
+     * and no fresh IME animation is running, any non-zero shift or view `translationY` must be
+     * snapped immediately back to `0f` so pointer coordinates can never stay permanently offset.
+     */
+    fun shouldSelfHealOnUserInput(
+        apiAtLeastR: Boolean,
+        rootImeVisible: Boolean,
+        rootImeBottomPx: Int,
+        currentShiftY: Float,
+        surfaceTranslationY: Float,
+        cursorTranslationY: Float,
+        nowMs: Long
+    ): Boolean {
+        if (!apiAtLeastR) return false
+        val hasResidualShift = currentShiftY != 0f || surfaceTranslationY != 0f || cursorTranslationY != 0f
+        if (!hasResidualShift) return false
+        expireStaleAnimations(nowMs)
+        if (activeAnimTokens.isNotEmpty()) return false
+        return !rootImeVisible && rootImeBottomPx <= 0
+    }
+
+    fun reset() {
+        activeAnimTokens.clear()
+        lastAnimEventMs = Long.MIN_VALUE
+    }
+
+    companion object {
+        const val ANIM_STALE_TIMEOUT_MS: Long = 450L
+    }
+}

@@ -210,4 +210,76 @@ class VideoViewportRectTest {
             )
         )
     }
+
+    @Test
+    fun imeViewportSyncTracksOverlappingAnimationsAndRecoversDroppedOnEnd() {
+        val sync = ImeViewportSyncState()
+
+        // Overlapping OEM animations (e.g. vivo PHASE_CLIENT_ON_CONTROLS_CHANGED):
+        // ending anim1 while anim2 is still running must NOT clear animation-active prematurely.
+        sync.onAnimationPrepare(token = 1, nowMs = 1000L)
+        sync.onAnimationPrepare(token = 2, nowMs = 1010L)
+        assertFalse(sync.onAnimationEnd(token = 1, nowMs = 1020L))
+        assertTrue(sync.isAnimationActive)
+        assertEquals(
+            ImeViewportSyncState.ApplyDecision.DEFER_TO_ANIMATION,
+            sync.onApplyWindowInsets(imeReportedVisible = false, rawImeBottomPx = 0, nowMs = 1030L)
+        )
+        assertTrue(sync.onAnimationEnd(token = 2, nowMs = 1200L))
+        assertFalse(sync.isAnimationActive)
+        assertEquals(
+            ImeViewportSyncState.ApplyDecision.APPLY_IMMEDIATE,
+            sync.onApplyWindowInsets(imeReportedVisible = false, rawImeBottomPx = 0, nowMs = 1210L)
+        )
+
+        // Dropped `onEnd`: while fresh (<450ms), touch self-heal does NOT disrupt active animation.
+        sync.onAnimationPrepare(token = 3, nowMs = 2000L)
+        assertFalse(
+            sync.shouldSelfHealOnUserInput(
+                apiAtLeastR = true,
+                rootImeVisible = false,
+                rootImeBottomPx = 0,
+                currentShiftY = 920f,
+                surfaceTranslationY = -920f,
+                cursorTranslationY = -920f,
+                nowMs = 2100L
+            )
+        )
+        // Once stale (>450ms with no progress/onEnd), both watchdog expiry and touch-time self-heal
+        // immediately clear the stuck token and zero out raw IME bottom & view shift!
+        assertTrue(
+            sync.shouldSelfHealOnUserInput(
+                apiAtLeastR = true,
+                rootImeVisible = false,
+                rootImeBottomPx = 0,
+                currentShiftY = 920f,
+                surfaceTranslationY = -920f,
+                cursorTranslationY = -920f,
+                nowMs = 2500L
+            )
+        )
+        assertFalse(sync.isAnimationActive)
+        assertEquals(
+            0,
+            sync.resolveRawImeBottomPx(
+                apiAtLeastR = true,
+                imeReportedVisible = false,
+                rawInsetsBottomPx = 1026,
+                nowMs = 2500L
+            )
+        )
+
+        // Zero hot-path work when already settled at 0f:
+        assertFalse(
+            sync.shouldSelfHealOnUserInput(
+                apiAtLeastR = true,
+                rootImeVisible = false,
+                rootImeBottomPx = 0,
+                currentShiftY = 0f,
+                surfaceTranslationY = 0f,
+                cursorTranslationY = 0f,
+                nowMs = 2600L
+            )
+        )
+    }
 }
