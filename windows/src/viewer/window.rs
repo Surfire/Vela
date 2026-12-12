@@ -1188,9 +1188,6 @@ mod win32 {
         }
 
         fn cancel_connecting_slot(&self, slot_id: &str) {
-            if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
-                prev.disconnect();
-            }
             let Some(was_active) = self
                 .coordinator
                 .borrow_mut()
@@ -1198,6 +1195,10 @@ mod win32 {
             else {
                 return;
             };
+            self.sync_active_conn_gen();
+            if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
+                prev.disconnect();
+            }
             self.sync_active_kf_handle();
             if was_active {
                 self.reset_shared_pipeline();
