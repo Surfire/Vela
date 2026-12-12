@@ -786,7 +786,7 @@ struct VelaMenuBarPopoverView: View {
                             Text("复制配对码")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.primaryCtaInk)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                         .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -906,7 +906,7 @@ struct VelaMenuBarPopoverView: View {
             } label: {
                 Text("立即重启")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 8.5)
                     .padding(.vertical, 3.5)
                     .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -1251,9 +1251,9 @@ enum VelaUIPreviewRenderer {
 
         // 2. Popover Dark (Connected client, QR collapsed, 1 missing permission with warm amber CTA)
         let sampleUpdate = VelaReleaseManifest(
-            version: "0.5.1",
-            build: "6",
-            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.5.1/Vela-0.5.1.zip")!,
+            version: "0.6.2",
+            build: "12",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.2/Vela-0.6.2.zip")!,
             sha256: String(repeating: "0", count: 64),
             notes: "Stable release"
         )
@@ -1264,7 +1264,7 @@ enum VelaUIPreviewRenderer {
             hasScreenSharing: true,
             isQRExpanded: false,
             availableRelease: sampleUpdate,
-            statusMessage: "发现新版本 v0.5.1"
+            statusMessage: "发现新版本 v0.6.2"
         )
         try renderSnapshot(
             view: VelaMenuBarPopoverView(model: popoverDarkModel)

@@ -404,7 +404,7 @@ private struct VelaGeneralSettingsTab: View {
                                 Text(updateStore.isChecking ? "检查中…" : "检查更新")
                                     .font(.system(size: 11.5, weight: .semibold))
                             }
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.primaryCtaInk)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -701,7 +701,7 @@ private struct VelaNetworkSettingsTab: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3.5)
                     .background(palette.primaryCtaFill, in: Capsule())
@@ -740,7 +740,7 @@ private struct VelaNetworkSettingsTab: View {
                         Text("复制配对码")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -880,7 +880,7 @@ struct VelaAboutSettingsTab: View {
                             Text(updateStore.isChecking ? "检查中…" : "检查更新")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.primaryCtaInk)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 6.5)
                         .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))

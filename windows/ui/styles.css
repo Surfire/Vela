@@ -15,15 +15,16 @@
   --text: #1c1917;
   --text-secondary: #57534e;
   --text-muted: #6b655f;
-  --accent: #0f91ab;
-  --accent-soft: rgba(15, 145, 171, 0.12);
+  --accent: #08667b;
+  --accent-soft: rgba(8, 102, 123, 0.12);
   --cta-bg: #0c7c94;
-  --green: #2d8a4e;
-  --green-soft: rgba(45, 138, 78, 0.12);
-  --amber: #c47b29;
-  --amber-soft: rgba(196, 123, 41, 0.13);
-  --red: #c93b32;
-  --red-soft: rgba(201, 59, 50, 0.12);
+  --cta-ink: #ffffff;
+  --green: #1b733a;
+  --green-soft: rgba(27, 115, 58, 0.12);
+  --amber: #945600;
+  --amber-soft: rgba(148, 86, 0, 0.12);
+  --red: #c42b2b;
+  --red-soft: rgba(196, 43, 43, 0.12);
   --hairline: rgba(28, 25, 23, 0.08);
   --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   --font-mono: "Cascadia Code", "Consolas", monospace;
@@ -48,12 +49,13 @@
     --accent: #2ad1e3;
     --accent-soft: rgba(42, 209, 227, 0.16);
     --cta-bg: #149eb8;
+    --cta-ink: #04161b;
     --green: #52c47b;
     --green-soft: rgba(82, 196, 123, 0.16);
-    --amber: #e09843;
-    --amber-soft: rgba(224, 152, 67, 0.17);
-    --red: #ea6a60;
-    --red-soft: rgba(234, 106, 96, 0.16);
+    --amber: #f2b645;
+    --amber-soft: rgba(242, 182, 69, 0.17);
+    --red: #ff7a7a;
+    --red-soft: rgba(255, 122, 122, 0.16);
     --hairline: rgba(255, 255, 255, 0.085);
   }
 }
@@ -488,7 +490,7 @@ body.vela-hydrating .vela-shell {
   transition: opacity 0.14s ease, background 0.14s ease;
 }
 .btn:hover { opacity: 0.9; }
-.btn.primary { background: var(--cta-bg); color: #ffffff; }
+.btn.primary { background: var(--cta-bg); color: var(--cta-ink); }
 .btn.secondary { background: var(--accent-soft); color: var(--accent); }
 .btn.danger { background: var(--red-soft); color: var(--red); }
 .btn.ghost { background: var(--well-bg); color: var(--text-secondary); border-color: var(--well-border); }

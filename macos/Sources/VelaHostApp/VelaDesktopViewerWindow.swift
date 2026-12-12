@@ -1457,7 +1457,7 @@ struct VelaDesktopViewerView: View {
                             }
                             .buttonStyle(.plain)
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.primaryCtaInk)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(palette.primaryCtaFill, in: Capsule())
@@ -1979,7 +1979,7 @@ struct VelaDesktopViewerView: View {
                     Text("粘贴配对码并连接")
                         .font(.system(size: 12, weight: .semibold))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.primaryCtaInk)
                 .padding(.horizontal, 13)
                 .padding(.vertical, 6.5)
                 .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -2134,7 +2134,7 @@ struct VelaDesktopViewerView: View {
                         Text("连接")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 6)
                     .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -2258,7 +2258,7 @@ struct VelaDesktopViewerView: View {
                     } label: {
                         Text("保存并连接")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.primaryCtaInk)
                             .padding(.horizontal, 15)
                             .padding(.vertical, 7)
                             .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -2307,7 +2307,7 @@ struct VelaDesktopViewerView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.primaryCtaInk)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5.5)
                 .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -2392,7 +2392,7 @@ struct VelaDesktopViewerView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.primaryCtaInk)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
                 .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
