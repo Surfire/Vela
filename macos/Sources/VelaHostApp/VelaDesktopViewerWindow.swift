@@ -90,7 +90,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     var onRequestToggleFullScreen: (() -> Void)?
 
     var hasAnyConnectedSlot: Bool {
-        connectedSlots.contains { $0.isConnected } || isConnected
+        sessionPool.hasAnyConnectedSlot
     }
 
     var hasAnyOpenSlot: Bool {
@@ -547,6 +547,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func switchToSlot(_ targetSlotId: String) {
+        guard targetSlotId != activeHostId, sessionPool.slot(for: targetSlotId) != nil else { return }
+        // Release locally-held modifier keys on the OUTGOING host before changing `activeHostId`.
+        canvasView.releaseHeldRemoteModifiers()
         let res = sessionPool.switchToSlot(targetSlotId)
         guard res.switched else { return }
         activateSwitchedSlot(incomingId: targetSlotId, commands: res.commands)
@@ -564,6 +567,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @discardableResult
     func cycleSlot(forward: Bool) -> Bool {
         guard connectedSlots.count > 1 else { return false }
+        // Release locally-held modifier keys on the OUTGOING host before changing `activeHostId`.
+        canvasView.releaseHeldRemoteModifiers()
         let res = sessionPool.cycleSlot(forward: forward)
         guard res.switched, let nextId = sessionPool.activeSlotId else { return false }
         activateSwitchedSlot(incomingId: nextId, commands: res.commands)
@@ -578,8 +583,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             bridge.cancel()
         }
         let rem = sessionPool.removeSlot(slotId)
-        if sessionPool.slotOrder.isEmpty {
+        if !sessionPool.hasAnyConnectedSlot {
             stopSessionSidecars()
+        }
+        if sessionPool.slotOrder.isEmpty {
             resetSharedDecoderAndCanvas(removingDisplayedImage: true)
             syncPublishedFromPool()
             statusText = "已断开连接"
@@ -1027,15 +1034,15 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             // their tab position, then restore keyboard/window focus seamlessly.
             guard let failed = sessionPool.markSlotFailed(forEpoch: epoch, message: msg) else { return }
             bridges.removeValue(forKey: failed.slotId)?.cancel()
-            if !hasAnyConnectedSlot {
-                stopSessionSidecars()
-            }
             if failed.wasActive {
                 resetSharedDecoderAndCanvas(removingDisplayedImage: true)
                 syncPublishedFromPool()
                 restoreCanvasFocusIfNeeded()
             } else {
                 connectedSlots = sessionPool.orderedSlots
+            }
+            if !sessionPool.hasAnyConnectedSlot {
+                stopSessionSidecars()
             }
 
         case let .controlJSON(data):

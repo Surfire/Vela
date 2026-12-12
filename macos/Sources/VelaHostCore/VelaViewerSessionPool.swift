@@ -421,6 +421,13 @@ public final class VelaViewerSessionPool: @unchecked Sendable {
         }
     }
 
+    /// Authoritative single-source-of-truth check for whether any slot is currently `isConnected`.
+    public var hasAnyConnectedSlot: Bool {
+        lock.withLock {
+            slotsStorage.values.contains { $0.isConnected }
+        }
+    }
+
     public func slot(for id: String) -> VelaViewerHostSlotState? {
         lock.withLock { slotsStorage[id] }
     }

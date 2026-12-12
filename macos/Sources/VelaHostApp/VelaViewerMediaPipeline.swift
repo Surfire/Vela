@@ -803,13 +803,13 @@ final class VelaViewerCanvasNSView: NSView {
             onToggleFullScreenRequested?()
             return true
         case let .switchHostTab(tabNumber):
+            // `switchToShortcutTab` releases held remote modifiers on the outgoing host BEFORE switching `activeHostId`.
             if onSwitchHostTabShortcut?(tabNumber) == true {
-                releaseHeldRemoteModifiers()
                 return true
             }
         case let .cycleHostTab(forward):
+            // `cycleSlot` releases held remote modifiers on the outgoing host BEFORE switching `activeHostId`.
             if onCycleHostTabShortcut?(forward) == true {
-                releaseHeldRemoteModifiers()
                 return true
             }
         case .forwardToRemote:

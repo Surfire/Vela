@@ -1502,6 +1502,18 @@ final class VelaDesktopClientTests: XCTestCase {
         // Re-failing host-2 and invoking openSlot(for: host2) also triggers in-place retry rather than stranding it
         let failedAgain = pool.markSlotFailed(forEpoch: retryEpoch, message: "网络中断")
         XCTAssertEqual(failedAgain?.slot.isFailed, true)
+        XCTAssertTrue(pool.hasAnyConnectedSlot) // host-1 and host-3 are still connected
+
+        // When the sole remaining connected host drops onto a failed retry card, hasAnyConnectedSlot MUST turn false immediately
+        let soloPool = VelaViewerSessionPool()
+        let soloOpen = soloPool.openSlot(for: host1)
+        XCTAssertFalse(soloPool.hasAnyConnectedSlot)
+        _ = soloPool.markSlotHelloAcked(epoch: soloOpen.connectionEpoch, hostName: "MacBook", displayWidth: 1920, displayHeight: 1080, scale: 2, codecLabel: "HEVC", screenMaxHz: 60)
+        XCTAssertTrue(soloPool.hasAnyConnectedSlot)
+        let soloFailed = soloPool.markSlotFailed(forEpoch: soloOpen.connectionEpoch, message: "网络中断")
+        XCTAssertEqual(soloFailed?.slot.isFailed, true)
+        XCTAssertFalse(soloPool.hasAnyConnectedSlot)
+
         let reopened = pool.openSlot(for: host2)
         XCTAssertFalse(reopened.didSwitchExisting)
         XCTAssertEqual(reopened.slotId, "host-2")
