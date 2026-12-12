@@ -127,6 +127,13 @@ pub struct RemoveSlotResult {
     pub commands: Vec<ViewerSlotCommand>,
 }
 
+/// Result of atomically marking a slot connected under a single pool lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotConnectedOutcome {
+    pub is_active: bool,
+    pub audio_enabled: bool,
+}
+
 #[derive(Default)]
 struct PoolInner {
     slots: HashMap<String, ViewerHostSlotState>,
@@ -201,6 +208,28 @@ impl ViewerSessionPool {
         if let Some(entry) = g.slots.get_mut(slot_id) {
             f(entry);
         }
+    }
+
+    /// Atomically checks whether `slot_id` is active and marks it connected under a single
+    /// `Mutex` acquisition, avoiding any re-entrant lock between state inspection and mutation.
+    pub fn mark_slot_connected(
+        &self,
+        slot_id: &str,
+        remote_label: &str,
+        is_likely_wan: bool,
+    ) -> Option<SlotConnectedOutcome> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_active = g.active_id.as_deref() == Some(slot_id);
+        let entry = g.slots.get_mut(slot_id)?;
+        entry.is_connecting = false;
+        entry.is_connected = true;
+        entry.is_likely_wan_route = is_likely_wan;
+        entry.status_text = format!("已连接 · {remote_label}");
+        entry.is_standby = !is_active;
+        Some(SlotConnectedOutcome {
+            is_active,
+            audio_enabled: entry.audio_enabled,
+        })
     }
 
     pub fn open_slot(&self, host: SavedHost) -> OpenSlotResult {
@@ -618,5 +647,93 @@ mod tests {
             slot_id: "win-a".into(),
             kind: ViewerSlotCommandKind::RequestKeyframe,
         }));
+    }
+
+    #[test]
+    fn mark_slot_connected_completes_within_timeout_without_reentrant_deadlock() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        let pool = Arc::new(ViewerSessionPool::new());
+        let h1 = sample_host("win-first", &"11".repeat(32));
+        let mut h2 = sample_host("mac-second", &"22".repeat(32));
+        h2.host_os = "macos".into();
+        h2.audio_enabled = false;
+
+        // Open first slot (active) and second slot (becomes active, pushing first to standby).
+        let o1 = pool.open_slot(h1);
+        assert_eq!(o1.slot_id, "win-first");
+
+        // Spin concurrent background active-state readers mirroring video/audio/cursor callbacks.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pool_bg = Arc::clone(&pool);
+        let reader = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = pool_bg.is_slot_active("win-first");
+                let _ = pool_bg.is_slot_active("mac-second");
+                std::thread::yield_now();
+            }
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let pool_worker = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            // 1. First-connect on active slot must complete without self-deadlock.
+            let first = pool_worker
+                .mark_slot_connected("win-first", "192.168.1.62:47890", false)
+                .expect("first slot should exist");
+            assert!(first.is_active);
+            assert!(first.audio_enabled);
+            let s1 = pool_worker.slot("win-first").expect("slot 1");
+            assert!(!s1.is_connecting);
+            assert!(s1.is_connected);
+            assert!(!s1.is_standby);
+            assert!(!s1.is_likely_wan_route);
+            assert_eq!(s1.status_text, "已连接 · 192.168.1.62:47890");
+
+            // 2. Open 2nd host, then switch back to 1st BEFORE 2nd finishes connecting -> 2nd
+            //    connects while standby, verifying both active and standby branches under 1 lock.
+            let o2 = pool_worker.open_slot(h2);
+            assert_eq!(o2.slot_id, "mac-second");
+            assert!(pool_worker.switch_to_slot("win-first").switched);
+
+            let second = pool_worker
+                .mark_slot_connected("mac-second", "100.64.0.9:47890", true)
+                .expect("second slot should exist");
+            assert!(!second.is_active);
+            assert!(!second.audio_enabled);
+            let s2 = pool_worker.slot("mac-second").expect("slot 2");
+            assert!(!s2.is_connecting);
+            assert!(s2.is_connected);
+            assert!(s2.is_standby);
+            assert!(s2.is_likely_wan_route);
+
+            // 3. Switch to 2nd host and back to 1st cleanly.
+            assert!(pool_worker.switch_to_slot("mac-second").switched);
+            assert!(pool_worker.is_slot_active("mac-second"));
+            assert!(pool_worker.switch_to_slot("win-first").switched);
+            assert!(pool_worker.is_slot_active("win-first"));
+
+            // Missing slot returns None cleanly.
+            assert!(
+                pool_worker
+                    .mark_slot_connected("missing-slot", "127.0.0.1:47890", false)
+                    .is_none()
+            );
+            let _ = done_tx.send(());
+        });
+
+        let wait_res = done_rx.recv_timeout(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        let _ = reader.join();
+        assert!(
+            wait_res.is_ok(),
+            "mark_slot_connected deadlocked or exceeded 2s timeout"
+        );
     }
 }
