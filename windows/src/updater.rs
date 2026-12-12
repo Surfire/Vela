@@ -1282,7 +1282,12 @@ pub fn download_and_verify_installer(
 
     let (prefer_mirrors, last_fastest) = route_state()
         .lock()
-        .map(|g| (g.last_direct_succeeded == Some(false), g.last_fastest_mirror.clone()))
+        .map(|g| {
+            (
+                g.last_direct_succeeded == Some(false),
+                g.last_fastest_mirror.clone(),
+            )
+        })
         .unwrap_or((false, None));
     let mirrors = if is_official_github_release_url(&manifest.url) {
         resolve_github_mirrors()
@@ -1911,28 +1916,16 @@ mod tests {
 
     #[test]
     fn watchdog_and_mirror_candidate_ranking_enforces_speed_floor_with_final_candidate_immunity() {
-        let mut wd = DownloadSpeedWatchdog::with_params(
-            1_000,
-            100 * 1024,
-            4_000,
-            6_000,
-            8_000,
-            true,
-        );
+        let mut wd =
+            DownloadSpeedWatchdog::with_params(1_000, 100 * 1024, 4_000, 6_000, 8_000, true);
         assert!(wd.on_chunk(3_000, 60 * 1024).is_none());
         let slow = wd.on_chunk(5_500, 30 * 1024);
         assert!(slow.is_some());
         assert!(slow.unwrap().contains("too slow"));
 
         // Final candidate disables low-speed cutoff; only full stall triggers abort.
-        let mut last = DownloadSpeedWatchdog::with_params(
-            1_000,
-            100 * 1024,
-            4_000,
-            6_000,
-            8_000,
-            false,
-        );
+        let mut last =
+            DownloadSpeedWatchdog::with_params(1_000, 100 * 1024, 4_000, 6_000, 8_000, false);
         assert!(last.on_chunk(6_000, 20 * 1024).is_none());
         assert!(last.evaluate(11_500).is_none());
         assert!(last.evaluate(12_100).unwrap().contains("stalled"));
