@@ -4665,4 +4665,56 @@ final class VelaHostCoreTests: XCTestCase {
             status: VELA_SEND_QUEUE_FULL, flags: 0x01, nowUptime: 10.30, lastIdrRequestUptime: 10.0
         ))
     }
+
+    func testCursorVisibilityGraceAndQuantizedDeltaAndHotSwitchDimensionGate() {
+        // Out-of-bounds cursor is never visible even if system cursor is visible or remote just moved.
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: true,
+            cursorInBounds: false,
+            elapsedSinceRemoteMotionNs: 1_000_000
+        ))
+
+        // Typing hides macOS cursor (`systemCursorVisible == false`): active remote pointer motion
+        // within the 2s grace window MUST keep authoritative cursor coordinates flowing!
+        XCTAssertTrue(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: 50_000_000
+        ))
+        XCTAssertTrue(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: CursorOverlayTracker.remoteMotionVisibilityGraceNs
+        ))
+        // Once remote pointer is idle beyond grace (e.g. fullscreen video playback), respect OS hide.
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: CursorOverlayTracker.remoteMotionVisibilityGraceNs + 1
+        ))
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: nil
+        ))
+
+        // Fractional non-zero pointer deltas quantize to non-zero CGEvent delta fields so macOS
+        // cancels `NSCursor.setHiddenUntilMouseMoves(true)`.
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.0), 0)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.25), 1)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-0.25), -1)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(12.6), 13)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-7.4), -7)
+
+        // Hot-switch dimension guard rejects residual pre-switch buffers with stale dimensions.
+        XCTAssertTrue(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 1056, bufferHeight: 2240, expectedWidth: 1056, expectedHeight: 2240
+        ))
+        XCTAssertFalse(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 3600, bufferHeight: 2338, expectedWidth: 1056, expectedHeight: 2240
+        ))
+        XCTAssertFalse(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 0, bufferHeight: 0, expectedWidth: 1056, expectedHeight: 2240
+        ))
+    }
 }

@@ -787,6 +787,9 @@ pub fn detect_driver_kind(adapter_string: &str, device_id: &str) -> VddDriverKin
         || combined.contains("usb mobile monitor")
         || combined.contains("spacedesk")
         || combined.contains("amyuni")
+        || combined.contains("orayidd")
+        || combined.contains("oray virtual")
+        || combined.contains("sunlogin")
     {
         return VddDriverKind::GenericIdd;
     }
@@ -2400,6 +2403,10 @@ mod tests {
         );
         assert_eq!(
             detect_driver_kind("Indirect Display Device", "IddSampleDriver"),
+            VddDriverKind::GenericIdd
+        );
+        assert_eq!(
+            detect_driver_kind("OrayIddDriver Device", r"ROOT\DISPLAY\0000"),
             VddDriverKind::GenericIdd
         );
         assert_eq!(

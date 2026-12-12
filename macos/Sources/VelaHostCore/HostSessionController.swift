@@ -893,7 +893,7 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    private func startActiveCaptureStream() {
+    private func startActiveCaptureStream(preferHotSwitch: Bool = false) {
         guard !isVideoStreamPaused, let target = activeStreamTarget else { return }
         let fps = Int(targetRefreshHz)
         let colorMode = resolvedVideoColorMode()
@@ -902,15 +902,29 @@ public final class HostSessionController: @unchecked Sendable {
         capturePipeline?.dynamicMaxBitrateKbps = maxKbps
         _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: fps), maxBitrateKbps: maxKbps)
         syncCursorTrackerState()
-        guard let startTask = capturePipeline?.enqueueStart(
-            displayID: target.displayID,
-            width: target.width,
-            height: target.height,
-            codec: target.codec,
-            targetFps: fps,
-            colorMode: colorMode,
-            hideCursor: hideCursor
-        ) else { return }
+        let startTask: Task<Bool, Error>?
+        if preferHotSwitch {
+            startTask = capturePipeline?.enqueueSwitchDisplay(
+                displayID: target.displayID,
+                width: target.width,
+                height: target.height,
+                codec: target.codec,
+                targetFps: fps,
+                colorMode: colorMode,
+                hideCursor: hideCursor
+            )
+        } else {
+            startTask = capturePipeline?.enqueueStart(
+                displayID: target.displayID,
+                width: target.width,
+                height: target.height,
+                codec: target.codec,
+                targetFps: fps,
+                colorMode: colorMode,
+                hideCursor: hideCursor
+            )
+        }
+        guard let startTask else { return }
         Task {
             do {
                 let started = try await startTask.value
@@ -1632,7 +1646,8 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func baselineKnownWindowsIfRemoteWasIdle() {
-        guard windowOrchestrator.isRemoteInputIdle(),
+        guard activeDisplayTargetId == "virtual",
+              windowOrchestrator.isRemoteInputIdle(),
               isClientConnected,
               !Self.isScreenLocked(),
               autoFollowWorkItem == nil else { return }
@@ -1654,7 +1669,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func scheduleAutoFollowCheck(delay: TimeInterval = 0.28) {
-        guard isClientConnected, !Self.isScreenLocked() else { return }
+        guard activeDisplayTargetId == "virtual", isClientConnected, !Self.isScreenLocked() else { return }
         autoFollowWorkItem?.cancel()
         let gen = self.sessionGeneration
         let item = DispatchWorkItem { [weak self] in
@@ -1667,7 +1682,7 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func autoFollowNewlyOpenedWindowsIfNeeded() {
-        guard isClientConnected, !Self.isScreenLocked() else { return }
+        guard activeDisplayTargetId == "virtual", isClientConnected, !Self.isScreenLocked() else { return }
         let virtualBounds = displayManager.currentBounds
         let virtualActive = Self.isVirtualDisplayActive(
             displayID: displayManager.displayID,
@@ -2282,17 +2297,17 @@ public final class HostSessionController: @unchecked Sendable {
             return
         }
 
-        // 1. Stop capture cleanly before tearing down or switching displays.
+        // 1. Cancel standby teardown / auto-follow and release held buttons without tearing down SCStream
+        //    so `enqueueSwitchDisplay` can hot-switch displays in-place (~40–100ms, zero audio hiccup).
         cursorTracker.stop()
         cancelWarmPauseTeardown()
-        _ = capturePipeline?.enqueueStop()
+        autoFollowWorkItem?.cancel()
+        autoFollowWorkItem = nil
         inputEngine.resetPressedButtons()
 
-        // 2. If leaving virtual display, return pulled windows & tear down CGVirtualDisplay.
-        if activeDisplayTargetId == "virtual" && requested != "virtual" {
-            inputEngine.returnAllPulledWindows(synchronous: true)
-            displayManager.teardownNow()
-        }
+        // 2. Keep CGVirtualDisplay warm during the active session when switching `virtual -> physical`:
+        //    avoids synchronous AX window-return stalls, WindowServer plug/unplug flash, and cold SCDisplay
+        //    registration retries on switch-back. Disconnect & manual teardown still return/destroy cleanly.
 
         // 3. Bind to target display (never mutating any physical monitor resolution/scale).
         let activated = activateDisplayTarget(
@@ -2324,9 +2339,11 @@ public final class HostSessionController: @unchecked Sendable {
         }
         emitHostDisplaysUpdate()
 
-        // 5. Restart capture unless stream is paused for warm standby.
+        // 5. Hot-switch capture in-place unless stream is paused for warm standby.
         if !isVideoStreamPaused {
-            startActiveCaptureStream()
+            startActiveCaptureStream(preferHotSwitch: true)
+        } else {
+            _ = capturePipeline?.enqueueStop()
         }
     }
 

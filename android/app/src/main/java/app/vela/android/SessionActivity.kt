@@ -165,6 +165,7 @@ import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.video.FrameSurfacePresenter
 import app.vela.android.video.ImeViewportSyncState
 import app.vela.android.video.RemoteCursorOverlayView
+import app.vela.android.video.RemotePointerDeltaSpace
 import app.vela.android.video.VideoColorSpaceSpec
 import app.vela.android.video.VideoDecodeRouteState
 import app.vela.android.video.VideoViewportRect
@@ -205,6 +206,7 @@ class SessionActivity : FragmentActivity() {
         internal const val MAX_INCOMING_FILE_BYTES: Long = 512L * 1024L * 1024L
         internal const val STANDBY_KEEPALIVE_INTERVAL_MS = 15_000L
         internal const val SWITCH_TRANSITION_TIMEOUT_MS = 3_000L
+        internal const val SWITCH_SPINNER_DELAY_MS = 280L
         internal const val FIRST_FRAME_WATCHDOG_TIMEOUT_MS = 4_500L
         internal const val DISPLAY_THUMBNAIL_WARMUP_DELAY_MS = 1_200L
 
@@ -333,6 +335,9 @@ class SessionActivity : FragmentActivity() {
     private var remoteVideoWidth: Int = 0
     private var remoteVideoHeight: Int = 0
     @Volatile
+    private var remoteVideoScale: Int = 1
+    private var pendingSwitchVideoSize: Pair<Int, Int>? = null
+    @Volatile
     private var currentViewportRect: VideoViewportRect = VideoViewportRect(0, 0, 0, 0)
     @Volatile
     private var trackedCursorXNorm: Float = 0.5f
@@ -384,8 +389,10 @@ class SessionActivity : FragmentActivity() {
     private var switchTransitionPreview by mutableStateOf<ImageBitmap?>(null)
     private var switchTransitionLabel by mutableStateOf("正在切换…")
     private var switchTransitionBlockingInput by mutableStateOf(false)
+    private var switchOverlayShowSpinner by mutableStateOf(false)
     private var showTapQuickSwitcher by mutableStateOf(false)
     private var switchTransitionTimeoutRunnable: Runnable? = null
+    private var switchSpinnerDelayRunnable: Runnable? = null
     private var firstFrameWatchdogRunnable: Runnable? = null
     private var quickPreviewCopyThread: HandlerThread? = null
     private var quickPreviewCopyHandler: Handler? = null
@@ -1019,6 +1026,8 @@ class SessionActivity : FragmentActivity() {
         windowThumbnails = emptyMap()
         remoteVideoWidth = slot.remoteVideoWidth
         remoteVideoHeight = slot.remoteVideoHeight
+        remoteVideoScale = slot.remoteScale.coerceIn(1, 4)
+        pendingSwitchVideoSize = null
         if (remoteVideoWidth > 0 && remoteVideoHeight > 0) {
             relayoutVideoViews()
         }
@@ -1612,6 +1621,9 @@ class SessionActivity : FragmentActivity() {
         cancelFirstFrameWatchdog()
         switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         switchTransitionTimeoutRunnable = null
+        switchSpinnerDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchSpinnerDelayRunnable = null
+        pendingSwitchVideoSize = null
         sessionStore.clearFrameWaitRecovery()
 
         val snap = switchTransitionCoordinator.arm(
@@ -1630,6 +1642,20 @@ class SessionActivity : FragmentActivity() {
         switchTransitionPreview = preview
         switchTransitionLabel = transitionLabel.ifBlank { "正在切换…" }
         switchTransitionBlockingInput = true
+        // Fast hot-switches (~80–200ms) resolve silently without flashing a dark scrim or spinner;
+        // reveal the progress card only if the switch takes longer than SWITCH_SPINNER_DELAY_MS.
+        switchOverlayShowSpinner = false
+        val spinnerTask = Runnable {
+            switchSpinnerDelayRunnable = null
+            if (!intentionalDisconnect && !isDestroyed && !isFinishing &&
+                switchTransitionCoordinator.isActive &&
+                switchTransitionCoordinator.currentToken == snap.token
+            ) {
+                switchOverlayShowSpinner = true
+            }
+        }
+        switchSpinnerDelayRunnable = spinnerTask
+        mainHandler.postDelayed(spinnerTask, SWITCH_SPINNER_DELAY_MS)
         scheduleSwitchTransitionTimeout(targetHostId, targetGeneration, snap.token)
         return snap.token
     }
@@ -1641,9 +1667,16 @@ class SessionActivity : FragmentActivity() {
         }
         switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         switchTransitionTimeoutRunnable = null
+        switchSpinnerDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchSpinnerDelayRunnable = null
         switchTransitionBlockingInput = false
+        switchOverlayShowSpinner = false
         if (switchTransitionPreview != null) {
             switchTransitionPreview = null
+        }
+        pendingSwitchVideoSize?.let { (pw, ph) ->
+            pendingSwitchVideoSize = null
+            updateRemoteVideoSize(pw, ph)
         }
         sessionStore.clearFrameWaitRecovery()
     }
@@ -1722,9 +1755,18 @@ class SessionActivity : FragmentActivity() {
         if (clearedSwitch) {
             switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             switchTransitionTimeoutRunnable = null
+            switchSpinnerDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchSpinnerDelayRunnable = null
             switchTransitionBlockingInput = false
+            switchOverlayShowSpinner = false
             if (switchTransitionPreview != null) {
                 switchTransitionPreview = null
+            }
+            pendingSwitchVideoSize?.let { (pw, ph) ->
+                pendingSwitchVideoSize = null
+                if (width <= 0 || height <= 0) {
+                    updateRemoteVideoSize(pw, ph)
+                }
             }
             sessionStore.clearFrameWaitRecovery()
         }
@@ -3024,13 +3066,16 @@ class SessionActivity : FragmentActivity() {
         AnimatedVisibility(
             visible = showSwitchOverlay,
             enter = fadeIn(tween(durationMillis = 0)),
-            exit = fadeOut(tween(durationMillis = 140)),
+            exit = fadeOut(tween(durationMillis = 90)),
             modifier = Modifier.fillMaxSize()
         ) {
+            val previewBmp = lastRenderedTransitionPreview?.takeIf { switchTransitionPreview != null }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(VelaColors.OledBlack)
+                    .background(
+                        if (previewBmp != null || switchOverlayShowSpinner) VelaColors.OledBlack else Color.Transparent
+                    )
                     .pointerInput(Unit) {
                         // Consume all pointer input while switch transition is active so zero
                         // stray clicks or drags can leak to the outgoing/incoming remote canvas.
@@ -3043,58 +3088,66 @@ class SessionActivity : FragmentActivity() {
                     },
                 contentAlignment = Alignment.Center
             ) {
-                lastRenderedTransitionPreview?.takeIf { switchTransitionPreview != null }?.let { bmp ->
+                previewBmp?.let { bmp ->
                     Image(
                         bitmap = bmp,
                         contentDescription = "正在切换画面预览",
                         contentScale = ContentScale.Fit,
-                        alpha = 0.58f,
+                        alpha = if (switchOverlayShowSpinner) 0.58f else 0.96f,
                         modifier = Modifier.fillMaxSize()
                     )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0x66000000))
-                    )
-                }
-                Surface(
-                    color = VelaColors.GlassPillHigh,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                color = VelaColors.AccentCyan,
-                                strokeWidth = 2.2.dp,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "正在切换",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = VelaColors.TextPrimary
-                            )
-                        }
-                        if (switchTransitionLabel.isNotBlank() && switchTransitionLabel != "正在切换" && switchTransitionLabel != "正在切换…") {
-                            Text(
-                                text = switchTransitionLabel,
-                                fontSize = 12.sp,
-                                color = VelaColors.TextSecondary
-                            )
-                        }
-                        Text(
-                            text = "已暂停远程触控，等待新画面就绪",
-                            fontSize = 11.sp,
-                            color = VelaColors.TextTertiary
+                    if (switchOverlayShowSpinner) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x66000000))
                         )
+                    }
+                }
+                AnimatedVisibility(
+                    visible = switchOverlayShowSpinner,
+                    enter = fadeIn(tween(durationMillis = 120)),
+                    exit = fadeOut(tween(durationMillis = 70))
+                ) {
+                    Surface(
+                        color = VelaColors.GlassPillHigh,
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = VelaColors.AccentCyan,
+                                    strokeWidth = 2.2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "正在切换",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.TextPrimary
+                                )
+                            }
+                            if (switchTransitionLabel.isNotBlank() && switchTransitionLabel != "正在切换" && switchTransitionLabel != "正在切换…") {
+                                Text(
+                                    text = switchTransitionLabel,
+                                    fontSize = 12.sp,
+                                    color = VelaColors.TextSecondary
+                                )
+                            }
+                            Text(
+                                text = "已暂停远程触控，等待新画面就绪",
+                                fontSize = 11.sp,
+                                color = VelaColors.TextTertiary
+                            )
+                        }
                     }
                 }
             }
@@ -4166,8 +4219,16 @@ class SessionActivity : FragmentActivity() {
             onMoveDelta = { dx, dy ->
                 val vp = activeVideoViewport(root)
                 if (vp.isValid) {
-                    val dnx = dx / vp.width.toFloat()
-                    val dny = dy / vp.height.toFloat()
+                    val (dnx, dny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+                        dx = dx,
+                        dy = dy,
+                        hostOs = sessionStore.current.hostOs,
+                        remoteWidth = remoteVideoWidth,
+                        remoteHeight = remoteVideoHeight,
+                        remoteScale = remoteVideoScale,
+                        viewportWidth = vp.width,
+                        viewportHeight = vp.height
+                    )
                     trackedCursorXNorm = (trackedCursorXNorm + dnx).coerceIn(0f, 1f)
                     trackedCursorYNorm = (trackedCursorYNorm + dny).coerceIn(0f, 1f)
                     videoCursorOverlay?.applyLocalDelta(dnx, dny)
@@ -5083,10 +5144,12 @@ class SessionActivity : FragmentActivity() {
                         val o = root.getJSONObject("HelloAck")
                         val w = o.optInt("display_width", 0)
                         val h = o.optInt("display_height", 0)
+                        val ackScale = o.optInt("scale", 1).coerceIn(1, 4)
                         if (w > 0 && h > 0) {
                             slot.remoteVideoWidth = w
                             slot.remoteVideoHeight = h
                         }
+                        slot.remoteScale = ackScale
                         sendCurrentClientCapabilities(slotClient)
                         val colorMode = sessionStore.current.videoColorMode
                         if (colorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
@@ -5103,6 +5166,7 @@ class SessionActivity : FragmentActivity() {
                             if (VelaAppPrefs.isClipboardSyncEnabled(this@SessionActivity)) {
                                 clipboardBridge?.start()
                             }
+                            remoteVideoScale = ackScale
                             updateRemoteVideoSize(w, h)
                             applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
                             syncNdkVideoConfig(colorMode = colorMode)
@@ -5348,10 +5412,23 @@ class SessionActivity : FragmentActivity() {
                             slot.remoteVideoWidth = dc.width
                             slot.remoteVideoHeight = dc.height
                         }
+                        slot.remoteScale = dc.scale.coerceIn(1, 4)
                         slot.negotiatedColorPrimaries = dc.colorPrimaries
                         slot.negotiatedColorTransfer = dc.colorTransfer
                         if (isActive) {
-                            updateRemoteVideoSize(dc.width, dc.height)
+                            remoteVideoScale = dc.scale.coerceIn(1, 4)
+                            val switchSnap = switchTransitionCoordinator.activeSnapshot
+                            if (switchSnap != null && switchSnap.active &&
+                                switchSnap.kind == SwitchTransitionKind.DISPLAY_SWITCH &&
+                                dc.width > 0 && dc.height > 0
+                            ) {
+                                // Defer SurfaceView resize until the first post-switch decoded frame lands
+                                // so the outgoing screen never stretches into the incoming aspect ratio.
+                                pendingSwitchVideoSize = dc.width to dc.height
+                            } else {
+                                pendingSwitchVideoSize = null
+                                updateRemoteVideoSize(dc.width, dc.height)
+                            }
                             // Always apply color primaries/transfer (including null -> SDR reset) so switching
                             // from an HDR monitor to an SDR/legacy display never leaves MediaCodec stuck in PQ/HLG.
                             sessionStore.onDisplayColorSpaceChanged(dc.colorPrimaries, dc.colorTransfer)

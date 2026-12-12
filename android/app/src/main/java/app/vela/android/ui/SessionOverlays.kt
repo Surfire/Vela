@@ -1126,13 +1126,23 @@ fun SessionMoreSheetContent(
                 border = BorderStroke(1.dp, VelaColors.Hairline),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     SessionMoreOptionPillRow(
                         label = "显示目标",
                         options = uiState.hostDisplays.map { it.id to it.displayLabel },
                         selectedKey = uiState.activeDisplayId,
                         onSelect = onSelectDisplayTarget
                     )
+                    if (!uiState.hostVirtualDisplaySupported && uiState.hostDisplays.none { it.isVirtual }) {
+                        Text(
+                            text = "虚拟副屏不可用：请在主机安装虚拟屏驱动（如 MTT VDD / SudoVDA）",
+                            color = VelaColors.TextTertiary,
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             }
         }

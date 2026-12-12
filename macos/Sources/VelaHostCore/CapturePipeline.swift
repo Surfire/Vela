@@ -179,6 +179,8 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
     private var activeDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var cachedDisplays: [CGDirectDisplayID: SCDisplay] = [:]
+    private var switchingInFlight: Bool = false
     private var compressionSession: VTCompressionSession?
     private var lifecycleGeneration: UInt64 = 0
     private var lifecycleTailTask: Task<Void, Never>?
@@ -337,6 +339,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             stream = nil
             activeFilter = nil
             activeDisplayID = kCGNullDirectDisplay
+            switchingInFlight = false
             motionGeneration &+= 1
             encoderRecoveryInFlight = false
             return s
@@ -403,6 +406,283 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    /// Pure dimension-match check ensuring residual pre-switch `CVPixelBuffer` frames from an old
+    /// display are dropped instead of being fed into a freshly reconfigured `VTCompressionSession`.
+    public static func doesPixelBufferMatchExpectedSize(
+        bufferWidth: Int,
+        bufferHeight: Int,
+        expectedWidth: UInt16,
+        expectedHeight: UInt16
+    ) -> Bool {
+        bufferWidth > 0 && bufferHeight > 0
+            && bufferWidth == Int(expectedWidth)
+            && bufferHeight == Int(expectedHeight)
+    }
+
+    private func buildStreamConfiguration(
+        width: UInt16,
+        height: UInt16,
+        clampedFps: Int,
+        resolvedMode: VelaVideoColorMode,
+        codec: VelaVideoCodec,
+        hideCursor: Bool
+    ) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = Int(width)
+        config.height = Int(height)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+        config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
+        config.showsCursor = !hideCursor
+        config.queueDepth = (clampedFps > 60) ? 6 : 4
+        // Use Display P3 for 10-bit / 4:4:4 wide-gamut modes, sRGB for standard 8-bit 4:2:0
+        config.colorSpaceName = Self.colorSpaceName(for: resolvedMode, codec: codec)
+        // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
+        config.capturesAudio = true
+        config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
+        config.channelCount = Int(AudioCaptureEncoder.targetChannels)
+        config.excludesCurrentProcessAudio = true
+        return config
+    }
+
+    private func resolveSCDisplay(
+        displayID: CGDirectDisplayID,
+        allowCache: Bool,
+        isCurrent: @escaping @Sendable () -> Bool
+    ) async throws -> SCDisplay? {
+        if allowCache, let cached = stateLock.withLock({ cachedDisplays[displayID] }) {
+            return cached
+        }
+        // Retry briefly so newly created CGVirtualDisplay has time to register in replayd
+        // instead of silently falling back to the physical primary monitor on first race.
+        var matchedDisplay: SCDisplay?
+        var fallbackDisplay: SCDisplay?
+        for attempt in 0..<4 {
+            guard isCurrent() else { return nil }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard isCurrent() else { return nil }
+            var map: [CGDirectDisplayID: SCDisplay] = [:]
+            map.reserveCapacity(content.displays.count)
+            for d in content.displays {
+                map[d.displayID] = d
+            }
+            stateLock.withLock {
+                cachedDisplays = map
+            }
+            fallbackDisplay = content.displays.first
+            if let exact = map[displayID] {
+                matchedDisplay = exact
+                break
+            }
+            if attempt < 3 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+        return matchedDisplay ?? fallbackDisplay
+    }
+
+    /// Synchronously enqueues an in-place `SCStream` hot-switch (`updateContentFilter` + `updateConfiguration`)
+    /// when a live stream is already running, avoiding `stopCapture`/`startCapture` teardown lag and
+    /// preserving uninterrupted system audio. Automatically falls back to a full cold start if no stream
+    /// is running or if ScreenCaptureKit rejects the live filter update.
+    @discardableResult
+    public func enqueueSwitchDisplay(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        targetFps: Int = 60,
+        colorMode: VelaVideoColorMode = .sdr8Bit420,
+        hideCursor: Bool = false
+    ) -> Task<Bool, Error> {
+        let clampedFps = max(30, min(120, targetFps))
+        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+        setWarmPaused(false)
+
+        return stateLock.withLock {
+            lifecycleGeneration &+= 1
+            let myGen = lifecycleGeneration
+            let prevTask = lifecycleTailTask
+            let runner = Task<Bool, Error> { [weak self] in
+                await prevTask?.value
+                guard let self, self.isGenerationCurrent(myGen) else {
+                    return false
+                }
+
+                let liveSnap: (stream: SCStream, width: UInt16, height: UInt16, codec: VelaVideoCodec, colorMode: VelaVideoColorMode, hasEncoder: Bool)? = self.stateLock.withLock {
+                    guard let s = self.stream else { return nil }
+                    return (s, self.width, self.height, self.codec, self.activeColorModeStorage, self.compressionSession != nil)
+                }
+
+                if let live = liveSnap {
+                    do {
+                        guard let scDisplay = try await self.resolveSCDisplay(
+                            displayID: displayID,
+                            allowCache: true,
+                            isCurrent: { [weak self] in self?.isGenerationCurrent(myGen) ?? false }
+                        ) else {
+                            return false
+                        }
+                        guard self.isGenerationCurrent(myGen) else { return false }
+
+                        self.stateLock.withLock {
+                            self.switchingInFlight = true
+                            self.motionGeneration &+= 1
+                        }
+
+                        let encoderNeedsRebuild = !live.hasEncoder
+                            || live.width != width
+                            || live.height != height
+                            || live.codec != codec
+                            || live.colorMode != requestedMode
+
+                        let resolvedMode: VelaVideoColorMode
+                        if encoderNeedsRebuild {
+                            resolvedMode = try self.configureEncoder(
+                                width: Int32(width),
+                                height: Int32(height),
+                                codec: codec,
+                                colorMode: requestedMode
+                            )
+                        } else {
+                            resolvedMode = live.colorMode
+                        }
+                        guard self.isGenerationCurrent(myGen) else {
+                            self.stateLock.withLock { self.switchingInFlight = false }
+                            return false
+                        }
+
+                        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                        let config = self.buildStreamConfiguration(
+                            width: width,
+                            height: height,
+                            clampedFps: clampedFps,
+                            resolvedMode: resolvedMode,
+                            codec: codec,
+                            hideCursor: hideCursor
+                        )
+
+                        try await live.stream.updateContentFilter(filter)
+                        try await live.stream.updateConfiguration(config)
+
+                        guard self.isGenerationCurrent(myGen) else {
+                            self.stateLock.withLock { self.switchingInFlight = false }
+                            return false
+                        }
+
+                        self.stateLock.withLock {
+                            self.activeFilter = filter
+                            self.activeDisplayID = displayID
+                            self.codec = codec
+                            self.width = width
+                            self.height = height
+                            self.targetFps = clampedFps
+                            self.hideCursorStorage = hideCursor
+                            self.activeColorModeStorage = resolvedMode
+                            self.gopId &+= 1
+                            self.frameId = 0
+                            self.forceNextKeyframe = true
+                            self.loggedFirstKeyframe = false
+                            self.lastEncodedFrameNs = 0
+                            self.switchingInFlight = false
+                        }
+                        return true
+                    } catch {
+                        self.stateLock.withLock {
+                            self.switchingInFlight = false
+                            self.cachedDisplays.removeValue(forKey: displayID)
+                        }
+                        guard self.isGenerationCurrent(myGen) else { return false }
+                        print("[vela-capture] In-place SCStream hot-switch failed (\(error.localizedDescription)); falling back to cold start")
+                    }
+                }
+
+                // Cold-start fallback inside the same serialized generation (preserves strict FIFO ordering).
+                await self.stopActiveResources()
+                guard self.isGenerationCurrent(myGen) else { return false }
+
+                guard let scDisplay = try await self.resolveSCDisplay(
+                    displayID: displayID,
+                    allowCache: false,
+                    isCurrent: { [weak self] in self?.isGenerationCurrent(myGen) ?? false }
+                ) else {
+                    return false
+                }
+
+                self.stateLock.withLock {
+                    self.codec = codec
+                    self.width = width
+                    self.height = height
+                    self.bitrateKbps = Self.initialBitrateKbps
+                    self.targetFps = clampedFps
+                    self.hideCursorStorage = hideCursor
+                    self.gopId &+= 1
+                    self.frameId = 0
+                    self.forceNextKeyframe = true
+                    self.loggedFirstKeyframe = false
+                    self.lastEncodedFrameNs = 0
+                }
+
+                let resolvedMode = try self.configureEncoder(
+                    width: Int32(width),
+                    height: Int32(height),
+                    codec: codec,
+                    colorMode: requestedMode
+                )
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let config = self.buildStreamConfiguration(
+                    width: width,
+                    height: height,
+                    clampedFps: clampedFps,
+                    resolvedMode: resolvedMode,
+                    codec: codec,
+                    hideCursor: hideCursor
+                )
+                self.audioEncoder.reset()
+                let scStream = SCStream(filter: filter, configuration: config, delegate: self)
+                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
+                try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.audioQueue)
+
+                guard self.isGenerationCurrent(myGen) else {
+                    self.teardownEncoder()
+                    return false
+                }
+
+                self.stateLock.withLock {
+                    self.stream = scStream
+                    self.activeFilter = filter
+                    self.activeDisplayID = displayID
+                    self.activeColorModeStorage = resolvedMode
+                }
+
+                do {
+                    try await scStream.startCapture()
+                } catch {
+                    self.stateLock.withLock {
+                        if self.stream === scStream {
+                            self.stream = nil
+                            self.activeFilter = nil
+                            self.activeDisplayID = kCGNullDirectDisplay
+                        }
+                    }
+                    try? await scStream.stopCapture()
+                    self.audioEncoder.reset()
+                    self.teardownEncoder()
+                    throw error
+                }
+                guard self.isGenerationCurrent(myGen) else {
+                    try? await scStream.stopCapture()
+                    await self.stopActiveResources()
+                    return false
+                }
+                return true
+            }
+            lifecycleTailTask = Task<Void, Never> {
+                _ = try? await runner.value
+            }
+            return runner
+        }
+    }
+
     /// Synchronously enqueues a serialized capture start so callers on a serial dispatch queue
     /// preserve exact FIFO ordering and automatically supersede any older in-flight start.
     @discardableResult
@@ -428,24 +708,12 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return enqueueSerializedLifecycleStart(
             prepare: { [weak self] isCurrent -> PreparedCapture? in
                 guard let self, isCurrent() else { return nil }
-                // Retry briefly so newly created CGVirtualDisplay has time to register in replayd
-                // instead of silently falling back to the physical primary monitor on first race.
-                var matchedDisplay: SCDisplay?
-                var fallbackDisplay: SCDisplay?
-                for attempt in 0..<4 {
+                guard let scDisplay = try await self.resolveSCDisplay(
+                    displayID: displayID,
+                    allowCache: false,
+                    isCurrent: isCurrent
+                ) else {
                     guard isCurrent() else { return nil }
-                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                    guard isCurrent() else { return nil }
-                    fallbackDisplay = content.displays.first
-                    if let exact = content.displays.first(where: { $0.displayID == displayID }) {
-                        matchedDisplay = exact
-                        break
-                    }
-                    if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: 50_000_000)
-                    }
-                }
-                guard let scDisplay = matchedDisplay ?? fallbackDisplay else {
                     throw NSError(domain: "VelaCapture", code: -1, userInfo: [NSLocalizedDescriptionKey: "Display \(displayID) not found in SCShareableContent"])
                 }
 
@@ -474,20 +742,14 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
 
                 let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
-                let config = SCStreamConfiguration()
-                config.width = Int(width)
-                config.height = Int(height)
-                config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-                config.pixelFormat = Self.pixelFormat(for: resolvedMode, codec: codec)
-                config.showsCursor = !hideCursor
-                config.queueDepth = (clampedFps > 60) ? 6 : 4
-                // Use Display P3 for 10-bit / 4:4:4 wide-gamut modes, sRGB for standard 8-bit 4:2:0
-                config.colorSpaceName = Self.colorSpaceName(for: resolvedMode, codec: codec)
-                // Native 48kHz stereo system audio capture (processed on dedicated audioQueue, zero video contention)
-                config.capturesAudio = true
-                config.sampleRate = Int(AudioCaptureEncoder.targetSampleRate)
-                config.channelCount = Int(AudioCaptureEncoder.targetChannels)
-                config.excludesCurrentProcessAudio = true
+                let config = self.buildStreamConfiguration(
+                    width: width,
+                    height: height,
+                    clampedFps: clampedFps,
+                    resolvedMode: resolvedMode,
+                    codec: codec,
+                    hideCursor: hideCursor
+                )
 
                 self.audioEncoder.reset()
                 let scStream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -841,8 +1103,19 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
         stateLock.lock()
-        guard self.stream === stream, let session = compressionSession else {
+        guard !switchingInFlight,
+              self.stream === stream,
+              let session = compressionSession,
+              Self.doesPixelBufferMatchExpectedSize(
+                bufferWidth: pbWidth,
+                bufferHeight: pbHeight,
+                expectedWidth: self.width,
+                expectedHeight: self.height
+              )
+        else {
             stateLock.unlock()
             return
         }

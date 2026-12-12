@@ -139,6 +139,7 @@ class HostSessionSlot<S : Any>(
     var rttMs: Float = 0f
     var remoteVideoWidth: Int = 0
     var remoteVideoHeight: Int = 0
+    var remoteScale: Int = 1
     var negotiatedColorPrimaries: String? = null
     var negotiatedColorTransfer: String? = null
     var activeAppBundleId: String = ""

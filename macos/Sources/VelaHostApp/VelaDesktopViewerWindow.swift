@@ -1900,6 +1900,11 @@ struct VelaDesktopViewerView: View {
                 }
                 .disabled(display.isVirtual && !model.activeHostVirtualSupported)
             }
+            if !model.activeHostVirtualSupported && !model.activeHostDisplays.contains(where: \.isVirtual) {
+                Divider()
+                Text("虚拟副屏（需在主机安装虚拟屏驱动）")
+                    .foregroundStyle(.secondary)
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: model.activeDisplayTargetId == "virtual" ? "rectangle.badge.plus" : "macdisplay")

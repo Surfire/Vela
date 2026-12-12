@@ -104,6 +104,8 @@ pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool
         "sudovda",
         "sudomaker",
         "mttvdd",
+        "mtt virtual",
+        "virtual-display-driver",
         "parsec virtual",
         "parsec vdd",
         "parsecvdd",
@@ -113,6 +115,9 @@ pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool
         "usb mobile monitor",
         "spacedesk",
         "amyuni",
+        "orayidd",
+        "oray virtual",
+        "sunlogin",
         "apollo virtual",
     ];
     MARKERS.iter().any(|m| combined.contains(m))
@@ -889,6 +894,10 @@ mod tests {
         assert!(is_virtual_display_adapter(
             "Indirect Display Device",
             "IddSampleDriver"
+        ));
+        assert!(is_virtual_display_adapter(
+            "OrayIddDriver Device",
+            "ROOT\\DISPLAY\\0000"
         ));
         assert!(!is_virtual_display_adapter(
             "NVIDIA GeForce RTX 4080",
