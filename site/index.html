@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vela — 把手机和平板变成 Mac 与 Windows 的 120Hz 原生无线副屏</title>
-  <meta name="description" content="Vela 是面向 Mac（Apple Silicon）与 Windows 11/10 打造的 MIT 开源非侵入式 Android 无线副屏与远程桌面：不黑屏、不锁屏、120Hz 硬解、静止 4:4:4 锐化、国产中文输入法直注、刷指纹远程解锁与多路低延迟直连。">
+  <title>Vela — 把手机和平板变成 Mac 与 Windows 的 120Hz 原生无线副屏与桌面互控工具</title>
+  <meta name="description" content="Vela 是面向 Mac（Apple Silicon）、Windows 11/10 与 Android 10+ 打造的 MIT 开源原生无线副屏与跨平台桌面互控：不黑屏、不锁屏、高码率 120Hz 硬件 HEVC（解锁态零切层闪烁）+ 锁屏/兼容 4:4:4 无损静态叠层、国产中文输入法直注、刷指纹远程解锁与 RFC 9000 1200B QUIC/iroh 多路直连。">
   <meta name="color-scheme" content="light dark">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Vela — 120Hz 原生无线副屏与远程桌面（macOS / Windows / Android）">
-  <meta property="og:description" content="不黑屏、不锁屏、横竖屏原位自适应。共享 Rust QUIC/iroh 内核，原生覆盖 macOS 15+、Windows 11/10 与 Android 10+，MIT 开源免费。">
+  <meta property="og:title" content="Vela — 120Hz 原生无线副屏与跨平台桌面互控（macOS / Windows / Android）">
+  <meta property="og:description" content="手机控电脑、平板当副屏、电脑控电脑。共享 Rust QUIC/iroh 内核，原生覆盖 macOS 15+、Windows 11/10 与 Android 10+，MIT 开源免费。">
   <meta property="og:url" content="https://surfire.github.io/Vela/">
   <meta property="og:image" content="https://surfire.github.io/Vela/assets/video/poster-teaser.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -45,8 +45,9 @@
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
-        <a href="#showcase" data-i18n="navShowcase">实机界面</a>
-        <a href="#sharpness" data-i18n="navSharpness">4:4:4 锐化</a>
+        <a href="#onboarding" data-i18n="navStart">场景上手</a>
+        <a href="#showcase" data-i18n="navShowcase">界面一览</a>
+        <a href="#sharpness" data-i18n="navSharpness">画质与叠层</a>
         <a href="#platforms" data-i18n="navPlatforms">三端原生</a>
         <a href="#pillars" data-i18n="navPillars">核心体验</a>
         <a href="#specs" data-i18n="navSpecs">工程指标</a>
@@ -85,13 +86,13 @@
           <div class="hero-meta">
             <img src="./assets/brand/vela-favicon.svg" alt="Vela icon" width="46" height="46" class="hero-logo">
             <div class="meta-text">
-              <span class="meta-badge" data-i18n="heroBadge">v0.6.0 · macOS 15+ · Windows 11/10 · Android 10+ · MIT 开源</span>
+              <span class="meta-badge" data-i18n="heroBadge">v0.6.1 · macOS 15+ · Windows 11/10 · Android 10+ · MIT 开源</span>
               <span class="meta-stack" data-i18n="heroStack">三端全原生架构 · 双向 Ed25519 mTLS 1.3 · 共享 Rust QUIC / iroh P2P 传输核</span>
             </div>
           </div>
 
-          <h1 class="hero-title" data-i18n="heroTitle">把手机和平板，变成 Mac 与 Windows 的 120Hz 原生无线副屏。</h1>
-          <p class="hero-subtitle" data-i18n="heroSubtitle">不黑屏、不锁屏、横竖屏旋转秒切。120Hz 硬件流畅推流叠加静止 250ms 4:4:4 无损锐化，原生兼容国产中文输入法、刷指纹远程解锁与多路低延迟直连。</p>
+          <h1 class="hero-title" data-i18n="heroTitle">手机控电脑、平板当副屏、电脑控电脑——三端原生的 120Hz 无线工作空间。</h1>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">不黑屏、不锁屏、横竖屏原位自适应。解锁会话采用高码率硬件 HEVC 120Hz 零切层闪烁推流，锁屏与兼容路径自动叠加 4:4:4 无损静态帧；原生支持国产中文输入法直注、刷指纹远程解锁与多路低延迟直连。</p>
 
           <div class="hero-ctas">
             <a class="btn btn-primary" href="https://github.com/Surfire/Vela/releases/latest/download/Vela-macos-arm64.dmg">
@@ -100,11 +101,11 @@
               </svg>
               <span data-i18n="ctaDownloadMac">下载 macOS 版 (.dmg)</span>
             </a>
-            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v0.6.0/Vela-0.6.0-win64-setup.exe">
+            <a class="btn btn-secondary" id="cta-win-download" href="https://github.com/Surfire/Vela/releases/latest">
               <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
-              <span data-i18n="ctaDownloadWin">下载 Windows 版 (Setup)</span>
+              <span data-i18n="ctaDownloadWin">下载 Windows 版 (Setup / ZIP)</span>
             </a>
             <a class="btn btn-secondary" href="https://github.com/Surfire/Vela/releases/latest/download/Vela-android-arm64.apk">
               <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -112,29 +113,81 @@
               </svg>
               <span data-i18n="ctaDownloadAndroid">下载 Android 版 (.apk)</span>
             </a>
-            <a class="btn btn-ghost" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">
-              <span data-i18n="ctaReleases">全部版本 / 便携版</span>
+            <a class="btn btn-ghost" href="https://github.com/Surfire/Vela/releases" target="_blank" rel="noopener noreferrer">
+              <span data-i18n="ctaReleases">Stable / RC 全部版本</span>
             </a>
           </div>
 
-          <div class="brew-shell">
-            <div class="platform-tabs" role="tablist" aria-label="Setup platform">
-              <button type="button" class="platform-tab is-active" id="tab-macos" role="tab" aria-selected="true" data-platform="macos">macOS 15+ (Apple Silicon)</button>
-              <button type="button" class="platform-tab" id="tab-windows" role="tab" aria-selected="false" data-platform="windows">Windows 11 / 10 (x64)</button>
-              <button type="button" class="platform-tab" id="tab-android" role="tab" aria-selected="false" data-platform="android">Android 10+ (arm64)</button>
+          <div class="onboarding-shell" id="onboarding">
+            <div class="onboarding-step">
+              <div class="step-label" data-i18n="step1Label">第 1 步 · 先选你的使用场景</div>
+              <div class="role-tabs" role="tablist" aria-label="Usage scenario">
+                <button type="button" class="role-tab is-active" id="role-tab-phone" role="tab" aria-selected="true" data-role="phone" data-i18n="rolePhoneTab">手机控电脑</button>
+                <button type="button" class="role-tab" id="role-tab-tablet" role="tab" aria-selected="false" data-role="tablet" data-i18n="roleTabletTab">平板当副屏</button>
+                <button type="button" class="role-tab" id="role-tab-desktop" role="tab" aria-selected="false" data-role="desktop" data-i18n="roleDesktopTab">电脑控电脑</button>
+              </div>
+              <div class="role-panel" id="role-panel" role="tabpanel" aria-labelledby="role-tab-phone">
+                <div class="role-panel-head">
+                  <h2 class="role-panel-title" id="role-title" data-i18n="rolePhoneTitle">Android 手机遥控 / 延伸 Mac 与 Windows</h2>
+                  <span class="role-pair-pill" id="role-pair" data-i18n="rolePhonePair">控制端：Android 10+ 手机 → 被控端：macOS / Windows</span>
+                </div>
+                <p class="role-panel-desc" id="role-desc" data-i18n="rolePhoneDesc">默认按手机比例生成不打扰主屏的独立虚拟副屏，随时旋转切换竖屏/横屏，支持国产中文输入法直注、120Hz 硬件推流与刷指纹远程解锁。</p>
+                <p class="role-panel-cond" id="role-cond" data-i18n="rolePhoneCond">边界条件：60/90/120Hz 取决于屏幕刷新率与网络带宽；Windows 虚拟副屏需搭配开源驱动（MTT VDD / SudoVDA）；远程锁屏解锁需按需开启 macOS 屏幕共享或 Windows VelaHostService。</p>
+              </div>
             </div>
-            <div class="brew-row">
-              <span class="brew-prompt" id="install-prompt" aria-hidden="true">$</span>
-              <code id="install-command">xattr -dr com.apple.quarantine /Applications/VelaHost.app</code>
-              <button type="button" class="copy-btn" id="copy-cmd-btn" aria-live="polite">
-                <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="6" y="6" width="9" height="9" rx="2"/>
-                  <path d="M4 12H3.5A1.5 1.5 0 0 1 2 10.5v-7A1.5 1.5 0 0 1 3.5 2h7A1.5 1.5 0 0 1 12 3.5V4"/>
-                </svg>
-                <span id="copy-cmd-label" data-i18n="copyBtn">复制命令</span>
-              </button>
+
+            <div class="channel-strip" aria-label="Release channels">
+              <a class="channel-card" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer">
+                <div class="channel-top">
+                  <span class="channel-pill channel-pill-stable" data-i18n="chanStableTag">Stable 正式版 · v0.6.0 GA</span>
+                  <span class="channel-arrow" aria-hidden="true">↗</span>
+                </div>
+                <p class="channel-desc" data-i18n="chanStableDesc">最新稳定发行版（releases/latest）：覆盖 macOS/Windows 宿主、Android 客户端、多主机热切换与 macOS Desktop Viewer。</p>
+              </a>
+              <a class="channel-card channel-card-rc" href="https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2" target="_blank" rel="noopener noreferrer">
+                <div class="channel-top">
+                  <span class="channel-pill channel-pill-rc" data-i18n="chanRcTag">Prerelease 候选版 · v0.6.1-rc.2</span>
+                  <span class="channel-arrow" aria-hidden="true">↗</span>
+                </div>
+                <p class="channel-desc" data-i18n="chanRcDesc">新增 Windows 原生桌面客户端（Win ↔ Win / Mac 互控）、一次性配对码自动轮换与遮罩、单席位输入与背压 IDR 加固。</p>
+              </a>
             </div>
-            <p class="brew-note" id="install-note" data-i18n="noteMac">拖入 /Applications 后若社区无公证构建首次拦截，执行一次上方命令放行。按菜单栏引导授予「屏幕录制」与「辅助功能」即可开箱使用（如需锁屏指纹解锁，按需开启系统「屏幕共享」）。</p>
+
+            <div class="onboarding-step">
+              <div class="step-label" data-i18n="step2Label">第 2 步 · 按平台安装对应端</div>
+              <div class="brew-shell">
+                <div class="platform-tabs" role="tablist" aria-label="Setup platform">
+                  <button type="button" class="platform-tab is-active" id="tab-macos" role="tab" aria-selected="true" data-platform="macos">macOS 15+ (Apple Silicon)</button>
+                  <button type="button" class="platform-tab" id="tab-windows" role="tab" aria-selected="false" data-platform="windows">Windows 11 / 10 (x64)</button>
+                  <button type="button" class="platform-tab" id="tab-android" role="tab" aria-selected="false" data-platform="android">Android 10+ (arm64)</button>
+                </div>
+
+                <div class="brew-row" id="install-cmd-row">
+                  <span class="brew-prompt" id="install-prompt" aria-hidden="true">$</span>
+                  <code id="install-command">brew install --cask --no-quarantine surfire/tap/vela</code>
+                  <button type="button" class="copy-btn" id="copy-cmd-btn" aria-live="polite">
+                    <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="6" y="6" width="9" height="9" rx="2"/>
+                      <path d="M4 12H3.5A1.5 1.5 0 0 1 2 10.5v-7A1.5 1.5 0 0 1 3.5 2h7A1.5 1.5 0 0 1 12 3.5V4"/>
+                    </svg>
+                    <span id="copy-cmd-label" data-i18n="copyBtn">复制命令</span>
+                  </button>
+                </div>
+
+                <div class="install-download-row" id="install-win-row" hidden>
+                  <div class="install-download-meta">
+                    <span class="install-download-title" data-i18n="winCardTitle">Vela Windows 11/10 (x64) 安装包与便携版</span>
+                    <span class="install-download-files" data-i18n="winCardFiles">Vela-0.6.1-win64-setup.exe（推荐） · Vela-windows-x64-portable.zip（零残留便携版）</span>
+                  </div>
+                  <div class="install-download-actions">
+                    <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="winCardCtaStable">下载 Stable (Releases)</a>
+                    <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Vela/releases/tag/v0.6.1-rc.2" target="_blank" rel="noopener noreferrer" data-i18n="winCardCtaRc">体验 v0.6.1-rc.2 (含桌面客户端)</a>
+                  </div>
+                </div>
+
+                <p class="brew-note" id="install-note" data-i18n="noteMac">推荐使用 Homebrew Cask 安装或升级；若手动下载 DMG 拖入 /Applications 且社区无公证构建首次拦截，在终端执行一次 xattr -dr com.apple.quarantine /Applications/VelaHost.app 放行。按菜单栏引导授予「屏幕录制」与「辅助功能」即可开箱使用（锁屏指纹解锁按需开启「屏幕共享」）。</p>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -167,7 +220,7 @@
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="showcaseTitle">克制、温润、零臃肿的原生界面</h2>
-          <p data-i18n="showcaseLead">遵循 Vela Design Language 2.0：浅色采用 Warm-Paper 暖纸底色，深色采用低疲劳炭灰，Android 远程会话采用纯黑 OLED 沉浸画布。点击右上角主题按钮可实时预览浅/深色切换。</p>
+          <p data-i18n="showcaseLead">遵循 Vela Design Language 2.0（全端通过 WCAG AA ≥ 4.5:1 对比度校验）：浅色采用 Warm-Paper 暖纸底色，深色采用低疲劳炭灰，Android 远程会话采用纯黑 OLED 沉浸画布。点击右上角主题按钮可实时预览浅/深色切换。</p>
         </div>
 
         <div class="showcase-grid">
@@ -189,9 +242,9 @@
                 loading="lazy">
             </div>
             <div class="showcase-meta">
-              <span class="showcase-tag" data-i18n="shotMacPopoverTag">macOS 菜单栏 · 浅/深色自适应</span>
+              <span class="showcase-tag" data-i18n="shotMacPopoverTag">macOS 菜单栏 · 实机截图</span>
               <h3 data-i18n="shotMacPopoverTitle">常驻菜单栏，一扫即连</h3>
-              <p data-i18n="shotMacPopoverBody">实时展示连接状态、二维码配对、虚拟副屏开关与一键归位窗口，平时静默驻留零打扰。</p>
+              <p data-i18n="shotMacPopoverBody">实时展示连接状态、隐私遮蔽一次性二维码、虚拟副屏开关与一键归位窗口，平时静默驻留零打扰。</p>
             </div>
           </article>
 
@@ -205,53 +258,131 @@
                 loading="lazy">
             </div>
             <div class="showcase-meta">
-              <span class="showcase-tag" data-i18n="shotMacSettingsTag">macOS 原生 SwiftUI 设置</span>
+              <span class="showcase-tag" data-i18n="shotMacSettingsTag">macOS 原生 SwiftUI 设置 · 实机截图</span>
               <h3 data-i18n="shotMacSettingsTitle">精细控制，不堆砌废话</h3>
-              <p data-i18n="shotMacSettingsBody">涵盖虚拟屏拼接位置、开机自启、Tailscale / 局域网网络引导与 Stable / RC 双通道更新器。</p>
+              <p data-i18n="shotMacSettingsBody">涵盖虚拟屏拼接位置、开机自启、Tailscale / 局域网网络引导、内置 Desktop Viewer 与 Stable / RC 双通道更新器。</p>
             </div>
           </article>
         </div>
 
-        <div class="showcase-slots">
-          <article class="slot-card slot-oled" data-slot="android-oled">
-            <div class="slot-visual" aria-hidden="true">
-              <div class="slot-oled-bar">
-                <span class="slot-dot slot-dot-green"></span>
-                <span>120 Hz · 1.2 ms · 4:4:4</span>
-              </div>
-              <div class="slot-oled-canvas">
-                <span class="slot-oled-pill">OLED #000000 · Zero-GC SurfaceView</span>
-              </div>
-              <div class="slot-oled-dock">
-                <span>⌘Space</span>
-                <span>IME</span>
-                <span>Windows</span>
-                <span>›</span>
-              </div>
+        <div class="showcase-mockups">
+          <article class="showcase-card mockup-card">
+            <div class="mockup-stage mockup-stage-oled" aria-hidden="true">
+              <svg class="mockup-svg" viewBox="0 0 480 280" role="img" aria-label="Android OLED Session UI Mockup">
+                <rect x="0" y="0" width="480" height="280" rx="16" fill="#000000"/>
+                <!-- Outer device bezel -->
+                <rect x="14" y="12" width="452" height="256" rx="18" fill="#0A0C0F" stroke="rgba(255,255,255,0.16)" stroke-width="1.2"/>
+                <!-- Remote desktop viewport -->
+                <rect x="24" y="22" width="432" height="202" rx="10" fill="#121417" stroke="rgba(42,209,227,0.22)" stroke-width="1"/>
+                <!-- Top remote session HUD pill -->
+                <rect x="34" y="32" width="228" height="24" rx="12" fill="#1B1E23" stroke="rgba(255,255,255,0.12)"/>
+                <circle cx="48" cy="44" r="4" fill="#4AD67D"/>
+                <text x="58" y="48" fill="#F4F6F8" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="600">120Hz HEVC · LAN 1.2ms · Display P3</text>
+                <rect x="352" y="32" width="94" height="24" rx="12" fill="rgba(42,209,227,0.16)" stroke="rgba(42,209,227,0.34)"/>
+                <text x="366" y="48" fill="#2AD1E3" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="600">Virtual 2x</text>
+                <!-- Simulated code editor workspace inside remote desktop -->
+                <rect x="34" y="66" width="246" height="146" rx="8" fill="#181B20" stroke="rgba(255,255,255,0.08)"/>
+                <circle cx="48" cy="78" r="3.5" fill="#FF7575"/>
+                <circle cx="60" cy="78" r="3.5" fill="#F5BD4F"/>
+                <circle cx="72" cy="78" r="3.5" fill="#4AD67D"/>
+                <text x="86" y="81" fill="#A2A8B0" font-family="SF Mono, ui-monospace, monospace" font-size="9.5">transport.rs</text>
+                <rect x="44" y="96" width="72" height="7" rx="3.5" fill="#2AD1E3" opacity="0.88"/>
+                <rect x="122" y="96" width="110" height="7" rx="3.5" fill="#A2A8B0" opacity="0.55"/>
+                <rect x="56" y="112" width="154" height="7" rx="3.5" fill="#F4F6F8" opacity="0.78"/>
+                <rect x="56" y="128" width="96" height="7" rx="3.5" fill="#4AD67D" opacity="0.82"/>
+                <rect x="158" y="128" width="76" height="7" rx="3.5" fill="#F5BD4F" opacity="0.82"/>
+                <rect x="56" y="144" width="176" height="7" rx="3.5" fill="#A2A8B0" opacity="0.48"/>
+                <rect x="44" y="160" width="128" height="7" rx="3.5" fill="#2AD1E3" opacity="0.65"/>
+                <!-- CJK IME preview capsule -->
+                <rect x="44" y="178" width="224" height="24" rx="8" fill="#0B1D22" stroke="#2AD1E3" stroke-width="1"/>
+                <text x="54" y="194" fill="#2AD1E3" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600">IME 直注 · 零剪贴板污染</text>
+                <text x="192" y="194" fill="#F4F6F8" font-family="SF Mono, ui-monospace, monospace" font-size="10">UTF-16</text>
+                <!-- Right side window preview / multi-host strip -->
+                <rect x="290" y="66" width="156" height="146" rx="8" fill="#181B20" stroke="rgba(255,255,255,0.08)"/>
+                <text x="302" y="84" fill="#A2A8B0" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">MULTI-HOST · 4 SLOTS</text>
+                <rect x="302" y="94" width="132" height="32" rx="6" fill="rgba(42,209,227,0.16)" stroke="#2AD1E3" stroke-width="1"/>
+                <circle cx="314" cy="110" r="3.5" fill="#4AD67D"/>
+                <text x="324" y="113" fill="#F4F6F8" font-family="-apple-system, sans-serif" font-size="10.5" font-weight="600">Mac Studio · Active</text>
+                <rect x="302" y="134" width="132" height="30" rx="6" fill="#1B1E23" stroke="rgba(255,255,255,0.10)"/>
+                <circle cx="314" cy="149" r="3.5" fill="#A2A8B0"/>
+                <text x="324" y="152" fill="#A2A8B0" font-family="-apple-system, sans-serif" font-size="10">Win11 Workstation · Standby</text>
+                <rect x="302" y="172" width="132" height="30" rx="6" fill="#1B1E23" stroke="rgba(255,255,255,0.10)"/>
+                <text x="314" y="191" fill="#2AD1E3" font-family="SF Mono, ui-monospace, monospace" font-size="9.5">↑ Swipe CoverFlow Switch</text>
+                <!-- Collapsible OLED bottom dock -->
+                <rect x="82" y="232" width="316" height="28" rx="14" fill="#121417" stroke="rgba(255,255,255,0.16)"/>
+                <rect x="92" y="238" width="60" height="16" rx="8" fill="#1B1E23"/>
+                <text x="103" y="250" fill="#F4F6F8" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">⌘Space</text>
+                <rect x="158" y="238" width="44" height="16" rx="8" fill="#2AD1E3"/>
+                <text x="169" y="250" fill="#04161B" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="700">IME</text>
+                <rect x="208" y="238" width="64" height="16" rx="8" fill="#1B1E23"/>
+                <text x="218" y="250" fill="#F4F6F8" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">Windows</text>
+                <rect x="278" y="238" width="58" height="16" rx="8" fill="#1B1E23"/>
+                <text x="288" y="250" fill="#F4F6F8" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">Display</text>
+                <rect x="342" y="238" width="46" height="16" rx="8" fill="#1B1E23"/>
+                <text x="352" y="250" fill="#A2A8B0" font-family="SF Mono, ui-monospace, monospace" font-size="9.5">More</text>
+              </svg>
             </div>
-            <div class="slot-copy">
-              <span class="showcase-tag" data-i18n="slotAndroidTag">Android OLED 会话 · 即将更新实拍图</span>
-              <h3 data-i18n="slotAndroidTitle">纯黑 OLED 沉浸桌面 + 底部折叠交互坞</h3>
-              <p data-i18n="slotAndroidBody">100% 隐藏系统栏与挖孔避让，120Hz 本地独立光标与国产中文输入法胶囊随时呼出。</p>
+            <div class="showcase-meta">
+              <span class="showcase-tag" data-i18n="slotAndroidTag">Android OLED 会话 · 界面示意</span>
+              <h3 data-i18n="slotAndroidTitle">纯黑 OLED 沉浸桌面 + 可折叠底部交互坞</h3>
+              <p data-i18n="slotAndroidBody">100% 隐藏系统栏与挖孔避让，120Hz NDK 零 GC 硬件解码、独立本地光标、上滑 CoverFlow 多主机速切与国产中文输入法胶囊随时呼出。</p>
             </div>
           </article>
 
-          <article class="slot-card slot-win" data-slot="windows-host">
-            <div class="slot-visual" aria-hidden="true">
-              <div class="slot-win-bar">
-                <span class="slot-dot slot-dot-cyan"></span>
-                <span>Vela Host · Windows 11/10</span>
-              </div>
-              <div class="slot-win-metrics">
-                <span>DXGI + NVENC</span>
-                <span>VDD Adaptive</span>
-                <span>SendSAS Ready</span>
-              </div>
+          <article class="showcase-card mockup-card">
+            <div class="mockup-stage mockup-stage-win" aria-hidden="true">
+              <svg class="mockup-svg" viewBox="0 0 480 280" role="img" aria-label="Windows Native Host and Desktop Viewer UI Mockup">
+                <rect x="0" y="0" width="480" height="280" rx="16" fill="#161618"/>
+                <!-- Native Win32/WebView2 dark editorial window -->
+                <rect x="14" y="12" width="452" height="256" rx="12" fill="#1C1C1F" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+                <!-- Titlebar -->
+                <rect x="14" y="12" width="452" height="32" rx="12" fill="#232327"/>
+                <rect x="14" y="32" width="452" height="12" fill="#232327"/>
+                <line x1="14" y1="44" x2="466" y2="44" stroke="rgba(255,255,255,0.10)"/>
+                <circle cx="32" cy="28" r="5" fill="#2AD1E3"/>
+                <text x="44" y="32" fill="#F4F4F6" font-family="-apple-system, Segoe UI, sans-serif" font-size="11" font-weight="600">Vela for Windows · Host &amp; Desktop Viewer</text>
+                <rect x="374" y="20" width="80" height="16" rx="8" fill="rgba(82,196,123,0.16)"/>
+                <text x="385" y="31" fill="#52C47B" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">Service OK</text>
+                <!-- Sidebar -->
+                <rect x="15" y="45" width="114" height="222" fill="#161618"/>
+                <line x1="129" y1="45" x2="129" y2="267" stroke="rgba(255,255,255,0.08)"/>
+                <rect x="24" y="58" width="96" height="26" rx="7" fill="rgba(42,209,227,0.16)"/>
+                <text x="34" y="75" fill="#2AD1E3" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600">主机服务概览</text>
+                <rect x="24" y="92" width="96" height="26" rx="7" fill="#232327"/>
+                <text x="34" y="109" fill="#F4F4F6" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600">控制其他电脑</text>
+                <text x="34" y="141" fill="#A9A9B4" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5">虚拟副屏 VDD</text>
+                <text x="34" y="171" fill="#A9A9B4" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5">已授权设备</text>
+                <text x="34" y="201" fill="#A9A9B4" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5">性能与更新</text>
+                <!-- Main card 1: Capture & VDD telemetry -->
+                <rect x="142" y="58" width="310" height="94" rx="10" fill="#232327" stroke="rgba(255,255,255,0.10)"/>
+                <text x="156" y="77" fill="#F4F4F6" font-family="-apple-system, PingFang SC, sans-serif" font-size="11.5" font-weight="600">零拷贝 GPU 采集 &amp; 10-bit HDR PQ</text>
+                <rect x="156" y="88" width="128" height="22" rx="6" fill="#2A2A2F"/>
+                <text x="165" y="103" fill="#2AD1E3" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">DXGI 3-Slot · NVENC</text>
+                <rect x="292" y="88" width="146" height="22" rx="6" fill="#2A2A2F"/>
+                <text x="301" y="103" fill="#52C47B" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">MTT VDD / SudoVDA</text>
+                <rect x="156" y="118" width="150" height="22" rx="6" fill="#2A2A2F"/>
+                <text x="165" y="133" fill="#F2B645" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">SendSAS + Winlogon</text>
+                <rect x="314" y="118" width="124" height="22" rx="6" fill="#2A2A2F"/>
+                <text x="323" y="133" fill="#F4F4F6" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">RFC 9000 1200B</text>
+                <!-- Main card 2: Desktop Viewer + QR Privacy Mask -->
+                <rect x="142" y="164" width="168" height="90" rx="10" fill="#232327" stroke="rgba(42,209,227,0.34)"/>
+                <text x="154" y="183" fill="#2AD1E3" font-family="SF Mono, ui-monospace, monospace" font-size="9.5" font-weight="600">DESKTOP VIEWER</text>
+                <text x="154" y="201" fill="#F4F4F6" font-family="-apple-system, PingFang SC, sans-serif" font-size="11" font-weight="600">Win ↔ Win / Mac 互控</text>
+                <text x="154" y="218" fill="#A9A9B4" font-family="SF Mono, ui-monospace, monospace" font-size="9">DXVA D3D11 · WASAPI Opus</text>
+                <rect x="154" y="228" width="102" height="18" rx="6" fill="#149EB8"/>
+                <text x="165" y="240" fill="#04161B" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5" font-weight="700">连接其他电脑 →</text>
+                <!-- QR privacy mask card -->
+                <rect x="320" y="164" width="132" height="90" rx="10" fill="#232327" stroke="rgba(255,255,255,0.10)"/>
+                <text x="332" y="183" fill="#F4F4F6" font-family="-apple-system, PingFang SC, sans-serif" font-size="10.5" font-weight="600">一次性配对码</text>
+                <rect x="332" y="191" width="108" height="36" rx="6" fill="#2A2A2F" stroke="rgba(255,255,255,0.12)"/>
+                <text x="346" y="213" fill="#A9A9B4" font-family="-apple-system, PingFang SC, sans-serif" font-size="9.5">防截屏遮蔽中 · 点击显示</text>
+                <text x="332" y="243" fill="#2AD1E3" font-family="SF Mono, ui-monospace, monospace" font-size="9">Auto-Rotate · Revoke</text>
+              </svg>
             </div>
-            <div class="slot-copy">
-              <span class="showcase-tag" data-i18n="slotWinTag">Windows 原生宿主 · 即将更新实拍图</span>
-              <h3 data-i18n="slotWinTitle">零拷贝硬件推流 + 系统级锁屏解锁</h3>
-              <p data-i18n="slotWinBody">轻量托盘与 WebView2 设置面板，搭配 MTT VDD / SudoVDA 虚拟副屏与 VelaHostService 管理员通道。</p>
+            <div class="showcase-meta">
+              <span class="showcase-tag" data-i18n="slotWinTag">Windows 原生宿主 + 桌面客户端 · 界面示意</span>
+              <h3 data-i18n="slotWinTitle">零拷贝硬件推流 + 系统级锁屏解锁 + 桌面互控</h3>
+              <p data-i18n="slotWinBody">轻量托盘与 WebView2 设置面板，集成 DXVA/D3D11 桌面客户端、一次性配对码隐私遮罩、MTT VDD / SudoVDA 虚拟副屏与 VelaHostService 管理员通道。</p>
             </div>
           </article>
         </div>
@@ -261,15 +392,15 @@
     <section class="section" id="sharpness">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="sharpTitle">看得见的清晰：4:2:0 动态视频流 vs 250ms 4:4:4 无损锐化</h2>
-          <p data-i18n="sharpLead">常规远程桌面为保流畅被迫使用 4:2:0 色度抽样，细小代码与中文彩色字边缘发虚发糊。拖动滑块或开启 2× 微距，直观对比 Vela 静止 250ms 自动叠图后的视网膜锐度。</p>
+          <h2 data-i18n="sharpTitle">实事求是的双路径画质：高码率硬件 HEVC 实时流 + 4:4:4 无损静态叠层</h2>
+          <p data-i18n="sharpLead">解锁态常规桌面统一走高码率硬件 HEVC（8/10-bit）零拷贝直出 SurfaceView，确保 60/90/120Hz 流畅且彻底消除静/动态切层闪烁；在 Windows Winlogon 锁屏、Apple RFB 与非 NDK 兼容解码路径，Vela 通过 BitmapOverlay 呈现 4:4:4 无损静态叠层。拖动下方滑块对比传统低码率 4:2:0 色度抽样与 4:4:4 无损静态叠层的边缘清晰度。</p>
         </div>
 
         <div class="compare-card">
           <div class="compare-toolbar">
             <div class="compare-pills">
-              <span class="compare-pill compare-pill-left" data-i18n="sharpLeftPill">左侧 · HEVC 4:2:0 动态流</span>
-              <span class="compare-pill compare-pill-right" data-i18n="sharpRightPill">右侧 · 250ms 4:4:4 无损静止帧</span>
+              <span class="compare-pill compare-pill-left" data-i18n="sharpLeftPill">左侧 · 传统低码率 4:2:0 色度抽样</span>
+              <span class="compare-pill compare-pill-right" data-i18n="sharpRightPill">右侧 · 4:4:4 无损叠层（锁屏 / RFB / 兼容路径）</span>
             </div>
             <button type="button" class="toggle-btn compare-zoom-btn" id="sharpness-zoom-btn" aria-pressed="false">
               <span id="sharpness-zoom-label" data-i18n="sharpZoomOff">开启 2× 像素微距</span>
@@ -277,7 +408,7 @@
           </div>
 
           <div class="compare-stage" id="compare-stage">
-            <canvas id="sharpness-canvas" width="960" height="440" aria-label="4:2:0 与 4:4:4 无损静止帧清晰度对比画布"></canvas>
+            <canvas id="sharpness-canvas" width="960" height="440" aria-label="4:2:0 色度抽样与 4:4:4 无损静态叠层清晰度对比画布"></canvas>
             <div class="compare-divider" id="compare-divider" style="left: 50%;" aria-hidden="true">
               <div class="compare-handle">
                 <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -292,11 +423,11 @@
               min="8"
               max="92"
               value="50"
-              aria-label="拖动对比 4:2:0 动态流与 4:4:4 无损锐化清晰度">
+              aria-label="拖动对比 4:2:0 色度抽样与 4:4:4 无损静态叠层清晰度">
           </div>
 
           <div class="compare-caption">
-            <span data-i18n="sharpHint">左右拖动中间分隔线，注意观察深色背景下的红色关键字、青色类型名与细小中文注释边缘。</span>
+            <span data-i18n="sharpHint">左右拖动中间分隔线，观察深色背景下的红色关键字、青色类型名与细小中文注释；常规解锁桌面运行零切层闪烁的高码率硬件 HEVC 流，锁屏与兼容路径按需启用 4:4:4 无损 BitmapOverlay。</span>
           </div>
         </div>
       </div>
@@ -305,7 +436,7 @@
     <section class="section section-alt" id="platforms">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="platformsTitle">三端全原生协同：一台手机，随时接管你的 Mac 与 Windows</h2>
+          <h2 data-i18n="platformsTitle">三端全原生协同：手机、平板与电脑互为工作台</h2>
           <p data-i18n="platformsLead">共享同一套 Rust QUIC + mTLS 1.3 + iroh P2P 内核，各端坚持原生系统 API，告别 Electron 内存臃肿与软件解码发热。</p>
         </div>
 
@@ -315,17 +446,17 @@
               <span class="kbd-combo">Swift 6 · 120Hz</span>
               <span class="role-tag" data-i18n="platMacTag">Apple Silicon · macOS 15+</span>
             </div>
-            <h3 data-i18n="platMacTitle">macOS 原生宿主</h3>
-            <p data-i18n="platMacBody">自动创建不打扰主屏的 2x HiDPI 虚拟副屏，支持横竖屏原位切换、120fps 零延迟硬编、不污染剪贴板的中文直输、内置 Desktop-to-Desktop 桌面互控 Viewer 与远程锁屏解锁。</p>
+            <h3 data-i18n="platMacTitle">macOS 原生宿主 + 桌面客户端</h3>
+            <p data-i18n="platMacBody">自动创建不打扰主屏的 2x HiDPI 虚拟副屏，支持横竖屏原位切换、120fps 零延迟硬编、不污染剪贴板的中文直输、内置 Desktop-to-Desktop 桌面互控 Viewer（最多 4 台热待机）与远程锁屏解锁。</p>
           </article>
 
           <article class="platform-card platform-card-accent">
             <div class="shortcut-row">
-              <span class="kbd-combo kbd-accent">Rust Win32 · NVENC</span>
+              <span class="kbd-combo kbd-accent">Rust Win32 · NVENC · DXVA</span>
               <span class="role-tag role-accent" data-i18n="platWinTag">Windows 11 / 10 · x64</span>
             </div>
-            <h3 data-i18n="platWinTitle">Windows 原生宿主</h3>
-            <p data-i18n="platWinBody">3 槽无锁 GPU 采集与真 10-bit HDR PQ（BT.2020）硬编，搭配虚拟副屏旋转秒切、系统音频回传、原生深色标题栏，以及系统服务级锁屏解锁与 UAC 管理员操控。</p>
+            <h3 data-i18n="platWinTitle">Windows 原生宿主 + 桌面客户端</h3>
+            <p data-i18n="platWinBody">3 槽无锁 GPU 采集与真 10-bit HDR PQ（BT.2020）硬编，内置 Desktop-to-Desktop 桌面互控 Viewer（v0.6.1-rc.2+ 支持 Win ↔ Win / Mac，DXVA/D3D11 零拷贝硬解、WASAPI Opus/PCM16 音频、1:1 原生键位与最多 4 台热待机），搭配虚拟副屏旋转秒切与 VelaHostService 锁屏及 UAC 操控。</p>
           </article>
 
           <article class="platform-card">
@@ -334,7 +465,7 @@
               <span class="role-tag" data-i18n="platAndroidTag">Android 10+ · 手机 / 平板 / 折叠屏</span>
             </div>
             <h3 data-i18n="platAndroidTitle">Android 沉浸式客户端</h3>
-            <p data-i18n="platAndroidBody">覆盖 Android 10+，120Hz 零拷贝硬件解码 + 原生 AAudio 低延迟音频、MacBook 级触控板与硬件鼠标捕捉、手写笔压感倾角、多台主机一键切换与指纹解锁保险库。</p>
+            <p data-i18n="platAndroidBody">覆盖 Android 10+，120Hz 零拷贝硬件解码 + 原生 AAudio 低延迟音频、MacBook 级触控板与硬件鼠标捕捉、手写笔压感倾角、多台主机 CoverFlow 秒切与指纹解锁保险库。</p>
           </article>
         </div>
       </div>
@@ -343,8 +474,8 @@
     <section class="section" id="pillars">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="pillarsTitle">六大核心体验，直击移动远程办公每一处痛点</h2>
-          <p data-i18n="pillarsLead">从主屏不黑屏、横竖屏自适应，到中文输入法与锁屏解锁，每一项体验都经过真实多设备闭环打磨。</p>
+          <h2 data-i18n="pillarsTitle">六大核心体验，直击跨设备远程办公每一处痛点</h2>
+          <p data-i18n="pillarsLead">从主屏不黑屏、横竖屏自适应，到中文输入法、桌面互控与锁屏解锁，每一项能力均明确标注适用条件与工程边界。</p>
         </div>
 
         <div class="pillars-grid">
@@ -357,7 +488,7 @@
               </svg>
             </div>
             <h3 data-i18n="pillar1Title">不黑屏虚拟副屏 &amp; 旋转秒切</h3>
-            <p data-i18n="pillar1Body">Mac 与 Windows 均按你的手机或平板比例动态生成独立虚拟副屏，实体主屏始终亮屏可用；横竖屏切换原位刷新，新开窗口智能跟随当前屏幕。</p>
+            <p data-i18n="pillar1Body">Mac（原生 CGVirtualDisplay）与 Windows（搭配 MTT VDD / SudoVDA）均可按手机或平板比例动态生成独立虚拟副屏，实体主屏始终亮屏可用；支持虚拟屏与实体屏自由热切，断开自动归位窗口。</p>
           </article>
 
           <article class="pillar">
@@ -366,8 +497,8 @@
                 <path d="M13 2.5 5.5 13h6l-1 8.5L18.5 11h-6l.5-8.5Z"/>
               </svg>
             </div>
-            <h3 data-i18n="pillar2Title">120Hz 零拷贝硬解 &amp; 4:4:4 静止锐化</h3>
-            <p data-i18n="pillar2Body">滑动和交互走 120Hz 硬件 HEVC 低延迟推流；停手 250ms 自动进入 0fps 节能并补发 1 帧 4:4:4 无损静态图，代码和细小汉字字字锐利。</p>
+            <h3 data-i18n="pillar2Title">高码率硬件 HEVC 120Hz &amp; 4:4:4 无损叠层</h3>
+            <p data-i18n="pillar2Body">解锁态常规会话采用高码率硬件 HEVC（8/10-bit）零拷贝直出 SurfaceView，支持 60/90/120Hz 档位且零切层闪烁；Windows 锁屏安全桌面、Apple RFB 与非 NDK 兼容路径自动提供 4:4:4 无损静态叠层。</p>
           </article>
 
           <article class="pillar">
@@ -378,7 +509,7 @@
               </svg>
             </div>
             <h3 data-i18n="pillar3Title">国产中文输入法 &amp; 专业外设满血支持</h3>
-            <p data-i18n="pillar3Body">原生兼容搜狗、微信输入法、Jovi 与 Gboard，中文与 Emoji 直输不污染剪贴板；终端语音安全预览防止误发回车，完整支持手写笔压感倾角。</p>
+            <p data-i18n="pillar3Body">原生兼容搜狗、微信输入法、Jovi 与 Gboard，中文与 Emoji 直输不污染剪贴板；终端语音安全预览绝不误发回车，多行粘贴自动启用 Bracketed Paste，完整支持手写笔压感倾角。</p>
           </article>
 
           <article class="pillar">
@@ -390,7 +521,7 @@
               </svg>
             </div>
             <h3 data-i18n="pillar4Title">刷指纹远程解锁 Mac &amp; Windows</h3>
-            <p data-i18n="pillar4Body">电脑锁屏或合盖休眠后，在手机上刷一下指纹或面容即可安全唤醒并解锁进入桌面；解锁凭据严格锁在手机硬件安全芯片，用后即焚。</p>
+            <p data-i18n="pillar4Body">电脑锁屏或合盖休眠后，在手机上刷一下指纹或面容即可安全唤醒并解锁进入桌面（Mac 需开启屏幕共享、Windows 需安装 VelaHostService）；解锁凭据严格锁在手机硬件安全芯片，用后即焚。</p>
           </article>
 
           <article class="pillar">
@@ -401,7 +532,7 @@
               </svg>
             </div>
             <h3 data-i18n="pillar5Title">多路并发直连：LAN / USB / Tailscale / iroh</h3>
-            <p data-i18n="pillar5Body">同 Wi-Fi 自动发现秒连；插上 USB-C 线可跑极速有线直连；外网透明复用手机已有的 Tailscale / FlClash 代理，并内置 iroh P2P 自动打洞竞速。</p>
+            <p data-i18n="pillar5Body">同 Wi-Fi 自动发现秒连；插上 USB-C 线可跑极速有线直连；外网透明复用手机已有的 Tailscale / FlClash 代理，并内置 iroh P2P 自动打洞竞速（RFC 9000 1200 B 下限、关闭 PMTUD）。</p>
           </article>
 
           <article class="pillar">
@@ -413,8 +544,8 @@
                 <rect x="13" y="13" width="7.5" height="7" rx="1.5"/>
               </svg>
             </div>
-            <h3 data-i18n="pillar6Title">多主机切换 &amp; 完整生产力闭环</h3>
-            <p data-i18n="pillar6Body">首页一键切换多台 Mac 与 Windows；实时缩略图「窗口全览」一键拉窗、断开自动归位、低延迟音频回传、双向剪贴板与校验文件互传一应俱全。</p>
+            <h3 data-i18n="pillar6Title">多主机热待机 &amp; 桌面互控闭环</h3>
+            <p data-i18n="pillar6Body">Android、macOS 与 Windows 均支持最多 4 台主机同时在线热待机秒切（后台零 GPU/零带宽占用）；配套实时缩略图窗口全览、低延迟音频回传、双向剪贴板与 SHA-256 校验文件互传。</p>
           </article>
         </div>
       </div>
@@ -423,26 +554,26 @@
     <section class="section section-alt" id="specs">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="specsTitle">真机验证的工程指标，不玩文字游戏</h2>
-          <p data-i18n="specsLead">所有延迟与协议边界均来自真实 macOS / Windows 11 宿主与 Android 手机端到端实测及自动化回归套件。</p>
+          <h2 data-i18n="specsTitle">真机验证的工程指标与诚实边界</h2>
+          <p data-i18n="specsLead">所有延迟与协议边界均区分自动单元测试与真实硬件条件，详见仓库验证矩阵（VERIFICATION_MATRIX.md）。</p>
         </div>
 
         <div class="stats-strip">
           <div class="stat-cell">
             <div class="stat-value">120 Hz</div>
-            <div class="stat-label" data-i18n="stat1Label">端到端真 120fps 采集、HEVC 硬编与 Android NDK 零 GC 解码（支持 60/90/120Hz 档位）</div>
+            <div class="stat-label" data-i18n="stat1Label">端到端硬件采集、HEVC 硬编与 Android NDK 零 GC 解码（支持 60/90/120Hz 档位，实际帧率视设备与链路而定）</div>
           </div>
           <div class="stat-cell">
             <div class="stat-value">1.20 ms</div>
-            <div class="stat-label" data-i18n="stat2Label">局域网 QUIC 实测 RTT（Windows 11 RTX 4070 Ti SUPER ↔ Android，10-bit HEVC 推流）</div>
+            <div class="stat-label" data-i18n="stat2Label">局域网 QUIC 实测 RTT（Windows 11 RTX 4070 Ti SUPER ↔ Android，10-bit HEVC；WAN/5G 取决于链路 RTT）</div>
           </div>
           <div class="stat-cell">
-            <div class="stat-value">1120 B</div>
-            <div class="stat-label" data-i18n="stat3Label">强制锁死安全 QUIC UDP Payload，稳定穿透 5G IPv6、Tailscale 与 FlClash 双层 TUN</div>
+            <div class="stat-value">1200 B</div>
+            <div class="stat-label" data-i18n="stat3Label">遵循 RFC 9000 最小 QUIC UDP 载荷下限并关闭 PMTUD（避开 1280B IPv6/VPN 大包黑洞；双层隧道内层不足 1200 B 时建议切 USB / 直连 IPv6 / iroh 中继）</div>
           </div>
           <div class="stat-cell">
-            <div class="stat-value">250 ms</div>
-            <div class="stat-label" data-i18n="stat4Label">画面静止自动补发 4:4:4 无损静态帧，零帧节能同时消除 4:2:0 文字彩边</div>
+            <div class="stat-value">4:4:4</div>
+            <div class="stat-label" data-i18n="stat4Label">锁屏安全桌面、Apple RFB 与兼容路径提供 4:4:4 无损静态叠层；解锁态走高码率硬件 HEVC 直出，零切层闪烁</div>
           </div>
         </div>
 
@@ -450,7 +581,7 @@
           <summary class="deep-dive-summary">
             <div class="deep-dive-summary-text">
               <span class="arch-pill" data-i18n="deepDivePill">工程深度解析</span>
-              <span class="deep-dive-title" data-i18n="deepDiveTitle">展开查看 QUIC Stream-per-Frame、ABR 2.0、零拷贝管线与 mTLS 1.3 协议细节</span>
+              <span class="deep-dive-title" data-i18n="deepDiveTitle">展开查看 QUIC Stream-per-Frame、RFC 9000 1200B 边界、零拷贝管线与 mTLS 1.3 协议细节</span>
             </div>
             <svg class="deep-dive-chevron" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m5 7.5 5 5 5-5"/>
@@ -459,27 +590,27 @@
 
           <div class="deep-dive-grid">
             <article class="deep-dive-item">
-              <div class="boundary-tag">quinn · BBR3 · MTU 1120B</div>
+              <div class="boundary-tag">quinn · BBR3 · RFC 9000 1200B · PMTUD Off</div>
               <h3 data-i18n="dd1Title">QUIC Stream-per-Frame + 不可靠数据报混合调度</h3>
-              <p data-i18n="dd1Body">视频帧走独立单向流并配合 gop_id 纪元围栏（绝不静默丢弃参考 P 帧，仅丢弃非参考帧或整代无缝切新 IDR），彻底消除 5G/代理 TUN 下的大关键帧雪崩；高频指针/滚轮/手写笔（0x05 FastInput）与 120Hz 光标（0x06 CursorPosition）走 QUIC Unreliable Datagram 零队头阻塞直达，Opus 音频走独立单向流（0x03），ABR 2.0 结合滑动窗口 min-RTT 与 BBR3 在直连与 iroh P2P 下平滑降升码率。</p>
+              <p data-i18n="dd1Body">视频帧走独立单向流并配合 gop_id 纪元围栏（绝不静默丢弃参考 P 帧，仅丢弃非参考帧或整代无缝切新 IDR）；严格遵守 RFC 9000 §14 1200 B QUIC UDP 载荷地板并禁用 PMTUD 防止 1280B IPv6/VPN 黑洞（对内层有效载荷不足 1200 B 的双层隧道诚实回退至 USB / 直连 IPv6 / iroh 中继）。高频指针/滚轮/手写笔（0x05 FastInput）与 120Hz 光标（0x06 CursorPosition）走 QUIC Unreliable Datagram，Opus 音频走独立单向流（0x03），ABR 2.0 结合滑动窗口 min-RTT 与 BBR3 平滑调档。</p>
             </article>
 
             <article class="deep-dive-item">
-              <div class="boundary-tag">NDK AMediaCodec · DXGI 3-Slot Ring</div>
-              <h3 data-i18n="dd2Title">零 GC 解码、3 槽无锁采集环与 4:4:4 叠图</h3>
-              <p data-i18n="dd2Body">Android 通过 dlopen 直接驱动 NDK AMediaCodec（16KB 页对齐 arm64 JNI），彻底绕过 JVM ByteBuffer GC 抖动并零拷贝渲染至 SurfaceView；Windows 采用 WGC → 零拷贝 DXGI Duplication → GDI 与 NVENC 3 槽环缓冲；静止 >250ms 自动叠加 4:4:4 无损 BitmapOverlay。</p>
+              <div class="boundary-tag">NDK AMediaCodec · DXGI 3-Slot · DXVA D3D11</div>
+              <h3 data-i18n="dd2Title">零 GC 解码、高码率 HEVC 与锁屏/兼容 4:4:4 叠图</h3>
+              <p data-i18n="dd2Body">Android 通过 dlopen 直接驱动 NDK AMediaCodec（16KB 页对齐 arm64 JNI）零拷贝直出 SurfaceView；Windows 宿主机采用 WGC → 零拷贝 DXGI Duplication → GDI 与 NVENC 3 槽环缓冲，Windows 桌面客户端采用 Media Foundation DXVA/D3D11 零拷贝硬件解码。解锁态常规会话采用高码率硬件 HEVC 消除切层闪烁；Winlogon 锁屏、Apple RFB 与非 NDK 兼容路径自动叠加 4:4:4 无损 BitmapOverlay。</p>
             </article>
 
             <article class="deep-dive-item">
               <div class="boundary-tag">mTLS 1.3 · AuthorizedClientsStore · Apple DH</div>
-              <h3 data-i18n="dd3Title">双向 Ed25519 认证与加固级远程解锁</h3>
-              <p data-i18n="dd3Body">TLS 1.3 握手校验双向 Ed25519 证书，并在 Stream 0 通过 AuthorizedClientsStore 白名单或一次性 Hello.pairing_token 执行准入控制（未授权以 QUIC 401 拒绝）；macOS 锁屏解锁通过纯 Rust vela-rfb 加固 Apple DH（128–4096-bit 模数上界），Windows 通过加固的 VelaHostService（LocalSystem）派生 --session-agent 并执行原生 SendSAS 与 Winlogon 硬件扫描码直输。</p>
+              <h3 data-i18n="dd3Title">双向 Ed25519 认证、一次性配对码与加固远程解锁</h3>
+              <p data-i18n="dd3Body">TLS 1.3 握手校验双向 Ed25519 证书，并在 Stream 0 通过 AuthorizedClientsStore 白名单或用后即焚的一次性 Hello.pairing_token（新设备入网即 CSPRNG 自动轮换 + 隐私遮罩 + 一键撤销全部授权）执行准入控制，未授权以 QUIC 401 拒绝；macOS 锁屏解锁通过纯 Rust vela-rfb 加固 Apple DH（128–4096-bit 模数上界），Windows 通过加固的 VelaHostService（LocalSystem）派生 --session-agent 并执行原生 SendSAS 与 Winlogon 硬件扫描码直输。</p>
             </article>
 
             <article class="deep-dive-item">
-              <div class="boundary-tag">Single-Seat · 80ms AX/UIA · WorkspaceProfile</div>
-              <h3 data-i18n="dd4Title">诚实单席位仲裁与持久化工作区档案</h3>
-              <p data-i18n="dd4Body">严格锚定 OS HID 空闲遥测（1.5s），主机键鼠活跃时不抢焦点；所有 AX / UIA 探测隔离在串行队列并强制 80ms 熔断，绝不强开 Electron AXManualAccessibility；macOS 端通过 WorkspaceProfileStore 与 SessionTelemetry 记忆设备分辨率偏好并输出端到端可观测指标。</p>
+              <div class="boundary-tag">Single-Seat · 80ms AX/UIA · SessionTelemetry</div>
+              <h3 data-i18n="dd4Title">诚实单席位仲裁与零分配可观测遥测</h3>
+              <p data-i18n="dd4Body">严格锚定 OS HID 空闲遥测（1.5s），主机键鼠活跃时连同远端 TextCommit 均退让不抢焦点、不污染剪贴板；所有 AX / UIA 探测隔离在串行队列并强制 80ms 熔断，绝不强开 Electron AXManualAccessibility；macOS 与 Windows 均提供默认关闭、开启零堆分配的 SessionTelemetry 环形缓冲（单窗口 p50/p95/p99）与 WorkspaceProfileStore。</p>
             </article>
           </div>
         </details>
@@ -497,7 +628,7 @@
           <article class="boundary-item">
             <div class="boundary-tag">mTLS 1.3 · Ed25519</div>
             <h3 data-i18n="priv1Title">零信任端到端直连加密，无中转明文服务器</h3>
-            <p data-i18n="priv1Body">配对时通过二维码或配对码固定双向自签 Ed25519 证书指纹，所有视频帧、音频流、键鼠输入、剪贴板与文件传输全部在 mTLS 1.3 加密隧道内直连完成。</p>
+            <p data-i18n="priv1Body">配对时通过带隐私遮罩的一次性二维码或配对码固定双向自签 Ed25519 证书指纹，所有视频帧、音频流、键鼠输入、剪贴板与文件传输全部在 mTLS 1.3 加密隧道内直连完成。</p>
           </article>
 
           <article class="boundary-item">
@@ -526,12 +657,13 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./assets/brand/vela-favicon.svg" alt="Vela" width="24" height="24">
-        <span data-i18n="footerBrand">Vela v0.6.0 · MIT 开源 · 用 ♥ 与 Gemini 打造</span>
+        <span data-i18n="footerBrand">Vela v0.6.1 · MIT 开源 · 用 ♥ 与 Gemini 打造</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/Surfire/Vela" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/Surfire/Vela/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footReleases">下载 Releases</a>
+        <a href="https://github.com/Surfire/Vela/releases" target="_blank" rel="noopener noreferrer" data-i18n="footReleases">下载 Releases</a>
         <a href="https://github.com/Surfire/Vela/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer" data-i18n="footArch">架构设计</a>
+        <a href="https://github.com/Surfire/Vela/blob/main/docs/VERIFICATION_MATRIX.md" target="_blank" rel="noopener noreferrer" data-i18n="footVerify">验证矩阵</a>
         <a href="https://github.com/Surfire/Vela/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="footContributing">贡献指南</a>
         <a href="https://github.com/Surfire/Vela/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer" data-i18n="footSecurity">安全策略</a>
         <a href="https://github.com/Surfire/Vela/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footChangelog">更新日志</a>
