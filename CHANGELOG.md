@@ -5,6 +5,31 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-13
+
+> **全栈安全与实时性能深度升级 · Windows 双屏虚拟副屏与无损竖屏旋转 · Android 16 平板适配 · macOS 原生鼠标滚轮修复（正式版）**——汇总 `0.6.2-rc.1` 至 `0.6.2-rc.6` 全部迭代、三轮全方位多维度审查与社区贡献（PR #9、PR #12），并经真机实测验证。
+
+### Highlights
+
+- **Windows Host：无损 GPU 竖屏旋转、多物理屏虚拟屏放置与秒级重连**：
+  - 在 DXGI 桌面采集边界新增单次无损 GPU 整数着色器旋转通道（`GpuRotationBlitter`），彻底解决 LocalSystem 服务模式下平板竖屏侧向任务栏与黑屏异常（横屏零开销）；修复 WGC 切换分辨率/方向卡死、2160 超长竖屏兜底缩放与外部被动旋转自动补发 `DisplayChanged`。
+  - 修复双/多物理显示器环境下虚拟副屏按主屏边界放置与第二块物理屏重叠导致 GDI 重挂 `DISP_CHANGE_BADMODE (-2)`、竖屏窗口滞留黑屏与物理副屏缩略图变黑的问题（改为全物理显示器联合边界盒 `compute_physical_desktop_bounds`）。
+  - 升级虚拟屏重挂为 GDI + Windows CCD `SetDisplayConfig` 双层兜底（最长 1500ms IddCx 就绪轮询）、中途切屏不误断虚拟屏、重连立即让出僵尸会话实现秒连，并在启动恢复时 fail-closed 清理已永久消失的旧 `\\.\DISPLAYxx` 幽灵快照。
+  - 根除 `LocalSystem` 热路径 `HDESK` 句柄泄漏、收紧服务 DACL/环境变量边界、支持可取消的 Winlogon 解锁与 WASAPI 蓝牙音频热插拔恢复，窗口缩略图升级原生 WIC JPEG（体积缩减 5–15x）。
+- **Android Client：Android 16（API 36）大屏旋转兼容、诚实切屏与静态画面健康度**：
+  - 全面适配国产平板与 Android 16（API 36）大屏设备（`PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY` + 应用内一键「转竖屏 / 转横屏」与方向锁定 + `OrientationChangeVerifier` 真实回检防假成功提示）。
+  - 引入 `PendingDisplaySwitchTracker` 等待主机 `HostDisplaysUpdate` 确认后再提示切屏成功、虚拟屏失败回退时明确给出原因提示，并消除 `Hello` 回退物理屏后的自动切屏风暴。
+  - 接入真实 3s 保活心跳与远端输入静默判定（`computeStaticIdleSignal`），彻底消除静态浏览 Excel/文档时误报红色「`0fps 停滞恢复中`」横幅，同时在真实断流或卡顿时照常告警。
+  - 根除 `VelaNativeClient.disconnect()` 死锁与 `VelaAudioPlayer.release()` 锁序 ANR，加固锁屏重连/生物识别防重放、AAudio 削峰淡变与多主机文件传输预检。
+- **macOS Host：Chrome / Chromium / Electron 原生鼠标滚轮修复（#8、#10，致谢 `@yichao2022`）**：
+  - 合并社区 PR #9 与 PR #12 并在 `InputAndAXEngine` 实现原生 CoreGraphics 离散/连续滚轮阶段状态机：普通鼠标滚轮发送标准离散滚动事件修复 Chrome/Electron 无法滚轮滚动问题，同时完整保留触控板平滑惯性滚动与 `Ctrl+滚轮` 缩放。
+  - 同步加固 `HostSessionController` 生命周期、`VirtualDisplayManager` 单调代际保护、`CapturePipeline` 热暂停/零额外拷贝、双代际蓝牙音频切换与全端防卡键释放。
+- **内核传输、跨端协议契约与零信任供应链防线**：
+  - 修复弱网下大 IDR 误超时导致 `RESET_STREAM` 与 ABR 崩塌、未来 GOP 隔离、24 许可并发预认证、统一无死锁 `CallbackBarrier` / JNI 防泄漏 / Android NDK `AMediaCodec` 串行生命周期与 `vela-rfb` 解锁加固。
+  - 冻结全 43 个 `ControlMessage` + 8 个 `InputEvent` 黄金契约与四端域名向量；三端自动更新器全面落地 fail-closed Ed25519 验签（Windows 追加 Authenticode 叶子证书指纹校验）并固化跨端 CI/发布门禁。
+
+---
+
 ## [0.6.2-rc.6] - 2026-12-13
 
 > **双物理屏 Windows 虚拟屏坐标冲突根治 + Android 16 大屏平板旋转兼容 + 诚实切屏与静态画面健康度修复（预发布候选版）**——基于双物理屏 Windows 11 + 三星 Tab S9 Ultra（Android 16 / API 36）真实诊断日志与录屏回放，一次性根治 6 项真机问题。

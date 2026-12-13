@@ -6307,9 +6307,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultVersion & defaultBuild synced to "0.6.2" / "14"
+        // 1. defaultVersion & defaultBuild synced to "0.6.2" / "15"
         XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.2")
-        XCTAssertEqual(VelaUpdater.defaultBuild, "14")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "15")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
