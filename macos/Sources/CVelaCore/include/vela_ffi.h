@@ -303,7 +303,9 @@ bool vela_client_send_control_json(
 );
 
 /// Enqueues a high-rate binary `FastInputPacket` (op: 1=PointerMove, 2=PointerDelta, 3=Scroll,
-/// 4=Stylus) onto the client's ordered pump (coalesced pointer/stylus motion uses QUIC datagrams).
+/// 4=Stylus, 5=GamepadState) onto the client's ordered pump (coalesced pointer/stylus/analog
+/// gamepad motion uses QUIC datagrams). Use `vela_client_send_fast_input_ex` when `aux` or `f4`
+/// must be populated (e.g. `GamepadState` button bitmask & packed triggers).
 bool vela_client_send_fast_input(
     const VelaClientHandle *handle,
     uint8_t op,
@@ -312,6 +314,20 @@ bool vela_client_send_fast_input(
     float b,
     float c,
     float d
+);
+
+/// Enqueues a full 24-byte binary `FastInputPacket` (op: 1=PointerMove, 2=PointerDelta, 3=Scroll,
+/// 4=Stylus, 5=GamepadState) preserving `flags`, `aux`, and `f0..f4`.
+bool vela_client_send_fast_input_ex(
+    const VelaClientHandle *handle,
+    uint8_t op,
+    uint8_t flags,
+    uint16_t aux,
+    float f0,
+    float f1,
+    float f2,
+    float f3,
+    float f4
 );
 
 /// Enqueues a Client -> Host virtual-microphone Opus audio packet (`0x08`) onto the client's

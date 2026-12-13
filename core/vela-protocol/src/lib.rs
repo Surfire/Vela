@@ -439,6 +439,7 @@ pub enum FastInputOp {
     PointerDelta = 2,
     Scroll = 3,
     Stylus = 4,
+    GamepadState = 5,
 }
 
 impl TryFrom<u8> for FastInputOp {
@@ -450,13 +451,74 @@ impl TryFrom<u8> for FastInputOp {
             2 => Ok(Self::PointerDelta),
             3 => Ok(Self::Scroll),
             4 => Ok(Self::Stylus),
+            5 => Ok(Self::GamepadState),
             _ => Err(ProtocolError::UnknownFastInputOp(v)),
         }
     }
 }
 
+/// Maximum number of concurrent virtual gamepad slots (`0..4`).
+pub const GAMEPAD_MAX_SLOTS: u8 = 4;
+/// Mask extracting the 2-bit gamepad slot (`0..=3`) from `FastInputPacket::flags`.
+pub const GAMEPAD_FLAG_SLOT_MASK: u8 = 0x03;
+/// Flag bit in `FastInputPacket::flags` forcing reliable `0x05` uni-stream delivery
+/// (used for button state edges, neutral stick/trigger resets, and disconnect zeroing).
+pub const GAMEPAD_FLAG_RELIABLE_EDGE: u8 = 0x10;
+
+/// Canonical 16-bit gamepad button bitmask carried in `FastInputPacket::aux`.
+pub const GAMEPAD_BTN_DPAD_UP: u16 = 0x0001;
+pub const GAMEPAD_BTN_DPAD_DOWN: u16 = 0x0002;
+pub const GAMEPAD_BTN_DPAD_LEFT: u16 = 0x0004;
+pub const GAMEPAD_BTN_DPAD_RIGHT: u16 = 0x0008;
+pub const GAMEPAD_BTN_START: u16 = 0x0010;
+pub const GAMEPAD_BTN_BACK: u16 = 0x0020;
+pub const GAMEPAD_BTN_LEFT_THUMB: u16 = 0x0040;
+pub const GAMEPAD_BTN_RIGHT_THUMB: u16 = 0x0080;
+pub const GAMEPAD_BTN_LEFT_SHOULDER: u16 = 0x0100;
+pub const GAMEPAD_BTN_RIGHT_SHOULDER: u16 = 0x0200;
+pub const GAMEPAD_BTN_GUIDE: u16 = 0x0400;
+pub const GAMEPAD_BTN_TOUCHPAD: u16 = 0x0800;
+/// Bottom face button (Xbox A / PlayStation Cross).
+pub const GAMEPAD_BTN_SOUTH: u16 = 0x1000;
+/// Right face button (Xbox B / PlayStation Circle).
+pub const GAMEPAD_BTN_EAST: u16 = 0x2000;
+/// Left face button (Xbox X / PlayStation Square).
+pub const GAMEPAD_BTN_WEST: u16 = 0x4000;
+/// Top face button (Xbox Y / PlayStation Triangle).
+pub const GAMEPAD_BTN_NORTH: u16 = 0x8000;
+
+/// Losslessly packs dual 8-bit analog triggers (`lt`, `rt` in `0..=255`) into an IEEE-754 `f32`
+/// (`0.0..=65535.0`, exact integer precision in 24-bit `f32` significand) for `FastInputPacket::f4`.
+#[inline]
+pub fn pack_gamepad_triggers(lt: u8, rt: u8) -> f32 {
+    (((lt as u16) << 8) | (rt as u16)) as f32
+}
+
+/// Unpacks dual 8-bit analog triggers `(lt, rt)` from `FastInputPacket::f4`.
+/// Non-finite or negative values sanitize cleanly to `(0, 0)`, and out-of-range values clamp to
+/// `65535.0` before rounding.
+#[inline]
+pub fn unpack_gamepad_triggers(packed: f32) -> (u8, u8) {
+    if !packed.is_finite() || packed <= 0.0 {
+        return (0, 0);
+    }
+    let v = packed.clamp(0.0, 65535.0).round() as u16;
+    ((v >> 8) as u8, (v & 0xFF) as u8)
+}
+
+#[inline]
+fn sanitize_gamepad_axis(v: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(-1.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
 /// Fixed 24-byte big-endian binary packet streamed over a persistent `UniStreamKind::FastInput`
-/// (`0x05`) uni-stream for ultra-low-latency high-rate pointer, trackpad, scroll, and stylus input.
+/// (`0x05`) uni-stream (or `FastInputDatagram` `0x15`) for ultra-low-latency high-rate pointer,
+/// trackpad, scroll, stylus, and gamepad input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FastInputPacket {
     pub op: u8,
@@ -499,6 +561,69 @@ impl FastInputPacket {
             f2: f32::from_be_bytes([src[12], src[13], src[14], src[15]]),
             f3: f32::from_be_bytes([src[16], src[17], src[18], src[19]]),
             f4: f32::from_be_bytes([src[20], src[21], src[22], src[23]]),
+        })
+    }
+}
+
+/// Canonical cross-platform gamepad state carried in a 24-byte `FastInputPacket`
+/// (`FastInputOp::GamepadState = 5`).
+///
+/// # Canonical Axis Sign Convention
+/// - `lx`, `rx` in `[-1.0, +1.0]`: `-1.0` = left, `+1.0` = right.
+/// - `ly`, `ry` in `[-1.0, +1.0]`: `+1.0` = UP, `-1.0` = DOWN.
+/// - `lt`, `rt` in `0..=255`: analog triggers packed into `f4` via [`pack_gamepad_triggers`].
+/// - `slot`: masked to `0..4` (`slot & GAMEPAD_FLAG_SLOT_MASK`).
+/// - `buttons`: canonical 16-bit bitmask (`GAMEPAD_BTN_*`) carried in `aux`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GamepadState {
+    pub slot: u8,
+    pub buttons: u16,
+    pub lx: f32,
+    pub ly: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub lt: u8,
+    pub rt: u8,
+}
+
+impl GamepadState {
+    /// Packs this gamepad snapshot into a 24-byte wire [`FastInputPacket`], sanitizing non-finite
+    /// floats to `0.0`, clamping stick axes to `[-1.0, 1.0]`, and masking `slot` to `0..4`.
+    pub fn to_fast_packet(&self, reliable_edge: bool) -> FastInputPacket {
+        let mut flags = self.slot & GAMEPAD_FLAG_SLOT_MASK;
+        if reliable_edge {
+            flags |= GAMEPAD_FLAG_RELIABLE_EDGE;
+        }
+        FastInputPacket {
+            op: FastInputOp::GamepadState as u8,
+            flags,
+            aux: self.buttons,
+            f0: sanitize_gamepad_axis(self.lx),
+            f1: sanitize_gamepad_axis(self.ly),
+            f2: sanitize_gamepad_axis(self.rx),
+            f3: sanitize_gamepad_axis(self.ry),
+            f4: pack_gamepad_triggers(self.lt, self.rt),
+        }
+    }
+
+    /// Decodes a [`GamepadState`] from a 24-byte [`FastInputPacket`], rejecting non-gamepad ops,
+    /// sanitizing non-finite floats to `0.0`, clamping stick axes to `[-1.0, 1.0]`, and masking
+    /// `slot` to `0..4`.
+    pub fn from_fast_packet(pkt: &FastInputPacket) -> Result<Self, ProtocolError> {
+        match pkt.op_kind()? {
+            FastInputOp::GamepadState => {}
+            other => return Err(ProtocolError::UnknownFastInputOp(other as u8)),
+        }
+        let (lt, rt) = unpack_gamepad_triggers(pkt.f4);
+        Ok(Self {
+            slot: pkt.flags & GAMEPAD_FLAG_SLOT_MASK,
+            buttons: pkt.aux,
+            lx: sanitize_gamepad_axis(pkt.f0),
+            ly: sanitize_gamepad_axis(pkt.f1),
+            rx: sanitize_gamepad_axis(pkt.f2),
+            ry: sanitize_gamepad_axis(pkt.f3),
+            lt,
+            rt,
         })
     }
 }
@@ -797,6 +922,15 @@ pub struct DisplayThumbnailEntry {
     pub jpeg_base64: String,
 }
 
+/// Virtual gamepad emulation profile negotiated on Stream 0 control messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadKind {
+    #[default]
+    Xbox360,
+    DualShock4,
+}
+
 /// Reliable Stream 0 control-plane messages exchanged between Vela Host and Client.
 ///
 /// # WIRE-FREEZE GUARDRAIL (Postcard Stream 0)
@@ -804,7 +938,7 @@ pub struct DisplayThumbnailEntry {
 /// `#[serde(default)]` ONLY applies to JSON bridges (`serde_json`) and has NO effect on postcard!
 /// - **NEVER** add, remove, reorder, or change the type of any field on an existing variant
 ///   (including `Hello`, `DisplayChanged`, `HostCapabilities`, `ClientCapabilities`, etc.).
-/// - **NEVER** reorder, delete, or insert variants before existing discriminants (`0..=42`).
+/// - **NEVER** reorder, delete, or insert variants before existing discriminants (`0..=46`).
 /// - **ALL** future wire schema extensions MUST append a new trailing enum variant (e.g.
 ///   `HostCapabilitiesV2`, `ClientCapabilitiesV2`) at the end of this enum.
 ///
@@ -1057,6 +1191,38 @@ pub enum ControlMessage {
     /// Host -> Client: downscaled preview thumbnails for selectable host displays.
     DisplayThumbnailsResponse {
         thumbnails: Vec<DisplayThumbnailEntry>,
+    },
+    // --- v0.7 trailing variants (MUST stay appended at tail for v0.1..v0.6 postcard compatibility) ---
+    /// Discriminant 43 — Client -> Host: attach a virtual gamepad on `slot` (`0..4`).
+    GamepadConnect {
+        slot: u8,
+        #[serde(default)]
+        kind: GamepadKind,
+        #[serde(default)]
+        name: String,
+    },
+    /// Discriminant 44 — Client -> Host: detach the virtual gamepad on `slot` (`0..4`).
+    GamepadDisconnect {
+        slot: u8,
+    },
+    /// Discriminant 45 — Host -> Client: virtual gamepad attachment and driver readiness status.
+    GamepadStatus {
+        slot: u8,
+        connected: bool,
+        #[serde(default)]
+        driver_ready: bool,
+        #[serde(default)]
+        kind: GamepadKind,
+        #[serde(default)]
+        message: String,
+    },
+    /// Discriminant 46 — Host -> Client: dual-motor vibration/rumble command for `slot` (`0..4`).
+    GamepadRumble {
+        slot: u8,
+        large_motor: u8,
+        small_motor: u8,
+        #[serde(default)]
+        duration_ms: u16,
     },
 }
 
@@ -1620,6 +1786,7 @@ mod tests {
             FastInputOp::PointerDelta,
             FastInputOp::Scroll,
             FastInputOp::Stylus,
+            FastInputOp::GamepadState,
         ] {
             let pkt = FastInputPacket {
                 op: op as u8,
@@ -1963,7 +2130,9 @@ mod tests {
             if buf.len() >= FastInputPacket::WIRE_LEN {
                 let arr: [u8; FastInputPacket::WIRE_LEN] =
                     buf[..FastInputPacket::WIRE_LEN].try_into().unwrap();
-                let _ = FastInputPacket::decode(&arr);
+                if let Ok(pkt) = FastInputPacket::decode(&arr) {
+                    let _ = GamepadState::from_fast_packet(&pkt);
+                }
             }
         }
         // Oversized control payload must be rejected cleanly before postcard deserialization
@@ -1972,5 +2141,230 @@ mod tests {
             decode_control(&oversized),
             Err(ProtocolError::MessageTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn gamepad_triggers_buttons_and_state_fast_packet_roundtrip_and_sanitization() {
+        assert_eq!(FastInputOp::GamepadState as u8, 5);
+        assert_eq!(FastInputPacket::WIRE_LEN, 24);
+        assert_eq!(GAMEPAD_MAX_SLOTS, 4);
+        assert_eq!(GAMEPAD_FLAG_SLOT_MASK, 0x03);
+        assert_eq!(GAMEPAD_FLAG_RELIABLE_EDGE, 0x10);
+
+        // All 16 button masks are distinct single-bit flags covering 0xFFFF.
+        let all_btns = [
+            GAMEPAD_BTN_DPAD_UP,
+            GAMEPAD_BTN_DPAD_DOWN,
+            GAMEPAD_BTN_DPAD_LEFT,
+            GAMEPAD_BTN_DPAD_RIGHT,
+            GAMEPAD_BTN_START,
+            GAMEPAD_BTN_BACK,
+            GAMEPAD_BTN_LEFT_THUMB,
+            GAMEPAD_BTN_RIGHT_THUMB,
+            GAMEPAD_BTN_LEFT_SHOULDER,
+            GAMEPAD_BTN_RIGHT_SHOULDER,
+            GAMEPAD_BTN_GUIDE,
+            GAMEPAD_BTN_TOUCHPAD,
+            GAMEPAD_BTN_SOUTH,
+            GAMEPAD_BTN_EAST,
+            GAMEPAD_BTN_WEST,
+            GAMEPAD_BTN_NORTH,
+        ];
+        let mut union = 0u16;
+        for b in all_btns {
+            assert_eq!(b.count_ones(), 1);
+            assert_eq!(union & b, 0);
+            union |= b;
+        }
+        assert_eq!(union, 0xFFFF);
+
+        // Exhaustive 65,536-pair lossless trigger pack/unpack roundtrip
+        for lt in 0u8..=255 {
+            for rt in 0u8..=255 {
+                let packed = pack_gamepad_triggers(lt, rt);
+                assert_eq!(unpack_gamepad_triggers(packed), (lt, rt));
+            }
+        }
+        // Adversarial trigger floats sanitize cleanly
+        assert_eq!(unpack_gamepad_triggers(f32::NAN), (0, 0));
+        assert_eq!(unpack_gamepad_triggers(f32::INFINITY), (0, 0));
+        assert_eq!(unpack_gamepad_triggers(f32::NEG_INFINITY), (0, 0));
+        assert_eq!(unpack_gamepad_triggers(-1.0), (0, 0));
+        assert_eq!(unpack_gamepad_triggers(-0.0), (0, 0));
+        assert_eq!(unpack_gamepad_triggers(999_999.0), (255, 255));
+
+        // Roundtrip valid state with reliable_edge=true and wire encoding
+        let state = GamepadState {
+            slot: 2,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_RIGHT_SHOULDER | GAMEPAD_BTN_DPAD_UP,
+            lx: -0.75,
+            ly: 1.0,
+            rx: 0.5,
+            ry: -0.25,
+            lt: 128,
+            rt: 255,
+        };
+        let pkt = state.to_fast_packet(true);
+        assert_eq!(pkt.op, FastInputOp::GamepadState as u8);
+        assert_eq!(pkt.flags, 2 | GAMEPAD_FLAG_RELIABLE_EDGE);
+        assert_eq!(pkt.aux, state.buttons);
+        let mut wire = [0u8; FastInputPacket::WIRE_LEN];
+        pkt.encode(&mut wire);
+        let wire_pkt = FastInputPacket::decode(&wire).unwrap();
+        assert_eq!(GamepadState::from_fast_packet(&wire_pkt).unwrap(), state);
+
+        // Steady analog packet clears reliable_edge flag
+        let analog_pkt = state.to_fast_packet(false);
+        assert_eq!(analog_pkt.flags, 2);
+        assert_eq!(GamepadState::from_fast_packet(&analog_pkt).unwrap(), state);
+
+        // Sanitization of non-finite / out-of-range axes & slot masking on both encode and decode
+        let dirty = GamepadState {
+            slot: 0xFD, // & 0x03 == 1
+            buttons: GAMEPAD_BTN_TOUCHPAD,
+            lx: f32::NAN,
+            ly: 2.5,
+            rx: f32::NEG_INFINITY,
+            ry: -3.2,
+            lt: 10,
+            rt: 20,
+        };
+        let sanitized_pkt = dirty.to_fast_packet(false);
+        assert_eq!(sanitized_pkt.flags, 1);
+        assert_eq!(sanitized_pkt.f0, 0.0);
+        assert_eq!(sanitized_pkt.f1, 1.0);
+        assert_eq!(sanitized_pkt.f2, 0.0);
+        assert_eq!(sanitized_pkt.f3, -1.0);
+
+        let raw_dirty_pkt = FastInputPacket {
+            op: FastInputOp::GamepadState as u8,
+            flags: 0xFF, // slot -> 3
+            aux: GAMEPAD_BTN_NORTH,
+            f0: f32::INFINITY,
+            f1: -1.5,
+            f2: f32::NAN,
+            f3: 1.5,
+            f4: f32::NAN,
+        };
+        assert_eq!(
+            GamepadState::from_fast_packet(&raw_dirty_pkt).unwrap(),
+            GamepadState {
+                slot: 3,
+                buttons: GAMEPAD_BTN_NORTH,
+                lx: 0.0,
+                ly: -1.0,
+                rx: 0.0,
+                ry: 1.0,
+                lt: 0,
+                rt: 0,
+            }
+        );
+
+        // Non-gamepad op MUST be rejected by from_fast_packet
+        let pointer_pkt = FastInputPacket {
+            op: FastInputOp::PointerMove as u8,
+            flags: 0,
+            aux: 0,
+            f0: 0.5,
+            f1: 0.5,
+            f2: 0.0,
+            f3: 0.0,
+            f4: 0.0,
+        };
+        assert!(matches!(
+            GamepadState::from_fast_packet(&pointer_pkt),
+            Err(ProtocolError::UnknownFastInputOp(1))
+        ));
+    }
+
+    #[test]
+    fn v07_gamepad_trailing_control_variants_roundtrip_and_discriminants() {
+        assert_eq!(
+            serde_json::to_string(&GamepadKind::Xbox360).unwrap(),
+            "\"xbox360\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GamepadKind::DualShock4).unwrap(),
+            "\"dual_shock4\""
+        );
+
+        let msgs = vec![
+            (
+                43u8,
+                ControlMessage::GamepadConnect {
+                    slot: 0,
+                    kind: GamepadKind::DualShock4,
+                    name: "DualSense Wireless Controller".into(),
+                },
+            ),
+            (44u8, ControlMessage::GamepadDisconnect { slot: 0 }),
+            (
+                45u8,
+                ControlMessage::GamepadStatus {
+                    slot: 0,
+                    connected: true,
+                    driver_ready: true,
+                    kind: GamepadKind::Xbox360,
+                    message: String::new(),
+                },
+            ),
+            (
+                46u8,
+                ControlMessage::GamepadRumble {
+                    slot: 0,
+                    large_motor: 200,
+                    small_motor: 90,
+                    duration_ms: 180,
+                },
+            ),
+        ];
+
+        for (expected_discriminant, msg) in msgs {
+            let wire = encode_control(&msg).unwrap();
+            assert_eq!(wire[4], expected_discriminant);
+            assert_eq!(decode_control(&wire[4..]).unwrap(), msg);
+            let json = serde_json::to_string(&msg).unwrap();
+            let reparsed: ControlMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(reparsed, msg);
+        }
+
+        // Legacy/minimal JSON omitting #[serde(default)] fields must populate canonical defaults
+        let min_connect: ControlMessage =
+            serde_json::from_str(r#"{"GamepadConnect":{"slot":1}}"#).unwrap();
+        assert_eq!(
+            min_connect,
+            ControlMessage::GamepadConnect {
+                slot: 1,
+                kind: GamepadKind::Xbox360,
+                name: String::new(),
+            }
+        );
+
+        let min_status: ControlMessage =
+            serde_json::from_str(r#"{"GamepadStatus":{"slot":2,"connected":false}}"#).unwrap();
+        assert_eq!(
+            min_status,
+            ControlMessage::GamepadStatus {
+                slot: 2,
+                connected: false,
+                driver_ready: false,
+                kind: GamepadKind::Xbox360,
+                message: String::new(),
+            }
+        );
+
+        let min_rumble: ControlMessage = serde_json::from_str(
+            r#"{"GamepadRumble":{"slot":0,"large_motor":120,"small_motor":40}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            min_rumble,
+            ControlMessage::GamepadRumble {
+                slot: 0,
+                large_motor: 120,
+                small_motor: 40,
+                duration_ms: 0,
+            }
+        );
     }
 }

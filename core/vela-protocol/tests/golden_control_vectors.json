@@ -1,6 +1,6 @@
 {
-  "schema_version": "0.6.0",
-  "description": "Canonical cross-platform JSON & Postcard golden test vectors for all 43 Vela ControlMessage discriminants (0..=42), all 8 InputEvent variants, and frozen legacy v0.1/v0.3 Postcard wire frames (shared across Rust, Swift, Kotlin, and Windows).",
+  "schema_version": "0.7.0",
+  "description": "Canonical cross-platform JSON & Postcard golden test vectors for all 47 Vela ControlMessage discriminants (0..=46), all 8 InputEvent variants, and frozen legacy v0.1/v0.3 Postcard wire frames (shared across Rust, Swift, Kotlin, and Windows).",
   "vectors": [
     {
       "name": "hello_legacy_without_optional_auth_fields",
@@ -278,6 +278,44 @@
       "name": "display_thumbnails_response",
       "canonical_json": "{\"DisplayThumbnailsResponse\":{\"thumbnails\":[{\"display_id\":\"primary\",\"width\":384,\"height\":216,\"jpeg_base64\":\"/9j/4AAQ\"}]}}",
       "expected_discriminant": 42
+    },
+    {
+      "name": "gamepad_connect_defaults",
+      "legacy_json": "{\"GamepadConnect\":{\"slot\":0}}",
+      "canonical_json": "{\"GamepadConnect\":{\"slot\":0,\"kind\":\"xbox360\",\"name\":\"\"}}",
+      "expected_discriminant": 43
+    },
+    {
+      "name": "gamepad_connect_dualshock4",
+      "canonical_json": "{\"GamepadConnect\":{\"slot\":1,\"kind\":\"dual_shock4\",\"name\":\"DualSense Wireless Controller\"}}",
+      "expected_discriminant": 43
+    },
+    {
+      "name": "gamepad_disconnect",
+      "canonical_json": "{\"GamepadDisconnect\":{\"slot\":1}}",
+      "expected_discriminant": 44
+    },
+    {
+      "name": "gamepad_status_defaults",
+      "legacy_json": "{\"GamepadStatus\":{\"slot\":0,\"connected\":false}}",
+      "canonical_json": "{\"GamepadStatus\":{\"slot\":0,\"connected\":false,\"driver_ready\":false,\"kind\":\"xbox360\",\"message\":\"\"}}",
+      "expected_discriminant": 45
+    },
+    {
+      "name": "gamepad_status_connected_dualshock4",
+      "canonical_json": "{\"GamepadStatus\":{\"slot\":1,\"connected\":true,\"driver_ready\":true,\"kind\":\"dual_shock4\",\"message\":\"ViGEmBus ready\"}}",
+      "expected_discriminant": 45
+    },
+    {
+      "name": "gamepad_rumble_default_duration",
+      "legacy_json": "{\"GamepadRumble\":{\"slot\":0,\"large_motor\":180,\"small_motor\":64}}",
+      "canonical_json": "{\"GamepadRumble\":{\"slot\":0,\"large_motor\":180,\"small_motor\":64,\"duration_ms\":0}}",
+      "expected_discriminant": 46
+    },
+    {
+      "name": "gamepad_rumble_timed",
+      "canonical_json": "{\"GamepadRumble\":{\"slot\":1,\"large_motor\":255,\"small_motor\":128,\"duration_ms\":250}}",
+      "expected_discriminant": 46
     }
   ]
 }

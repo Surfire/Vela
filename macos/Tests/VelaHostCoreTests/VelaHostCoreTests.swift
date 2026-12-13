@@ -4059,13 +4059,14 @@ final class VelaHostCoreTests: XCTestCase {
             .appendingPathComponent("core/vela-protocol/tests/golden_control_vectors.json", isDirectory: false)
         let rawData = try Data(contentsOf: vectorsURL)
         let rootObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+        XCTAssertEqual(rootObj["schema_version"] as? String, "0.7.0")
         let vectors = try XCTUnwrap(rootObj["vectors"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(vectors.count, 39)
+        XCTAssertGreaterThanOrEqual(vectors.count, 61)
 
         // Discriminants that are bidirectional (decoded by BOTH Host `decodeControl` and Client `decodeHostControl`)
         let bidirectionalDiscriminants: Set<Int> = [14, 17, 29, 30, 31, 32]
         // Discriminants that are Host -> Client only
-        let hostOnlyDiscriminants: Set<Int> = [1, 3, 5, 6, 9, 13, 16, 20, 21, 23, 24, 25, 38, 42]
+        let hostOnlyDiscriminants: Set<Int> = [1, 3, 5, 6, 9, 13, 16, 20, 21, 23, 24, 25, 38, 42, 45, 46]
 
         var verifiedVectors = 0
         var seenDiscriminants: Set<Int> = []
@@ -4312,12 +4313,61 @@ final class VelaHostCoreTests: XCTestCase {
                     XCTFail("Expected .displayThumbnailsResponse for \(name)")
                 }
 
+            case "gamepad_connect_defaults":
+                if case let .gamepadConnect(slot, kind, deviceName) = decodedClient {
+                    XCTAssertEqual(slot, 0)
+                    XCTAssertEqual(kind, .xbox360)
+                    XCTAssertEqual(deviceName, "")
+                } else {
+                    XCTFail("Expected .gamepadConnect for \(name)")
+                }
+
+            case "gamepad_connect_dualshock4":
+                if case let .gamepadConnect(slot, kind, deviceName) = decodedClient {
+                    XCTAssertEqual(slot, 1)
+                    XCTAssertEqual(kind, .dualShock4)
+                    XCTAssertEqual(deviceName, "DualSense Wireless Controller")
+                } else {
+                    XCTFail("Expected .gamepadConnect(dualShock4) for \(name)")
+                }
+
+            case "gamepad_disconnect":
+                if case let .gamepadDisconnect(slot) = decodedClient {
+                    XCTAssertEqual(slot, 1)
+                } else {
+                    XCTFail("Expected .gamepadDisconnect(1) for \(name)")
+                }
+
+            case "gamepad_status_defaults":
+                XCTAssertEqual(
+                    decodedHost,
+                    .gamepadStatus(slot: 0, connected: false, driverReady: false, kind: .xbox360, message: "")
+                )
+
+            case "gamepad_status_connected_dualshock4":
+                XCTAssertEqual(
+                    decodedHost,
+                    .gamepadStatus(slot: 1, connected: true, driverReady: true, kind: .dualShock4, message: "ViGEmBus ready")
+                )
+
+            case "gamepad_rumble_default_duration":
+                XCTAssertEqual(
+                    decodedHost,
+                    .gamepadRumble(slot: 0, largeMotor: 180, smallMotor: 64, durationMs: 0)
+                )
+
+            case "gamepad_rumble_timed":
+                XCTAssertEqual(
+                    decodedHost,
+                    .gamepadRumble(slot: 1, largeMotor: 255, smallMotor: 128, durationMs: 250)
+                )
+
             default:
                 break
             }
         }
         XCTAssertEqual(verifiedVectors, vectors.count, "Every vector in golden_control_vectors.json must be decoded with zero silent skips")
-        XCTAssertGreaterThanOrEqual(seenDiscriminants.count, 34)
+        XCTAssertEqual(seenDiscriminants, Set(0...46), "All 47 ControlMessage discriminants (0..=46) must be verified")
 
         let reqRoundtripData = try XCTUnwrap(ProtocolCodec.displayThumbnailsRequestJSON(maxWidth: 384, maxHeight: 240))
         if case let .displayThumbnailsRequest(maxW, maxH) = ProtocolCodec.decodeControl(reqRoundtripData) {
@@ -6695,5 +6745,105 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertFalse(exported.contains("192.168.50."))
         XCTAssertFalse(exported.contains("secretTok"))
         XCTAssertFalse(exported.contains("headerSecret99"))
+    }
+
+    func testV07GamepadCodecRoundtripAndMacOSHonestUnsupportedResponse() throws {
+        // 1. JSON encode/decode roundtrip for all 4 gamepad control messages
+        let connectData = try XCTUnwrap(
+            ProtocolCodec.gamepadConnectJSON(slot: 2, kind: .dualShock4, name: "PS5 DualSense")
+        )
+        if case let .gamepadConnect(slot, kind, name) = ProtocolCodec.decodeControl(connectData) {
+            XCTAssertEqual(slot, 2)
+            XCTAssertEqual(kind, .dualShock4)
+            XCTAssertEqual(name, "PS5 DualSense")
+        } else {
+            XCTFail("Expected .gamepadConnect roundtrip")
+        }
+
+        // Legacy/minimal GamepadConnect defaults to xbox360 + empty name
+        let minConnectData = Data(#"{"GamepadConnect":{"slot":0}}"#.utf8)
+        if case let .gamepadConnect(slot, kind, name) = ProtocolCodec.decodeControl(minConnectData) {
+            XCTAssertEqual(slot, 0)
+            XCTAssertEqual(kind, .xbox360)
+            XCTAssertEqual(name, "")
+        } else {
+            XCTFail("Expected legacy minimal .gamepadConnect defaults")
+        }
+
+        let disconnectData = try XCTUnwrap(ProtocolCodec.gamepadDisconnectJSON(slot: 2))
+        if case let .gamepadDisconnect(slot) = ProtocolCodec.decodeControl(disconnectData) {
+            XCTAssertEqual(slot, 2)
+        } else {
+            XCTFail("Expected .gamepadDisconnect roundtrip")
+        }
+
+        let statusData = try XCTUnwrap(
+            ProtocolCodec.gamepadStatusJSON(
+                slot: 1,
+                connected: true,
+                driverReady: true,
+                kind: .xbox360,
+                message: "ready"
+            )
+        )
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(statusData),
+            .gamepadStatus(slot: 1, connected: true, driverReady: true, kind: .xbox360, message: "ready")
+        )
+
+        let rumbleData = try XCTUnwrap(
+            ProtocolCodec.gamepadRumbleJSON(slot: 3, largeMotor: 210, smallMotor: 95, durationMs: 220)
+        )
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(rumbleData),
+            .gamepadRumble(slot: 3, largeMotor: 210, smallMotor: 95, durationMs: 220)
+        )
+
+        // 2. Binary FastInputPacket op=5 (.gamepadState) 24-byte big-endian roundtrip
+        let gpPacket = FastInputPacket(
+            op: .gamepadState,
+            flags: 0x12, // slot 2 | reliable_edge (0x10)
+            aux: 0x3001, // DPAD_UP | SOUTH | EAST
+            f0: -0.5,
+            f1: 0.75,
+            f2: 0.25,
+            f3: -1.0,
+            f4: 32896.0 // lt=128, rt=128
+        )
+        let gpWire = gpPacket.encode()
+        XCTAssertEqual(gpWire.count, FastInputPacket.wireLength)
+        XCTAssertEqual(gpWire[0], 5)
+        XCTAssertEqual(FastInputPacket.decode(gpWire), gpPacket)
+
+        // 3. macOS HostSessionController responds honestly to GamepadConnect and ignores Disconnect/FastInput
+        final class ControlCapture: @unchecked Sendable {
+            let lock = NSLock()
+            var sent: [Data] = []
+        }
+        let capture = ControlCapture()
+        let controller = HostSessionController()
+        controller.onControlSentForTest = { data in
+            capture.lock.withLock { capture.sent.append(data) }
+        }
+
+        controller.testProcessControlSync(.gamepadConnect(slot: 1, kind: .dualShock4, name: "DualSense"))
+        let sentAfterConnect = capture.lock.withLock { capture.sent }
+        XCTAssertEqual(sentAfterConnect.count, 1)
+        XCTAssertEqual(
+            ProtocolCodec.decodeHostControl(sentAfterConnect[0]),
+            .gamepadStatus(
+                slot: 1,
+                connected: false,
+                driverReady: false,
+                kind: .dualShock4,
+                message: "macOS 系统限制暂不支持原生虚拟手柄，请连接 Windows 主机使用手柄串流"
+            )
+        )
+
+        // GamepadDisconnect and FastInputOp::GamepadState are ignored cleanly with zero crash / extra traffic
+        capture.lock.withLock { capture.sent.removeAll() }
+        controller.testProcessControlSync(.gamepadDisconnect(slot: 1))
+        controller.testHandleFastInputSync(gpWire)
+        XCTAssertTrue(capture.lock.withLock { capture.sent.isEmpty })
     }
 }
