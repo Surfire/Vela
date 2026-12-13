@@ -58,7 +58,7 @@ use bytes::Bytes;
 use input_worker::{SessionInputState, elapsed_ms, spawn_fast_input_task};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -903,6 +903,7 @@ struct ActiveVideoHandles {
     shared_ctrl: Arc<Mutex<Option<Arc<CaptureControl>>>>,
     latest_video_ids: Arc<AtomicU64>,
     video_paused_flag: Arc<AtomicBool>,
+    display_scale: Arc<AtomicU8>,
 }
 
 impl ActiveVideoHandles {
@@ -915,7 +916,13 @@ impl ActiveVideoHandles {
             shared_ctrl: Arc::new(Mutex::new(None)),
             latest_video_ids: Arc::new(AtomicU64::new(0)),
             video_paused_flag,
+            display_scale: Arc::new(AtomicU8::new(1)),
         }
+    }
+
+    fn set_display_scale(&self, scale: u8) {
+        self.display_scale
+            .store(scale.clamp(1, 3), Ordering::Release);
     }
 
     fn sync_live_control(&mut self, fps: u8, hide_cursor: bool) {
@@ -946,19 +953,26 @@ impl ActiveVideoHandles {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn restart(
         &mut self,
         session: &Arc<VelaSession>,
         platform: &Arc<dyn HostPlatform>,
         req: VideoSessionRequest,
+        display_scale: u8,
+        color_profile: CaptureColorProfile,
         telemetry: Option<Arc<SessionTelemetry>>,
         abr: Arc<Mutex<AbrController>>,
         latest_abr: Arc<Mutex<AbrAction>>,
     ) {
         self.stop().await;
+        self.set_display_scale(display_scale);
         let (base_gop, base_frame) =
             unpack_video_ids(self.latest_video_ids.load(Ordering::Acquire));
         let sig = ActiveCaptureSignature::from_request(&req);
+        let mut last_sent_dims = (req.width, req.height);
+        let (color_primaries_v, color_transfer_v) =
+            display_color_metadata_for_profile(color_profile);
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
         let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
@@ -980,10 +994,47 @@ impl ActiveVideoHandles {
             let ctrl_v = Arc::clone(&started.control);
             let ids_v = Arc::clone(&self.latest_video_ids);
             let paused_v = Arc::clone(&self.video_paused_flag);
+            let scale_v = Arc::clone(&self.display_scale);
             self.video_pump = Some(tokio::spawn(async move {
                 while let Some(mut frame) = v_rx.recv().await {
                     if paused_v.load(Ordering::Acquire) {
                         continue;
+                    }
+                    let frame_dims = (frame.header.width, frame.header.height);
+                    if frame_dims != last_sent_dims && frame_dims.0 >= 2 && frame_dims.1 >= 2 {
+                        let prev_dims = last_sent_dims;
+                        last_sent_dims = frame_dims;
+                        let orientation = if frame_dims.0 >= frame_dims.1 {
+                            Orientation::Landscape
+                        } else {
+                            Orientation::Portrait
+                        };
+                        let scale = scale_v.load(Ordering::Acquire).clamp(1, 3);
+                        info!(
+                            "Passive capture dimension change detected: {}x{} -> {}x{} ({:?}, scale={}x); sending DisplayChanged",
+                            prev_dims.0,
+                            prev_dims.1,
+                            frame_dims.0,
+                            frame_dims.1,
+                            orientation,
+                            scale
+                        );
+                        if let Err(err) = sess_v
+                            .send_control(&ControlMessage::DisplayChanged {
+                                width: frame_dims.0,
+                                height: frame_dims.1,
+                                scale,
+                                orientation,
+                                color_primaries: color_primaries_v.clone(),
+                                color_transfer: color_transfer_v.clone(),
+                            })
+                            .await
+                        {
+                            warn!(
+                                "Video frame pump stopped on passive DisplayChanged send error: {err}"
+                            );
+                            break;
+                        }
                     }
                     frame.header.gop_id = frame.header.gop_id.saturating_add(base_gop);
                     frame.header.frame_id = frame.header.frame_id.saturating_add(base_frame);
@@ -1917,6 +1968,8 @@ async fn handle_session_with_options(
                                 &session,
                                 &platform,
                                 req,
+                                resolved_scale,
+                                resolved_profile,
                                 telemetry.clone(),
                                 Arc::clone(&abr),
                                 Arc::clone(&latest_abr),
@@ -2023,6 +2076,8 @@ async fn handle_session_with_options(
                                         &session,
                                         &platform,
                                         req,
+                                        current_enc_scale,
+                                        new_profile,
                                         telemetry.clone(),
                                         Arc::clone(&abr),
                                         Arc::clone(&latest_abr),
@@ -2208,6 +2263,17 @@ async fn handle_session_with_options(
                                 .unwrap_or_else(|e| e.into_inner())
                                 .target_bitrate_kbps
                                 .max(2_000);
+                            let eff_color = effective_video_color_mode(
+                                current_color_mode,
+                                client_supports_hevc_10bit,
+                            );
+                            let desktop_is_hdr =
+                                platform.is_active_display_hdr(active_device_name.as_deref());
+                            let profile = resolve_capture_color_profile(
+                                current_codec,
+                                eff_color,
+                                desktop_is_hdr,
+                            );
                             let req = VideoSessionRequest {
                                 width: current_enc_width,
                                 height: current_enc_height,
@@ -2215,10 +2281,7 @@ async fn handle_session_with_options(
                                 bitrate_kbps: target_kbps,
                                 codec: current_codec,
                                 hide_cursor: client_cursor_enabled,
-                                color_mode: effective_video_color_mode(
-                                    current_color_mode,
-                                    client_supports_hevc_10bit,
-                                ),
+                                color_mode: eff_color,
                                 target_device_name: active_device_name.clone(),
                             };
                             video_handles
@@ -2226,6 +2289,8 @@ async fn handle_session_with_options(
                                     &session,
                                     &platform,
                                     req,
+                                    current_enc_scale,
+                                    profile,
                                     telemetry.clone(),
                                     Arc::clone(&abr),
                                     Arc::clone(&latest_abr),
@@ -2311,6 +2376,8 @@ async fn handle_session_with_options(
                                         &session,
                                         &platform,
                                         req,
+                                        current_enc_scale,
+                                        profile,
                                         telemetry.clone(),
                                         Arc::clone(&abr),
                                         Arc::clone(&latest_abr),
@@ -2589,6 +2656,7 @@ async fn handle_session_with_options(
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
                         current_enc_scale = resolved_scale;
+                        video_handles.set_display_scale(resolved_scale);
                         current_enc_orientation = resolved_orientation;
                         active_device_name = resolved_dev;
                         active_display_id = eid;
@@ -2648,6 +2716,8 @@ async fn handle_session_with_options(
                                             &session,
                                             &platform,
                                             req,
+                                            resolved_scale,
+                                            profile,
                                             telemetry.clone(),
                                             Arc::clone(&abr),
                                             Arc::clone(&latest_abr),
@@ -2721,6 +2791,7 @@ async fn handle_session_with_options(
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
                         current_enc_scale = resolved_scale;
+                        video_handles.set_display_scale(resolved_scale);
                         current_enc_orientation = resolved_orientation;
                         active_device_name = resolved_dev;
                         active_target_is_virtual = is_actually_virtual;
@@ -2811,6 +2882,8 @@ async fn handle_session_with_options(
                                     &session,
                                     &platform,
                                     req,
+                                    resolved_scale,
+                                    profile,
                                     telemetry.clone(),
                                     Arc::clone(&abr),
                                     Arc::clone(&latest_abr),
@@ -3034,6 +3107,8 @@ async fn handle_session_with_options(
                                 &session,
                                 &platform,
                                 req,
+                                current_enc_scale,
+                                profile,
                                 telemetry.clone(),
                                 Arc::clone(&abr),
                                 Arc::clone(&latest_abr),
@@ -3081,6 +3156,13 @@ async fn handle_session_with_options(
                                     current_color_mode,
                                     client_supports_hevc_10bit,
                                 );
+                                let desktop_is_hdr =
+                                    platform.is_active_display_hdr(active_device_name.as_deref());
+                                let profile = resolve_capture_color_profile(
+                                    current_codec,
+                                    effective_color,
+                                    desktop_is_hdr,
+                                );
                                 let req = VideoSessionRequest {
                                     width: current_enc_width,
                                     height: current_enc_height,
@@ -3096,6 +3178,8 @@ async fn handle_session_with_options(
                                         &session,
                                         &platform,
                                         req,
+                                        current_enc_scale,
+                                        profile,
                                         telemetry.clone(),
                                         Arc::clone(&abr),
                                         Arc::clone(&latest_abr),
@@ -3357,6 +3441,8 @@ mod tests {
         gdi_lock_captures: AtomicUsize,
         emit_synthetic_still: AtomicBool,
         emit_keyframes_on_resume: AtomicBool,
+        retain_video_tx: AtomicBool,
+        retained_video_tx: Mutex<Option<mpsc::Sender<EncodedVideoFrame>>>,
         display_thumb_delay_ms: AtomicU64,
         window_thumb_delay_ms: AtomicU64,
         display_thumb_in_flight: AtomicUsize,
@@ -3427,6 +3513,8 @@ mod tests {
                 gdi_lock_captures: AtomicUsize::new(0),
                 emit_synthetic_still: AtomicBool::new(false),
                 emit_keyframes_on_resume: AtomicBool::new(false),
+                retain_video_tx: AtomicBool::new(false),
+                retained_video_tx: Mutex::new(None),
                 display_thumb_delay_ms: AtomicU64::new(0),
                 window_thumb_delay_ms: AtomicU64::new(0),
                 display_thumb_in_flight: AtomicUsize::new(0),
@@ -3627,6 +3715,9 @@ mod tests {
             self.video_requests.lock().unwrap().push(req.clone());
             let ctrl = CaptureControl::new(req.fps, req.bitrate_kbps, req.hide_cursor);
             *self.video_control.lock().unwrap() = Some(Arc::clone(&ctrl));
+            if self.retain_video_tx.load(Ordering::SeqCst) {
+                *self.retained_video_tx.lock().unwrap() = Some(video_tx.clone());
+            }
             let _ = video_tx.try_send(EncodedVideoFrame {
                 header: VideoFrameHeader {
                     gop_id: 1,
@@ -7402,5 +7493,181 @@ mod tests {
         client2.close();
         server.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_task).await;
+    }
+
+    #[tokio::test]
+    async fn passive_capture_dimension_change_emits_display_changed_automatically() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        platform.retain_video_tx.store(true, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "PassiveResizeTablet".into(),
+                width: 2960,
+                height: 1664,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        // Drain HelloAck, HostCapabilities, HostDisplaysUpdate, ScreenLockState.
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+        // Receive initial 2960x1664 landscape frame; must NOT emit a redundant DisplayChanged.
+        let initial_media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("initial media timeout")
+            .expect("initial media");
+        assert!(matches!(
+            initial_media,
+            ReceivedMedia::Video { header, .. } if (header.width, header.height) == (2960, 1664)
+        ));
+
+        let v_tx = platform
+            .retained_video_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("retained video_tx");
+
+        // 1. Simulate Windows Display Settings rotation (`2960x1664` -> `1664x2960`):
+        //    CapturePipeline recycles DXGI and emits a portrait frame -> video_pump MUST
+        //    automatically send `ControlMessage::DisplayChanged` matching `(1664, 2960, Portrait)`.
+        v_tx.send(EncodedVideoFrame {
+            header: VideoFrameHeader {
+                gop_id: 2,
+                frame_id: 2,
+                pts_us: 16_000,
+                width: 1664,
+                height: 2960,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            },
+            payload: Bytes::from_static(b"\x00\x00\x00\x01\x65portrait-idr"),
+            encode_us: 2_500,
+        })
+        .await
+        .unwrap();
+
+        let changed_portrait = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("passive portrait DisplayChanged timeout")
+            .expect("passive portrait DisplayChanged");
+        assert_eq!(
+            changed_portrait,
+            ControlMessage::DisplayChanged {
+                width: 1664,
+                height: 2960,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                color_primaries: Some("bt709".to_string()),
+                color_transfer: Some("sdr".to_string()),
+            }
+        );
+        let portrait_media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("portrait media timeout")
+            .expect("portrait media");
+        assert!(matches!(
+            portrait_media,
+            ReceivedMedia::Video { header, .. } if (header.width, header.height) == (1664, 2960)
+        ));
+
+        // 2. Subsequent steady-state frame at the same `1664x2960` dimensions MUST NOT emit a
+        //    duplicate DisplayChanged (verify via Ping -> Pong).
+        v_tx.send(EncodedVideoFrame {
+            header: VideoFrameHeader {
+                gop_id: 2,
+                frame_id: 3,
+                pts_us: 32_000,
+                width: 1664,
+                height: 2960,
+                codec: VideoCodec::Hevc,
+                flags: 0,
+            },
+            payload: Bytes::from_static(b"\x00\x00\x00\x01\x01portrait-p"),
+            encode_us: 1_200,
+        })
+        .await
+        .unwrap();
+        let portrait_p_media = tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("portrait P-frame timeout")
+            .expect("portrait P-frame");
+        assert!(matches!(
+            portrait_p_media,
+            ReceivedMedia::Video { header, .. } if (header.width, header.height) == (1664, 2960)
+        ));
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 99_000 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::Pong { ts_us: 99_000, .. }
+        ));
+
+        // 3. Rotating back to landscape (`1664x2960` -> `2960x1664`) emits Landscape DisplayChanged.
+        v_tx.send(EncodedVideoFrame {
+            header: VideoFrameHeader {
+                gop_id: 3,
+                frame_id: 4,
+                pts_us: 48_000,
+                width: 2960,
+                height: 1664,
+                codec: VideoCodec::Hevc,
+                flags: VIDEO_FLAG_KEYFRAME,
+            },
+            payload: Bytes::from_static(b"\x00\x00\x00\x01\x65landscape-idr"),
+            encode_us: 2_400,
+        })
+        .await
+        .unwrap();
+        let changed_landscape = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("passive landscape DisplayChanged timeout")
+            .expect("passive landscape DisplayChanged");
+        assert_eq!(
+            changed_landscape,
+            ControlMessage::DisplayChanged {
+                width: 2960,
+                height: 1664,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                color_primaries: Some("bt709".to_string()),
+                color_transfer: Some("sdr".to_string()),
+            }
+        );
+
+        drop(v_tx);
+        *platform.retained_video_tx.lock().unwrap() = None;
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
     }
 }

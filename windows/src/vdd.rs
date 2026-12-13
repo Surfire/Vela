@@ -20,9 +20,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(windows)]
-use tracing::info;
-use tracing::warn;
+use tracing::{info, warn};
 use vela_protocol::Orientation;
 
 /// Official SudoMaker SudoVDA releases page surfaced in guided installer UI.
@@ -606,6 +604,93 @@ where
     Some(status)
 }
 
+/// Prunes recovery snapshot entries at `path` whose display adapter device name no longer exists
+/// in Windows display adapter enumeration (e.g. vanished ghost `\\.\DISPLAY15` entries left behind
+/// after an IddCx/MTT VDD device restart), while strictly preserving `exclude_device` and every
+/// device whose adapter still exists (including detached physical or virtual monitors).
+///
+/// Returns the list of pruned device names.
+pub fn prune_missing_device_snapshots_at<FExists>(
+    path: &Path,
+    exclude_device: Option<&str>,
+    mut device_exists: FExists,
+) -> Vec<String>
+where
+    FExists: FnMut(&str) -> bool,
+{
+    let snapshots = load_recovery_snapshots_from(path);
+    if snapshots.is_empty() {
+        return Vec::new();
+    }
+    let excluded_key = exclude_device.map(normalize_device_key);
+    let mut kept = BTreeMap::new();
+    let mut pruned = Vec::new();
+
+    for (key, snap) in snapshots {
+        if excluded_key.as_deref() == Some(key.as_str()) || device_exists(&snap.device_name) {
+            kept.insert(key, snap);
+        } else {
+            info!(
+                "Pruning vanished ghost display recovery snapshot for '{}' (device no longer present in display adapter enumeration)",
+                snap.device_name
+            );
+            pruned.push(snap.device_name);
+        }
+    }
+
+    if !pruned.is_empty()
+        && let Err(err) = save_recovery_snapshots_to(path, &kept)
+    {
+        warn!(
+            "Failed to persist pruned VDD recovery snapshot store to {}: {err:#}",
+            path.display()
+        );
+    }
+
+    pruned
+}
+
+/// Runs orphaned recovery across all non-excluded devices in `path` and, if any entry failed or
+/// only partially restored, prunes entries whose display adapter no longer exists at all in
+/// Windows adapter enumeration (`!device_exists(name)`).
+///
+/// Existing-but-detached adapters (`device_exists == true`) and `exclude_device` are NEVER pruned.
+pub fn recover_orphaned_snapshots_at_with_ops_and_prune_excluding<FMode, FDpi, FExists>(
+    path: &Path,
+    exclude_device: Option<&str>,
+    restore_mode: FMode,
+    restore_dpi: FDpi,
+    device_exists: FExists,
+) -> Option<SnapshotRestoreStatus>
+where
+    FMode: FnMut(&DisplaySnapshot) -> Result<(), i32>,
+    FDpi: FnMut(&DisplaySnapshot, i32) -> bool,
+    FExists: FnMut(&str) -> bool,
+{
+    let status = recover_orphaned_snapshots_at_with_ops_excluding(
+        path,
+        exclude_device,
+        restore_mode,
+        restore_dpi,
+    )?;
+    if matches!(
+        status,
+        SnapshotRestoreStatus::Failed | SnapshotRestoreStatus::Partial { .. }
+    ) {
+        let pruned = prune_missing_device_snapshots_at(path, exclude_device, device_exists);
+        if !pruned.is_empty() {
+            let excluded_key = exclude_device.map(normalize_device_key);
+            let has_other_pending = load_recovery_snapshots_from(path).iter().any(|(k, snap)| {
+                excluded_key.as_deref() != Some(k.as_str()) && snap.has_pending_restore()
+            });
+            if !has_other_pending {
+                return Some(SnapshotRestoreStatus::Complete);
+            }
+        }
+    }
+    Some(status)
+}
+
 /// Checks for orphaned pre-session `DisplaySnapshot` entries at `path` and executes recovery using
 /// the provided restore callbacks, returning `None` if no snapshots exist.
 pub fn recover_orphaned_snapshot_at_with_ops<FMode, FDpi>(
@@ -620,14 +705,27 @@ where
     recover_orphaned_snapshots_at_with_ops_excluding(path, None, restore_mode, restore_dpi)
 }
 
+fn device_exists_in_display_adapters(device_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::device_exists_in_display_adapters_win32(device_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        true
+    }
+}
+
 /// Checks for orphaned pre-session `DisplaySnapshot` entries persisted before an unclean exit /
 /// crash or a previous partial/failed restore, skipping `exclude_device` if provided, and removes
-/// each recovered device entry ONLY upon complete success.
+/// each recovered device entry ONLY upon complete success (or prunes permanently vanished ghost
+/// adapters that no longer exist at all in Windows adapter enumeration).
 pub fn recover_orphaned_snapshot_detailed_excluding(
     exclude_device: Option<&str>,
 ) -> Option<SnapshotRestoreStatus> {
     let path = config::vdd_recovery_snapshot_path(crate::service::is_running_as_system());
-    recover_orphaned_snapshots_at_with_ops_excluding(
+    recover_orphaned_snapshots_at_with_ops_and_prune_excluding(
         &path,
         exclude_device,
         |snap| {
@@ -675,6 +773,7 @@ pub fn recover_orphaned_snapshot_detailed_excluding(
                 true
             }
         },
+        device_exists_in_display_adapters,
     )
 }
 
@@ -871,7 +970,49 @@ pub fn normalize_refresh_hz(hz: u16) -> u16 {
     if hz == 0 { 60 } else { hz.clamp(30, 240) }
 }
 
-/// Computes the virtual monitor's top-left desktop origin `(x, y)` relative to the primary display.
+/// Computes the union desktop bounding rectangle `(left, top, width, height)` over all active
+/// non-virtual (physical) monitors in `monitors`.
+///
+/// Multi-physical-monitor hosts (e.g. `DISPLAY1 (0, 0, 2560x1440)` + `DISPLAY2 (2560, 0, 2560x1440)`)
+/// must anchor virtual display placement against this union bounding box rather than only the
+/// primary monitor; otherwise `DisplayPlacement::Right` computes `(2560, 0)` and overlaps
+/// `DISPLAY2`, failing GDI re-attach with `DISP_CHANGE_BADMODE (-2)` or teleporting the VDD on
+/// top of a physical monitor during rotation.
+///
+/// Falls back to the primary monitor's bounds if all enumerated monitors are virtual, or `None`
+/// if `monitors` is empty.
+pub fn compute_physical_desktop_bounds(
+    monitors: &[MonitorDescriptor],
+) -> Option<(i32, i32, i32, i32)> {
+    let mut physical = monitors.iter().filter(|m| !m.is_virtual).peekable();
+    if physical.peek().is_some() {
+        let mut min_left = i32::MAX;
+        let mut min_top = i32::MAX;
+        let mut max_right = i32::MIN;
+        let mut max_bottom = i32::MIN;
+        for m in physical {
+            let right = m.left.saturating_add(i32::from(m.width).max(1));
+            let bottom = m.top.saturating_add(i32::from(m.height).max(1));
+            min_left = min_left.min(m.left);
+            min_top = min_top.min(m.top);
+            max_right = max_right.max(right);
+            max_bottom = max_bottom.max(bottom);
+        }
+        let width = max_right.saturating_sub(min_left).max(1);
+        let height = max_bottom.saturating_sub(min_top).max(1);
+        return Some((min_left, min_top, width, height));
+    }
+    find_primary_monitor(monitors).map(|p| {
+        (
+            p.left,
+            p.top,
+            i32::from(p.width).max(1),
+            i32::from(p.height).max(1),
+        )
+    })
+}
+
+/// Computes the virtual monitor's top-left desktop origin `(x, y)` relative to the desktop bounds.
 ///
 /// `main_bounds` is `(left, top, width, height)`:
 /// - `DisplayPlacement::Corner`: `(main_right, main_bottom)` — non-overlapping diagonal corner
@@ -1404,10 +1545,7 @@ impl VirtualDisplayManager {
             None => (norm.width, norm.height, norm.refresh_hz),
         };
 
-        let main_bounds = primary
-            .as_ref()
-            .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
-            .unwrap_or((0, 0, 1920, 1080));
+        let main_bounds = compute_physical_desktop_bounds(monitors).unwrap_or((0, 0, 1920, 1080));
         let (pos_x, pos_y) = if is_virtual {
             compute_virtual_placement_origin(main_bounds, applied_w, applied_h, norm.placement)
         } else {
@@ -1914,10 +2052,8 @@ impl VirtualDisplayManager {
         //    wait up to 1500ms for `enumerate_monitors()` to observe the active virtual display.
         if virtual_mon.is_none() && driver.is_available() {
             let preferred_dev = self.last_detached_virtual_device();
-            let main_bounds = primary
-                .as_ref()
-                .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
-                .unwrap_or((0, 0, 1920, 1080));
+            let main_bounds =
+                compute_physical_desktop_bounds(&monitors).unwrap_or((0, 0, 1920, 1080));
 
             if let Some(detached_dev) =
                 windows_impl::find_detached_virtual_device_win32(preferred_dev.as_deref())
@@ -2122,10 +2258,7 @@ impl VirtualDisplayManager {
             ),
         };
 
-        let main_bounds = primary
-            .as_ref()
-            .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
-            .unwrap_or((0, 0, 1920, 1080));
+        let main_bounds = compute_physical_desktop_bounds(&monitors).unwrap_or((0, 0, 1920, 1080));
         let (pos_x, pos_y) = if is_virtual {
             compute_virtual_placement_origin(main_bounds, req_w, req_h, norm.placement)
         } else {
@@ -2692,6 +2825,38 @@ mod windows_impl {
             device_name, width, height, refresh_hz, orientation_raw
         );
         Ok(())
+    }
+
+    /// Returns `true` if `device_name` (e.g. `\\.\DISPLAY15`) currently exists in Windows display
+    /// adapter enumeration — regardless of whether the adapter is attached to the desktop or
+    /// detached/inactive.
+    ///
+    /// Fails closed (`true`) if `EnumDisplayDevicesW` returns zero adapters (e.g. Session 0 or a
+    /// transient GPU driver reset) so valid recovery snapshots are never mistakenly pruned.
+    pub fn device_exists_in_display_adapters_win32(device_name: &str) -> bool {
+        let needle = device_name.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let mut enumerated_any = false;
+        let mut idx = 0u32;
+        while idx < 256 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() };
+            if !ok {
+                break;
+            }
+            enumerated_any = true;
+            idx += 1;
+            let dev_name = utf16_z_to_string(&dd.DeviceName);
+            if dev_name.eq_ignore_ascii_case(needle) {
+                return true;
+            }
+        }
+        !enumerated_any
     }
 
     /// Scans `EnumDisplayDevicesW` for an inactive/detached virtual display adapter whose
@@ -4467,5 +4632,230 @@ mod tests {
         // Final session disconnect: allow_detach = true consumes `detach_candidate_device`.
         let _ = mgr.restore_and_release_with_detach(true);
         assert!(mgr.state.lock().unwrap().detach_candidate_device.is_none());
+    }
+
+    #[test]
+    fn physical_desktop_bounds_unions_dual_and_left_of_primary_monitors_and_avoids_overlap() {
+        let primary_2k = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            adapter_string: "NVIDIA GeForce RTX 4080".to_string(),
+            is_primary: true,
+            is_virtual: false,
+            left: 0,
+            top: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1,
+            refresh_hz: 144,
+        };
+        let secondary_right = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".to_string(),
+            adapter_string: "NVIDIA GeForce RTX 4080".to_string(),
+            is_primary: false,
+            is_virtual: false,
+            left: 2560,
+            top: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1,
+            refresh_hz: 144,
+        };
+        let vdd = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY50".to_string(),
+            adapter_string: "Virtual Display Driver".to_string(),
+            is_primary: false,
+            is_virtual: true,
+            left: 5120,
+            top: 0,
+            width: 2960,
+            height: 1664,
+            scale: 2,
+            refresh_hz: 120,
+        };
+
+        // 1. Dual side-by-side physical monitors (DISPLAY1 + DISPLAY2) plus active VDD:
+        //    union bounds must span [0..5120, 0..1440] and ignore the virtual monitor itself.
+        let dual_right = vec![primary_2k.clone(), secondary_right.clone(), vdd.clone()];
+        let bounds_dual = compute_physical_desktop_bounds(&dual_right).expect("dual union bounds");
+        assert_eq!(bounds_dual, (0, 0, 5120, 1440));
+        assert_eq!(
+            compute_virtual_placement_origin(bounds_dual, 1664, 2960, DisplayPlacement::Right),
+            (5120, 0)
+        );
+        assert_eq!(
+            compute_virtual_placement_origin(bounds_dual, 1664, 2960, DisplayPlacement::Left),
+            (-1664, 0)
+        );
+        assert_eq!(
+            compute_virtual_placement_origin(bounds_dual, 1664, 2960, DisplayPlacement::Corner),
+            (5120, 1440)
+        );
+
+        // 2. Left-of-primary secondary physical monitor (-1920, 0, 1920x1080) + primary (0, 0, 2560x1440):
+        //    union bounds must span [-1920..2560, 0..1440] (width = 4480, height = 1440).
+        let secondary_left = MonitorDescriptor {
+            device_name: r"\\.\DISPLAY2".to_string(),
+            adapter_string: "NVIDIA GeForce RTX 4080".to_string(),
+            is_primary: false,
+            is_virtual: false,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            refresh_hz: 60,
+        };
+        let dual_left = vec![secondary_left, primary_2k.clone()];
+        let bounds_left = compute_physical_desktop_bounds(&dual_left).expect("left union bounds");
+        assert_eq!(bounds_left, (-1920, 0, 4480, 1440));
+        assert_eq!(
+            compute_virtual_placement_origin(bounds_left, 1664, 2960, DisplayPlacement::Left),
+            (-1920 - 1664, 0)
+        );
+        assert_eq!(
+            compute_virtual_placement_origin(bounds_left, 1664, 2960, DisplayPlacement::Right),
+            (2560, 0)
+        );
+
+        // 3. Fallback when all monitors are virtual: falls back to primary virtual monitor bounds;
+        //    empty slice returns None.
+        let primary_vdd = MonitorDescriptor {
+            is_primary: true,
+            left: 100,
+            top: 50,
+            width: 1920,
+            height: 1080,
+            ..vdd.clone()
+        };
+        assert_eq!(
+            compute_physical_desktop_bounds(std::slice::from_ref(&primary_vdd)),
+            Some((100, 50, 1920, 1080))
+        );
+        assert_eq!(compute_physical_desktop_bounds(&[]), None);
+
+        // 4. End-to-end simulated dual-monitor ensure_display_simulated: rotating VDD to portrait
+        //    with DisplayPlacement::Right MUST place VDD at (5120, 0), never overlapping DISPLAY2!
+        let mgr = VirtualDisplayManager::new();
+        let portrait_spec = VirtualDisplaySpec {
+            width: 1664,
+            height: 2960,
+            refresh_hz: 120,
+            scale: 2,
+            orientation: Orientation::Portrait,
+            placement: DisplayPlacement::Right,
+        };
+        let res = mgr.ensure_display_simulated(portrait_spec, &dual_right, &[]);
+        match res {
+            VirtualDisplayResult::VirtualActive(active) => {
+                assert_eq!((active.monitor.left, active.monitor.top), (5120, 0));
+                assert_eq!((active.monitor.width, active.monitor.height), (1664, 2960));
+                let disp2_right = secondary_right.left + i32::from(secondary_right.width);
+                assert!(
+                    active.monitor.left >= disp2_right,
+                    "VDD left ({}) must not overlap DISPLAY2 right edge ({})",
+                    active.monitor.left,
+                    disp2_right
+                );
+            }
+            other => panic!("expected VirtualActive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prunes_vanished_ghost_display_snapshots_while_preserving_detached_and_excluded_devices() {
+        let dir = std::env::temp_dir().join(format!(
+            "vela-vdd-prune-ghosts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vdd-recovery-snapshot.json");
+
+        let make_snap = |dev: &str| DisplaySnapshot {
+            device_name: dev.to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            pos_x: 5120,
+            pos_y: 0,
+            orientation_raw: DMDO_DEFAULT_RAW,
+            dpi_scale_rel: Some(0),
+            pending_mode_restore: true,
+            pending_dpi_restore: true,
+        };
+
+        // 1. Store vanished ghost DISPLAY15, existing-but-detached DISPLAY47, and excluded active DISPLAY50.
+        let ghost_15 = make_snap(r"\\.\DISPLAY15");
+        let detached_47 = make_snap(r"\\.\DISPLAY47");
+        let active_50 = make_snap(r"\\.\DISPLAY50");
+        save_recovery_snapshot_to(&path, &ghost_15).unwrap();
+        save_recovery_snapshot_to(&path, &detached_47).unwrap();
+        save_recovery_snapshot_to(&path, &active_50).unwrap();
+
+        // Recovery fails for both non-excluded devices; adapter table still contains DISPLAY47 (detached),
+        // does NOT contain ghost DISPLAY15, and DISPLAY50 is excluded (must NEVER be pruned!).
+        let status = recover_orphaned_snapshots_at_with_ops_and_prune_excluding(
+            &path,
+            Some(r"\\.\display50"),
+            |_| Err(-1),
+            |_, _| false,
+            |dev| dev.eq_ignore_ascii_case(r"\\.\DISPLAY47"),
+        );
+        assert_eq!(
+            status,
+            Some(SnapshotRestoreStatus::Failed),
+            "existing detached DISPLAY47 remains pending so overall status stays Failed"
+        );
+        let remaining = load_recovery_snapshots_from(&path);
+        assert!(
+            !remaining.contains_key(r"\\.\DISPLAY15"),
+            "vanished ghost DISPLAY15 must be pruned on failed recovery"
+        );
+        assert_eq!(
+            remaining.get(r"\\.\DISPLAY47"),
+            Some(&detached_47),
+            "existing-but-detached DISPLAY47 must retain its snapshot on failure"
+        );
+        assert_eq!(
+            remaining.get(r"\\.\DISPLAY50"),
+            Some(&active_50),
+            "excluded active DISPLAY50 must NEVER be pruned"
+        );
+
+        // 2. Direct prune helper preserves detached existing device & excluded device, prunes vanished ghost.
+        let ghost_26 = make_snap(r"\\.\DISPLAY26");
+        save_recovery_snapshot_to(&path, &ghost_26).unwrap();
+        let pruned = prune_missing_device_snapshots_at(&path, Some(r"\\.\DISPLAY50"), |dev| {
+            dev.eq_ignore_ascii_case(r"\\.\DISPLAY47")
+        });
+        assert_eq!(pruned, vec![r"\\.\DISPLAY26".to_string()]);
+        let after_direct = load_recovery_snapshots_from(&path);
+        assert_eq!(after_direct.len(), 2);
+        assert!(after_direct.contains_key(r"\\.\DISPLAY47"));
+        assert!(after_direct.contains_key(r"\\.\DISPLAY50"));
+
+        // 3. When ONLY vanished ghosts remain (no existing detached devices), recovery prunes them
+        //    cleanly, deletes the snapshot file, and returns Complete.
+        clear_recovery_snapshot_at(&path);
+        save_recovery_snapshot_to(&path, &ghost_15).unwrap();
+        save_recovery_snapshot_to(&path, &ghost_26).unwrap();
+        let all_ghosts_status = recover_orphaned_snapshots_at_with_ops_and_prune_excluding(
+            &path,
+            None,
+            |_| Err(-1),
+            |_, _| false,
+            |_| false,
+        );
+        assert_eq!(all_ghosts_status, Some(SnapshotRestoreStatus::Complete));
+        assert!(
+            !path.exists(),
+            "recovery snapshot file must be removed once all vanished ghosts are pruned"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
