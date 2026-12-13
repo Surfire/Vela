@@ -95,6 +95,8 @@ pub fn preferred_hardened_owner_sid(is_system: bool) -> HardenedOwnerSid {
 /// can be safely trusted and hardened without accepting attacker-preplanted files or junctions.
 ///
 /// - Rejects any reparse point / symlink on the directory itself or any direct child entry.
+/// - Fails closed when `child_entries` is `None` (directory could not be enumerated, e.g., hostile
+///   deny-read DACL hiding pre-planted files).
 /// - Rejects any pre-existing child entry whose Owner SID is neither `SYSTEM` nor `Administrators`.
 /// - Rejects a non-empty directory whose own Owner SID is untrusted (an empty pre-created dir may
 ///   still have ownership forcibly transferred to `SYSTEM`/`Administrators` and its DACL locked).
@@ -102,7 +104,7 @@ pub fn evaluate_program_data_dir_trust(
     exists: bool,
     is_reparse: bool,
     owner_trusted: bool,
-    child_entries: &[(bool, bool)],
+    child_entries: Option<&[(bool, bool)]>,
 ) -> Result<()> {
     if !exists {
         return Ok(());
@@ -111,7 +113,9 @@ pub fn evaluate_program_data_dir_trust(
         !is_reparse,
         "refusing to trust reparse point / symlink in ProgramData path"
     );
-    for &(child_is_reparse, child_owner_trusted) in child_entries {
+    let children = child_entries
+        .ok_or_else(|| anyhow::anyhow!("refusing to trust unreadable ProgramData directory"))?;
+    for &(child_is_reparse, child_owner_trusted) in children {
         ensure!(
             !child_is_reparse,
             "refusing to trust reparse point / symlink inside ProgramData directory"
@@ -121,7 +125,7 @@ pub fn evaluate_program_data_dir_trust(
             "refusing to trust pre-existing ProgramData file owned by untrusted SID"
         );
     }
-    if !owner_trusted && !child_entries.is_empty() {
+    if !owner_trusted && !children.is_empty() {
         anyhow::bail!("refusing to trust non-empty ProgramData directory owned by untrusted SID");
     }
     Ok(())
@@ -264,9 +268,35 @@ impl HostConfig {
 
     /// Loads `LocalSystem` service-agent configuration from a privileged `system_path`
     /// (`%ProgramData%\Vela\config.json`), optionally overlaying ONLY harmless UX preferences from
-    /// an interactive user config path after validating neither path traverses symlinks/reparse points.
-    pub fn load_for_service_agent_from(system_path: &Path, user_path: Option<&Path>) -> Self {
-        let mut base = if reject_if_reparse_point(system_path).is_ok() {
+    /// an interactive user config path after validating neither path nor its parent directory
+    /// traverses symlinks/reparse points and `is_trusted_owner` accepts `system_path` and its parent.
+    pub fn load_for_service_agent_from_with_owner_check<F>(
+        system_path: &Path,
+        user_path: Option<&Path>,
+        is_trusted_owner: F,
+    ) -> Self
+    where
+        F: Fn(&Path) -> bool,
+    {
+        let sys_parent_safe = system_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(reject_dir_and_parent_reparse_points)
+            .transpose()
+            .is_ok();
+        let sys_self_safe = reject_if_reparse_point(system_path).is_ok();
+        let parent_owner_ok = system_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .map(&is_trusted_owner)
+            .unwrap_or(true);
+        let file_owner_ok = if system_path.exists() {
+            is_trusted_owner(system_path)
+        } else {
+            true
+        };
+
+        let mut base = if sys_parent_safe && sys_self_safe && parent_owner_ok && file_owner_ok {
             Self::load_from(system_path).unwrap_or_default()
         } else {
             Self::default()
@@ -286,6 +316,18 @@ impl HostConfig {
             return base.merge_user_ux_preferences(&user_cfg);
         }
         base
+    }
+
+    /// Loads `LocalSystem` service-agent configuration from a privileged `system_path`
+    /// (`%ProgramData%\Vela\config.json`), enforcing symlink/reparse checks and (on Windows)
+    /// `SYSTEM`/`Administrators` ownership verification on `system_path` and its parent directory.
+    pub fn load_for_service_agent_from(system_path: &Path, user_path: Option<&Path>) -> Self {
+        #[cfg(windows)]
+        let owner_check =
+            |p: &Path| windows_security::is_path_owned_by_system_or_admin_win32(p).unwrap_or(false);
+        #[cfg(not(windows))]
+        let owner_check = |_p: &Path| true;
+        Self::load_for_service_agent_from_with_owner_check(system_path, user_path, owner_check)
     }
 
     /// Loads configuration safely for `LocalSystem` (`--session-agent`), never trusting
@@ -388,43 +430,63 @@ pub fn harden_path_dacl(path: &Path, sddl: &str) -> Result<()> {
 }
 
 /// Creates `%ProgramData%\Vela` (if absent), verifies no reparse points or untrusted pre-planted
-/// files exist, transfers Owner SID to `SYSTEM`/`Administrators`, and enforces its protected DACL
-/// (`SYSTEM`+`Administrators` full control, `Users` read-only).
+/// files exist (inspecting all direct children and failing closed if unreadable), transfers Owner
+/// SID to `SYSTEM`/`Administrators`, and enforces its protected DACL (`SYSTEM`+`Administrators`
+/// full control, `Users` read-only).
 pub fn ensure_program_data_hardened() -> Result<PathBuf> {
     let dir = program_data_dir();
     reject_if_reparse_point(&dir)?;
     #[cfg(windows)]
-    windows_security::verify_program_data_dir_before_trust(&dir, false)?;
+    windows_security::verify_program_data_dir_before_trust(&dir)?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create program data dir {}", dir.display()))?;
     reject_if_reparse_point(&dir)?;
     harden_path_dacl(&dir, SDDL_PROGRAM_DATA_ROOT)?;
+    // Re-verify after locking the directory DACL to close any pre-lock child-planting TOCTOU.
+    #[cfg(windows)]
+    windows_security::verify_program_data_dir_before_trust(&dir)?;
+    harden_direct_children_dacl(&dir, SDDL_PROGRAM_DATA_ROOT, Some("certs"))?;
     Ok(dir)
 }
 
 /// Creates `%ProgramData%\Vela\certs` (if absent), rejects reparse points or untrusted owners on
-/// any pre-existing certificate/authorization files, transfers Owner SID to
-/// `SYSTEM`/`Administrators`, and enforces its protected DACL (`SYSTEM`+`Administrators` ONLY).
+/// any pre-existing certificate/authorization files (failing closed if unreadable), transfers
+/// Owner SID to `SYSTEM`/`Administrators`, and enforces its protected DACL
+/// (`SYSTEM`+`Administrators` ONLY).
 pub fn ensure_program_data_certs_hardened() -> Result<PathBuf> {
     let root = ensure_program_data_hardened()?;
     let certs = root.join("certs");
     reject_if_reparse_point(&certs)?;
     #[cfg(windows)]
-    windows_security::verify_program_data_dir_before_trust(&certs, true)?;
+    windows_security::verify_program_data_dir_before_trust(&certs)?;
     fs::create_dir_all(&certs)
         .with_context(|| format!("failed to create certs dir {}", certs.display()))?;
     reject_if_reparse_point(&certs)?;
     harden_path_dacl(&certs, SDDL_PROGRAM_DATA_CERTS)?;
-    harden_direct_children_dacl(&certs, SDDL_PROGRAM_DATA_CERTS)?;
+    // Re-verify after locking certs DACL so raced untrusted files are rejected before hardening.
+    #[cfg(windows)]
+    windows_security::verify_program_data_dir_before_trust(&certs)?;
+    harden_direct_children_dacl(&certs, SDDL_PROGRAM_DATA_CERTS, None)?;
     Ok(certs)
 }
 
-fn harden_direct_children_dacl(dir: &Path, sddl: &str) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
+fn harden_direct_children_dacl(
+    dir: &Path,
+    sddl: &str,
+    skip_subdir_name: Option<&str>,
+) -> Result<()> {
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to enumerate ProgramData dir {}", dir.display()))?;
     for entry in entries {
         let entry = entry.with_context(|| format!("failed reading entry in {}", dir.display()))?;
+        if let Some(skip) = skip_subdir_name
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(skip)
+        {
+            continue;
+        }
         let child = entry.path();
         reject_if_reparse_point(&child)?;
         harden_path_dacl(&child, sddl)?;
@@ -1036,7 +1098,7 @@ mod windows_security {
         Ok(buf)
     }
 
-    fn is_path_owned_by_system_or_admin_win32(path: &Path) -> Result<bool> {
+    pub fn is_path_owned_by_system_or_admin_win32(path: &Path) -> Result<bool> {
         let path_w = to_wide_null(&path.to_string_lossy());
         let mut owner_sid = PSID::default();
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -1071,7 +1133,7 @@ mod windows_security {
         Ok(is_sys || is_ba)
     }
 
-    pub fn verify_program_data_dir_before_trust(dir: &Path, inspect_children: bool) -> Result<()> {
+    pub fn verify_program_data_dir_before_trust(dir: &Path) -> Result<()> {
         let path_w = to_wide_null(&dir.to_string_lossy());
         let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(path_w.as_ptr())) };
         if attrs == INVALID_FILE_ATTRIBUTES {
@@ -1079,28 +1141,39 @@ mod windows_security {
         }
         let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
         if is_reparse {
-            return evaluate_program_data_dir_trust(true, true, false, &[]);
+            return evaluate_program_data_dir_trust(true, true, false, None);
         }
+        ensure!(
+            (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+            "refusing to trust non-directory ProgramData path {}",
+            dir.display()
+        );
         let owner_trusted = is_path_owned_by_system_or_admin_win32(dir).unwrap_or(false);
-        let mut children = Vec::new();
-        if inspect_children && let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries {
-                let entry = entry
-                    .with_context(|| format!("failed reading ProgramData dir {}", dir.display()))?;
-                let child_path = entry.path();
-                let child_w = to_wide_null(&child_path.to_string_lossy());
-                let c_attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(child_w.as_ptr())) };
-                let c_reparse = c_attrs != INVALID_FILE_ATTRIBUTES
-                    && (c_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-                let c_trusted = if c_reparse {
-                    false
-                } else {
-                    is_path_owned_by_system_or_admin_win32(&child_path).unwrap_or(false)
-                };
-                children.push((c_reparse, c_trusted));
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                // Fail closed: an unreadable directory (e.g. attacker deny-read DACL) must NEVER
+                // be treated as empty!
+                return evaluate_program_data_dir_trust(true, false, owner_trusted, None);
             }
+        };
+        let mut children = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .with_context(|| format!("failed reading ProgramData dir {}", dir.display()))?;
+            let child_path = entry.path();
+            let child_w = to_wide_null(&child_path.to_string_lossy());
+            let c_attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(child_w.as_ptr())) };
+            let c_reparse = c_attrs != INVALID_FILE_ATTRIBUTES
+                && (c_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let c_trusted = if c_reparse {
+                false
+            } else {
+                is_path_owned_by_system_or_admin_win32(&child_path).unwrap_or(false)
+            };
+            children.push((c_reparse, c_trusted));
         }
-        evaluate_program_data_dir_trust(true, false, owner_trusted, &children)
+        evaluate_program_data_dir_trust(true, false, owner_trusted, Some(&children))
     }
 
     pub fn harden_path_dacl_win32(path: &Path, sddl: &str) -> Result<()> {
@@ -1700,22 +1773,38 @@ mod tests {
         assert_eq!(preferred_hardened_owner_sid(false).sddl_alias(), "BA");
 
         // Absent or clean SYSTEM/Admin owned directories are trusted.
-        assert!(evaluate_program_data_dir_trust(false, false, false, &[]).is_ok());
+        assert!(evaluate_program_data_dir_trust(false, false, false, Some(&[])).is_ok());
         assert!(
-            evaluate_program_data_dir_trust(true, false, true, &[(false, true), (false, true)])
-                .is_ok()
+            evaluate_program_data_dir_trust(
+                true,
+                false,
+                true,
+                Some(&[(false, true), (false, true)]),
+            )
+            .is_ok()
         );
-        // Empty pre-created dir with untrusted owner can have ownership forcibly taken.
-        assert!(evaluate_program_data_dir_trust(true, false, false, &[]).is_ok());
+        // Empty readable pre-created dir with untrusted owner can have ownership forcibly taken.
+        assert!(evaluate_program_data_dir_trust(true, false, false, Some(&[])).is_ok());
+
+        // Unreadable directory (e.g. deny-read DACL hiding pre-planted files) MUST fail closed!
+        assert!(evaluate_program_data_dir_trust(true, false, true, None).is_err());
+        assert!(evaluate_program_data_dir_trust(true, false, false, None).is_err());
 
         // Directory reparse point / junction MUST be rejected.
-        assert!(evaluate_program_data_dir_trust(true, true, true, &[]).is_err());
-        // Child reparse point / symlink inside certs MUST be rejected.
-        assert!(evaluate_program_data_dir_trust(true, false, true, &[(true, true)]).is_err());
-        // Pre-planted file owned by an untrusted SID MUST be rejected.
-        assert!(evaluate_program_data_dir_trust(true, false, true, &[(false, false)]).is_err());
-        // Non-empty dir owned by an untrusted SID MUST be rejected.
-        assert!(evaluate_program_data_dir_trust(true, false, false, &[(false, true)]).is_err());
+        assert!(evaluate_program_data_dir_trust(true, true, true, Some(&[])).is_err());
+        // Child reparse point / symlink inside ProgramData MUST be rejected.
+        assert!(evaluate_program_data_dir_trust(true, false, true, Some(&[(true, true)])).is_err());
+        // Pre-planted file (e.g. attacker config.json or certs) owned by untrusted SID MUST be rejected.
+        assert!(
+            evaluate_program_data_dir_trust(true, false, true, Some(&[(false, false)])).is_err()
+        );
+        // Non-empty dir owned by an untrusted SID MUST be rejected (both root and certs).
+        assert!(
+            evaluate_program_data_dir_trust(true, false, false, Some(&[(false, true)])).is_err()
+        );
+        assert!(
+            evaluate_program_data_dir_trust(true, false, false, Some(&[(false, false)])).is_err()
+        );
     }
 
     #[test]
@@ -1757,8 +1846,11 @@ mod tests {
         };
         user_cfg.save_to(&user_cfg_path).unwrap();
 
-        let effective =
-            HostConfig::load_for_service_agent_from(&sys_cfg_path, Some(&user_cfg_path));
+        let effective = HostConfig::load_for_service_agent_from_with_owner_check(
+            &sys_cfg_path,
+            Some(&user_cfg_path),
+            |_| true,
+        );
         // Security-sensitive fields MUST come strictly from system config.
         assert_eq!(effective.port, 47890);
         assert!(!effective.p2p_enabled);
@@ -1770,6 +1862,42 @@ mod tests {
         assert!(!effective.prefer_virtual_display);
         assert!(!effective.audio_enabled);
         assert_eq!(effective.language, "en");
+
+        // Untrusted owner on system_path (or its parent) MUST fall back to safe defaults!
+        let untrusted = HostConfig::load_for_service_agent_from_with_owner_check(
+            &sys_cfg_path,
+            Some(&user_cfg_path),
+            |_| false,
+        );
+        assert_eq!(untrusted.port, DEFAULT_PORT);
+        assert!(untrusted.custom_relay_url.is_empty());
+        assert_eq!(untrusted.update_channel, UpdateChannel::Stable);
+        assert_eq!(untrusted.language, "en");
+
+        // Symlinked parent directory on system_path MUST be rejected (falls back to safe defaults).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let attacker_dir = dir.join("attacker-progdata");
+            fs::create_dir_all(&attacker_dir).unwrap();
+            let attacker_cfg = HostConfig {
+                port: 31337,
+                custom_relay_url: "https://hijacked.relay.example".to_string(),
+                ..HostConfig::default()
+            };
+            attacker_cfg
+                .save_to(&attacker_dir.join("config.json"))
+                .unwrap();
+            let symlinked_parent = dir.join("linked-progdata");
+            symlink(&attacker_dir, &symlinked_parent).unwrap();
+            let loaded = HostConfig::load_for_service_agent_from_with_owner_check(
+                &symlinked_parent.join("config.json"),
+                None,
+                |_| true,
+            );
+            assert_eq!(loaded.port, DEFAULT_PORT);
+            assert!(loaded.custom_relay_url.is_empty());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1267,6 +1267,18 @@ fn main() -> Result<()> {
     }
 
     let is_service_agent = opts.session_agent || service::is_running_as_system();
+    let is_smoke_or_probe =
+        opts.smoke || opts.probe_capture || opts.probe_encoder || opts.probe_viewer_addr.is_some();
+    if is_service_agent && !is_smoke_or_probe {
+        // WIN-F1: Verify and harden %ProgramData%\Vela and %ProgramData%\Vela\certs BEFORE reading
+        // system config, recovering VDD snapshots, or binding TLS identity certs.
+        config::ensure_program_data_hardened().context(
+            "refusing to start LocalSystem service agent with untrusted ProgramData dir",
+        )?;
+        config::ensure_program_data_certs_hardened().context(
+            "refusing to start LocalSystem service agent with untrusted ProgramData certs dir",
+        )?;
+    }
     let mut cfg = if is_service_agent {
         HostConfig::load_for_service_agent()
     } else {
@@ -1399,14 +1411,6 @@ fn main() -> Result<()> {
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
     let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
-    if is_service_agent {
-        config::ensure_program_data_hardened().context(
-            "refusing to start LocalSystem service agent with untrusted ProgramData dir",
-        )?;
-        config::ensure_program_data_certs_hardened().context(
-            "refusing to start LocalSystem service agent with untrusted ProgramData certs dir",
-        )?;
-    }
     let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
         let trimmed = cfg.custom_relay_url.trim();

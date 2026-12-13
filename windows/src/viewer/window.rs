@@ -467,7 +467,11 @@ impl ViewerWindowController {
             if !g.gui.is_ready() {
                 let my_gen = g.gui.allocate_generation();
                 let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ViewerControlMsg>();
-                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(1);
+                // Rendezvous channel (cap=0): `ready_tx.send(hwnd)` returns `Ok(())` IFF
+                // `ready_rx.recv_timeout(...)` actually receives `hwnd`. On timeout we explicitly
+                // `drop(ready_rx)` so a late GUI thread's `send` is guaranteed to return `Err` and
+                // skip `GetMessageW`, preventing orphaned windows and `shutdown()` join deadlocks.
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(0);
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let cancelled_bg = Arc::clone(&cancelled);
                 let rt_handle = g.rt_handle.clone();
@@ -502,6 +506,7 @@ impl ViewerWindowController {
                 let hwnd_raw = ready_rx
                     .recv_timeout(std::time::Duration::from_secs(3))
                     .unwrap_or(0);
+                drop(ready_rx);
                 if hwnd_raw != 0 {
                     g.gui.commit_ready(my_gen, cmd_tx, hwnd_raw, thread);
                 } else {
@@ -3244,14 +3249,19 @@ mod win32 {
             let _ = SetTimer(Some(root_hwnd), TIMER_POINTER_FLUSH, 8, None);
         }
         state.layout_children();
-        let _ = ready_tx.send(root_hwnd.0 as isize);
+        let handoff_accepted = ready_tx.send(root_hwnd.0 as isize).is_ok();
 
-        if !cancelled.load(Ordering::SeqCst) {
+        if handoff_accepted && !cancelled.load(Ordering::SeqCst) {
             let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+            while !cancelled.load(Ordering::SeqCst)
+                && unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() }
+            {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
                 }
             }
         }
@@ -4402,44 +4412,58 @@ mod host_tests {
             GuiThreadCoordinator::<ViewerControlMsg>::default(),
         ));
 
-        // Thread #1 simulates slow startup exceeding the ready timeout, then finishes and exits later.
+        // Thread #1 simulates slow startup exceeding the ready timeout, then attempts rendezvous
+        // handoff AFTER timeout. Using capacity-0 rendezvous + `drop(ready_rx)` guarantees Thread #1
+        // observes `send().is_err()` and NEVER enters the message loop even if `cancelled1` races!
         let (release_t1_tx, release_t1_rx) = std::sync::mpsc::channel::<()>();
         let gen1 = coord.lock().unwrap().allocate_generation();
         let (tx1, _rx1) = std::sync::mpsc::channel::<ViewerControlMsg>();
-        let (ready_tx1, ready_rx1) = std::sync::mpsc::sync_channel::<isize>(1);
+        let (ready_tx1, ready_rx1) = std::sync::mpsc::sync_channel::<isize>(0);
         let cancelled1 = Arc::new(AtomicBool::new(false));
         let cancelled1_bg = Arc::clone(&cancelled1);
+        let t1_entered_loop = Arc::new(AtomicBool::new(false));
+        let t1_entered_loop_bg = Arc::clone(&t1_entered_loop);
         let coord_t1 = Arc::clone(&coord);
         let h1 = std::thread::spawn(move || {
             let _ = release_t1_rx.recv();
-            let _ = ready_tx1.send(0x1111);
+            let handoff_accepted = ready_tx1.send(0x1111).is_ok();
+            if handoff_accepted && !cancelled1_bg.load(Ordering::SeqCst) {
+                t1_entered_loop_bg.store(true, Ordering::SeqCst);
+                // Would hang forever in GetMessageW without rendezvous rejection!
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
             // Even if thread #1 runs its exit cleanup after thread #2 is active, it MUST NOT wipe #2!
-            let _ = cancelled1_bg.load(Ordering::SeqCst);
             let _ = coord_t1.lock().unwrap().on_thread_exit(gen1);
         });
 
-        // Simulate startup timeout on thread #1.
+        // Simulate startup timeout on thread #1: explicitly drop `ready_rx1` before retiring.
         assert!(ready_rx1.recv_timeout(Duration::from_millis(30)).is_err());
-        cancelled1.store(true, Ordering::SeqCst);
+        drop(ready_rx1);
+        // Leave `cancelled1` false until after T1 wakes to prove rendezvous rejection alone stops
+        // T1 from entering the message loop even in the narrow window before `cancelled1` flips.
         let _ = tx1.send(ViewerControlMsg::Shutdown);
         coord.lock().unwrap().retire_timed_out(Some(h1));
         assert!(!coord.lock().unwrap().is_ready());
 
-        // Spawn Thread #2 cleanly; succeeds immediately.
+        // Spawn Thread #2 cleanly using rendezvous sync_channel(0); succeeds immediately.
         let gen2 = coord.lock().unwrap().allocate_generation();
         let (tx2, rx2) = std::sync::mpsc::channel::<ViewerControlMsg>();
-        let (ready_tx2, ready_rx2) = std::sync::mpsc::sync_channel::<isize>(1);
+        let (ready_tx2, ready_rx2) = std::sync::mpsc::sync_channel::<isize>(0);
         let coord_t2 = Arc::clone(&coord);
         let h2 = std::thread::spawn(move || {
-            let _ = ready_tx2.send(0x2222);
-            while let Ok(msg) = rx2.recv() {
-                if matches!(msg, ViewerControlMsg::Shutdown) {
-                    break;
+            if ready_tx2.send(0x2222).is_ok() {
+                while let Ok(msg) = rx2.recv() {
+                    if matches!(msg, ViewerControlMsg::Shutdown) {
+                        break;
+                    }
                 }
             }
             let _ = coord_t2.lock().unwrap().on_thread_exit(gen2);
         });
         let hwnd2 = ready_rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(ready_rx2);
         coord
             .lock()
             .unwrap()
@@ -4447,9 +4471,16 @@ mod host_tests {
         assert!(coord.lock().unwrap().is_ready());
         assert_eq!(coord.lock().unwrap().viewer_hwnd, 0x2222);
 
-        // Now let timed-out Thread #1 finish and run its exit handler!
+        // Now let timed-out Thread #1 attempt its late ready_tx1.send(0x1111) BEFORE cancelled1 is
+        // even flipped: rendezvous MUST reject it so Thread #1 never enters GetMessageW and never
+        // deadlocks shutdown() join or clobbers Thread #2!
         let _ = release_t1_tx.send(());
         std::thread::sleep(Duration::from_millis(60));
+        cancelled1.store(true, Ordering::SeqCst);
+        assert!(
+            !t1_entered_loop.load(Ordering::SeqCst),
+            "post-timeout rendezvous MUST reject late GUI thread before GetMessageW"
+        );
 
         // Thread #2's tx and viewer_hwnd MUST STILL BE INTACT!
         {

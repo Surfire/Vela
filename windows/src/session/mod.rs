@@ -896,6 +896,18 @@ pub async fn run_server_loop(
     run_server_loop_with_control(server, platform, status_tx, SessionControlHandle::new()).await;
 }
 
+struct ActiveSessionGuard {
+    control: SessionControlHandle,
+    status_tx: watch::Sender<SessionStatusSnapshot>,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.control.set_active(None);
+        let _ = self.status_tx.send(SessionStatusSnapshot::default());
+    }
+}
+
 /// Runs the QUIC accept loop for `server` with a shared `SessionControlHandle` so desktop UI /
 /// tray actions can cleanly disconnect an active session.
 pub async fn run_server_loop_with_control(
@@ -907,13 +919,15 @@ pub async fn run_server_loop_with_control(
     while let Some(session) = server.accept().await {
         let session = Arc::new(session);
         control.set_active(Some(Arc::clone(&session)));
+        let _active_guard = ActiveSessionGuard {
+            control: control.clone(),
+            status_tx: status_tx.clone(),
+        };
         let platform_clone = Arc::clone(&platform);
         let status_clone = status_tx.clone();
         if let Err(err) = handle_session(session, platform_clone, status_clone).await {
             warn!("Vela session ended: {err}");
         }
-        control.set_active(None);
-        let _ = status_tx.send(SessionStatusSnapshot::default());
     }
 }
 
@@ -6166,6 +6180,59 @@ mod tests {
 
         client.close();
         let _ = tokio::time::timeout(Duration::from_secs(1), loop_task).await;
+
+        // Verify ActiveSessionGuard clears `in_session` even if the server loop task is aborted
+        // mid-session (never stalling `disconnect_and_wait_teardown`).
+        let server2 = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr2 = server2.local_addr().unwrap();
+        let fp2 = server2.fingerprint_hex();
+        let platform2 = Arc::new(MockPlatform::new());
+        let (status_tx2, _status_rx2) = watch::channel(SessionStatusSnapshot::default());
+        let control2 = SessionControlHandle::new();
+        let srv2_bg = Arc::clone(&server2);
+        let plat2_bg = Arc::clone(&platform2);
+        let ctrl2_bg = control2.clone();
+        let abortable_task = tokio::spawn(async move {
+            run_server_loop_with_control(srv2_bg, plat2_bg, status_tx2, ctrl2_bg).await;
+        });
+        let (client2, _, _) = connect_race(&[addr2], Some(&fp2), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client2
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "AbortGuardClient".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                client2.recv_control().await.unwrap(),
+                ControlMessage::HelloAck { .. }
+            ) {
+                break;
+            }
+        }
+        abortable_task.abort();
+        let _ = abortable_task.await;
+        let cleared = tokio::task::spawn_blocking(move || {
+            control2.disconnect_and_wait_teardown(Duration::from_millis(500))
+        })
+        .await
+        .unwrap();
+        assert!(
+            cleared,
+            "ActiveSessionGuard must clear in_session on task abort"
+        );
+        client2.close();
+        server2.close();
     }
 
     #[tokio::test]
