@@ -566,9 +566,20 @@ impl HostPlatform for LiveWindowsPlatform {
         self.input_worker.send_input(event.clone(), bounds);
     }
 
-    fn inject_winlogon_unlock_text(&self, text: &str, wake_curtain_first: bool, press_enter: bool) {
+    fn inject_winlogon_unlock_text(
+        &self,
+        text: &str,
+        wake_curtain_first: bool,
+        press_enter: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
         self.focus_arbitrator.record_remote_input_now();
-        input::dispatch_winlogon_unlock_text(text, wake_curtain_first, press_enter);
+        let _ = input::dispatch_winlogon_unlock_text_cancellable(
+            text,
+            wake_curtain_first,
+            press_enter,
+            cancel,
+        );
         self.focus_arbitrator.record_remote_input_now();
     }
 
@@ -916,14 +927,12 @@ fn run_probe_capture(prefer_virtual: bool) -> Result<()> {
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let dir = config::app_data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let log_path = dir.join("vela-win-panic.log");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
+        let dir = if service::is_running_as_system() {
+            config::program_data_dir()
+        } else {
+            config::app_data_dir()
+        };
+        if let Ok(mut file) = config::open_log_file_hardened(&dir, "vela-win-panic.log") {
             use std::io::Write;
             let _ = writeln!(file, "panic: {info}");
         }
@@ -959,12 +968,15 @@ fn wait_session_agent_with_clipboard(
         CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetWindowLongPtrW, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
         PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW,
         TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-        WM_QUIT, WNDCLASSEXW,
+        WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
     };
     use windows::core::w;
 
@@ -1053,6 +1065,8 @@ fn wait_session_agent_with_clipboard(
     if let Err(err) = clipboard::register_clipboard_listener(hwnd) {
         warn!("session-agent clipboard listener registration failed: {err:#}");
     }
+    let wts_notified =
+        unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
 
     let stop_event = service::open_current_session_stop_event();
     if let Some((sid, _)) = stop_event {
@@ -1060,9 +1074,17 @@ fn wait_session_agent_with_clipboard(
             "Session agent registered Host->Android clipboard listener & stop event for session {sid}"
         );
     }
-    let security_events = service::create_current_session_security_events();
+    let (security_events, initial_user_sid) =
+        match service::create_current_session_security_events() {
+            Some((rot, rev, sid)) => (Some((rot, rev)), sid),
+            None => (None, None),
+        };
+    let mut acl_tracker = service::SecurityEventAclTracker::new(initial_user_sid.as_deref());
     if security_events.is_some() {
-        info!("Session agent registered ACL-hardened rotate/revoke security events.");
+        info!(
+            "Session agent registered ACL-hardened rotate/revoke security events (initial_user_sid={:?}).",
+            acl_tracker.applied_user_sid()
+        );
     }
 
     let hwnd_raw = hwnd.0 as isize;
@@ -1137,14 +1159,49 @@ fn wait_session_agent_with_clipboard(
                 running = false;
                 break;
             }
+            if msg.message == WM_WTSSESSION_CHANGE
+                && matches!(msg.wParam.0 as u32, WTS_SESSION_LOGON | WTS_SESSION_LOGOFF)
+            {
+                info!(
+                    "Session agent observed WM_WTSSESSION_CHANGE (event={}); refreshing event DACLs",
+                    msg.wParam.0
+                );
+            }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+
+        // WIN-F7: Reconcile RotateToken/RevokePeers named event DACLs (and service-state.json)
+        // whenever the interactive user SID transitions (e.g. pre-login None -> Some(sid)).
+        if let Some((rot, rev)) = security_events {
+            let live_user_sid = config::active_interactive_user_sid();
+            let mut next_tracker = acl_tracker.clone();
+            if let Some(new_sddl) = next_tracker.poll_next_sddl(live_user_sid.as_deref()) {
+                match service::update_current_session_security_events_dacl(rot, rev, &new_sddl) {
+                    Ok(()) => {
+                        acl_tracker = next_tracker;
+                        info!(
+                            "Updated session security event DACLs for interactive user SID {:?}",
+                            acl_tracker.applied_user_sid()
+                        );
+                        state_refresh_notify.notify_one();
+                    }
+                    Err(err) => {
+                        warn!("Failed to update session security event DACLs: {err:#}");
+                    }
+                }
+            }
+        }
     }
 
     ctrl_c_task.abort();
+    if wts_notified {
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+        }
+    }
     clipboard::unregister_clipboard_listener(hwnd);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1164,6 +1221,26 @@ fn wait_session_agent_with_clipboard(
         }
     }
     drop(clip_box);
+}
+
+/// Coordinates clean host shutdown: closes the accept loop, awaits active session teardown
+/// (bounded well inside SCM's 3s cap to avoid racing dual teardowns), restores VDD topology
+/// strictly BEFORE non-blocking window return, and cleans up `service-state.json`.
+fn shutdown_host_cleanly(
+    server: &VelaServer,
+    session_control: &SessionControlHandle,
+    platform: &Arc<dyn HostPlatform>,
+    vdd: &VirtualDisplayManager,
+    is_service_agent: bool,
+) {
+    server.close();
+    let _ = session_control.disconnect_and_wait_teardown(std::time::Duration::from_millis(1_800));
+    platform.release_all_keys();
+    let _ = vdd.restore_and_release();
+    platform.return_all_windows();
+    if is_service_agent {
+        config::remove_service_state();
+    }
 }
 
 fn main() -> Result<()> {
@@ -1189,7 +1266,12 @@ fn main() -> Result<()> {
         return service::uninstall_service();
     }
 
-    let mut cfg = HostConfig::load_default().unwrap_or_default();
+    let is_service_agent = opts.session_agent || service::is_running_as_system();
+    let mut cfg = if is_service_agent {
+        HostConfig::load_for_service_agent()
+    } else {
+        HostConfig::load_default().unwrap_or_default()
+    };
     if let Some(p) = opts.port_override {
         cfg.port = p;
         cfg.normalize();
@@ -1246,7 +1328,6 @@ fn main() -> Result<()> {
         });
     }
 
-    let is_service_agent = opts.session_agent || service::is_running_as_system();
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
 
     // Single-instance coordination:
@@ -1319,12 +1400,12 @@ fn main() -> Result<()> {
 
     let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
     if is_service_agent {
-        if let Err(err) = config::ensure_program_data_hardened() {
-            warn!("failed to harden %ProgramData%\\Vela DACL: {err:#}");
-        }
-        if let Err(err) = config::ensure_program_data_certs_hardened() {
-            warn!("failed to harden %ProgramData%\\Vela\\certs DACL: {err:#}");
-        }
+        config::ensure_program_data_hardened().context(
+            "refusing to start LocalSystem service agent with untrusted ProgramData dir",
+        )?;
+        config::ensure_program_data_certs_hardened().context(
+            "refusing to start LocalSystem service agent with untrusted ProgramData certs dir",
+        )?;
     }
     let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
@@ -1509,11 +1590,10 @@ fn main() -> Result<()> {
                             vela_win::display::vdd::detect_installed_vdd_driver(),
                         )
                         .to_string();
-                        if let Ok(reloaded) = HostConfig::load_default() {
-                            prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
-                            if let Ok(mut guard) = cfg_ref.write() {
-                                *guard = reloaded;
-                            }
+                        let reloaded = HostConfig::load_for_service_agent();
+                        prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
+                        if let Ok(mut guard) = cfg_ref.write() {
+                            *guard = reloaded;
                         }
 
                         let snap = state_rx.borrow().clone();
@@ -1587,14 +1667,7 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
-        session_control.disconnect_active();
-        platform.release_all_keys();
-        platform.return_all_windows();
-        let _ = vdd.restore_and_release();
-        if is_service_agent {
-            config::remove_service_state();
-        }
-        server.close();
+        shutdown_host_cleanly(&server, &session_control, &platform, &vdd, is_service_agent);
         return Ok(());
     }
 
@@ -1621,14 +1694,7 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
-        session_control.disconnect_active();
-        platform.release_all_keys();
-        platform.return_all_windows();
-        if is_service_agent {
-            config::remove_service_state();
-        }
-        let _ = vdd.restore_and_release();
-        server.close();
+        shutdown_host_cleanly(&server, &session_control, &platform, &vdd, is_service_agent);
     }
 
     #[cfg(not(windows))]
@@ -1646,14 +1712,7 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
-        session_control.disconnect_active();
-        platform.release_all_keys();
-        platform.return_all_windows();
-        if is_service_agent {
-            config::remove_service_state();
-        }
-        let _ = vdd.restore_and_release();
-        server.close();
+        shutdown_host_cleanly(&server, &session_control, &platform, &vdd, is_service_agent);
     }
 
     Ok(())

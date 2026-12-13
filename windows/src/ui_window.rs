@@ -233,8 +233,16 @@ pub fn decode_ui_message(raw_json: &str) -> anyhow::Result<UiToHost> {
     }
 }
 
+/// Validates a Win32 `ShellExecuteW` return value (`HINSTANCE` interpreted as `isize`):
+/// values `> 32` indicate success; values `<= 32` are Win32 Shell error codes.
+pub fn validate_shell_execute_result(code: isize) -> anyhow::Result<()> {
+    anyhow::ensure!(code > 32, "ShellExecuteW failed with error code {code}");
+    Ok(())
+}
+
 /// Launches a verified local installer executable via Win32 `ShellExecuteW`.
 pub fn launch_local_installer(path: &std::path::Path) -> anyhow::Result<()> {
+    crate::config::reject_if_reparse_point(path)?;
     anyhow::ensure!(
         path.is_file(),
         "verified installer not found: {}",
@@ -242,21 +250,24 @@ pub fn launch_local_installer(path: &std::path::Path) -> anyhow::Result<()> {
     );
     #[cfg(windows)]
     {
+        use anyhow::Context as _;
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         use windows::core::{HSTRING, PCWSTR, w};
 
         let target = HSTRING::from(path.as_os_str());
-        unsafe {
-            let _ = ShellExecuteW(
+        let res = unsafe {
+            ShellExecuteW(
                 None,
                 w!("open"),
                 &target,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
-        }
+            )
+        };
+        validate_shell_execute_result(res.0 as isize)
+            .with_context(|| format!("failed to launch installer {}", path.display()))?;
     }
     Ok(())
 }
@@ -269,21 +280,24 @@ pub fn open_external_url(url: &str) -> anyhow::Result<()> {
     );
     #[cfg(windows)]
     {
+        use anyhow::Context as _;
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         use windows::core::{HSTRING, PCWSTR, w};
 
         let target = HSTRING::from(url);
-        unsafe {
-            let _ = ShellExecuteW(
+        let res = unsafe {
+            ShellExecuteW(
                 None,
                 w!("open"),
                 &target,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
-        }
+            )
+        };
+        validate_shell_execute_result(res.0 as isize)
+            .with_context(|| format!("failed to open external URL {url}"))?;
     }
     Ok(())
 }
@@ -1221,5 +1235,34 @@ mod tests {
             decode_ui_message(r#"{"type":"rotate_pairing_token"}"#).unwrap(),
             UiToHost::RotatePairingToken
         );
+    }
+
+    #[test]
+    fn launch_local_installer_validates_shell_execute_codes_and_paths() {
+        assert!(validate_shell_execute_result(0).is_err());
+        assert!(validate_shell_execute_result(2).is_err());
+        assert!(validate_shell_execute_result(5).is_err());
+        assert!(validate_shell_execute_result(32).is_err());
+        assert!(validate_shell_execute_result(33).is_ok());
+        assert!(validate_shell_execute_result(42).is_ok());
+
+        let missing = std::env::temp_dir().join("vela-nonexistent-installer-999999.exe");
+        assert!(launch_local_installer(&missing).is_err());
+
+        let dir = std::env::temp_dir().join(format!("vela-ui-launch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(launch_local_installer(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real = dir.join("real.exe");
+            std::fs::write(&real, b"bin").unwrap();
+            let link = dir.join("link.exe");
+            symlink(&real, &link).unwrap();
+            assert!(launch_local_installer(&link).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

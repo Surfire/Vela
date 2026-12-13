@@ -233,9 +233,41 @@ impl Drop for ViewerAudioPlayer {
     }
 }
 
+/// Enforces strict teardown ordering: inner Media Foundation / COM resources (`R`) are ALWAYS
+/// dropped BEFORE invoking the `MFShutdown` teardown closure (`F`).
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MfResourceScope<R, F: FnOnce()> {
+    resources: Option<R>,
+    shutdown: Option<F>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<R, F: FnOnce()> MfResourceScope<R, F> {
+    fn new(resources: R, shutdown: F) -> Self {
+        Self {
+            resources: Some(resources),
+            shutdown: Some(shutdown),
+        }
+    }
+
+    fn get(&self) -> Option<&R> {
+        self.resources.as_ref()
+    }
+}
+
+impl<R, F: FnOnce()> Drop for MfResourceScope<R, F> {
+    fn drop(&mut self) {
+        // Strictly release all MF/COM interfaces BEFORE MFShutdown() executes.
+        drop(self.resources.take());
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown();
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
-    use super::{QueuedAudioFrame, WindowsAudioDecoder, resample_stereo_f32};
+    use super::{MfResourceScope, QueuedAudioFrame, WindowsAudioDecoder, resample_stereo_f32};
     use crate::audio::{WasapiSampleFormat, classify_wasapi_sample_format};
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
@@ -266,16 +298,50 @@ mod win32 {
         CoUninitialize,
     };
 
-    /// Inbox Windows 10/11 Media Foundation Opus Decoder MFT (`MSOpusDecoder.dll`).
-    pub struct MfOpusDecoder {
+    struct MfOpusResources {
         mft: IMFTransform,
+    }
+
+    struct MfStartupRollback(bool);
+    impl MfStartupRollback {
+        fn startup() -> Result<Self> {
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .context("MFStartup failed for Opus decoder")?;
+            Ok(Self(true))
+        }
+
+        fn disarm(&mut self) {
+            self.0 = false;
+        }
+    }
+    impl Drop for MfStartupRollback {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = MFShutdown();
+                }
+            }
+        }
+    }
+
+    fn mf_shutdown_once() {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+
+    /// Inbox Windows 10/11 Media Foundation Opus Decoder MFT (`MSOpusDecoder.dll`).
+    ///
+    /// Wraps `IMFTransform` inside [`MfResourceScope`] so the MFT COM object is guaranteed to be
+    /// released strictly BEFORE `MFShutdown()` runs during `Drop`.
+    pub struct MfOpusDecoder {
+        scope: MfResourceScope<MfOpusResources, fn()>,
         channels: u8,
         out_is_pcm16: bool,
         provides_samples: bool,
         output_buf_size: u32,
         sample_pts_100ns: i64,
         logged_err: bool,
-        mf_started: bool,
     }
 
     fn build_opus_head(sample_rate: u32, channels: u8) -> [u8; 19] {
@@ -291,8 +357,9 @@ mod win32 {
 
     impl MfOpusDecoder {
         pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-                .context("MFStartup failed for Opus decoder")?;
+            // Declared FIRST so any early `?` return drops all local COM objects (`activates`,
+            // `mft`, `in_type`, `out_type`) strictly BEFORE `MFShutdown()` executes!
+            let mut mf_guard = MfStartupRollback::startup()?;
 
             let in_info = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Audio,
@@ -420,26 +487,26 @@ mod win32 {
                     output_buf_size
                 );
 
+                mf_guard.disarm();
                 return Ok(Self {
-                    mft,
+                    scope: MfResourceScope::new(MfOpusResources { mft }, mf_shutdown_once),
                     channels: channels.clamp(1, 2),
                     out_is_pcm16,
                     provides_samples: provides,
                     output_buf_size,
                     sample_pts_100ns: 0,
                     logged_err: false,
-                    mf_started: true,
                 });
             }
 
-            unsafe {
-                let _ = MFShutdown();
-            }
             Err(last_err)
         }
 
         pub fn decode_packet(&mut self, opus_bytes: &[u8], out_stereo: &mut Vec<f32>) -> bool {
             out_stereo.clear();
+            let Some(mft) = self.scope.get().map(|r| r.mft.clone()) else {
+                return false;
+            };
             let Ok(sample) = (unsafe { MFCreateSample() }) else {
                 return false;
             };
@@ -459,7 +526,7 @@ mod win32 {
                 let _ = sample.SetSampleDuration(200_000); // 20ms frame
             }
             self.sample_pts_100ns = self.sample_pts_100ns.saturating_add(200_000);
-            if let Err(e) = unsafe { self.mft.ProcessInput(0, &sample, 0) } {
+            if let Err(e) = unsafe { mft.ProcessInput(0, &sample, 0) } {
                 if !self.logged_err {
                     self.logged_err = true;
                     tracing::warn!("MF Opus ProcessInput failed: {e}");
@@ -489,7 +556,7 @@ mod win32 {
                     pEvents: ManuallyDrop::new(None::<IMFCollection>),
                 }];
                 let mut status: u32 = 0;
-                let res = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
+                let res = unsafe { mft.ProcessOutput(0, &mut out_buf, &mut status) };
                 let produced = unsafe { ManuallyDrop::take(&mut out_buf[0].pSample) };
                 let _events = unsafe { ManuallyDrop::take(&mut out_buf[0].pEvents) };
 
@@ -538,13 +605,13 @@ mod win32 {
                         for want_sub in [MFAudioFormat_Float, MFAudioFormat_PCM] {
                             let mut idx = 0u32;
                             let mut ok = false;
-                            while let Ok(mt) = unsafe { self.mft.GetOutputAvailableType(0, idx) } {
+                            while let Ok(mt) = unsafe { mft.GetOutputAvailableType(0, idx) } {
                                 if unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(want_sub)
-                                    && unsafe { self.mft.SetOutputType(0, &mt, 0) }.is_ok()
+                                    && unsafe { mft.SetOutputType(0, &mt, 0) }.is_ok()
                                 {
                                     self.out_is_pcm16 = want_sub == MFAudioFormat_PCM;
-                                    let out_info = unsafe { self.mft.GetOutputStreamInfo(0) }
-                                        .unwrap_or_default();
+                                    let out_info =
+                                        unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
                                     self.output_buf_size = out_info.cbSize.max(262_144);
                                     ok = true;
                                     break;
@@ -569,17 +636,6 @@ mod win32 {
                 }
             }
             !out_stereo.is_empty()
-        }
-    }
-
-    impl Drop for MfOpusDecoder {
-        fn drop(&mut self) {
-            if self.mf_started {
-                unsafe {
-                    let _ = MFShutdown();
-                }
-                self.mf_started = false;
-            }
         }
     }
 
@@ -796,6 +852,32 @@ mod tests {
         resample_stereo_f32(&[0.0, 0.0, 1.0, -1.0], 48_000, 96_000, &mut resampled);
         assert_eq!(resampled.len(), 8);
         assert!((resampled[0] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mf_opus_resource_scope_drops_com_interfaces_before_mf_shutdown() {
+        use std::sync::{Arc, Mutex};
+
+        struct FakeMft(Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for FakeMft {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("release_imf_transform");
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        {
+            let ev_mft = Arc::clone(&events);
+            let ev_sd = Arc::clone(&events);
+            let scope = MfResourceScope::new(FakeMft(ev_mft), move || {
+                ev_sd.lock().unwrap().push("mf_shutdown");
+            });
+            assert!(scope.get().is_some());
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["release_imf_transform", "mf_shutdown"]
+        );
     }
 
     #[cfg(windows)]

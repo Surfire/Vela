@@ -64,6 +64,80 @@ pub fn service_command_event_sddl(interactive_user_sid: Option<&str>) -> String 
     }
 }
 
+/// Trusted Windows owner SID policy enforced by [`harden_path_dacl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardenedOwnerSid {
+    /// `NT AUTHORITY\SYSTEM` (`S-1-5-18`), used when running as `LocalSystem`.
+    LocalSystem,
+    /// `BUILTIN\Administrators` (`S-1-5-32-544`), used when running as an elevated installer/admin.
+    BuiltinAdministrators,
+}
+
+impl HardenedOwnerSid {
+    pub fn sddl_alias(self) -> &'static str {
+        match self {
+            Self::LocalSystem => "SY",
+            Self::BuiltinAdministrators => "BA",
+        }
+    }
+}
+
+/// Selects the explicit `OWNER_SECURITY_INFORMATION` target SID for hardened system paths.
+pub fn preferred_hardened_owner_sid(is_system: bool) -> HardenedOwnerSid {
+    if is_system {
+        HardenedOwnerSid::LocalSystem
+    } else {
+        HardenedOwnerSid::BuiltinAdministrators
+    }
+}
+
+/// Evaluates whether an existing `%ProgramData%\Vela` or `%ProgramData%\Vela\certs` directory
+/// can be safely trusted and hardened without accepting attacker-preplanted files or junctions.
+///
+/// - Rejects any reparse point / symlink on the directory itself or any direct child entry.
+/// - Rejects any pre-existing child entry whose Owner SID is neither `SYSTEM` nor `Administrators`.
+/// - Rejects a non-empty directory whose own Owner SID is untrusted (an empty pre-created dir may
+///   still have ownership forcibly transferred to `SYSTEM`/`Administrators` and its DACL locked).
+pub fn evaluate_program_data_dir_trust(
+    exists: bool,
+    is_reparse: bool,
+    owner_trusted: bool,
+    child_entries: &[(bool, bool)],
+) -> Result<()> {
+    if !exists {
+        return Ok(());
+    }
+    ensure!(
+        !is_reparse,
+        "refusing to trust reparse point / symlink in ProgramData path"
+    );
+    for &(child_is_reparse, child_owner_trusted) in child_entries {
+        ensure!(
+            !child_is_reparse,
+            "refusing to trust reparse point / symlink inside ProgramData directory"
+        );
+        ensure!(
+            child_owner_trusted,
+            "refusing to trust pre-existing ProgramData file owned by untrusted SID"
+        );
+    }
+    if !owner_trusted && !child_entries.is_empty() {
+        anyhow::bail!("refusing to trust non-empty ProgramData directory owned by untrusted SID");
+    }
+    Ok(())
+}
+
+/// Resolves the Windows `%ProgramData%\Vela` directory strictly from OS `FOLDERID_ProgramData`
+/// (ignoring `ProgramData` / `ALLUSERSPROFILE` environment variables that an attacker could spoof).
+pub fn resolve_windows_program_data_dir(known_folder: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = known_folder
+        && !dir.as_os_str().is_empty()
+    {
+        return dir.join("Vela");
+    }
+    PathBuf::from(r"C:\ProgramData").join("Vela")
+}
+
 /// Returns the active interactive Windows user's SID string (e.g. `"S-1-5-21-..."`) when running
 /// on Windows, or `None` on non-Windows platforms.
 pub fn active_interactive_user_sid() -> Option<String> {
@@ -171,6 +245,58 @@ impl HostConfig {
         Self::load_from(&active_user_config_path())
     }
 
+    /// Merges ONLY non-security-sensitive UX preferences (`clipboard_sync`, `prefer_virtual_display`,
+    /// `audio_enabled`, `language`) from `user_cfg` onto a privileged base config (`self`).
+    ///
+    /// Security-sensitive host settings (`port`, `p2p_enabled`, `custom_relay_url`,
+    /// `update_channel`, `launch_at_login`) remain strictly anchored to the privileged base so an
+    /// unprivileged user writing `%APPDATA%\Vela\config.json` can never hijack `LocalSystem` relay,
+    /// listener port, P2P exposure, or update channel policy.
+    pub fn merge_user_ux_preferences(&self, user_cfg: &Self) -> Self {
+        let mut merged = self.clone();
+        merged.clipboard_sync = user_cfg.clipboard_sync;
+        merged.prefer_virtual_display = user_cfg.prefer_virtual_display;
+        merged.audio_enabled = user_cfg.audio_enabled;
+        merged.language = user_cfg.language.clone();
+        merged.normalize();
+        merged
+    }
+
+    /// Loads `LocalSystem` service-agent configuration from a privileged `system_path`
+    /// (`%ProgramData%\Vela\config.json`), optionally overlaying ONLY harmless UX preferences from
+    /// an interactive user config path after validating neither path traverses symlinks/reparse points.
+    pub fn load_for_service_agent_from(system_path: &Path, user_path: Option<&Path>) -> Self {
+        let mut base = if reject_if_reparse_point(system_path).is_ok() {
+            Self::load_from(system_path).unwrap_or_default()
+        } else {
+            Self::default()
+        };
+        base.normalize();
+
+        if let Some(u_path) = user_path
+            && u_path != system_path
+            && reject_if_reparse_point(u_path).is_ok()
+            && u_path
+                .parent()
+                .map(reject_dir_and_parent_reparse_points)
+                .transpose()
+                .is_ok()
+            && let Ok(user_cfg) = Self::load_from(u_path)
+        {
+            return base.merge_user_ux_preferences(&user_cfg);
+        }
+        base
+    }
+
+    /// Loads configuration safely for `LocalSystem` (`--session-agent`), never trusting
+    /// user-writable AppData for security-sensitive overrides (`port`, `custom_relay_url`,
+    /// `p2p_enabled`, `update_channel`).
+    pub fn load_for_service_agent() -> Self {
+        let sys_path = system_service_config_path();
+        let user_path = active_interactive_user_config_path();
+        Self::load_for_service_agent_from(&sys_path, user_path.as_deref())
+    }
+
     /// Saves to the default OS configuration path.
     pub fn save_default(&self) -> Result<()> {
         self.save_to(&active_user_config_path())
@@ -261,32 +387,53 @@ pub fn harden_path_dacl(path: &Path, sddl: &str) -> Result<()> {
     }
 }
 
-/// Creates `%ProgramData%\Vela` (if absent) and enforces its protected DACL
+/// Creates `%ProgramData%\Vela` (if absent), verifies no reparse points or untrusted pre-planted
+/// files exist, transfers Owner SID to `SYSTEM`/`Administrators`, and enforces its protected DACL
 /// (`SYSTEM`+`Administrators` full control, `Users` read-only).
 pub fn ensure_program_data_hardened() -> Result<PathBuf> {
     let dir = program_data_dir();
-    reject_if_symlink(&dir)?;
+    reject_if_reparse_point(&dir)?;
+    #[cfg(windows)]
+    windows_security::verify_program_data_dir_before_trust(&dir, false)?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create program data dir {}", dir.display()))?;
-    reject_if_symlink(&dir)?;
+    reject_if_reparse_point(&dir)?;
     harden_path_dacl(&dir, SDDL_PROGRAM_DATA_ROOT)?;
     Ok(dir)
 }
 
-/// Creates `%ProgramData%\Vela\certs` (if absent) and enforces its protected DACL
-/// (`SYSTEM`+`Administrators` ONLY — zero `Users` read access).
+/// Creates `%ProgramData%\Vela\certs` (if absent), rejects reparse points or untrusted owners on
+/// any pre-existing certificate/authorization files, transfers Owner SID to
+/// `SYSTEM`/`Administrators`, and enforces its protected DACL (`SYSTEM`+`Administrators` ONLY).
 pub fn ensure_program_data_certs_hardened() -> Result<PathBuf> {
     let root = ensure_program_data_hardened()?;
     let certs = root.join("certs");
-    reject_if_symlink(&certs)?;
+    reject_if_reparse_point(&certs)?;
+    #[cfg(windows)]
+    windows_security::verify_program_data_dir_before_trust(&certs, true)?;
     fs::create_dir_all(&certs)
         .with_context(|| format!("failed to create certs dir {}", certs.display()))?;
-    reject_if_symlink(&certs)?;
+    reject_if_reparse_point(&certs)?;
     harden_path_dacl(&certs, SDDL_PROGRAM_DATA_CERTS)?;
+    harden_direct_children_dacl(&certs, SDDL_PROGRAM_DATA_CERTS)?;
     Ok(certs)
 }
 
-fn reject_if_symlink(path: &Path) -> Result<()> {
+fn harden_direct_children_dacl(dir: &Path, sddl: &str) -> Result<()> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed reading entry in {}", dir.display()))?;
+        let child = entry.path();
+        reject_if_reparse_point(&child)?;
+        harden_path_dacl(&child, sddl)?;
+    }
+    Ok(())
+}
+
+/// Rejects `path` if it exists as a symlink or (on Windows) an NTFS reparse point / junction.
+pub fn reject_if_reparse_point(path: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         ensure!(
             !meta.file_type().is_symlink(),
@@ -294,7 +441,104 @@ fn reject_if_symlink(path: &Path) -> Result<()> {
             path.display()
         );
     }
+    #[cfg(windows)]
+    {
+        windows_security::reject_reparse_point_win32(path)?;
+    }
     Ok(())
+}
+
+/// Checks both `dir` and its immediate parent directory (when not a filesystem root) for symlinks
+/// or NTFS directory junctions (e.g. catches `Downloads` being a junction when targeting
+/// `Downloads\Vela`).
+pub fn reject_dir_and_parent_reparse_points(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent()
+        && parent.file_name().is_some()
+    {
+        reject_if_reparse_point(parent)?;
+    }
+    reject_if_reparse_point(dir)?;
+    Ok(())
+}
+
+/// Ensures `dir` exists and neither `dir` nor its immediate parent is a symlink/junction.
+pub fn ensure_safe_directory_no_reparse(dir: &Path) -> Result<()> {
+    reject_dir_and_parent_reparse_points(dir)?;
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create directory {}", dir.display()))?;
+    reject_dir_and_parent_reparse_points(dir)?;
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to stat directory {}", dir.display()))?;
+    ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "path {} is not a safe regular directory",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Safely opens/creates an append-only log file (`dir/filename`) refusing symlinks and NTFS
+/// junctions on `dir`, its immediate parent, and the target file itself (`FILE_FLAG_OPEN_REPARSE_POINT`).
+pub fn open_log_file_hardened(dir: &Path, filename: &str) -> Result<fs::File> {
+    ensure!(
+        !filename.is_empty()
+            && !filename.contains(['/', '\\'])
+            && filename != "."
+            && filename != "..",
+        "invalid log filename '{filename}'"
+    );
+    ensure_safe_directory_no_reparse(dir)?;
+    let log_path = dir.join(filename);
+    reject_if_reparse_point(&log_path)?;
+    if let Ok(meta) = fs::symlink_metadata(&log_path) {
+        ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "refusing to write log to non-regular file {}",
+            log_path.display()
+        );
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = opts
+        .open(&log_path)
+        .with_context(|| format!("failed to open hardened log file {}", log_path.display()))?;
+    #[cfg(windows)]
+    windows_security::verify_open_file_not_reparse_win32(&file, &log_path)?;
+    let opened_meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect opened log file {}", log_path.display()))?;
+    ensure!(
+        opened_meta.is_file(),
+        "opened log target {} is not a regular file",
+        log_path.display()
+    );
+    Ok(file)
+}
+
+/// Atomically replaces `dst` with `tmp` (`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on
+/// Windows, `fs::rename` on Unix) after rejecting symlinks/reparse points on both paths.
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<()> {
+    reject_if_reparse_point(tmp)?;
+    reject_if_reparse_point(dst)?;
+    #[cfg(windows)]
+    {
+        windows_security::replace_file_atomic_win32(tmp, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dst)
+            .with_context(|| format!("failed to atomically replace {}", dst.display()))
+    }
+}
+
+fn reject_if_symlink(path: &Path) -> Result<()> {
+    reject_if_reparse_point(path)
 }
 
 /// Generates an unpredictable per-write sibling temp path (never predictable `*.tmp` or PID-only).
@@ -417,23 +661,39 @@ pub fn default_config_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
+/// Returns `%ProgramData%\Vela\config.json` (privileged `LocalSystem` base config).
+pub fn system_service_config_path() -> PathBuf {
+    program_data_dir().join("config.json")
+}
+
+/// Returns the interactive logged-in user's `config.json` path via `WTSQueryUserToken` +
+/// `SHGetKnownFolderPath(FOLDERID_RoamingAppData)` without reading untrusted process env vars.
+pub fn active_interactive_user_config_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_security::resolve_interactive_roaming_appdata()
+            .map(|roaming| roaming.join("Vela").join("config.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Resolves the active interactive user's `config.json` path.
 ///
 /// When running as `LocalSystem` (`VelaHostService --session-agent`), queries the logged-in
 /// interactive user's real `FOLDERID_RoamingAppData` via `WTSQueryUserToken` +
-/// `SHGetKnownFolderPath` instead of falling into Session 0's `systemprofile`.
+/// `SHGetKnownFolderPath` instead of trusting process environment variables or Session 0's
+/// `systemprofile`.
 pub fn active_user_config_path() -> PathBuf {
     #[cfg(windows)]
     {
         if crate::service::is_running_as_system() {
-            if let Some(roaming) = windows_security::resolve_interactive_roaming_appdata() {
-                return roaming.join("Vela").join("config.json");
+            if let Some(path) = active_interactive_user_config_path() {
+                return path;
             }
-            let env_cfg = default_config_path();
-            if !is_systemprofile_path(&env_cfg) {
-                return env_cfg;
-            }
-            return program_data_dir().join("config.json");
+            return system_service_config_path();
         }
     }
     default_config_path()
@@ -448,21 +708,13 @@ pub fn vdd_recovery_snapshot_path(is_system: bool) -> PathBuf {
     }
 }
 
-/// Returns `%ProgramData%\Vela` on Windows, falling back to [`app_data_dir()`] on non-Windows.
+/// Returns `%ProgramData%\Vela` on Windows (resolved strictly via `SHGetKnownFolderPath(FOLDERID_ProgramData)`
+/// so environment variable spoofing cannot redirect privileged state/certs), falling back to
+/// [`app_data_dir()`] on non-Windows.
 pub fn program_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(pd) = std::env::var_os("ProgramData")
-            && !pd.is_empty()
-        {
-            return PathBuf::from(pd).join("Vela");
-        }
-        if let Some(all_users) = std::env::var_os("ALLUSERSPROFILE")
-            && !all_users.is_empty()
-        {
-            return PathBuf::from(all_users).join("Vela");
-        }
-        PathBuf::from(r"C:\ProgramData").join("Vela")
+        resolve_windows_program_data_dir(windows_security::resolve_program_data_known_folder())
     }
     #[cfg(not(windows))]
     {
@@ -615,14 +867,6 @@ pub fn default_downloads_dir() -> PathBuf {
             if let Some(downloads) = windows_security::resolve_interactive_downloads_dir() {
                 return downloads.join("Vela");
             }
-            if let Some(profile) = std::env::var_os("USERPROFILE")
-                && !profile.is_empty()
-            {
-                let p = PathBuf::from(profile);
-                if !is_systemprofile_path(&p) {
-                    return p.join("Downloads").join("Vela");
-                }
-            }
             return program_data_dir().join("Downloads");
         }
         if let Some(downloads) = windows_security::resolve_current_user_downloads_dir() {
@@ -647,28 +891,41 @@ pub fn default_downloads_dir() -> PathBuf {
 
 #[cfg(windows)]
 mod windows_security {
+    use super::{HardenedOwnerSid, evaluate_program_data_dir_trust, preferred_hardened_owner_sid};
     use anyhow::{Context, Result, ensure};
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, HLOCAL, LUID, LocalFree,
+    };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_USER, TokenUser,
+        ACL, AdjustTokenPrivileges, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
+        GetSecurityDescriptorDacl, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SECURITY_MAX_SID_SIZE,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::RemoteDesktop::{
         ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
-    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+    };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
-        KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
+        FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
     use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -698,7 +955,159 @@ mod windows_security {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    pub fn reject_reparse_point_win32(path: &Path) -> Result<()> {
+        let path_w = to_wide_null(&path.to_string_lossy());
+        let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(path_w.as_ptr())) };
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            anyhow::bail!(
+                "refusing to operate on Windows reparse point / junction {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn verify_open_file_not_reparse_win32(file: &std::fs::File, path: &Path) -> Result<()> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle, &mut info) }
+            .with_context(|| format!("GetFileInformationByHandle failed for {}", path.display()))?;
+        ensure!(
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0,
+            "opened handle {} is a reparse point / symlink",
+            path.display()
+        );
+        ensure!(
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0,
+            "opened handle {} is a directory",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn enable_process_privilege_win32(priv_name: PCWSTR) {
+        let mut token = HANDLE::default();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let _guard = HandleGuard(token);
+        let mut luid = LUID::default();
+        if unsafe { LookupPrivilegeValueW(PCWSTR::null(), priv_name, &mut luid) }.is_err() {
+            return;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        unsafe {
+            let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        }
+    }
+
+    fn create_well_known_sid_buf(
+        kind: HardenedOwnerSid,
+    ) -> Result<[u8; SECURITY_MAX_SID_SIZE as usize]> {
+        let mut buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut len = buf.len() as u32;
+        let wk = match kind {
+            HardenedOwnerSid::LocalSystem => WinLocalSystemSid,
+            HardenedOwnerSid::BuiltinAdministrators => WinBuiltinAdministratorsSid,
+        };
+        unsafe {
+            CreateWellKnownSid(
+                wk,
+                None,
+                Some(PSID(buf.as_mut_ptr() as *mut c_void)),
+                &mut len,
+            )
+        }
+        .context("CreateWellKnownSid failed")?;
+        Ok(buf)
+    }
+
+    fn is_path_owned_by_system_or_admin_win32(path: &Path) -> Result<bool> {
+        let path_w = to_wide_null(&path.to_string_lossy());
+        let mut owner_sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR::from_raw(path_w.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                &mut sd,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                rc.0,
+            )))
+            .with_context(|| format!("GetNamedSecurityInfoW failed for {}", path.display()));
+        }
+        let _sd_guard = LocalFreeGuard(HLOCAL(sd.0));
+        if owner_sid.0.is_null() {
+            return Ok(false);
+        }
+        let mut sys_buf = create_well_known_sid_buf(HardenedOwnerSid::LocalSystem)?;
+        let mut ba_buf = create_well_known_sid_buf(HardenedOwnerSid::BuiltinAdministrators)?;
+        let is_sys =
+            unsafe { EqualSid(owner_sid, PSID(sys_buf.as_mut_ptr() as *mut c_void)) }.is_ok();
+        let is_ba =
+            unsafe { EqualSid(owner_sid, PSID(ba_buf.as_mut_ptr() as *mut c_void)) }.is_ok();
+        Ok(is_sys || is_ba)
+    }
+
+    pub fn verify_program_data_dir_before_trust(dir: &Path, inspect_children: bool) -> Result<()> {
+        let path_w = to_wide_null(&dir.to_string_lossy());
+        let attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(path_w.as_ptr())) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Ok(());
+        }
+        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+        if is_reparse {
+            return evaluate_program_data_dir_trust(true, true, false, &[]);
+        }
+        let owner_trusted = is_path_owned_by_system_or_admin_win32(dir).unwrap_or(false);
+        let mut children = Vec::new();
+        if inspect_children && let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries {
+                let entry = entry
+                    .with_context(|| format!("failed reading ProgramData dir {}", dir.display()))?;
+                let child_path = entry.path();
+                let child_w = to_wide_null(&child_path.to_string_lossy());
+                let c_attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(child_w.as_ptr())) };
+                let c_reparse = c_attrs != INVALID_FILE_ATTRIBUTES
+                    && (c_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                let c_trusted = if c_reparse {
+                    false
+                } else {
+                    is_path_owned_by_system_or_admin_win32(&child_path).unwrap_or(false)
+                };
+                children.push((c_reparse, c_trusted));
+            }
+        }
+        evaluate_program_data_dir_trust(true, false, owner_trusted, &children)
+    }
+
     pub fn harden_path_dacl_win32(path: &Path, sddl: &str) -> Result<()> {
+        reject_reparse_point_win32(path)?;
+        enable_process_privilege_win32(SE_TAKE_OWNERSHIP_NAME);
+        enable_process_privilege_win32(SE_RESTORE_NAME);
+
         let sddl_w = to_wide_null(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe {
@@ -726,25 +1135,69 @@ mod windows_security {
             "parsed SDDL '{sddl}' did not yield a valid DACL"
         );
 
+        let owner_kind = preferred_hardened_owner_sid(crate::service::is_running_as_system());
+        let mut owner_buf = create_well_known_sid_buf(owner_kind)?;
+        let owner_psid = PSID(owner_buf.as_mut_ptr() as *mut c_void);
+
         let path_w = to_wide_null(&path.to_string_lossy());
-        let rc = unsafe {
+        let mut rc = unsafe {
             SetNamedSecurityInfoW(
                 PCWSTR::from_raw(path_w.as_ptr()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(owner_psid),
                 None,
                 Some(dacl_ptr as *const ACL),
                 None,
             )
         };
+        if rc == ERROR_ACCESS_DENIED {
+            // Hostile pre-created directory may deny WRITE_DAC until ownership is taken first.
+            let take_rc = unsafe {
+                SetNamedSecurityInfoW(
+                    PCWSTR::from_raw(path_w.as_ptr()),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    Some(owner_psid),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if take_rc == ERROR_SUCCESS {
+                rc = unsafe {
+                    SetNamedSecurityInfoW(
+                        PCWSTR::from_raw(path_w.as_ptr()),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        Some(dacl_ptr as *const ACL),
+                        None,
+                    )
+                };
+            } else {
+                rc = take_rc;
+            }
+        }
         if rc != ERROR_SUCCESS {
             return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
                 rc.0,
             )))
             .with_context(|| format!("SetNamedSecurityInfoW failed for {}", path.display()));
         }
+        ensure!(
+            is_path_owned_by_system_or_admin_win32(path)?,
+            "hardened path {} owner is neither SYSTEM nor Administrators",
+            path.display()
+        );
         Ok(())
+    }
+
+    pub fn resolve_program_data_known_folder() -> Option<PathBuf> {
+        resolve_known_folder(&FOLDERID_ProgramData, None)
     }
 
     pub fn replace_file_atomic_win32(tmp: &Path, dst: &Path) -> Result<()> {
@@ -1212,6 +1665,151 @@ mod tests {
         assert!(!is_systemprofile_path(Path::new(
             r"C:\Users\Alice\AppData\Roaming\Vela"
         )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn program_data_dir_ignores_env_and_uses_known_folder_or_default() {
+        let known = PathBuf::from(r"D:\SystemProgramData");
+        assert_eq!(
+            resolve_windows_program_data_dir(Some(known.clone())),
+            known.join("Vela")
+        );
+        assert_eq!(
+            resolve_windows_program_data_dir(None),
+            PathBuf::from(r"C:\ProgramData").join("Vela")
+        );
+        assert_eq!(
+            resolve_windows_program_data_dir(Some(PathBuf::new())),
+            PathBuf::from(r"C:\ProgramData").join("Vela")
+        );
+    }
+
+    #[test]
+    fn hardened_owner_policy_and_program_data_trust_reject_reparse_or_untrusted_owners() {
+        assert_eq!(
+            preferred_hardened_owner_sid(true),
+            HardenedOwnerSid::LocalSystem
+        );
+        assert_eq!(preferred_hardened_owner_sid(true).sddl_alias(), "SY");
+        assert_eq!(
+            preferred_hardened_owner_sid(false),
+            HardenedOwnerSid::BuiltinAdministrators
+        );
+        assert_eq!(preferred_hardened_owner_sid(false).sddl_alias(), "BA");
+
+        // Absent or clean SYSTEM/Admin owned directories are trusted.
+        assert!(evaluate_program_data_dir_trust(false, false, false, &[]).is_ok());
+        assert!(
+            evaluate_program_data_dir_trust(true, false, true, &[(false, true), (false, true)])
+                .is_ok()
+        );
+        // Empty pre-created dir with untrusted owner can have ownership forcibly taken.
+        assert!(evaluate_program_data_dir_trust(true, false, false, &[]).is_ok());
+
+        // Directory reparse point / junction MUST be rejected.
+        assert!(evaluate_program_data_dir_trust(true, true, true, &[]).is_err());
+        // Child reparse point / symlink inside certs MUST be rejected.
+        assert!(evaluate_program_data_dir_trust(true, false, true, &[(true, true)]).is_err());
+        // Pre-planted file owned by an untrusted SID MUST be rejected.
+        assert!(evaluate_program_data_dir_trust(true, false, true, &[(false, false)]).is_err());
+        // Non-empty dir owned by an untrusted SID MUST be rejected.
+        assert!(evaluate_program_data_dir_trust(true, false, false, &[(false, true)]).is_err());
+    }
+
+    #[test]
+    fn service_agent_config_ignores_user_security_overrides_and_rejects_symlinks() {
+        let dir = temp_config_path("svc-agent-cfg")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sys_cfg_path = dir.join("system-config.json");
+        let user_cfg_path = dir.join("user-config.json");
+
+        let sys_cfg = HostConfig {
+            port: 47890,
+            p2p_enabled: false,
+            custom_relay_url: "https://trusted.relay.internal".to_string(),
+            update_channel: UpdateChannel::Stable,
+            clipboard_sync: true,
+            prefer_virtual_display: true,
+            audio_enabled: true,
+            language: "zh-Hans".to_string(),
+            launch_at_login: false,
+        };
+        sys_cfg.save_to(&sys_cfg_path).unwrap();
+
+        // Attacker/standard user tries to override port, relay URL, P2P, and update channel.
+        let user_cfg = HostConfig {
+            port: 31337,
+            p2p_enabled: true,
+            custom_relay_url: "https://evil.relay.example".to_string(),
+            update_channel: UpdateChannel::Prerelease,
+            clipboard_sync: false,
+            prefer_virtual_display: false,
+            audio_enabled: false,
+            language: "en".to_string(),
+            launch_at_login: true,
+        };
+        user_cfg.save_to(&user_cfg_path).unwrap();
+
+        let effective =
+            HostConfig::load_for_service_agent_from(&sys_cfg_path, Some(&user_cfg_path));
+        // Security-sensitive fields MUST come strictly from system config.
+        assert_eq!(effective.port, 47890);
+        assert!(!effective.p2p_enabled);
+        assert_eq!(effective.custom_relay_url, "https://trusted.relay.internal");
+        assert_eq!(effective.update_channel, UpdateChannel::Stable);
+        assert!(!effective.launch_at_login);
+        // Harmless UX preferences still flow cleanly.
+        assert!(!effective.clipboard_sync);
+        assert!(!effective.prefer_virtual_display);
+        assert!(!effective.audio_enabled);
+        assert_eq!(effective.language, "en");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardened_log_and_downloads_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_config_path("symlink-guard")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+
+        // Direct file symlink for panic log MUST be rejected.
+        let log_dir = dir.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let symlink_log = log_dir.join("vela-win-panic.log");
+        symlink(&victim, &symlink_log).unwrap();
+        assert!(open_log_file_hardened(&log_dir, "vela-win-panic.log").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // Directory symlink (simulating NTFS junction on Downloads or Downloads\Vela) MUST be rejected.
+        let real_target = dir.join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        let junction_downloads = dir.join("Downloads");
+        symlink(&real_target, &junction_downloads).unwrap();
+        assert!(ensure_safe_directory_no_reparse(&junction_downloads).is_err());
+        assert!(ensure_safe_directory_no_reparse(&junction_downloads.join("Vela")).is_err());
+
+        // Normal regular directory works cleanly.
+        let ok_dir = dir.join("ok-logs");
+        let mut f = open_log_file_hardened(&ok_dir, "vela-win-panic.log").unwrap();
+        writeln!(f, "ok").unwrap();
+        assert!(ok_dir.join("vela-win-panic.log").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

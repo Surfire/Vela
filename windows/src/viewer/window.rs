@@ -4,7 +4,315 @@
 //! bidirectional Win32 clipboard sync.
 
 use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
-use std::sync::{Arc, Mutex};
+use bytes::Bytes;
+use std::collections::VecDeque;
+#[cfg(any(windows, test))]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+use vela_protocol::{StillFrameHeader, VideoFrameHeader};
+
+/// Maximum queued video/still frames held by [`ViewerMediaQueue`] before non-blocking backpressure
+/// drops stale/excess frames rather than blocking Tokio network worker threads.
+pub const VIEWER_MEDIA_QUEUE_CAPACITY: usize = 32;
+
+/// Outcome of pushing a [`VideoFrameHeader`] into [`ViewerMediaQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPushOutcome {
+    Queued,
+    DroppedDisposable,
+    DroppedNeedsKeyframe,
+    Closed,
+}
+
+/// Command consumed by the dedicated Viewer D3D11/MF media worker thread.
+#[derive(Debug)]
+pub enum ViewerMediaCmd {
+    VideoFrame {
+        header: VideoFrameHeader,
+        payload: Bytes,
+    },
+    StillFrame {
+        header: StillFrameHeader,
+        payload: Bytes,
+    },
+    Resize(u32, u32),
+    Reset,
+    Shutdown,
+}
+
+enum QueuedMediaItem {
+    Video {
+        header: VideoFrameHeader,
+        payload: Bytes,
+    },
+    Still {
+        header: StillFrameHeader,
+        payload: Bytes,
+    },
+}
+
+#[derive(Default)]
+struct MediaQueueState {
+    frames: VecDeque<QueuedMediaItem>,
+    pending_resize: Option<(u32, u32)>,
+    pending_reset: bool,
+    shutdown: bool,
+    shutdown_delivered: bool,
+}
+
+/// Bounded, strictly non-blocking media handoff queue from Tokio network tasks to the dedicated
+/// D3D11/Media Foundation decode thread.
+///
+/// Producers (`push_video` / `push_still` / `send_resize` / `send_reset` / `send_shutdown`) NEVER
+/// wait on the consumer thread: if the 32-frame queue saturates, fresh keyframes evict stale queued
+/// frames, non-disposable frames evict disposable/still items or signal
+/// [`MediaPushOutcome::DroppedNeedsKeyframe`] for IDR recovery, and Tokio worker threads remain
+/// 100% responsive even if GPU decoding or SwapChain Present stalls.
+#[derive(Clone)]
+pub struct ViewerMediaQueue {
+    inner: Arc<(Mutex<MediaQueueState>, Condvar)>,
+}
+
+impl Default for ViewerMediaQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewerMediaQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(MediaQueueState::default()), Condvar::new())),
+        }
+    }
+
+    pub fn push_video(&self, header: VideoFrameHeader, payload: Bytes) -> MediaPushOutcome {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            return MediaPushOutcome::Closed;
+        }
+        if header.is_keyframe() {
+            // Fresh IDR supersedes all older queued frames; evict backlog to minimize latency.
+            g.frames.clear();
+            g.frames
+                .push_back(QueuedMediaItem::Video { header, payload });
+            cvar.notify_one();
+            return MediaPushOutcome::Queued;
+        }
+        if g.frames.len() < VIEWER_MEDIA_QUEUE_CAPACITY {
+            g.frames
+                .push_back(QueuedMediaItem::Video { header, payload });
+            cvar.notify_one();
+            return MediaPushOutcome::Queued;
+        }
+        if header.is_disposable() {
+            return MediaPushOutcome::DroppedDisposable;
+        }
+        // Try evicting the oldest still or disposable video frame before dropping a reference frame.
+        if let Some(evict_idx) = g.frames.iter().position(|item| match item {
+            QueuedMediaItem::Still { .. } => true,
+            QueuedMediaItem::Video { header: h, .. } => h.is_disposable() && !h.is_keyframe(),
+        }) {
+            g.frames.remove(evict_idx);
+            g.frames
+                .push_back(QueuedMediaItem::Video { header, payload });
+            cvar.notify_one();
+            return MediaPushOutcome::Queued;
+        }
+        MediaPushOutcome::DroppedNeedsKeyframe
+    }
+
+    pub fn push_still(&self, header: StillFrameHeader, payload: Bytes) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown || g.frames.len() >= VIEWER_MEDIA_QUEUE_CAPACITY {
+            return false;
+        }
+        g.frames
+            .push_back(QueuedMediaItem::Still { header, payload });
+        cvar.notify_one();
+        true
+    }
+
+    pub fn send_resize(&self, width: u32, height: u32) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.pending_resize = Some((width, height));
+            cvar.notify_one();
+        }
+    }
+
+    pub fn send_reset(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.frames.clear();
+            g.pending_reset = true;
+            cvar.notify_one();
+        }
+    }
+
+    pub fn send_shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        g.frames.clear();
+        cvar.notify_all();
+    }
+
+    pub fn queued_len(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .len()
+    }
+
+    pub fn recv(&self) -> Option<ViewerMediaCmd> {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.shutdown {
+                if g.shutdown_delivered {
+                    return None;
+                }
+                g.shutdown_delivered = true;
+                return Some(ViewerMediaCmd::Shutdown);
+            }
+            if g.pending_reset {
+                g.pending_reset = false;
+                return Some(ViewerMediaCmd::Reset);
+            }
+            if let Some((w, h)) = g.pending_resize.take() {
+                return Some(ViewerMediaCmd::Resize(w, h));
+            }
+            if let Some(item) = g.frames.pop_front() {
+                return Some(match item {
+                    QueuedMediaItem::Video { header, payload } => {
+                        ViewerMediaCmd::VideoFrame { header, payload }
+                    }
+                    QueuedMediaItem::Still { header, payload } => {
+                        ViewerMediaCmd::StillFrame { header, payload }
+                    }
+                });
+            }
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Generation-fenced coordinator tracking the active Viewer GUI thread so a timed-out or exiting
+/// earlier thread can NEVER wipe a respawned thread's `tx` / `viewer_hwnd` or leak thread handles.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct GuiThreadCoordinator<M> {
+    next_generation: u64,
+    active_generation: u64,
+    tx: Option<std::sync::mpsc::Sender<M>>,
+    viewer_hwnd: isize,
+    gui_thread: Option<std::thread::JoinHandle<()>>,
+    retired_threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<M> Default for GuiThreadCoordinator<M> {
+    fn default() -> Self {
+        Self {
+            next_generation: 0,
+            active_generation: 0,
+            tx: None,
+            viewer_hwnd: 0,
+            gui_thread: None,
+            retired_threads: Vec::new(),
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<M> GuiThreadCoordinator<M> {
+    fn is_ready(&self) -> bool {
+        self.tx.is_some() && self.viewer_hwnd != 0
+    }
+
+    fn reap_finished_retired(&mut self) {
+        let mut still_running = Vec::new();
+        for handle in self.retired_threads.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                still_running.push(handle);
+            }
+        }
+        self.retired_threads = still_running;
+    }
+
+    fn allocate_generation(&mut self) -> u64 {
+        self.reap_finished_retired();
+        if let Some(prev) = self.gui_thread.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            } else {
+                self.retired_threads.push(prev);
+            }
+        }
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    fn commit_ready(
+        &mut self,
+        generation: u64,
+        tx: std::sync::mpsc::Sender<M>,
+        viewer_hwnd: isize,
+        handle: Option<std::thread::JoinHandle<()>>,
+    ) {
+        self.active_generation = generation;
+        self.tx = Some(tx);
+        self.viewer_hwnd = viewer_hwnd;
+        self.gui_thread = handle;
+    }
+
+    fn retire_timed_out(&mut self, handle: Option<std::thread::JoinHandle<()>>) {
+        if let Some(h) = handle {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                self.retired_threads.push(h);
+            }
+        }
+    }
+
+    /// Clears `tx`/`viewer_hwnd` ONLY if `exiting_generation` matches the currently active GUI thread.
+    fn on_thread_exit(&mut self, exiting_generation: u64) -> bool {
+        if self.active_generation == exiting_generation {
+            self.tx = None;
+            self.viewer_hwnd = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_for_shutdown(
+        &mut self,
+    ) -> (
+        Option<std::sync::mpsc::Sender<M>>,
+        isize,
+        Vec<std::thread::JoinHandle<()>>,
+    ) {
+        let tx = self.tx.take();
+        let hwnd = self.viewer_hwnd;
+        self.viewer_hwnd = 0;
+        self.active_generation = 0;
+        let mut handles = std::mem::take(&mut self.retired_threads);
+        if let Some(h) = self.gui_thread.take() {
+            handles.push(h);
+        }
+        (tx, hwnd, handles)
+    }
+}
 
 /// Summary of an active Viewer session slot surfaced back to the main WebView2 hub UI.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -47,15 +355,11 @@ struct ViewerControllerInner {
     rt_handle: tokio::runtime::Handle,
     saved_store: Arc<SavedHostsStore>,
     custom_relay_url: Arc<std::sync::RwLock<String>>,
-    is_zh: Arc<std::sync::atomic::AtomicBool>,
+    is_zh: Arc<AtomicBool>,
     on_request_add_host: Arc<dyn Fn() + Send + Sync>,
     on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
     #[cfg(windows)]
-    tx: Option<std::sync::mpsc::Sender<ViewerControlMsg>>,
-    #[cfg(windows)]
-    viewer_hwnd: isize,
-    #[cfg(windows)]
-    gui_thread: Option<std::thread::JoinHandle<()>>,
+    gui: GuiThreadCoordinator<ViewerControlMsg>,
 }
 
 impl ViewerWindowController {
@@ -63,7 +367,7 @@ impl ViewerWindowController {
         rt_handle: tokio::runtime::Handle,
         saved_store: Arc<SavedHostsStore>,
         custom_relay_url: Arc<std::sync::RwLock<String>>,
-        is_zh: Arc<std::sync::atomic::AtomicBool>,
+        is_zh: Arc<AtomicBool>,
         on_request_add_host: Arc<dyn Fn() + Send + Sync>,
         on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
     ) -> Self {
@@ -76,11 +380,7 @@ impl ViewerWindowController {
                 on_request_add_host,
                 on_slots_changed,
                 #[cfg(windows)]
-                tx: None,
-                #[cfg(windows)]
-                viewer_hwnd: 0,
-                #[cfg(windows)]
-                gui_thread: None,
+                gui: GuiThreadCoordinator::default(),
             })),
         }
     }
@@ -108,16 +408,17 @@ impl ViewerWindowController {
     pub fn shutdown(&self) {
         #[cfg(windows)]
         {
-            let handle = {
+            let handles = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref tx) = g.tx {
+                let (tx, hwnd, handles) = g.gui.take_for_shutdown();
+                if let Some(ref tx) = tx {
                     let _ = tx.send(ViewerControlMsg::Shutdown);
                 }
-                if g.viewer_hwnd != 0 {
+                if hwnd != 0 {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(
-                                g.viewer_hwnd as *mut core::ffi::c_void,
+                                hwnd as *mut core::ffi::c_void,
                             )),
                             win32::WM_VIEWER_CMD,
                             windows::Win32::Foundation::WPARAM(0),
@@ -125,11 +426,9 @@ impl ViewerWindowController {
                         );
                     }
                 }
-                g.tx = None;
-                g.viewer_hwnd = 0;
-                g.gui_thread.take()
+                handles
             };
-            if let Some(h) = handle {
+            for h in handles {
                 let _ = h.join();
             }
         }
@@ -139,13 +438,13 @@ impl ViewerWindowController {
         #[cfg(windows)]
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref tx) = g.tx {
+            if let Some(ref tx) = g.gui.tx {
                 let _ = tx.send(msg);
-                if g.viewer_hwnd != 0 {
+                if g.gui.viewer_hwnd != 0 {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(
-                                g.viewer_hwnd as *mut core::ffi::c_void,
+                                g.gui.viewer_hwnd as *mut core::ffi::c_void,
                             )),
                             win32::WM_VIEWER_CMD,
                             windows::Win32::Foundation::WPARAM(0),
@@ -165,9 +464,12 @@ impl ViewerWindowController {
         #[cfg(windows)]
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.tx.is_none() || g.viewer_hwnd == 0 {
+            if !g.gui.is_ready() {
+                let my_gen = g.gui.allocate_generation();
                 let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ViewerControlMsg>();
                 let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<isize>(1);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancelled_bg = Arc::clone(&cancelled);
                 let rt_handle = g.rt_handle.clone();
                 let saved_store = Arc::clone(&g.saved_store);
                 let relay = Arc::clone(&g.custom_relay_url);
@@ -177,7 +479,7 @@ impl ViewerWindowController {
                 let inner_weak = Arc::downgrade(&self.inner);
 
                 let thread = std::thread::Builder::new()
-                    .name("vela-viewer-gui".to_string())
+                    .name(format!("vela-viewer-gui-{my_gen}"))
                     .spawn(move || {
                         win32::run_viewer_gui_thread(
                             rt_handle,
@@ -188,32 +490,34 @@ impl ViewerWindowController {
                             on_slots,
                             cmd_rx,
                             ready_tx,
+                            cancelled_bg,
                         );
                         if let Some(strong) = inner_weak.upgrade()
                             && let Ok(mut guard) = strong.lock()
                         {
-                            guard.tx = None;
-                            guard.viewer_hwnd = 0;
+                            let _ = guard.gui.on_thread_exit(my_gen);
                         }
                     })
                     .ok();
-                g.gui_thread = thread;
                 let hwnd_raw = ready_rx
                     .recv_timeout(std::time::Duration::from_secs(3))
                     .unwrap_or(0);
                 if hwnd_raw != 0 {
-                    g.viewer_hwnd = hwnd_raw;
-                    g.tx = Some(cmd_tx);
+                    g.gui.commit_ready(my_gen, cmd_tx, hwnd_raw, thread);
+                } else {
+                    cancelled.store(true, Ordering::SeqCst);
+                    let _ = cmd_tx.send(ViewerControlMsg::Shutdown);
+                    g.gui.retire_timed_out(thread);
                 }
             }
 
-            if let Some(ref tx) = g.tx {
+            if let Some(ref tx) = g.gui.tx {
                 let _ = tx.send(msg);
-                if g.viewer_hwnd != 0 {
+                if g.gui.viewer_hwnd != 0 {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(windows::Win32::Foundation::HWND(
-                                g.viewer_hwnd as *mut core::ffi::c_void,
+                                g.gui.viewer_hwnd as *mut core::ffi::c_void,
                             )),
                             win32::WM_VIEWER_CMD,
                             windows::Win32::Foundation::WPARAM(0),
@@ -232,7 +536,10 @@ impl ViewerWindowController {
 
 #[cfg(windows)]
 mod win32 {
-    use super::{ViewerActiveSlotSummary, ViewerControlMsg};
+    use super::{
+        MediaPushOutcome, ViewerActiveSlotSummary, ViewerControlMsg, ViewerMediaCmd,
+        ViewerMediaQueue,
+    };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
     use crate::viewer::client_conn::{
@@ -260,14 +567,13 @@ mod win32 {
     use std::rc::Rc;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender},
     };
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use vela_domain::ClipboardDedupRing;
     use vela_protocol::{
         ControlMessage, CursorUpdateHeader, FastInputOp, FastInputPacket, InputEvent, MouseButton,
-        StillFrameHeader, VideoFrameHeader,
     };
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -378,20 +684,6 @@ mod win32 {
         action: ToolbarHitAction,
     }
 
-    enum MediaWorkerCmd {
-        VideoFrame {
-            header: VideoFrameHeader,
-            payload: Bytes,
-        },
-        StillFrame {
-            header: StillFrameHeader,
-            payload: Bytes,
-        },
-        Resize(u32, u32),
-        Reset,
-        Shutdown,
-    }
-
     #[derive(Clone, Debug)]
     struct MediaStatsMsg {
         fps: u32,
@@ -429,7 +721,7 @@ mod win32 {
 
     /// Dedicated D3D11 + Media Foundation video decode/present worker thread.
     struct MediaWorkerHandle {
-        tx: SyncSender<MediaWorkerCmd>,
+        queue: ViewerMediaQueue,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -440,7 +732,8 @@ mod win32 {
             stats_out: Arc<Mutex<Option<MediaStatsMsg>>>,
             on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
         ) -> Self {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<MediaWorkerCmd>(32);
+            let queue = ViewerMediaQueue::new();
+            let queue_rx = queue.clone();
             let canvas_raw = canvas_hwnd.0 as isize;
             let root_raw = root_hwnd.0 as isize;
             let thread = std::thread::Builder::new()
@@ -484,13 +777,13 @@ mod win32 {
                     let mut last_kf_req = Instant::now() - Duration::from_secs(5);
                     let mut latest_anchor = (0u32, 0u32);
 
-                    while let Ok(cmd) = rx.recv() {
+                    while let Some(cmd) = queue_rx.recv() {
                         match cmd {
-                            MediaWorkerCmd::Shutdown => break,
-                            MediaWorkerCmd::Resize(w, h) => {
+                            ViewerMediaCmd::Shutdown => break,
+                            ViewerMediaCmd::Resize(w, h) => {
                                 renderer.resize(w, h);
                             }
-                            MediaWorkerCmd::Reset => {
+                            ViewerMediaCmd::Reset => {
                                 decoder.hard_reset();
                                 latest_anchor = (0, 0);
                                 frame_count = 0;
@@ -498,7 +791,7 @@ mod win32 {
                                 last_stats = Instant::now();
                                 renderer.clear_black();
                             }
-                            MediaWorkerCmd::StillFrame { header, payload } => {
+                            ViewerMediaCmd::StillFrame { header, payload } => {
                                 if latest_anchor.0 > header.gop_id
                                     || (latest_anchor.0 == header.gop_id
                                         && latest_anchor.1 > header.frame_id)
@@ -509,7 +802,7 @@ mod win32 {
                                     let _ = renderer.present_still_bgra(w, h, &bgra);
                                 }
                             }
-                            MediaWorkerCmd::VideoFrame { header, payload } => {
+                            ViewerMediaCmd::VideoFrame { header, payload } => {
                                 match decoder.decode(&header, &payload) {
                                     DecodeOutcome::Decoded(frame) => {
                                         let _ = renderer.present_video_texture(
@@ -586,19 +879,19 @@ mod win32 {
                     }
                 })
                 .ok();
-            Self { tx, thread }
+            Self { queue, thread }
         }
 
         fn resize(&self, w: u32, h: u32) {
-            let _ = self.tx.try_send(MediaWorkerCmd::Resize(w, h));
+            self.queue.send_resize(w, h);
         }
 
         fn reset(&self) {
-            let _ = self.tx.send(MediaWorkerCmd::Reset);
+            self.queue.send_reset();
         }
 
         fn shutdown(&mut self) {
-            let _ = self.tx.send(MediaWorkerCmd::Shutdown);
+            self.queue.send_shutdown();
             if let Some(h) = self.thread.take() {
                 let _ = h.join();
             }
@@ -959,7 +1252,9 @@ mod win32 {
 
             let pool_cb = Arc::clone(&self.pool);
             let audio_cb = Arc::clone(&self.audio);
-            let media_tx_opt = self.media.borrow().as_ref().map(|m| m.tx.clone());
+            let media_queue_opt = self.media.borrow().as_ref().map(|m| m.queue.clone());
+            let kf_slot_cb = Arc::clone(&self.active_kf_slot);
+            let last_kf_drop_ms = Arc::new(AtomicU64::new(0));
             let cursor_q_cb = Arc::clone(&self.cursor_queue);
             let net_tx_cb = self.net_tx.clone();
             let root_raw = self.root_hwnd.0 as isize;
@@ -980,14 +1275,26 @@ mod win32 {
                         if !pool_cb.is_slot_active(&slot_id) {
                             return;
                         }
-                        if let Some(ref tx) = media_tx_opt
-                            && let Err(TrySendError::Full(MediaWorkerCmd::VideoFrame {
-                                header,
-                                payload,
-                            })) = tx.try_send(MediaWorkerCmd::VideoFrame { header, payload })
-                            && !(header.is_disposable() && !header.is_keyframe())
+                        if let Some(ref queue) = media_queue_opt
+                            && queue.push_video(header, payload)
+                                == MediaPushOutcome::DroppedNeedsKeyframe
                         {
-                            let _ = tx.send(MediaWorkerCmd::VideoFrame { header, payload });
+                            let now_ms = now_unix_us() / 1_000;
+                            let prev = last_kf_drop_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(prev) >= 280
+                                && last_kf_drop_ms
+                                    .compare_exchange(
+                                        prev,
+                                        now_ms,
+                                        Ordering::SeqCst,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                                && let Ok(g) = kf_slot_cb.lock()
+                                && let Some(ref h) = *g
+                            {
+                                h.send_control(ControlMessage::RequestKeyframe);
+                            }
                         }
                     }
                     ClientSlotEvent::StillFrame {
@@ -998,8 +1305,8 @@ mod win32 {
                         if !pool_cb.is_slot_active(&slot_id) {
                             return;
                         }
-                        if let Some(ref tx) = media_tx_opt {
-                            let _ = tx.try_send(MediaWorkerCmd::StillFrame { header, payload });
+                        if let Some(ref queue) = media_queue_opt {
+                            let _ = queue.push_still(header, payload);
                         }
                     }
                     ClientSlotEvent::AudioFrame {
@@ -1133,7 +1440,17 @@ mod win32 {
             }
         }
 
-        fn disconnect_slot(&self, slot_id: &str) {
+        fn disconnect_slot(&self, id_or_saved_host_id: &str) {
+            let mut targets = self.pool.find_slot_ids_matching(id_or_saved_host_id);
+            if targets.is_empty() {
+                targets.push(id_or_saved_host_id.to_string());
+            }
+            for target_id in targets {
+                self.disconnect_runtime_slot(&target_id);
+            }
+        }
+
+        fn disconnect_runtime_slot(&self, slot_id: &str) {
             let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
             self.slot_generations.borrow_mut().remove(slot_id);
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
@@ -1327,6 +1644,7 @@ mod win32 {
             if let Some(dup) = dup_id
                 && dup != final_id
             {
+                self.slot_generations.borrow_mut().remove(&dup);
                 if let Some(h) = self.slots.borrow_mut().remove(&dup) {
                     h.disconnect();
                 }
@@ -2767,6 +3085,7 @@ mod win32 {
         on_slots_changed: Arc<dyn Fn(Vec<ViewerActiveSlotSummary>) + Send + Sync>,
         cmd_rx: Receiver<ViewerControlMsg>,
         ready_tx: SyncSender<isize>,
+        cancelled: Arc<AtomicBool>,
     ) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -2927,11 +3246,13 @@ mod win32 {
         state.layout_children();
         let _ = ready_tx.send(root_hwnd.0 as isize);
 
-        let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if !cancelled.load(Ordering::SeqCst) {
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
 
@@ -3334,6 +3655,7 @@ mod tests {
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .gui
             .viewer_hwnd;
         assert_ne!(raw_hwnd, 0, "{label}: viewer HWND should be created");
         let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
@@ -3999,5 +4321,158 @@ mod tests {
         srv_task.abort();
         server.close();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use std::time::Duration;
+    use vela_protocol::{VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME, VideoCodec};
+
+    fn make_video_hdr(gop: u32, frame: u32, flags: u8) -> VideoFrameHeader {
+        VideoFrameHeader {
+            gop_id: gop,
+            frame_id: frame,
+            pts_us: u64::from(frame) * 16_666,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        }
+    }
+
+    #[test]
+    fn viewer_media_queue_handles_stall_nonblocking_and_prioritizes_idr() {
+        let q = ViewerMediaQueue::new();
+
+        // Fill all 32 slots with non-disposable frames while consumer is completely stalled.
+        for i in 0..VIEWER_MEDIA_QUEUE_CAPACITY as u32 {
+            assert_eq!(
+                q.push_video(make_video_hdr(1, i, 0), Bytes::from_static(b"p")),
+                MediaPushOutcome::Queued
+            );
+        }
+        assert_eq!(q.queued_len(), VIEWER_MEDIA_QUEUE_CAPACITY);
+
+        // Next non-disposable frame must NOT block; signals DroppedNeedsKeyframe immediately.
+        assert_eq!(
+            q.push_video(make_video_hdr(1, 32, 0), Bytes::from_static(b"p32")),
+            MediaPushOutcome::DroppedNeedsKeyframe
+        );
+        // Disposable frame drops cleanly without requesting keyframe.
+        assert_eq!(
+            q.push_video(
+                make_video_hdr(1, 33, VIDEO_FLAG_DISPOSABLE),
+                Bytes::from_static(b"d")
+            ),
+            MediaPushOutcome::DroppedDisposable
+        );
+
+        // Fresh keyframe evicts stale backlog so latency stays minimal.
+        assert_eq!(
+            q.push_video(
+                make_video_hdr(2, 0, VIDEO_FLAG_KEYFRAME),
+                Bytes::from_static(b"idr")
+            ),
+            MediaPushOutcome::Queued
+        );
+        assert_eq!(q.queued_len(), 1);
+        match q.recv() {
+            Some(ViewerMediaCmd::VideoFrame { header, .. }) => {
+                assert_eq!(header.gop_id, 2);
+                assert!(header.is_keyframe());
+            }
+            other => panic!("expected fresh IDR frame, got {other:?}"),
+        }
+
+        // Shutdown unblocks cleanly and rejects future frames.
+        q.send_shutdown();
+        assert_eq!(
+            q.push_video(make_video_hdr(2, 1, 0), Bytes::from_static(b"after")),
+            MediaPushOutcome::Closed
+        );
+        assert!(matches!(q.recv(), Some(ViewerMediaCmd::Shutdown)));
+        assert!(q.recv().is_none());
+    }
+
+    #[test]
+    fn gui_thread_coordinator_timeout_and_respawn_never_clobbers_new_thread() {
+        let coord = Arc::new(Mutex::new(
+            GuiThreadCoordinator::<ViewerControlMsg>::default(),
+        ));
+
+        // Thread #1 simulates slow startup exceeding the ready timeout, then finishes and exits later.
+        let (release_t1_tx, release_t1_rx) = std::sync::mpsc::channel::<()>();
+        let gen1 = coord.lock().unwrap().allocate_generation();
+        let (tx1, _rx1) = std::sync::mpsc::channel::<ViewerControlMsg>();
+        let (ready_tx1, ready_rx1) = std::sync::mpsc::sync_channel::<isize>(1);
+        let cancelled1 = Arc::new(AtomicBool::new(false));
+        let cancelled1_bg = Arc::clone(&cancelled1);
+        let coord_t1 = Arc::clone(&coord);
+        let h1 = std::thread::spawn(move || {
+            let _ = release_t1_rx.recv();
+            let _ = ready_tx1.send(0x1111);
+            // Even if thread #1 runs its exit cleanup after thread #2 is active, it MUST NOT wipe #2!
+            let _ = cancelled1_bg.load(Ordering::SeqCst);
+            let _ = coord_t1.lock().unwrap().on_thread_exit(gen1);
+        });
+
+        // Simulate startup timeout on thread #1.
+        assert!(ready_rx1.recv_timeout(Duration::from_millis(30)).is_err());
+        cancelled1.store(true, Ordering::SeqCst);
+        let _ = tx1.send(ViewerControlMsg::Shutdown);
+        coord.lock().unwrap().retire_timed_out(Some(h1));
+        assert!(!coord.lock().unwrap().is_ready());
+
+        // Spawn Thread #2 cleanly; succeeds immediately.
+        let gen2 = coord.lock().unwrap().allocate_generation();
+        let (tx2, rx2) = std::sync::mpsc::channel::<ViewerControlMsg>();
+        let (ready_tx2, ready_rx2) = std::sync::mpsc::sync_channel::<isize>(1);
+        let coord_t2 = Arc::clone(&coord);
+        let h2 = std::thread::spawn(move || {
+            let _ = ready_tx2.send(0x2222);
+            while let Ok(msg) = rx2.recv() {
+                if matches!(msg, ViewerControlMsg::Shutdown) {
+                    break;
+                }
+            }
+            let _ = coord_t2.lock().unwrap().on_thread_exit(gen2);
+        });
+        let hwnd2 = ready_rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+        coord
+            .lock()
+            .unwrap()
+            .commit_ready(gen2, tx2, hwnd2, Some(h2));
+        assert!(coord.lock().unwrap().is_ready());
+        assert_eq!(coord.lock().unwrap().viewer_hwnd, 0x2222);
+
+        // Now let timed-out Thread #1 finish and run its exit handler!
+        let _ = release_t1_tx.send(());
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Thread #2's tx and viewer_hwnd MUST STILL BE INTACT!
+        {
+            let g = coord.lock().unwrap();
+            assert!(g.is_ready(), "exiting timed-out thread #1 wiped thread #2!");
+            assert_eq!(g.viewer_hwnd, 0x2222);
+            assert_eq!(g.active_generation, gen2);
+            assert!(
+                g.tx.as_ref()
+                    .unwrap()
+                    .send(ViewerControlMsg::BringToFront)
+                    .is_ok()
+            );
+        }
+
+        // Shutdown joins BOTH active thread #2 and retired thread #1 cleanly!
+        let (tx_sd, _, handles) = coord.lock().unwrap().take_for_shutdown();
+        if let Some(tx) = tx_sd {
+            let _ = tx.send(ViewerControlMsg::Shutdown);
+        }
+        assert_eq!(handles.len(), 2);
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

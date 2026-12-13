@@ -7,8 +7,8 @@ use crate::input::{apply_clamped_delta_in_monitor, is_point_in_monitor};
 use crate::lock_screen::is_sas_key_chord;
 use crate::windows_mgr::interaction::FocusDecision;
 use anyhow::Result;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use vela_protocol::{ControlMessage, InputEvent, MouseButton};
 use vela_transport::VelaSession;
@@ -90,12 +90,60 @@ impl Drop for ResetAtomicBoolOnDrop {
     }
 }
 
+#[derive(Default)]
+struct UnlockCancellerState {
+    session_ended: bool,
+    active_token: Option<Arc<AtomicBool>>,
+}
+
+/// Coordinates per-attempt Winlogon unlock typing cancellation bound to BOTH session liveness
+/// (`end_session`) and OS lock state (`cancel_active` on `locked -> unlocked`).
+#[derive(Clone, Default)]
+pub(crate) struct UnlockCanceller {
+    inner: Arc<Mutex<UnlockCancellerState>>,
+}
+
+impl UnlockCanceller {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn begin_attempt(&self) -> Option<Arc<AtomicBool>> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.session_ended {
+            return None;
+        }
+        if let Some(prev) = g.active_token.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        g.active_token = Some(Arc::clone(&token));
+        Some(token)
+    }
+
+    pub(crate) fn cancel_active(&self) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref token) = g.active_token {
+            token.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn end_session(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.session_ended = true;
+        if let Some(token) = g.active_token.take() {
+            token.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Per-session input state tracking focus-borrow suppression, left-button non-drag click bounds,
-/// and Winlogon unlock typing isolation.
+/// and Winlogon unlock typing isolation & cancellation.
 pub(crate) struct SessionInputState {
     session_start: Instant,
     last_lock_wake_ms: Arc<AtomicU64>,
     unlock_typing_active: Arc<AtomicBool>,
+    unlock_canceller: UnlockCanceller,
     left_down_px: Option<(i32, i32)>,
     suppressed_button_mask: u8,
 }
@@ -106,9 +154,18 @@ impl SessionInputState {
             session_start,
             last_lock_wake_ms: Arc::new(AtomicU64::new(0)),
             unlock_typing_active: Arc::new(AtomicBool::new(false)),
+            unlock_canceller: UnlockCanceller::new(),
             left_down_px: None,
             suppressed_button_mask: 0,
         }
+    }
+
+    pub(crate) fn unlock_canceller(&self) -> UnlockCanceller {
+        self.unlock_canceller.clone()
+    }
+
+    pub(crate) fn cancel_session_unlock(&self) {
+        self.unlock_canceller.end_session();
     }
 
     /// Handles one `ControlMessage::Input(event)` and returns `true` when auto-follow should be
@@ -308,8 +365,12 @@ impl SessionInputState {
             } => {
                 let now_ms = elapsed_ms(self.session_start).max(1);
                 last_remote_input_ms.store(now_ms, Ordering::Relaxed);
-                if is_locked_flag.load(Ordering::Relaxed) {
+                if is_locked_flag.load(Ordering::SeqCst) {
                     if !text.is_empty() && !self.unlock_typing_active.swap(true, Ordering::SeqCst) {
+                        let Some(cancel_token) = self.unlock_canceller.begin_attempt() else {
+                            self.unlock_typing_active.store(false, Ordering::SeqCst);
+                            return Ok(false);
+                        };
                         let prev_wake = self.last_lock_wake_ms.load(Ordering::Relaxed);
                         let need_wake = should_wake_lock_curtain(prev_wake, now_ms);
                         self.last_lock_wake_ms.store(now_ms, Ordering::Relaxed);
@@ -318,12 +379,18 @@ impl SessionInputState {
                         let wake_ref = Arc::clone(&self.last_lock_wake_ms);
                         let start = self.session_start;
                         // Run Winlogon unlock typing on a dedicated short-lived OS thread
-                        // (never Tokio's blocking pool) so SetThreadDesktop stays isolated.
+                        // (never Tokio's blocking pool) so SetThreadDesktop stays isolated,
+                        // bound to `cancel_token` for instant abort on unlock or disconnect.
                         if std::thread::Builder::new()
                             .name("vela-win-unlock".to_string())
                             .spawn(move || {
                                 let _reset_guard = ResetAtomicBoolOnDrop(typing_flag);
-                                plat_u.inject_winlogon_unlock_text(&text, need_wake, true);
+                                plat_u.inject_winlogon_unlock_text(
+                                    &text,
+                                    need_wake,
+                                    true,
+                                    cancel_token,
+                                );
                                 wake_ref.store(elapsed_ms(start).max(1), Ordering::Relaxed);
                             })
                             .is_err()
@@ -347,6 +414,12 @@ impl SessionInputState {
             }
         }
         Ok(trigger_auto_follow)
+    }
+}
+
+impl Drop for SessionInputState {
+    fn drop(&mut self) {
+        self.unlock_canceller.end_session();
     }
 }
 

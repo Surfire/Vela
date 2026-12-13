@@ -58,7 +58,7 @@ use input_worker::{SessionInputState, elapsed_ms, spawn_fast_input_task};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
@@ -80,10 +80,17 @@ pub const AUTO_FOLLOW_INPUT_DELAY: Duration = Duration::from_millis(220);
 /// on `VideoStreamControl { paused: true }` for sub-20ms fast IDR resume before tearing down to 0 idle footprint.
 pub const WARM_PAUSE_GRACE_DURATION: Duration = Duration::from_secs(30);
 
-/// Shared handle allowing the desktop UI/tray to disconnect the active session cleanly.
+#[derive(Default)]
+struct SessionControlInner {
+    active: Option<Arc<VelaSession>>,
+    in_session: bool,
+}
+
+/// Shared handle allowing the desktop UI/tray and exit hooks to disconnect the active session
+/// cleanly and await structured teardown completion without racing dual teardowns.
 #[derive(Clone, Default)]
 pub struct SessionControlHandle {
-    active: Arc<Mutex<Option<Arc<VelaSession>>>>,
+    inner: Arc<(Mutex<SessionControlInner>, Condvar)>,
 }
 
 impl SessionControlHandle {
@@ -92,20 +99,50 @@ impl SessionControlHandle {
     }
 
     pub fn set_active(&self, session: Option<Arc<VelaSession>>) {
-        if let Ok(mut guard) = self.active.lock() {
-            *guard = session;
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            let ended = session.is_none();
+            guard.in_session = !ended;
+            guard.active = session;
+            if ended {
+                cvar.notify_all();
+            }
         }
     }
 
     /// Closes the currently active client session, if any. Returns `true` if a session was closed.
     pub fn disconnect_active(&self) -> bool {
-        let active = self.active.lock().ok().and_then(|mut g| g.take());
+        let (lock, _) = &*self.inner;
+        let active = lock.lock().ok().and_then(|mut g| g.active.take());
         if let Some(sess) = active {
             sess.close();
             true
         } else {
             false
         }
+    }
+
+    /// Closes any active session and waits up to `timeout` for `handle_session` structured teardown
+    /// (video stop, VDD restore, window return) to finish cleanly. Returns `true` when no session
+    /// teardown remains in flight.
+    pub fn disconnect_and_wait_teardown(&self, timeout: Duration) -> bool {
+        let _ = self.disconnect_active();
+        let (lock, cvar) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.in_session {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next_guard, wait_res) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && guard.in_session {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -173,8 +210,19 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn display_status(&self) -> DisplayModeStatus;
     fn clipboard_sync_enabled(&self) -> bool;
     fn inject_input(&self, event: &InputEvent);
-    fn inject_winlogon_unlock_text(&self, text: &str, wake_curtain_first: bool, press_enter: bool) {
-        crate::input::dispatch_winlogon_unlock_text(text, wake_curtain_first, press_enter);
+    fn inject_winlogon_unlock_text(
+        &self,
+        text: &str,
+        wake_curtain_first: bool,
+        press_enter: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let _ = crate::input::dispatch_winlogon_unlock_text_cancellable(
+            text,
+            wake_curtain_first,
+            press_enter,
+            cancel,
+        );
     }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
     fn release_all_keys(&self) {}
@@ -1453,6 +1501,7 @@ async fn handle_session_with_grace(
                         let ids_l = Arc::clone(&video_handles.latest_video_ids);
                         let locked_l = Arc::clone(&is_locked_flag);
                         let paused_l = Arc::clone(&video_paused_flag);
+                        let unlock_canceller_l = input_state.unlock_canceller();
                         let seed_lock = initial_lock;
                         lock_pump_task = Some(tokio::spawn(async move {
                             let mut last_lock = seed_lock;
@@ -1469,7 +1518,12 @@ async fn handle_session_with_grace(
                                 };
 
                             while let Some(snap) = l_rx.recv().await {
-                                locked_l.store(snap.locked, Ordering::Relaxed);
+                                locked_l.store(snap.locked, Ordering::SeqCst);
+                                if !snap.locked {
+                                    // Immediately abort any in-flight Winlogon unlock typing before
+                                    // keystrokes can spill onto the unlocked Default desktop.
+                                    unlock_canceller_l.cancel_active();
+                                }
                                 if snap == last_lock {
                                     continue;
                                 }
@@ -2415,8 +2469,10 @@ async fn handle_session_with_grace(
                             if active_target_is_virtual || has_vdd_flag.load(Ordering::Relaxed) {
                                 let plat_teardown = Arc::clone(&platform);
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    plat_teardown.return_all_windows();
+                                    // Restore VDD display topology strictly BEFORE returning pulled
+                                    // windows so a hung external process can never stall display restore.
                                     plat_teardown.restore_virtual_display();
+                                    plat_teardown.return_all_windows();
                                 })
                                 .await;
                             }
@@ -2744,6 +2800,8 @@ async fn handle_session_with_grace(
     .await;
 
     // Guaranteed structured session teardown (always runs on disconnect OR control error):
+    // Immediately cancel any in-flight Winlogon unlock typing thread bound to this session.
+    input_state.cancel_session_unlock();
     abr_task.abort();
     fast_input_task.abort();
     file_accept_task.abort();
@@ -2784,8 +2842,10 @@ async fn handle_session_with_grace(
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
     let _ = tokio::task::spawn_blocking(move || {
-        plat_cleanup.return_all_windows();
+        // Restore VDD display topology strictly BEFORE returning pulled windows so a hung external
+        // window can never block display restore past SCM's 3s shutdown budget.
         plat_cleanup.restore_virtual_display();
+        plat_cleanup.return_all_windows();
     })
     .await;
 
@@ -2814,6 +2874,8 @@ mod tests {
         inputs: Mutex<Vec<InputEvent>>,
         unlock_texts: Mutex<Vec<UnlockTextRecord>>,
         unlock_typing_delay_ms: AtomicU64,
+        unlock_cancelled_count: AtomicUsize,
+        return_windows_delay_ms: AtomicU64,
         fast_inputs: Mutex<Vec<FastInputPacket>>,
         spaces: Mutex<Vec<i8>>,
         zooms: Mutex<Vec<f32>>,
@@ -2865,6 +2927,8 @@ mod tests {
                 inputs: Mutex::new(Vec::new()),
                 unlock_texts: Mutex::new(Vec::new()),
                 unlock_typing_delay_ms: AtomicU64::new(0),
+                unlock_cancelled_count: AtomicUsize::new(0),
+                return_windows_delay_ms: AtomicU64::new(0),
                 fast_inputs: Mutex::new(Vec::new()),
                 spaces: Mutex::new(Vec::new()),
                 zooms: Mutex::new(Vec::new()),
@@ -2989,10 +3053,23 @@ mod tests {
             text: &str,
             wake_curtain_first: bool,
             press_enter: bool,
+            cancel: Arc<AtomicBool>,
         ) {
             let delay_ms = self.unlock_typing_delay_ms.load(Ordering::SeqCst);
             if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                let start = Instant::now();
+                let target = Duration::from_millis(delay_ms);
+                while start.elapsed() < target {
+                    if cancel.load(Ordering::Acquire) {
+                        self.unlock_cancelled_count.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if cancel.load(Ordering::Acquire) {
+                self.unlock_cancelled_count.fetch_add(1, Ordering::SeqCst);
+                return;
             }
             self.unlock_texts.lock().unwrap().push((
                 text.to_string(),
@@ -3050,6 +3127,10 @@ mod tests {
             self.call_trace.lock().unwrap().push(format!(
                 "return_all_windows(video_stopped={stopped_before:?})"
             ));
+            let delay_ms = self.return_windows_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
             self.returned_all_count.fetch_add(1, Ordering::SeqCst);
         }
         fn focus_window(&self, _window_id: u32) {}
@@ -5173,7 +5254,7 @@ mod tests {
         platform.call_trace.lock().unwrap().clear();
 
         // 2. Switch live `virtual -> primary`:
-        // Must stop capture first, call `return_all_windows` THEN `restore_virtual_display`,
+        // Must stop capture first, call `restore_virtual_display` THEN `return_all_windows`,
         // emit `DisplayChanged` + `HostDisplaysUpdate(primary)`, and restart capture on `\\.\DISPLAY1`.
         client
             .send_control(&ControlMessage::DisplayTargetControl {
@@ -5210,8 +5291,8 @@ mod tests {
         assert_eq!(
             *platform.call_trace.lock().unwrap(),
             vec![
-                "return_all_windows(video_stopped=Some(true))".to_string(),
                 "restore_vdd(video_stopped=Some(true))".to_string(),
+                "return_all_windows(video_stopped=Some(true))".to_string(),
                 r"start_video:\\.\DISPLAY1:2560x1440".to_string(),
             ]
         );
@@ -6004,5 +6085,255 @@ mod tests {
                 && saw_display_thumbnails_req
                 && saw_display_thumbnails_resp
         );
+    }
+
+    #[tokio::test]
+    async fn session_teardown_restores_vdd_before_returning_windows_and_coordinates_exit() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        // Simulate a slow external window taking 250ms to return; VDD restore MUST still execute FIRST!
+        platform
+            .return_windows_delay_ms
+            .store(250, Ordering::SeqCst);
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let control = SessionControlHandle::new();
+
+        let srv_bg = Arc::clone(&server);
+        let plat_bg = Arc::clone(&platform);
+        let ctrl_bg = control.clone();
+        let loop_task = tokio::spawn(async move {
+            run_server_loop_with_control(srv_bg, plat_bg, status_tx, ctrl_bg).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "TeardownClient".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        // Wait for HelloAck so session is fully active.
+        loop {
+            if matches!(
+                client.recv_control().await.unwrap(),
+                ControlMessage::HelloAck { .. }
+            ) {
+                break;
+            }
+        }
+        platform.call_trace.lock().unwrap().clear();
+
+        // Trigger coordinated exit teardown from outside the session task (mirrors main.rs shutdown).
+        server.close();
+        let ctrl_wait = control.clone();
+        let t0 = Instant::now();
+        let finished = tokio::task::spawn_blocking(move || {
+            ctrl_wait.disconnect_and_wait_teardown(Duration::from_secs(2))
+        })
+        .await
+        .unwrap();
+        assert!(finished, "coordinated teardown must complete within 2s");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "teardown must complete well inside 3s SCM shutdown cap"
+        );
+
+        let trace = platform.call_trace.lock().unwrap().clone();
+        let vdd_idx = trace
+            .iter()
+            .position(|e| e.starts_with("restore_vdd"))
+            .expect("restore_vdd must run on teardown");
+        let win_idx = trace
+            .iter()
+            .position(|e| e.starts_with("return_all_windows"))
+            .expect("return_all_windows must run on teardown");
+        assert!(
+            vdd_idx < win_idx,
+            "VDD topology MUST be restored BEFORE returning windows; got {trace:?}"
+        );
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(1), loop_task).await;
+    }
+
+    #[tokio::test]
+    async fn winlogon_unlock_typing_cancels_on_lock_flip_and_on_session_disconnect() {
+        // 1. Lock state flips locked -> unlocked mid-unlock typing: must cancel immediately!
+        {
+            let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+            let addr = server.local_addr().unwrap();
+            let fp = server.fingerprint_hex();
+            let platform = Arc::new(MockPlatform::new());
+            *platform.initial_lock.lock().unwrap() = LockStateSnapshot {
+                locked: true,
+                secure_desktop: true,
+                desktop_name: "Winlogon".into(),
+                service_unlock_available: true,
+                suggested_username: "Alice".into(),
+            };
+            platform.unlock_typing_delay_ms.store(600, Ordering::SeqCst);
+
+            let (status_tx, _rx) = watch::channel(SessionStatusSnapshot::default());
+            let srv_bg = Arc::clone(&server);
+            let plat_bg = Arc::clone(&platform);
+            let srv_task = tokio::spawn(async move {
+                let sess = Arc::new(srv_bg.accept().await.unwrap());
+                let _ = handle_session(sess, plat_bg, status_tx).await;
+            });
+
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .unwrap();
+            client
+                .send_control(&ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_name: "UnlockCancelClient".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale: 1,
+                    orientation: Orientation::Landscape,
+                    prefer_codec: VideoCodec::Hevc,
+                    pairing_token: None,
+                    client_id: None,
+                })
+                .await
+                .unwrap();
+            // Drain until initial ScreenLockState(locked=true) is delivered and lock_tx is wired.
+            loop {
+                if matches!(
+                    client.recv_control().await.unwrap(),
+                    ControlMessage::ScreenLockState { locked: true, .. }
+                ) {
+                    break;
+                }
+            }
+
+            // Start unlock password typing while locked.
+            client
+                .send_control(&ControlMessage::Input(InputEvent::TextCommit {
+                    text: "TopSecretPassword!".into(),
+                    bracketed_paste_if_multiline: false,
+                }))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Physical user unlocks Windows -> lock monitor sends locked=false!
+            let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+            lock_tx.send(LockStateSnapshot::default()).await.unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while platform.unlock_cancelled_count.load(Ordering::SeqCst) == 0
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                platform.unlock_cancelled_count.load(Ordering::SeqCst),
+                1,
+                "unlock thread must be cancelled immediately when lock state flips to unlocked"
+            );
+            assert!(
+                platform.unlock_texts.lock().unwrap().is_empty(),
+                "cancelled unlock must NEVER finish typing onto Default desktop"
+            );
+
+            client.close();
+            server.close();
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        }
+
+        // 2. Session disconnects mid-unlock typing: must cancel immediately!
+        {
+            let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+            let addr = server.local_addr().unwrap();
+            let fp = server.fingerprint_hex();
+            let platform = Arc::new(MockPlatform::new());
+            *platform.initial_lock.lock().unwrap() = LockStateSnapshot {
+                locked: true,
+                secure_desktop: true,
+                desktop_name: "Winlogon".into(),
+                service_unlock_available: true,
+                suggested_username: "Alice".into(),
+            };
+            platform.unlock_typing_delay_ms.store(600, Ordering::SeqCst);
+
+            let (status_tx, _rx) = watch::channel(SessionStatusSnapshot::default());
+            let srv_bg = Arc::clone(&server);
+            let plat_bg = Arc::clone(&platform);
+            let srv_task = tokio::spawn(async move {
+                let sess = Arc::new(srv_bg.accept().await.unwrap());
+                let _ = handle_session(sess, plat_bg, status_tx).await;
+            });
+
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .unwrap();
+            client
+                .send_control(&ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_name: "DisconnectCancelClient".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale: 1,
+                    orientation: Orientation::Landscape,
+                    prefer_codec: VideoCodec::Hevc,
+                    pairing_token: None,
+                    client_id: None,
+                })
+                .await
+                .unwrap();
+            loop {
+                if matches!(
+                    client.recv_control().await.unwrap(),
+                    ControlMessage::ScreenLockState { locked: true, .. }
+                ) {
+                    break;
+                }
+            }
+
+            client
+                .send_control(&ControlMessage::Input(InputEvent::TextCommit {
+                    text: "AnotherSecret!".into(),
+                    bracketed_paste_if_multiline: false,
+                }))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Disconnect session mid-unlock typing.
+            client.close();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while platform.unlock_cancelled_count.load(Ordering::SeqCst) == 0
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                platform.unlock_cancelled_count.load(Ordering::SeqCst),
+                1,
+                "unlock thread must be cancelled immediately on session disconnect"
+            );
+            assert!(
+                platform.unlock_texts.lock().unwrap().is_empty(),
+                "cancelled unlock must NEVER finish typing after disconnect"
+            );
+
+            server.close();
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        }
     }
 }

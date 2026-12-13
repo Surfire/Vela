@@ -175,6 +175,12 @@ pub fn probe_lock_state() -> LockStateSnapshot {
     }
 }
 
+/// Returns `true` strictly when `desktop_name` identifies the Windows `Winlogon` secure desktop
+/// (never `"Default"` or `"Screen-saver"`).
+pub fn is_winlogon_desktop_name(desktop_name: &str) -> bool {
+    desktop_name.trim().eq_ignore_ascii_case("winlogon")
+}
+
 /// Switches the calling thread to the currently active Windows input desktop (`Default`, `Winlogon`,
 /// or `Screen-saver`) via `OpenInputDesktop` + `SetThreadDesktop`.
 ///
@@ -185,6 +191,21 @@ pub fn switch_current_thread_to_input_desktop() -> bool {
     #[cfg(windows)]
     {
         windows_impl::switch_current_thread_to_input_desktop_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Opens the currently active Windows input desktop, verifies its `UOI_NAME` is strictly
+/// `"Winlogon"` (refusing `"Default"` or any other desktop!), and attaches the calling thread
+/// via `SetThreadDesktop`. Returns `false` if the active desktop is not `"Winlogon"` or if the
+/// switch fails — guaranteeing Winlogon unlock typing can NEVER leak onto an unlocked desktop.
+pub fn switch_current_thread_to_winlogon_desktop_only() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::switch_current_thread_to_winlogon_desktop_only_win32()
     }
     #[cfg(not(windows))]
     {
@@ -280,7 +301,7 @@ impl Drop for LockStateMonitor {
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{LockStateSnapshot, resolve_lock_state};
+    use super::{LockStateSnapshot, is_winlogon_desktop_name, resolve_lock_state};
     use crate::service;
     use anyhow::{Context, Result};
     use std::ffi::c_void;
@@ -345,6 +366,27 @@ mod windows_impl {
         String::from_utf16_lossy(&buf[..len])
     }
 
+    fn query_desktop_handle_name(hdesk: HDESK) -> Option<String> {
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                HANDLE(hdesk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                (buf.len() * std::mem::size_of::<u16>()) as u32,
+                Some(&mut needed),
+            )
+        };
+        if ok.is_ok() {
+            let name = utf16_z_to_string(&buf);
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        None
+    }
+
     fn query_input_desktop_name() -> (Option<String>, bool) {
         let open_res =
             unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) };
@@ -356,24 +398,7 @@ mod windows_impl {
             }
         };
 
-        let mut buf = [0u16; 128];
-        let mut needed: u32 = 0;
-        let ok = unsafe {
-            GetUserObjectInformationW(
-                HANDLE(hdesk.0.0),
-                UOI_NAME,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                (buf.len() * std::mem::size_of::<u16>()) as u32,
-                Some(&mut needed),
-            )
-        };
-        if ok.is_ok() {
-            let name = utf16_z_to_string(&buf);
-            if !name.is_empty() {
-                return (Some(name), false);
-            }
-        }
-        (None, false)
+        (query_desktop_handle_name(hdesk.0), false)
     }
 
     fn query_wts_session_lock_and_user() -> (Option<bool>, String) {
@@ -451,7 +476,7 @@ mod windows_impl {
         )
     }
 
-    pub fn switch_current_thread_to_input_desktop_win32() -> bool {
+    fn open_active_input_desktop_for_switch() -> Option<DesktopGuard> {
         const INTERACTIVE_ACCESS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(
             DESKTOP_READOBJECTS.0
                 | DESKTOP_CREATEWINDOW.0
@@ -476,16 +501,39 @@ mod windows_impl {
             .or_else(|_| OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, INTERACTIVE_ACCESS))
             .or_else(|_| OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, FALLBACK_ACCESS))
         };
+        hdesk.ok().map(DesktopGuard)
+    }
 
-        let Ok(raw_desk) = hdesk else {
+    pub fn switch_current_thread_to_input_desktop_win32() -> bool {
+        let Some(guard) = open_active_input_desktop_for_switch() else {
             return false;
         };
-        let guard = DesktopGuard(raw_desk);
-
         match unsafe { SetThreadDesktop(guard.0) } {
             Ok(()) => true,
             Err(err) => {
                 debug!("SetThreadDesktop failed for active input desktop: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn switch_current_thread_to_winlogon_desktop_only_win32() -> bool {
+        let Some(guard) = open_active_input_desktop_for_switch() else {
+            return false;
+        };
+        let Some(name) = query_desktop_handle_name(guard.0) else {
+            return false;
+        };
+        if !is_winlogon_desktop_name(&name) {
+            debug!(
+                "Refusing Winlogon unlock injection because active input desktop is '{name}', not 'Winlogon'"
+            );
+            return false;
+        }
+        match unsafe { SetThreadDesktop(guard.0) } {
+            Ok(()) => true,
+            Err(err) => {
+                debug!("SetThreadDesktop(Winlogon) failed: {err}");
                 false
             }
         }
@@ -524,6 +572,12 @@ mod tests {
         assert_eq!(classify_desktop_name("ScreenSaver"), (true, false));
         assert_eq!(classify_desktop_name("Default"), (false, false));
         assert_eq!(classify_desktop_name(""), (false, false));
+
+        assert!(is_winlogon_desktop_name("Winlogon"));
+        assert!(is_winlogon_desktop_name("  winlogon "));
+        assert!(!is_winlogon_desktop_name("Default"));
+        assert!(!is_winlogon_desktop_name("Screen-saver"));
+        assert!(!is_winlogon_desktop_name(""));
     }
 
     #[test]

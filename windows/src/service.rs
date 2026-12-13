@@ -140,14 +140,67 @@ pub fn open_current_session_stop_event() -> Option<(u32, windows::Win32::Foundat
     windows_impl::open_current_session_stop_event_win32()
 }
 
+/// Tracks the interactive user SID currently granted access on `--session-agent` security events
+/// (`RotateToken` / `RevokePeers`) and emits updated protected SDDLs whenever the session user
+/// transitions (e.g., pre-login `None -> Some(user_sid)` on logon, user switch, or logoff).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityEventAclTracker {
+    applied_user_sid: Option<String>,
+}
+
+impl SecurityEventAclTracker {
+    pub fn new(initial_user_sid: Option<&str>) -> Self {
+        Self {
+            applied_user_sid: Self::normalize(initial_user_sid),
+        }
+    }
+
+    fn normalize(raw: Option<&str>) -> Option<String> {
+        raw.map(str::trim)
+            .filter(|sid| crate::config::is_valid_windows_sid(sid))
+            .map(ToString::to_string)
+    }
+
+    /// Returns the currently applied validated interactive user SID, if any.
+    pub fn applied_user_sid(&self) -> Option<&str> {
+        self.applied_user_sid.as_deref()
+    }
+
+    /// Compares `current_user_sid` against the last applied SID. When it changes (for example,
+    /// `None -> Some(sid)` after an interactive user signs in following a boot/Winlogon startup),
+    /// updates internal state and returns `Some(new_sddl)` to apply via `SetSecurityInfo`.
+    pub fn poll_next_sddl(&mut self, current_user_sid: Option<&str>) -> Option<String> {
+        let next = Self::normalize(current_user_sid);
+        if next == self.applied_user_sid {
+            return None;
+        }
+        let sddl = crate::config::service_command_event_sddl(next.as_deref());
+        self.applied_user_sid = next;
+        Some(sddl)
+    }
+}
+
 /// Creates ACL-hardened auto-reset security command events (`rotate_token`, `revoke_peers`)
-/// for `--session-agent` restricted to `SYSTEM`, `Administrators`, and the active interactive user.
+/// for `--session-agent` restricted to `SYSTEM`, `Administrators`, and (when present) the active
+/// interactive user SID, returning `(rotate_handle, revoke_handle, initial_user_sid)`.
 #[cfg(windows)]
 pub fn create_current_session_security_events() -> Option<(
     windows::Win32::Foundation::HANDLE,
     windows::Win32::Foundation::HANDLE,
+    Option<String>,
 )> {
     windows_impl::create_current_session_security_events_win32()
+}
+
+/// Updates the protected DACL (`SetSecurityInfo`) on existing `RotateToken` / `RevokePeers` event
+/// handles when the active interactive user SID transitions (e.g., `None -> Some(sid)` on login).
+#[cfg(windows)]
+pub fn update_current_session_security_events_dacl(
+    rotate_handle: windows::Win32::Foundation::HANDLE,
+    revoke_handle: windows::Win32::Foundation::HANDLE,
+    sddl: &str,
+) -> Result<()> {
+    windows_impl::update_session_security_events_dacl_win32(rotate_handle, revoke_handle, sddl)
 }
 
 /// Signals the running `VelaHostService` `--session-agent` in the current Windows session to
@@ -394,7 +447,7 @@ mod windows_impl {
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::time::{Duration, Instant};
-    use tracing::{debug, error, info, warn};
+    use tracing::{error, info, warn};
     use vela_protocol::DEFAULT_PORT;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
@@ -409,14 +462,13 @@ mod windows_impl {
     use windows::Win32::Storage::FileSystem::{
         MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
     };
     use windows::Win32::System::RemoteDesktop::{
         ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive,
-        WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
     };
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
@@ -431,10 +483,9 @@ mod windows_impl {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW,
-        GetCurrentProcess, GetCurrentProcessId, NORMAL_PRIORITY_CLASS, OpenProcessToken,
-        PROCESS_INFORMATION, ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess,
-        WaitForSingleObject,
+        CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
+        GetCurrentProcessId, NORMAL_PRIORITY_CLASS, OpenProcessToken, PROCESS_INFORMATION,
+        ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -473,18 +524,6 @@ mod windows_impl {
             if !self.0.is_invalid() {
                 unsafe {
                     let _ = RegCloseKey(self.0);
-                }
-            }
-        }
-    }
-
-    struct EnvBlockGuard(*mut c_void);
-
-    impl Drop for EnvBlockGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = DestroyEnvironmentBlock(self.0);
                 }
             }
         }
@@ -553,7 +592,8 @@ mod windows_impl {
         res.ok()
     }
 
-    pub fn create_current_session_security_events_win32() -> Option<(HANDLE, HANDLE)> {
+    pub fn create_current_session_security_events_win32() -> Option<(HANDLE, HANDLE, Option<String>)>
+    {
         let sid = current_session_id_win32()?;
         let user_sid = config::active_interactive_user_sid();
         let sddl = config::service_command_event_sddl(user_sid.as_deref());
@@ -566,7 +606,89 @@ mod windows_impl {
             }
             return None;
         };
-        Some((rot, rev))
+        Some((rot, rev, user_sid))
+    }
+
+    fn apply_kernel_object_dacl_from_sddl_win32(handle: HANDLE, sddl: &str) -> Result<()> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT, SetSecurityInfo,
+        };
+        use windows::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+        use windows::core::BOOL;
+
+        ensure!(!handle.is_invalid(), "invalid kernel event handle");
+        let sddl_w = to_wide_null(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .with_context(|| {
+            format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl}) failed")
+        })?;
+        struct SdGuard(HLOCAL);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(Some(self.0));
+                    }
+                }
+            }
+        }
+        let _sd_guard = SdGuard(HLOCAL(sd.0));
+
+        let mut dacl_present = BOOL(0);
+        let mut dacl_defaulted = BOOL(0);
+        let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+        unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+        }
+        .context("GetSecurityDescriptorDacl failed")?;
+        ensure!(
+            dacl_present.as_bool() && !dacl_ptr.is_null(),
+            "parsed event SDDL '{sddl}' did not yield a valid DACL"
+        );
+
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl_ptr as *const ACL),
+                None,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                rc.0,
+            )))
+            .context("SetSecurityInfo failed while updating security event DACL");
+        }
+        Ok(())
+    }
+
+    pub fn update_session_security_events_dacl_win32(
+        rotate_handle: HANDLE,
+        revoke_handle: HANDLE,
+        sddl: &str,
+    ) -> Result<()> {
+        apply_kernel_object_dacl_from_sddl_win32(rotate_handle, sddl)
+            .context("failed to update RotateToken event DACL")?;
+        apply_kernel_object_dacl_from_sddl_win32(revoke_handle, sddl)
+            .context("failed to update RevokePeers event DACL")?;
+        Ok(())
     }
 
     pub fn signal_session_security_event_win32(name_fn: fn(u32) -> String) -> bool {
@@ -1133,27 +1255,10 @@ mod windows_impl {
             format!("SetTokenInformation(TokenSessionId={target_session_id}) failed")
         })?;
 
-        // Build the active interactive user's environment block so `--session-agent` sees the real
-        // user's `%APPDATA%` and `%USERPROFILE%` instead of Session 0's `systemprofile`.
-        // At pre-login lock screen `WTSQueryUserToken` returns ERROR_NO_TOKEN, which is expected;
-        // `config.rs` also resolves user known folders dynamically after login.
-        let mut env_guard: Option<EnvBlockGuard> = None;
-        let mut user_token = HANDLE::default();
-        if unsafe { WTSQueryUserToken(target_session_id, &mut user_token) }.is_ok() {
-            let user_token_guard = HandleGuard(user_token);
-            let mut env_ptr: *mut c_void = std::ptr::null_mut();
-            if unsafe { CreateEnvironmentBlock(&mut env_ptr, Some(user_token_guard.0), false) }
-                .is_ok()
-                && !env_ptr.is_null()
-            {
-                env_guard = Some(EnvBlockGuard(env_ptr));
-            }
-        } else {
-            debug!(
-                "No interactive user token in session {target_session_id} yet (pre-login lock screen)"
-            );
-        }
-
+        // Security boundary (WIN-F1): NEVER inherit an interactive user's HKCU\Environment block
+        // via CreateEnvironmentBlock(user_token) into a LocalSystem process! Pass `None` so
+        // `--session-agent` inherits only LocalSystem's clean Session 0 system environment and
+        // resolves user-profile paths strictly via WTSQueryUserToken + SHGetKnownFolderPath.
         let mut desktop_wide = to_wide_null(r"winsta0\default");
         let cmd_line = build_session_agent_command_line(exe_path);
         let mut cmd_wide = to_wide_null(&cmd_line);
@@ -1164,11 +1269,7 @@ mod windows_impl {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let env_opt = env_guard.as_ref().map(|g| g.0 as *const c_void);
-        let mut creation_flags = CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS;
-        if env_opt.is_some() {
-            creation_flags |= CREATE_UNICODE_ENVIRONMENT;
-        }
+        let creation_flags = CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS;
 
         unsafe {
             CreateProcessAsUserW(
@@ -1179,7 +1280,7 @@ mod windows_impl {
                 None,
                 false,
                 creation_flags,
-                env_opt,
+                None,
                 PCWSTR::null(),
                 &si,
                 &mut pi,
@@ -1195,10 +1296,8 @@ mod windows_impl {
             }
         }
         info!(
-            "Spawned privileged session agent pid={} in Windows session {} (user_env={})",
-            pi.dwProcessId,
-            target_session_id,
-            env_guard.is_some()
+            "Spawned privileged session agent pid={} in Windows session {} (sanitized LocalSystem env)",
+            pi.dwProcessId, target_session_id,
         );
         Ok((HandleGuard(pi.hProcess), stop_event))
     }
@@ -1558,5 +1657,47 @@ mod tests {
     #[test]
     fn non_windows_is_not_running_as_system() {
         assert!(!is_running_as_system());
+    }
+
+    #[test]
+    fn security_event_acl_tracker_handles_pre_login_to_user_logon_and_logoff() {
+        // Boot at Winlogon (no interactive user yet): initial SDDL grants SY+BA only.
+        let initial_sddl = crate::config::service_command_event_sddl(None);
+        assert_eq!(initial_sddl, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+
+        let mut tracker = SecurityEventAclTracker::new(None);
+        assert_eq!(tracker.applied_user_sid(), None);
+        // No change while still at Winlogon.
+        assert_eq!(tracker.poll_next_sddl(None), None);
+        // Malformed SID injection ignored.
+        assert_eq!(tracker.poll_next_sddl(Some("S-1-5-21-1)(A;;GA;;;WD")), None);
+
+        // User signs in (None -> Some(user_sid)) -> emits updated SDDL granting SYNCHRONIZE|EVENT_MODIFY_STATE.
+        let alice = "S-1-5-21-3623811015-3361044348-30300820-1001";
+        let login_sddl = tracker
+            .poll_next_sddl(Some(alice))
+            .expect("None -> Some(sid) must emit updated DACL");
+        assert_eq!(
+            login_sddl,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{alice})")
+        );
+        assert_eq!(tracker.applied_user_sid(), Some(alice));
+        // Repeated polls with same user are no-ops.
+        assert_eq!(tracker.poll_next_sddl(Some(alice)), None);
+
+        // Switching interactive user replaces previous user's ACE.
+        let bob = "S-1-5-21-3623811015-3361044348-30300820-1002";
+        let switch_sddl = tracker
+            .poll_next_sddl(Some(bob))
+            .expect("user switch must emit updated DACL");
+        assert!(switch_sddl.contains(bob));
+        assert!(!switch_sddl.contains(alice));
+
+        // User signs out -> reverts strictly to SY+BA.
+        let logoff_sddl = tracker
+            .poll_next_sddl(None)
+            .expect("logoff must revoke user ACE");
+        assert_eq!(logoff_sddl, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        assert_eq!(tracker.applied_user_sid(), None);
     }
 }

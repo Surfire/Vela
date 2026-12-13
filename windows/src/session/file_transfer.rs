@@ -121,15 +121,21 @@ pub fn format_collision_safe_name(safe_name: &str, index: usize) -> String {
 }
 
 /// Atomically moves `temp_path` into `dest_dir` under `safe_name` without ever overwriting an
-/// existing file, falling back to `name (1).ext`, `name (2).ext`, etc.
+/// existing file or traversing symlinks/NTFS junctions, falling back to `name (1).ext`,
+/// `name (2).ext`, etc.
 pub fn commit_received_file_unique(
     temp_path: &Path,
     dest_dir: &Path,
     safe_name: &str,
 ) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dest_dir)?;
+    let map_sec_err = |err: anyhow::Error| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+    };
+    crate::config::reject_if_reparse_point(temp_path).map_err(map_sec_err)?;
+    crate::config::ensure_safe_directory_no_reparse(dest_dir).map_err(map_sec_err)?;
     for idx in 0..10_000usize {
         let candidate = dest_dir.join(format_collision_safe_name(safe_name, idx));
+        crate::config::reject_if_reparse_point(&candidate).map_err(map_sec_err)?;
         match std::fs::hard_link(temp_path, &candidate) {
             Ok(()) => {
                 let _ = std::fs::remove_file(temp_path);
@@ -137,9 +143,13 @@ pub fn commit_received_file_unique(
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                if candidate.exists() {
-                    continue;
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
+                crate::config::reject_dir_and_parent_reparse_points(dest_dir)
+                    .map_err(map_sec_err)?;
                 std::fs::rename(temp_path, &candidate)?;
                 return Ok(candidate);
             }
@@ -151,6 +161,17 @@ pub fn commit_received_file_unique(
         .as_nanos();
     let (stem, ext) = split_filename_stem_ext(safe_name);
     let fallback = dest_dir.join(format!("{stem} ({ts}){ext}"));
+    crate::config::reject_if_reparse_point(&fallback).map_err(map_sec_err)?;
+    match std::fs::symlink_metadata(&fallback) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "fallback destination already exists",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     std::fs::rename(temp_path, &fallback)?;
     Ok(fallback)
 }
@@ -164,6 +185,17 @@ pub(crate) fn spawn_file_accept_task(
     tokio::spawn(async move {
         loop {
             let dest_dir = platform.downloads_dir();
+            if let Err(err) = crate::config::ensure_safe_directory_no_reparse(&dest_dir) {
+                warn!(
+                    "refusing incoming file transfer into unsafe downloads dir {}: {err:#}",
+                    dest_dir.display()
+                );
+                if session.is_closed() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
             match session.accept_file_stream(&dest_dir).await {
                 Ok((rx_id, temp_path, received, actual_sha)) => {
                     let Some(offer) = offers.take(rx_id) else {
@@ -318,5 +350,47 @@ mod tests {
         assert_eq!(std::fs::read(&saved1).unwrap(), b"first");
         assert_eq!(std::fs::read(&saved2).unwrap(), b"second");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_received_file_rejects_symlink_dest_dir_and_candidate_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "vela-session-file-symlink-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"safe").unwrap();
+
+        let tmp = base.join("incoming.part");
+        std::fs::write(&tmp, b"payload").unwrap();
+
+        // 1. Symlinked Downloads\Vela directory MUST be rejected.
+        let link_dest = base.join("Downloads-link");
+        symlink(&outside, &link_dest).unwrap();
+        let err = commit_received_file_unique(&tmp, &link_dest, "report.pdf").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 2. Symlinked parent Downloads directory (targeting Downloads\Vela) MUST be rejected.
+        let err2 =
+            commit_received_file_unique(&tmp, &link_dest.join("Vela"), "report.pdf").unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 3. Pre-planted candidate symlink inside regular dest_dir MUST be rejected.
+        let real_dest = base.join("real-downloads");
+        std::fs::create_dir_all(&real_dest).unwrap();
+        symlink(&victim, real_dest.join("report.pdf")).unwrap();
+        let err3 = commit_received_file_unique(&tmp, &real_dest, "report.pdf").unwrap_err();
+        assert_eq!(err3.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"safe");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

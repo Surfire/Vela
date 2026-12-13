@@ -518,6 +518,23 @@ impl ViewerSessionPool {
         (slot_id.to_string(), dup_id)
     }
 
+    /// Returns all active runtime `slot_id` keys matching either runtime `slot_id` directly OR
+    /// `slot.saved_host.id` (so deleting a persisted host cleanly disconnects slots whose runtime
+    /// `slot_id` originated from a draft/discovered UUID before `reconcile_persisted_host`).
+    pub fn find_slot_ids_matching(&self, id_or_saved_host_id: &str) -> Vec<String> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.order
+            .iter()
+            .filter(|runtime_id| {
+                runtime_id.as_str() == id_or_saved_host_id
+                    || g.slots
+                        .get(runtime_id.as_str())
+                        .is_some_and(|s| s.saved_host.id == id_or_saved_host_id)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn remove_slot(&self, slot_id: &str) -> RemoveSlotResult {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.slots.remove(slot_id);
@@ -839,5 +856,32 @@ mod tests {
             wait_res.is_ok(),
             "mark_slot_connected deadlocked or exceeded 2s timeout"
         );
+    }
+
+    #[test]
+    fn find_slot_ids_matching_resolves_both_runtime_slot_id_and_saved_host_id() {
+        let pool = ViewerSessionPool::new();
+        let fp = "cc".repeat(32);
+        let draft = sample_host("draft-temp-uuid", &fp);
+        let open = pool.open_slot(draft);
+        assert_eq!(open.slot_id, "draft-temp-uuid");
+
+        // Persist merges draft into an already-saved host with a different persisted ID.
+        let persisted = sample_host("saved-host-42", &fp);
+        let (final_id, dup_id) = pool.reconcile_persisted_host("draft-temp-uuid", persisted);
+        assert_eq!(final_id, "draft-temp-uuid");
+        assert_eq!(dup_id, None);
+
+        // ViewerDeleteSaved passes `saved-host-42`; MUST match runtime slot `draft-temp-uuid`!
+        assert_eq!(
+            pool.find_slot_ids_matching("saved-host-42"),
+            vec!["draft-temp-uuid".to_string()]
+        );
+        // Runtime slot_id also matches directly.
+        assert_eq!(
+            pool.find_slot_ids_matching("draft-temp-uuid"),
+            vec!["draft-temp-uuid".to_string()]
+        );
+        assert!(pool.find_slot_ids_matching("unrelated-id").is_empty());
     }
 }

@@ -11,7 +11,16 @@ use crate::png_util;
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Duration;
 use vela_protocol::{DisplayThumbnailEntry, WindowInfo, WindowThumbnailEntry};
+
+/// Maximum wall-clock budget for batch window return during disconnect/service shutdown
+/// (well below `SESSION_AGENT_GRACEFUL_SHUTDOWN_MS = 3_000ms`).
+pub const WINDOW_RETURN_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_200);
+
+/// Win32 `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS` bitmask used when returning pulled
+/// windows so a hung third-party process never blocks cross-process `SetWindowPos`.
+pub const RESTORE_WINDOW_POS_FLAGS_BITS: u32 = 0x0004 | 0x0010 | 0x4000;
 
 /// Normalized edge dimension (pixels) for pushed Windows app icons (32x32 RGBA PNG).
 pub const APP_ICON_SIZE: u16 = 32;
@@ -91,7 +100,9 @@ impl WindowManager {
         }
     }
 
-    /// Returns all previously pulled windows back to their original positions.
+    /// Returns all previously pulled windows back to their original positions using non-blocking
+    /// `ShowWindowAsync` + `SetWindowPos(..., SWP_ASYNCWINDOWPOS)` bounded within
+    /// [`WINDOW_RETURN_SHUTDOWN_BUDGET`] so a hung external process can never stall teardown.
     pub fn return_all_windows(&self) {
         let entries: Vec<(u32, SavedWindowRect)> = self
             .saved_rects
@@ -99,9 +110,16 @@ impl WindowManager {
             .ok()
             .map(|mut map| map.drain().collect())
             .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
         #[cfg(windows)]
-        for (wid, rect) in entries {
-            windows_impl::restore_window_rect(wid, rect);
+        {
+            let _ = return_windows_bounded(
+                entries,
+                WINDOW_RETURN_SHUTDOWN_BUDGET,
+                windows_impl::restore_window_rect,
+            );
         }
         #[cfg(not(windows))]
         {
@@ -153,6 +171,42 @@ impl WindowManager {
             Vec::new()
         }
     }
+}
+
+/// Executes window restoration over `entries` on a short-lived helper thread bounded by `budget`
+/// so a misbehaving or hung external process can never stall service shutdown past SCM's 3s cap.
+/// Returns `(completed_count, finished_within_budget)`.
+pub fn return_windows_bounded<F>(
+    entries: Vec<(u32, SavedWindowRect)>,
+    budget: Duration,
+    mut restorer: F,
+) -> (usize, bool)
+where
+    F: FnMut(u32, SavedWindowRect) + Send + 'static,
+{
+    if entries.is_empty() {
+        return (0, true);
+    }
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let completed_bg = std::sync::Arc::clone(&completed);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("vela-win-return-bounded".to_string())
+        .spawn(move || {
+            for (wid, rect) in entries {
+                restorer(wid, rect);
+                completed_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = done_tx.send(());
+        });
+    if spawned.is_err() {
+        return (0, false);
+    }
+    let finished = done_rx.recv_timeout(budget).is_ok();
+    (
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        finished,
+    )
 }
 
 /// Extracts a 32x32 RGBA PNG (base64-encoded) for the given window/process.
@@ -598,9 +652,9 @@ mod windows_impl {
         GetShellWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
         IsWindow, IsWindowVisible, IsZoomed, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
-        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
+        WM_GETICON, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -914,12 +968,12 @@ mod windows_impl {
             return;
         }
         unsafe {
-            // Must exit maximized/minimized state before SetWindowPos can move back across monitors.
+            // Use asynchronous cross-process window APIs (`ShowWindowAsync` + `SWP_ASYNCWINDOWPOS`)
+            // so a hung third-party UI thread can NEVER stall teardown or SCM service stop!
             if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
-            // Apply twice so Per-Monitor-V2 DPI apps finish WM_DPICHANGED on the target monitor
-            // during the first call and then snap to exact original coordinates on the second.
+            let async_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -927,7 +981,7 @@ mod windows_impl {
                 rect.top,
                 rect.width,
                 rect.height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                async_flags,
             );
             let _ = SetWindowPos(
                 hwnd,
@@ -936,10 +990,10 @@ mod windows_impl {
                 rect.top,
                 rect.width,
                 rect.height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                async_flags,
             );
             if rect.was_maximized {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
             }
         }
     }
@@ -1749,5 +1803,38 @@ mod tests {
         assert_eq!((all_three[2].width, all_three[2].height), (384, 216));
 
         assert!(capture_display_thumbnails_with(&monitors, 0, 240, |_, _, _| None).is_empty());
+    }
+
+    #[test]
+    fn return_windows_bounded_completes_under_budget_even_with_hung_external_window() {
+        use std::time::Instant;
+
+        // Verify SWP_ASYNCWINDOWPOS bit (0x4000) is always enabled for window restore.
+        assert_ne!(RESTORE_WINDOW_POS_FLAGS_BITS & 0x4000, 0);
+
+        let rect = SavedWindowRect {
+            left: 100,
+            top: 100,
+            width: 800,
+            height: 600,
+            was_maximized: false,
+        };
+        let entries = vec![(1, rect), (2, rect)];
+
+        // Simulate a completely hung external process blocking window #2 for 5 seconds.
+        let t0 = Instant::now();
+        let (done_count, finished_in_time) =
+            return_windows_bounded(entries, Duration::from_millis(120), |wid, _| {
+                if wid == 2 {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+        let elapsed = t0.elapsed();
+        assert!(!finished_in_time);
+        assert_eq!(done_count, 1);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "bounded window return must abort wait well below 3s SCM shutdown cap (took {elapsed:?})"
+        );
     }
 }

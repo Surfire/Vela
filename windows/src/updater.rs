@@ -6,10 +6,8 @@ use crate::config::UpdateChannel;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::Read;
-#[cfg(windows)]
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 pub use vela_domain::semver::{PreReleaseId, SemVer};
 pub use vela_domain::updater::{
@@ -247,8 +245,8 @@ pub fn validate_url_for_policy(
                 .next()
                 .unwrap_or(&parts.path_and_query);
             ensure!(
-                !path_only.split('/').any(|seg| seg == ".."),
-                "mirror URL must not contain '..' traversal segments"
+                !path_only.contains('%') && !path_only.split('/').any(|seg| seg == ".."),
+                "mirror URL must not contain percent-encoding or '..' traversal segments"
             );
             Ok(parts)
         }
@@ -327,6 +325,32 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
+/// Validates and normalizes an Authenticode leaf certificate SHA-256 thumbprint
+/// (allowing optional `:` separators or whitespace, requiring 64 hex characters).
+pub fn normalize_signer_thumbprint(raw: &str) -> Result<String> {
+    let compact: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .collect();
+    ensure!(
+        compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit()),
+        "signer_thumbprint must be 64 hexadecimal SHA-256 characters"
+    );
+    Ok(compact.to_ascii_lowercase())
+}
+
+/// Constant-time byte-slice equality comparison for cryptographic digests and certificate thumbprints.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Computes lowercase SHA-256 hex of an in-memory buffer via shared `vela-domain`.
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     vela_domain::sha256_hex(bytes)
@@ -398,23 +422,101 @@ pub fn verify_file_sha256(
     Ok(())
 }
 
-/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust`.
-///
-/// Always frees `hWVTStateData` via `WTD_STATEACTION_CLOSE` regardless of verification result.
-pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> {
+/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust` and, when valid,
+/// extracts the verified leaf signer certificate's lowercase SHA-256 thumbprint BEFORE releasing
+/// `hWVTStateData` via `WTD_STATEACTION_CLOSE` (zero TOCTOU between verification and cert read).
+pub fn verify_authenticode_signature_with_thumbprint(
+    path: &Path,
+) -> Result<(AuthenticodeStatus, Option<String>)> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, TRUST_E_NOSIGNATURE};
-        use windows::Win32::Security::WinTrust::{
-            WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-            WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
-            WTD_UI_NONE, WinVerifyTrust,
+        use windows::Win32::Foundation::{
+            FreeLibrary, GetLastError, HANDLE, HMODULE, HWND, TRUST_E_NOSIGNATURE,
         };
-        use windows_core::PCWSTR;
+        use windows::Win32::Security::WinTrust::{
+            CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+            WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
+            WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain, WinVerifyTrust,
+        };
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::{BOOL, PCWSTR, s, w};
 
         const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
         const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
+
+        struct WinTrustLibGuard(HMODULE);
+        impl Drop for WinTrustLibGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = FreeLibrary(self.0);
+                    }
+                }
+            }
+        }
+
+        // `WTHelperProvDataFromStateData` and `WTHelperGetProvSignerFromChain` are resolved
+        // dynamically from System32 `wintrust.dll` so we extract the verified leaf signer cert
+        // directly from `hWVTStateData` (zero TOCTOU) without requiring extra `windows` crate
+        // Catalog/Sip features.
+        fn extract_leaf_signer_sha256_win32(state_data: HANDLE) -> Option<String> {
+            if state_data.is_invalid() {
+                return None;
+            }
+            let module =
+                unsafe { LoadLibraryExW(w!("wintrust.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .ok()?;
+            let _lib_guard = WinTrustLibGuard(module);
+            let prov_data_proc =
+                unsafe { GetProcAddress(module, s!("WTHelperProvDataFromStateData")) }?;
+            let prov_signer_proc =
+                unsafe { GetProcAddress(module, s!("WTHelperGetProvSignerFromChain")) }?;
+
+            type ProvDataFn = unsafe extern "system" fn(HANDLE) -> *mut core::ffi::c_void;
+            type ProvSignerFn = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                BOOL,
+                u32,
+            ) -> *mut CRYPT_PROVIDER_SGNR;
+            let prov_data_fn: ProvDataFn = unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ProvDataFn>(
+                    prov_data_proc,
+                )
+            };
+            let prov_signer_fn: ProvSignerFn = unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ProvSignerFn>(
+                    prov_signer_proc,
+                )
+            };
+
+            let prov_data = unsafe { prov_data_fn(state_data) };
+            if prov_data.is_null() {
+                return None;
+            }
+            let signer = unsafe { prov_signer_fn(prov_data, 0, BOOL(0), 0) };
+            if signer.is_null() {
+                return None;
+            }
+            let prov_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+            if prov_cert.is_null() {
+                return None;
+            }
+            let cert_ctx = unsafe { (*prov_cert).pCert };
+            if cert_ctx.is_null() {
+                return None;
+            }
+            let pb = unsafe { (*cert_ctx).pbCertEncoded };
+            let cb = unsafe { (*cert_ctx).cbCertEncoded } as usize;
+            if pb.is_null() || cb == 0 || cb > 256 * 1024 {
+                return None;
+            }
+            let der = unsafe { std::slice::from_raw_parts(pb, cb) };
+            Some(sha256_hex_bytes(der))
+        }
 
         ensure!(
             path.is_file(),
@@ -449,6 +551,11 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> 
         let status =
             unsafe { WinVerifyTrust(invalid_hwnd, &mut action_guid, (&raw mut trust_data).cast()) };
         let last_err = unsafe { GetLastError().0 as i32 };
+        let leaf_thumbprint = if status == 0 {
+            extract_leaf_signer_sha256_win32(trust_data.hWVTStateData)
+        } else {
+            None
+        };
 
         // Always release WinTrust state data before returning.
         trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -456,21 +563,21 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> 
             unsafe { WinVerifyTrust(invalid_hwnd, &mut action_guid, (&raw mut trust_data).cast()) };
 
         if status == 0 {
-            Ok(AuthenticodeStatus::Valid)
+            Ok((AuthenticodeStatus::Valid, leaf_thumbprint))
         } else if status == TRUST_E_NOSIGNATURE.0
             && (last_err == 0
                 || last_err == TRUST_E_NOSIGNATURE.0
                 || last_err == TRUST_E_SUBJECT_FORM_UNKNOWN
                 || last_err == TRUST_E_PROVIDER_UNKNOWN)
         {
-            Ok(AuthenticodeStatus::Unsigned)
+            Ok((AuthenticodeStatus::Unsigned, None))
         } else {
             let code = if status == TRUST_E_NOSIGNATURE.0 && last_err != 0 {
                 last_err
             } else {
                 status
             };
-            Ok(AuthenticodeStatus::Invalid { status_code: code })
+            Ok((AuthenticodeStatus::Invalid { status_code: code }, None))
         }
     }
     #[cfg(not(windows))]
@@ -480,12 +587,20 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> 
             "Authenticode target file does not exist: {}",
             path.display()
         );
-        Ok(AuthenticodeStatus::Unsupported)
+        Ok((AuthenticodeStatus::Unsupported, None))
     }
 }
 
+/// Verifies a PE file's Windows Authenticode signature via Win32 `WinVerifyTrust`.
+///
+/// Always frees `hWVTStateData` via `WTD_STATEACTION_CLOSE` regardless of verification result.
+pub fn verify_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus> {
+    verify_authenticode_signature_with_thumbprint(path).map(|(status, _)| status)
+}
+
 /// Verifies a downloaded installer binary against `manifest` (SHA-256 + expected size) and
-/// Win32 Authenticode (`WinVerifyTrust`).
+/// Win32 Authenticode (`WinVerifyTrust`), enforcing constant-time leaf certificate SHA-256
+/// thumbprint equality whenever `manifest.signer_thumbprint` is populated.
 ///
 /// Always rejects corrupted/untrusted Authenticode signatures; when `require_authenticode` is
 /// `true` or `manifest.signer_thumbprint` is populated, unsigned binaries are also rejected.
@@ -494,13 +609,50 @@ pub fn verify_downloaded_installer(
     manifest: &WindowsReleaseManifest,
     require_authenticode: bool,
 ) -> Result<AuthenticodeStatus> {
+    verify_downloaded_installer_with_auth_probe(
+        path,
+        manifest,
+        require_authenticode,
+        verify_authenticode_signature_with_thumbprint,
+    )
+}
+
+/// Injectable core of [`verify_downloaded_installer`] allowing host-side unit tests to verify
+/// constant-time Authenticode leaf thumbprint pinning across all platforms.
+pub fn verify_downloaded_installer_with_auth_probe<F>(
+    path: &Path,
+    manifest: &WindowsReleaseManifest,
+    require_authenticode: bool,
+    auth_probe: F,
+) -> Result<AuthenticodeStatus>
+where
+    F: FnOnce(&Path) -> Result<(AuthenticodeStatus, Option<String>)>,
+{
     let expected_size = (manifest.size > 0).then_some(manifest.size);
     verify_file_sha256(path, &manifest.sha256, expected_size)?;
 
-    let must_be_signed = require_authenticode || manifest.signer_thumbprint.is_some();
-    let auth = verify_authenticode_signature(path)?;
+    let pinned_thumbprint = match manifest.signer_thumbprint.as_deref() {
+        Some(raw) => Some(normalize_signer_thumbprint(raw)?),
+        None => None,
+    };
+    let must_be_signed = require_authenticode || pinned_thumbprint.is_some();
+    let (auth, actual_thumbprint) = auth_probe(path)?;
     match auth {
-        AuthenticodeStatus::Valid => Ok(AuthenticodeStatus::Valid),
+        AuthenticodeStatus::Valid => {
+            if let Some(expected_tp) = pinned_thumbprint {
+                let actual_raw = actual_thumbprint.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Authenticode verification succeeded but leaf signer certificate thumbprint could not be extracted"
+                    )
+                })?;
+                let actual_tp = normalize_signer_thumbprint(&actual_raw)?;
+                ensure!(
+                    constant_time_eq(actual_tp.as_bytes(), expected_tp.as_bytes()),
+                    "installer Authenticode signer thumbprint mismatch"
+                );
+            }
+            Ok(AuthenticodeStatus::Valid)
+        }
         AuthenticodeStatus::Invalid { status_code } => {
             bail!(
                 "installer Authenticode verification failed with status 0x{:08x}",
@@ -665,25 +817,68 @@ pub fn parse_and_verify_manifest(
     Ok(manifest)
 }
 
+enum DirectCheckFailure {
+    /// Transport/HTTP availability error (e.g. timeout, network failure, missing `.sig` 404):
+    /// MUST reject Tier 1 (never accept unsigned) and allow failover to strictly signed CDN/mirrors.
+    Transport(anyhow::Error),
+    /// Cryptographic verification failure or URL/redirect policy violation: fail closed immediately.
+    Security(anyhow::Error),
+}
+
+fn is_url_or_redirect_security_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("redirect")
+        || msg.contains("origin")
+        || msg.contains("traversal")
+        || msg.contains("userinfo")
+        || msg.contains("https://")
+        || msg.contains("disallowed")
+}
+
 fn check_for_updates_inner(
     current_version: &str,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
-    // Tier 1: Direct GitHub Releases (zero CDN/mirror traffic when healthy).
-    match check_direct_github(current_version, channel) {
+    check_for_updates_with_fetcher(
+        current_version,
+        channel,
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+        http_get_bytes_with_policy,
+    )
+}
+
+fn check_for_updates_with_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    mut fetch_bytes: F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    // Tier 1: Direct GitHub Releases (strictly fail-closed Ed25519; zero silent unsigned fallback).
+    match check_direct_github_with_fetcher(
+        current_version,
+        channel,
+        public_key_hex,
+        &mut fetch_bytes,
+    ) {
         Ok(outcome) => Ok(outcome),
-        Err(direct_err) => {
-            // Never silently bypass a cryptographic signature verification failure.
-            let msg = direct_err.to_string().to_ascii_lowercase();
-            if msg.contains("signature") || msg.contains("ed25519") {
-                return Err(direct_err);
-            }
+        Err(DirectCheckFailure::Security(sec_err)) => Err(sec_err),
+        Err(DirectCheckFailure::Transport(direct_err)) => {
             // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
-            if let Ok(outcome) = check_signed_cdn_feed(current_version, channel) {
+            if let Ok(outcome) = check_signed_cdn_feed_with_fetcher(
+                current_version,
+                channel,
+                public_key_hex,
+                &mut fetch_bytes,
+            ) {
                 return Ok(outcome);
             }
             // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
-            if let Ok(outcome) = check_signed_mirrors(current_version) {
+            if let Ok(outcome) =
+                check_signed_mirrors_with_fetcher(current_version, public_key_hex, &mut fetch_bytes)
+            {
                 return Ok(outcome);
             }
             Err(direct_err)
@@ -691,72 +886,111 @@ fn check_for_updates_inner(
     }
 }
 
-fn check_direct_github(
+fn check_direct_github_with_fetcher<F>(
     current_version: &str,
     channel: UpdateChannel,
-) -> Result<UpdateCheckOutcome> {
+    public_key_hex: &str,
+    fetch_bytes: &mut F,
+) -> std::result::Result<UpdateCheckOutcome, DirectCheckFailure>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
     let manifest_url = match channel {
         UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL.to_string(),
         UpdateChannel::Prerelease => {
-            let api_bytes = http_get_bytes_with_policy(
+            let api_bytes = fetch_bytes(
                 DEFAULT_RELEASES_API_URL,
                 1024 * 1024,
                 &FetchOriginPolicy::DirectApi,
-            )?;
-            match select_manifest_url_from_github_releases(&api_bytes, channel)? {
+            )
+            .map_err(|err| {
+                if is_url_or_redirect_security_error(&err) {
+                    DirectCheckFailure::Security(err)
+                } else {
+                    DirectCheckFailure::Transport(err)
+                }
+            })?;
+            match select_manifest_url_from_github_releases(&api_bytes, channel)
+                .map_err(DirectCheckFailure::Security)?
+            {
                 Some(url) => url,
                 None => DEFAULT_UPDATE_FEED_URL.to_string(),
             }
         }
     };
-    let manifest_bytes = http_get_bytes_with_policy(
+    let manifest_bytes = fetch_bytes(
         &manifest_url,
         MAX_MANIFEST_BYTES,
         &FetchOriginPolicy::DirectDownload,
-    )?;
-    let sig_url = format!("{manifest_url}.sig");
-    let detached_sig = http_get_bytes_with_policy(
-        &sig_url,
-        MAX_SIGNATURE_BYTES,
-        &FetchOriginPolicy::DirectDownload,
     )
-    .ok();
-    let require_sig = detached_sig.is_some();
+    .map_err(|err| {
+        if is_url_or_redirect_security_error(&err) {
+            DirectCheckFailure::Security(err)
+        } else {
+            DirectCheckFailure::Transport(err)
+        }
+    })?;
+    let sig_url = format!("{manifest_url}.sig");
+    let detached_sig =
+        fetch_bytes(
+            &sig_url,
+            MAX_SIGNATURE_BYTES,
+            &FetchOriginPolicy::DirectDownload,
+        )
+        .map_err(|err| {
+            if is_url_or_redirect_security_error(&err) {
+                DirectCheckFailure::Security(err)
+            } else {
+                DirectCheckFailure::Transport(err.context(
+                    "direct GitHub detached .sig fetch failed (refusing unsigned manifest)",
+                ))
+            }
+        })?;
     let manifest = parse_and_verify_manifest(
         &manifest_bytes,
-        detached_sig.as_deref(),
-        VELA_UPDATE_SIGNING_PUBKEY_HEX,
-        require_sig,
+        Some(&detached_sig),
+        public_key_hex,
+        true,
         false,
-    )?;
+    )
+    .map_err(DirectCheckFailure::Security)?;
+    if !is_official_github_release_url(&manifest.url) {
+        return Err(DirectCheckFailure::Security(anyhow::anyhow!(
+            "direct GitHub manifest download URL is not official GitHub release origin"
+        )));
+    }
     Ok(evaluate_manifest(current_version, manifest))
 }
 
-fn check_signed_cdn_feed(
+fn check_signed_cdn_feed_with_fetcher<F>(
     current_version: &str,
     channel: UpdateChannel,
-) -> Result<UpdateCheckOutcome> {
+    public_key_hex: &str,
+    fetch_bytes: &mut F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
     let file_name = format!("windows-{}.json", channel.as_str());
     let mut last_err = anyhow::anyhow!("no jsDelivr CDN feed succeeded");
     for base in UPDATE_FEED_CDN_BASES {
         let manifest_url = format!("{base}{file_name}");
         let sig_url = format!("{base}{file_name}.sig");
-        let Ok(manifest_bytes) = http_get_bytes_with_policy(
+        let Ok(manifest_bytes) = fetch_bytes(
             &manifest_url,
             MAX_MANIFEST_BYTES,
             &FetchOriginPolicy::CdnFeed,
         ) else {
             continue;
         };
-        let Ok(sig_bytes) =
-            http_get_bytes_with_policy(&sig_url, MAX_SIGNATURE_BYTES, &FetchOriginPolicy::CdnFeed)
+        let Ok(sig_bytes) = fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES, &FetchOriginPolicy::CdnFeed)
         else {
             continue;
         };
         match parse_and_verify_manifest(
             &manifest_bytes,
             Some(&sig_bytes),
-            VELA_UPDATE_SIGNING_PUBKEY_HEX,
+            public_key_hex,
             true,
             false,
         ) {
@@ -774,21 +1008,21 @@ fn check_signed_cdn_feed(
     Err(last_err)
 }
 
-/// Resolves validated HTTPS GitHub mirrors: prefers Ed25519-signed `mirrors.json` via jsDelivr CDN,
-/// falling back cleanly to `DEFAULT_GITHUB_MIRROR_PREFIXES`.
-pub fn resolve_github_mirrors() -> Vec<String> {
+fn resolve_github_mirrors_with_fetcher<F>(public_key_hex: &str, fetch_bytes: &mut F) -> Vec<String>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
     for base in UPDATE_FEED_CDN_BASES {
         let mirrors_url = format!("{base}mirrors.json");
         let sig_url = format!("{base}mirrors.json.sig");
-        if let Ok(data) = http_get_bytes_with_policy(
+        if let Ok(data) = fetch_bytes(
             &mirrors_url,
             MAX_MIRRORS_JSON_BYTES,
             &FetchOriginPolicy::CdnFeed,
         ) && let Ok(sig_bytes) =
-            http_get_bytes_with_policy(&sig_url, MAX_SIGNATURE_BYTES, &FetchOriginPolicy::CdnFeed)
+            fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES, &FetchOriginPolicy::CdnFeed)
             && let Ok(sig_text) = std::str::from_utf8(&sig_bytes)
-            && verify_manifest_ed25519_signature(VELA_UPDATE_SIGNING_PUBKEY_HEX, &data, sig_text)
-                .is_ok()
+            && verify_manifest_ed25519_signature(public_key_hex, &data, sig_text).is_ok()
             && let Ok(parsed) = parse_mirrors_manifest(&data)
         {
             return parsed;
@@ -800,8 +1034,22 @@ pub fn resolve_github_mirrors() -> Vec<String> {
         .collect()
 }
 
-fn check_signed_mirrors(current_version: &str) -> Result<UpdateCheckOutcome> {
-    let mirrors = resolve_github_mirrors();
+/// Resolves validated HTTPS GitHub mirrors: prefers Ed25519-signed `mirrors.json` via jsDelivr CDN,
+/// falling back cleanly to `DEFAULT_GITHUB_MIRROR_PREFIXES`.
+pub fn resolve_github_mirrors() -> Vec<String> {
+    let mut fetcher = http_get_bytes_with_policy;
+    resolve_github_mirrors_with_fetcher(VELA_UPDATE_SIGNING_PUBKEY_HEX, &mut fetcher)
+}
+
+fn check_signed_mirrors_with_fetcher<F>(
+    current_version: &str,
+    public_key_hex: &str,
+    fetch_bytes: &mut F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
+    let mirrors = resolve_github_mirrors_with_fetcher(public_key_hex, fetch_bytes);
     let direct_sig_url = format!("{DEFAULT_UPDATE_FEED_URL}.sig");
     let mut last_err = anyhow::anyhow!("all mirror sources failed verification");
     for prefix in mirrors {
@@ -818,19 +1066,17 @@ fn check_signed_mirrors(current_version: &str) -> Result<UpdateCheckOutcome> {
         let policy = FetchOriginPolicy::Mirror {
             host: parsed_prefix.host,
         };
-        let Ok(manifest_bytes) =
-            http_get_bytes_with_policy(&mirrored_manifest, MAX_MANIFEST_BYTES, &policy)
+        let Ok(manifest_bytes) = fetch_bytes(&mirrored_manifest, MAX_MANIFEST_BYTES, &policy)
         else {
             continue;
         };
-        let Ok(sig_bytes) = http_get_bytes_with_policy(&mirrored_sig, MAX_SIGNATURE_BYTES, &policy)
-        else {
+        let Ok(sig_bytes) = fetch_bytes(&mirrored_sig, MAX_SIGNATURE_BYTES, &policy) else {
             continue;
         };
         match parse_and_verify_manifest(
             &manifest_bytes,
             Some(&sig_bytes),
-            VELA_UPDATE_SIGNING_PUBKEY_HEX,
+            public_key_hex,
             true,
             false,
         ) {
@@ -848,19 +1094,72 @@ fn check_signed_mirrors(current_version: &str) -> Result<UpdateCheckOutcome> {
     Err(last_err)
 }
 
-/// Downloads the Windows installer with Direct -> Signed Mirror fallback, strictly verifying
-/// SHA-256 (+ size + Win32 Authenticode) before atomically moving into `dest_dir`.
-/// Any tampered or truncated mirror payload is immediately deleted and fails over cleanly.
+/// Allocates an unpredictable exclusive staging file alongside `final_path` using
+/// `config::generate_hardened_temp_path`, `create_new(true)`, and `FILE_FLAG_OPEN_REPARSE_POINT`
+/// on Windows (preventing symlink/junction pre-creation hijacks).
+pub fn create_hardened_staging_file(final_path: &Path) -> Result<(File, PathBuf)> {
+    crate::config::reject_if_reparse_point(final_path)?;
+    for _ in 0..16 {
+        let candidate = crate::config::generate_hardened_temp_path(final_path);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create hardened installer staging file {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!("failed to allocate unique installer staging file after 16 attempts")
+}
+
+/// Downloads the Windows installer with Direct -> Signed Mirror fallback, staging into an
+/// unpredictable exclusive file (`create_new` + `FILE_FLAG_OPEN_REPARSE_POINT`), strictly
+/// verifying SHA-256 (+ size + Win32 Authenticode + pinned `signer_thumbprint`), and atomically
+/// replacing `final_path` via `MoveFileExW`.
 pub fn download_and_verify_installer(
     manifest: &WindowsReleaseManifest,
     dest_dir: &Path,
 ) -> Result<(PathBuf, AuthenticodeStatus)> {
+    download_and_verify_installer_with_ops(
+        manifest,
+        dest_dir,
+        http_download_into_file_with_policy,
+        resolve_github_mirrors,
+        |path, m| verify_downloaded_installer(path, m, false),
+    )
+}
+
+fn download_and_verify_installer_with_ops<D, M, V>(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    mut downloader: D,
+    mut mirror_resolver: M,
+    mut verifier: V,
+) -> Result<(PathBuf, AuthenticodeStatus)>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+    V: FnMut(&Path, &WindowsReleaseManifest) -> Result<AuthenticodeStatus>,
+{
     ensure!(
         validate_download_url(&manifest.url, false).is_ok(),
         "refusing untrusted installer URL"
     );
-    fs::create_dir_all(dest_dir)
-        .with_context(|| format!("failed to create updates dir {}", dest_dir.display()))?;
+    crate::config::ensure_safe_directory_no_reparse(dest_dir)
+        .with_context(|| format!("unsafe updates directory {}", dest_dir.display()))?;
 
     let safe_ver: String = manifest
         .version
@@ -874,39 +1173,48 @@ pub fn download_and_verify_installer(
         })
         .collect();
     let final_path = dest_dir.join(format!("Vela-{safe_ver}-win64-setup.exe"));
-    let part_path = dest_dir.join(format!(
-        "Vela-{safe_ver}-win64-setup.{}.part",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&part_path);
+    crate::config::reject_if_reparse_point(&final_path)?;
 
-    // Attempt 1: Direct GitHub Releases download.
-    match http_download_file_with_policy(
-        &manifest.url,
-        &part_path,
-        MAX_INSTALLER_BYTES,
-        &FetchOriginPolicy::DirectDownload,
-    ) {
-        Ok(()) => {
-            let status = match verify_downloaded_installer(&part_path, manifest, false) {
+    let mut try_download_and_commit =
+        |url: &str, policy: &FetchOriginPolicy| -> Result<AuthenticodeStatus> {
+            let (mut staged_file, part_path) = create_hardened_staging_file(&final_path)?;
+            let dl_res = (|| -> Result<()> {
+                downloader(url, &mut staged_file, MAX_INSTALLER_BYTES, policy)?;
+                staged_file.flush()?;
+                staged_file.sync_all()?;
+                Ok(())
+            })();
+            drop(staged_file);
+            if let Err(err) = dl_res {
+                let _ = fs::remove_file(&part_path);
+                return Err(err);
+            }
+            let status = match verifier(&part_path, manifest) {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = fs::remove_file(&part_path);
                     return Err(err);
                 }
             };
-            let _ = fs::remove_file(&final_path);
-            fs::rename(&part_path, &final_path).context("failed to finalize verified installer")?;
-            Ok((final_path, status))
-        }
+            if let Err(err) = crate::config::replace_file_atomic(&part_path, &final_path)
+                .context("failed to atomically finalize verified installer")
+            {
+                let _ = fs::remove_file(&part_path);
+                return Err(err);
+            }
+            Ok(status)
+        };
+
+    // Attempt 1: Direct GitHub Releases download.
+    match try_download_and_commit(&manifest.url, &FetchOriginPolicy::DirectDownload) {
+        Ok(status) => Ok((final_path, status)),
         Err(direct_err) => {
-            let _ = fs::remove_file(&part_path);
             if !is_official_github_release_url(&manifest.url) {
                 return Err(direct_err);
             }
-            // Attempt 2: Mirror fallback with strict SHA-256 + Authenticode failover.
+            // Attempt 2: Mirror fallback with strict SHA-256 + Authenticode + thumbprint failover.
             let mut last_err = direct_err;
-            for prefix in resolve_github_mirrors() {
+            for prefix in mirror_resolver() {
                 let Ok(mirror_url) = apply_github_mirror_prefix(&prefix, &manifest.url) else {
                     continue;
                 };
@@ -916,27 +1224,9 @@ pub fn download_and_verify_installer(
                 let policy = FetchOriginPolicy::Mirror {
                     host: parsed_prefix.host,
                 };
-                let _ = fs::remove_file(&part_path);
-                if let Err(err) = http_download_file_with_policy(
-                    &mirror_url,
-                    &part_path,
-                    MAX_INSTALLER_BYTES,
-                    &policy,
-                ) {
-                    let _ = fs::remove_file(&part_path);
-                    last_err = err;
-                    continue;
-                }
-                match verify_downloaded_installer(&part_path, manifest, false) {
-                    Ok(status) => {
-                        let _ = fs::remove_file(&final_path);
-                        fs::rename(&part_path, &final_path)
-                            .context("failed to finalize mirror-verified installer")?;
-                        return Ok((final_path, status));
-                    }
+                match try_download_and_commit(&mirror_url, &policy) {
+                    Ok(status) => return Ok((final_path, status)),
                     Err(err) => {
-                        // Tampered or truncated mirror payload: delete immediately & try next mirror.
-                        let _ = fs::remove_file(&part_path);
                         last_err = err;
                     }
                 }
@@ -1146,14 +1436,12 @@ fn http_get_bytes_with_policy(
 }
 
 #[cfg(windows)]
-fn http_download_file_with_policy(
+fn http_download_into_file_with_policy(
     url: &str,
-    dest_path: &Path,
+    file: &mut File,
     max_bytes: u64,
     policy: &FetchOriginPolicy,
 ) -> Result<()> {
-    let mut file = File::create(dest_path)
-        .with_context(|| format!("failed to create download file {}", dest_path.display()))?;
     let mut total = 0u64;
     http_fetch_with_policy(url, policy, |chunk| {
         total = total.saturating_add(chunk.len() as u64);
@@ -1164,7 +1452,6 @@ fn http_download_file_with_policy(
         file.write_all(chunk)?;
         Ok(())
     })?;
-    file.sync_all()?;
     Ok(())
 }
 
@@ -1178,9 +1465,9 @@ fn http_get_bytes_with_policy(
 }
 
 #[cfg(not(windows))]
-fn http_download_file_with_policy(
+fn http_download_into_file_with_policy(
     _url: &str,
-    _dest_path: &Path,
+    _file: &mut File,
     _max_bytes: u64,
     _policy: &FetchOriginPolicy,
 ) -> Result<()> {
@@ -1466,5 +1753,203 @@ mod tests {
             parse_and_verify_manifest(&tampered, Some(sig.as_bytes()), &pub_hex, true, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn verify_downloaded_installer_enforces_constant_time_signer_thumbprint() {
+        let dir = std::env::temp_dir().join(format!("vela-upd-thumbprint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("Vela-0.7.0-win64-setup.exe");
+        let body = b"signed-pe-payload";
+        fs::write(&file_path, body).unwrap();
+        let sha = sha256_hex_bytes(body);
+        let expected_tp = "11".repeat(32);
+        let wrong_tp = "22".repeat(32);
+
+        let manifest = WindowsReleaseManifest {
+            version: "0.7.0".to_string(),
+            build: "1".to_string(),
+            url: "https://github.com/Surfire/Vela/releases/download/v0.7.0/Vela-0.7.0-win64-setup.exe"
+                .to_string(),
+            sha256: sha,
+            size: body.len() as u64,
+            notes: String::new(),
+            min_windows: None,
+            signature: None,
+            signer_thumbprint: Some(expected_tp.to_ascii_uppercase()),
+        };
+
+        // Trusted-CA valid Authenticode signature with MISMATCHED leaf thumbprint MUST fail!
+        let mismatch =
+            verify_downloaded_installer_with_auth_probe(&file_path, &manifest, false, |_| {
+                Ok((AuthenticodeStatus::Valid, Some(wrong_tp.clone())))
+            });
+        assert!(mismatch.is_err());
+
+        // Missing extracted thumbprint when manifest pins signer_thumbprint MUST fail!
+        let missing_tp =
+            verify_downloaded_installer_with_auth_probe(&file_path, &manifest, false, |_| {
+                Ok((AuthenticodeStatus::Valid, None))
+            });
+        assert!(missing_tp.is_err());
+
+        // Matching leaf thumbprint (case/colon-normalized, constant-time compared) succeeds!
+        let matched =
+            verify_downloaded_installer_with_auth_probe(&file_path, &manifest, false, |_| {
+                Ok((AuthenticodeStatus::Valid, Some(expected_tp.clone())))
+            })
+            .unwrap();
+        assert_eq!(matched, AuthenticodeStatus::Valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_direct_github_fails_closed_on_missing_sig_and_fails_over_to_signed_cdn() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+        let manifest_bytes = br#"{"version":"0.9.0","url":"https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-0.9.0-win64-setup.exe","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#;
+        let valid_sig = signer.sign_base64(manifest_bytes).into_bytes();
+        let mut bad_sig = valid_sig.clone();
+        bad_sig[0] = if bad_sig[0] == b'A' { b'B' } else { b'A' };
+
+        // 1. Direct GitHub `.sig` returns 404 AND CDN/mirrors unavailable -> MUST return Err
+        //    (NEVER silently accept unsigned manifest!).
+        let err_404 = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(manifest_bytes.to_vec())
+                } else {
+                    bail!("update endpoint returned HTTP 404")
+                }
+            },
+        );
+        assert!(err_404.is_err());
+
+        // 2. Direct GitHub `.sig` returns 404 -> fails over cleanly to signed Tier 2 CDN!
+        let cdn_url = format!("{}windows-stable.json", UPDATE_FEED_CDN_BASES[0]);
+        let cdn_sig_url = format!("{cdn_url}.sig");
+        let failover = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(manifest_bytes.to_vec())
+                } else if url == format!("{DEFAULT_UPDATE_FEED_URL}.sig") {
+                    bail!("update endpoint returned HTTP 404")
+                } else if url == cdn_url {
+                    Ok(manifest_bytes.to_vec())
+                } else if url == cdn_sig_url {
+                    Ok(valid_sig.clone())
+                } else {
+                    bail!("unexpected url {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            failover,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.9.0"
+        ));
+
+        // 3. Direct GitHub `.sig` is tampered/invalid -> fails closed immediately (no CDN bypass!).
+        let mut cdn_called = false;
+        let tampered_res = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Stable,
+            &pub_hex,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(manifest_bytes.to_vec())
+                } else if url == format!("{DEFAULT_UPDATE_FEED_URL}.sig") {
+                    Ok(bad_sig.clone())
+                } else {
+                    cdn_called = true;
+                    Ok(manifest_bytes.to_vec())
+                }
+            },
+        );
+        assert!(tampered_res.is_err());
+        assert!(
+            !cdn_called,
+            "Invalid cryptographic signature must fail closed without falling back"
+        );
+    }
+
+    #[test]
+    fn download_and_verify_stages_atomically_with_hardened_temp_file() {
+        let dir = std::env::temp_dir().join(format!("vela-upd-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"new-verified-installer-bytes";
+        let sha = sha256_hex_bytes(payload);
+        let manifest = WindowsReleaseManifest {
+            version: "0.9.1".to_string(),
+            build: "1".to_string(),
+            url: "https://github.com/Surfire/Vela/releases/download/v0.9.1/Vela-0.9.1-win64-setup.exe"
+                .to_string(),
+            sha256: sha,
+            size: payload.len() as u64,
+            notes: String::new(),
+            min_windows: None,
+            signature: None,
+            signer_thumbprint: None,
+        };
+
+        // Pre-populate old final_path to verify failed verification preserves it & leaves no temp files.
+        let expected_final = dir.join("Vela-0.9.1-win64-setup.exe");
+        fs::write(&expected_final, b"existing-good").unwrap();
+
+        let bad_res = download_and_verify_installer_with_ops(
+            &manifest,
+            &dir,
+            |_, file, _, _| {
+                file.write_all(b"tampered-bytes")?;
+                Ok(())
+            },
+            Vec::new,
+            |p, m| {
+                verify_downloaded_installer_with_auth_probe(p, m, false, |_| {
+                    Ok((AuthenticodeStatus::Valid, None))
+                })
+            },
+        );
+        assert!(bad_res.is_err());
+        assert_eq!(fs::read(&expected_final).unwrap(), b"existing-good");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Successful download stages in unpredictable non-PID temp file and atomically replaces final_path.
+        let mut saw_staged_path = PathBuf::new();
+        let (final_path, status) = download_and_verify_installer_with_ops(
+            &manifest,
+            &dir,
+            |_, file, _, _| {
+                file.write_all(payload)?;
+                Ok(())
+            },
+            Vec::new,
+            |p, m| {
+                saw_staged_path = p.to_path_buf();
+                verify_downloaded_installer_with_auth_probe(p, m, false, |_| {
+                    Ok((AuthenticodeStatus::Valid, None))
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(final_path, expected_final);
+        assert_eq!(status, AuthenticodeStatus::Valid);
+        assert_eq!(fs::read(&final_path).unwrap(), payload);
+        let staged_name = saw_staged_path.file_name().unwrap().to_string_lossy();
+        assert!(staged_name.ends_with(".tmp"));
+        assert!(!staged_name.contains(&format!(".{}.part", std::process::id())));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

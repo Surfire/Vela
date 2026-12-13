@@ -110,9 +110,44 @@ pub fn preferred_client_video_codec() -> VideoCodec {
     }
 }
 
+/// Enforces strict Media Foundation teardown ordering: releases all COM/D3D11/DXGI-manager
+/// interfaces strictly BEFORE `MFShutdown()` runs.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MfVideoScope<R, F: FnOnce()> {
+    resources: Option<R>,
+    shutdown: Option<F>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<R, F: FnOnce()> MfVideoScope<R, F> {
+    fn new(resources: R, shutdown: F) -> Self {
+        Self {
+            resources: Some(resources),
+            shutdown: Some(shutdown),
+        }
+    }
+
+    fn get(&self) -> Option<&R> {
+        self.resources.as_ref()
+    }
+
+    fn get_mut(&mut self) -> Option<&mut R> {
+        self.resources.as_mut()
+    }
+}
+
+impl<R, F: FnOnce()> Drop for MfVideoScope<R, F> {
+    fn drop(&mut self) {
+        drop(self.resources.take());
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown();
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{ContinuityDecision, VideoContinuityGate};
+    use super::{ContinuityDecision, MfVideoScope, VideoContinuityGate};
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
     use std::time::Instant;
@@ -257,15 +292,49 @@ pub(crate) mod win32 {
         found
     }
 
+    struct MfVideoResources {
+        // Declared in exact drop order: MFT & staging texture first, then IMFDXGIDeviceManager,
+        // then D3D11 context & device — ALL strictly dropped BEFORE `MFShutdown()`.
+        mft: Option<IMFTransform>,
+        upload_tex: Option<ID3D11Texture2D>,
+        dxgi_manager: IMFDXGIDeviceManager,
+        context: ID3D11DeviceContext,
+        device: ID3D11Device,
+    }
+
+    struct MfStartupRollback(bool);
+    impl MfStartupRollback {
+        fn startup() -> Result<Self> {
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .context("MFStartup failed for video decoder")?;
+            Ok(Self(true))
+        }
+
+        fn disarm(&mut self) {
+            self.0 = false;
+        }
+    }
+    impl Drop for MfStartupRollback {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = MFShutdown();
+                }
+            }
+        }
+    }
+
+    fn mf_shutdown_once() {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+
     /// Stateful Media Foundation DXVA/D3D11 hardware video decoder for HEVC & H.264 Annex-B streams.
     pub struct MfVideoDecoder {
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        dxgi_manager: IMFDXGIDeviceManager,
-        mf_started: bool,
+        scope: MfVideoScope<MfVideoResources, fn()>,
         gate: VideoContinuityGate,
 
-        mft: Option<IMFTransform>,
         active_codec: Option<VideoCodec>,
         active_width: u32,
         active_height: u32,
@@ -277,15 +346,13 @@ pub(crate) mod win32 {
         d3d11_bound: bool,
         is_hw_gpu: bool,
 
-        // Reusable CPU-upload fallback staging texture when MFT outputs system-memory NV12/P010.
-        upload_tex: Option<ID3D11Texture2D>,
         upload_desc: (u32, u32, bool),
     }
 
     impl MfVideoDecoder {
         pub fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-                .context("MFStartup failed for video decoder")?;
+            // Declared FIRST so any early `?` drops `mgr_opt`/`dxgi_manager` strictly BEFORE MFShutdown.
+            let mut mf_guard = MfStartupRollback::startup()?;
 
             let mut reset_token: u32 = 0;
             let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
@@ -296,13 +363,17 @@ pub(crate) mod win32 {
             unsafe { dxgi_manager.ResetDevice(&device, reset_token) }
                 .context("IMFDXGIDeviceManager::ResetDevice failed for video decoder")?;
 
-            Ok(Self {
-                device,
-                context,
-                dxgi_manager,
-                mf_started: true,
-                gate: VideoContinuityGate::new(),
+            let resources = MfVideoResources {
                 mft: None,
+                upload_tex: None,
+                dxgi_manager,
+                context,
+                device,
+            };
+            mf_guard.disarm();
+            Ok(Self {
+                scope: MfVideoScope::new(resources, mf_shutdown_once),
+                gate: VideoContinuityGate::new(),
                 active_codec: None,
                 active_width: 0,
                 active_height: 0,
@@ -313,25 +384,26 @@ pub(crate) mod win32 {
                 mft_provides_samples: false,
                 d3d11_bound: false,
                 is_hw_gpu: false,
-                upload_tex: None,
                 upload_desc: (0, 0, false),
             })
         }
 
         pub fn hard_reset(&mut self) {
             self.gate.reset();
-            if let Some(ref mft) = self.mft {
-                unsafe {
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if let Some(res) = self.scope.get_mut() {
+                if let Some(ref mft) = res.mft {
+                    unsafe {
+                        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    }
                 }
+                res.mft = None;
+                res.upload_tex = None;
             }
-            self.mft = None;
             self.active_codec = None;
             self.active_width = 0;
             self.active_height = 0;
             self.surface_width = 0;
             self.surface_height = 0;
-            self.upload_tex = None;
             self.upload_desc = (0, 0, false);
         }
 
@@ -347,7 +419,8 @@ pub(crate) mod win32 {
 
             let want_w = u32::from(header.width).max(64);
             let want_h = u32::from(header.height).max(64);
-            let need_recreate = self.mft.is_none()
+            let has_mft = self.scope.get().is_some_and(|r| r.mft.is_some());
+            let need_recreate = !has_mft
                 || self.active_codec != Some(header.codec)
                 || (header.is_keyframe()
                     && (want_w != self.active_width || want_h != self.active_height));
@@ -384,7 +457,14 @@ pub(crate) mod win32 {
             height: u32,
             prefer_ten_bit: bool,
         ) -> Result<()> {
-            self.mft = None;
+            let mgr_raw = {
+                let res = self
+                    .scope
+                    .get_mut()
+                    .ok_or_else(|| anyhow!("MF video decoder resources already released"))?;
+                res.mft = None;
+                res.dxgi_manager.as_raw() as usize
+            };
             self.d3d11_bound = false;
             self.is_hw_gpu = false;
 
@@ -420,11 +500,10 @@ pub(crate) mod win32 {
                 }
 
                 let mut d3d11_bound = false;
-                if is_d3d_aware {
-                    let mgr_ptr = self.dxgi_manager.as_raw() as usize;
-                    if unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_ptr) }.is_ok() {
-                        d3d11_bound = true;
-                    }
+                if is_d3d_aware
+                    && unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) }.is_ok()
+                {
+                    d3d11_bound = true;
                 }
 
                 // Configure input media type (HEVC / H264 Annex-B).
@@ -464,7 +543,9 @@ pub(crate) mod win32 {
                 let (out_w, out_h, is_p010, stride) = Self::inspect_current_output_type(&mft)
                     .unwrap_or((width, height, prefer_ten_bit, width));
 
-                self.mft = Some(mft);
+                if let Some(res) = self.scope.get_mut() {
+                    res.mft = Some(mft);
+                }
                 self.active_codec = Some(codec);
                 self.active_width = width;
                 self.active_height = height;
@@ -539,8 +620,9 @@ pub(crate) mod win32 {
             t0: Instant,
         ) -> Result<Option<DecodedGpuFrame>> {
             let mft = self
-                .mft
-                .as_ref()
+                .scope
+                .get()
+                .and_then(|r| r.mft.as_ref())
                 .ok_or_else(|| anyhow!("MF video decoder not initialized"))?
                 .clone();
 
@@ -688,7 +770,13 @@ pub(crate) mod win32 {
             let w = self.surface_width.max(2) & !1;
             let h = self.surface_height.max(2) & !1;
             let is_p010 = self.output_is_p010;
-            if self.upload_tex.is_none() || self.upload_desc != (w, h, is_p010) {
+            let need_upload_tex = self.scope.get().is_none_or(|r| r.upload_tex.is_none())
+                || self.upload_desc != (w, h, is_p010);
+            if need_upload_tex {
+                let res = self
+                    .scope
+                    .get_mut()
+                    .ok_or_else(|| anyhow!("MF video decoder resources released"))?;
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
@@ -710,35 +798,36 @@ pub(crate) mod win32 {
                 };
                 // Some GPUs disallow DYNAMIC + BIND_DECODER; retry with SHADER_RESOURCE-only if needed.
                 let mut tex_opt: Option<ID3D11Texture2D> = None;
-                if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err()
-                {
+                if unsafe { res.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err() {
                     let mut desc2 = desc;
                     desc2.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                    unsafe {
-                        self.device
-                            .CreateTexture2D(&desc2, None, Some(&mut tex_opt))
-                    }
-                    .context("CreateTexture2D failed for SW NV12 upload")?;
+                    unsafe { res.device.CreateTexture2D(&desc2, None, Some(&mut tex_opt)) }
+                        .context("CreateTexture2D failed for SW NV12 upload")?;
                 }
-                self.upload_tex = tex_opt;
+                res.upload_tex = tex_opt;
                 self.upload_desc = (w, h, is_p010);
             }
 
-            let tex = self
-                .upload_tex
-                .as_ref()
-                .ok_or_else(|| anyhow!("missing SW upload texture"))?
-                .clone();
+            let (tex, context) = {
+                let res = self
+                    .scope
+                    .get()
+                    .ok_or_else(|| anyhow!("MF video decoder resources released"))?;
+                let tex = res
+                    .upload_tex
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing SW upload texture"))?
+                    .clone();
+                (tex, res.context.clone())
+            };
 
             let mut src_ptr: *mut u8 = std::ptr::null_mut();
             let mut cur_len: u32 = 0;
             unsafe { buffer.Lock(&mut src_ptr, None, Some(&mut cur_len)) }?;
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            let map_res = unsafe {
-                self.context
-                    .Map(&tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-            };
+            let map_res =
+                unsafe { context.Map(&tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) };
             if map_res.is_ok() && !mapped.pData.is_null() {
                 let row_bytes = if is_p010 { w * 2 } else { w } as usize;
                 let src_stride = (self.output_stride as usize).max(row_bytes);
@@ -758,26 +847,13 @@ pub(crate) mod win32 {
                         );
                     }
                 }
-                unsafe { self.context.Unmap(&tex, 0) };
+                unsafe { context.Unmap(&tex, 0) };
             }
             unsafe {
                 let _ = buffer.Unlock();
             }
 
             Ok((tex, 0, false))
-        }
-    }
-
-    impl Drop for MfVideoDecoder {
-        fn drop(&mut self) {
-            self.mft = None;
-            self.upload_tex = None;
-            if self.mf_started {
-                unsafe {
-                    let _ = MFShutdown();
-                }
-                self.mf_started = false;
-            }
         }
     }
 }
@@ -834,6 +910,54 @@ mod tests {
         assert_eq!(
             gate.evaluate(&hdr(1, 13, false)),
             ContinuityDecision::IgnoreStale
+        );
+    }
+
+    #[test]
+    fn mf_video_scope_drops_mft_and_dxgi_manager_strictly_before_mf_shutdown() {
+        use std::sync::{Arc, Mutex};
+
+        struct TaggedDrop(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for TaggedDrop {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+
+        struct FakeVideoResources {
+            _mft: TaggedDrop,
+            _upload_tex: TaggedDrop,
+            _dxgi_manager: TaggedDrop,
+            _context: TaggedDrop,
+            _device: TaggedDrop,
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        {
+            let res = FakeVideoResources {
+                _mft: TaggedDrop("mft", Arc::clone(&events)),
+                _upload_tex: TaggedDrop("upload_tex", Arc::clone(&events)),
+                _dxgi_manager: TaggedDrop("dxgi_manager", Arc::clone(&events)),
+                _context: TaggedDrop("context", Arc::clone(&events)),
+                _device: TaggedDrop("device", Arc::clone(&events)),
+            };
+            let ev_sd = Arc::clone(&events);
+            let mut scope = MfVideoScope::new(res, move || {
+                ev_sd.lock().unwrap().push("mf_shutdown");
+            });
+            assert!(scope.get().is_some());
+            assert!(scope.get_mut().is_some());
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "mft",
+                "upload_tex",
+                "dxgi_manager",
+                "context",
+                "device",
+                "mf_shutdown",
+            ]
         );
     }
 }

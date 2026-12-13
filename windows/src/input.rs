@@ -589,22 +589,237 @@ pub fn classify_unlock_char_vk(ch: char) -> bool {
     ch.is_ascii() && !ch.is_ascii_control()
 }
 
-/// Types an unlock PIN/password onto Windows `Winlogon` / LogonUI using hardware virtual-key +
-/// scancode `SendInput` events with deliberate pacing so Windows 11 LogonUI never drops input.
+/// Decoded virtual-key + modifier state returned by Win32 `VkKeyScanExW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VkScanStroke {
+    pub vk: u16,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Decodes a Win32 `VkKeyScanExW` return value into a [`VkScanStroke`].
+/// Returns `None` if unmapped (`-1` or `0xFF` low byte) or if unsupported layout modifier bits
+/// (beyond Shift/Ctrl/Alt) are set so callers fall back safely to `KEYEVENTF_UNICODE`.
+pub fn decode_vk_key_scan_result(scan_res: i16) -> Option<VkScanStroke> {
+    if scan_res == -1 {
+        return None;
+    }
+    let raw = scan_res as u16;
+    let vk = raw & 0x00FF;
+    let shift_state = (raw >> 8) as u8;
+    if vk == 0x00FF || (shift_state & !0x07) != 0 {
+        return None;
+    }
+    Some(VkScanStroke {
+        vk,
+        shift: (shift_state & 0x01) != 0,
+        ctrl: (shift_state & 0x02) != 0,
+        alt: (shift_state & 0x04) != 0,
+    })
+}
+
+/// Planned Win32 keystroke representation for one unlock character under the active foreground HKL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnlockCharPlan {
+    HardwareVk(VkScanStroke),
+    UnicodeUtf16(Vec<u16>),
+}
+
+/// Plans keystroke injection for `ch` using `vk_scan_ex` (backed by `VkKeyScanExW(ch, hkl)` on
+/// Windows), falling back cleanly to `KEYEVENTF_UNICODE` UTF-16 code units whenever `ch` is
+/// non-ASCII or unmappable under the active foreground keyboard layout.
+pub fn plan_unlock_char_injection<F>(ch: char, mut vk_scan_ex: F) -> UnlockCharPlan
+where
+    F: FnMut(u16) -> i16,
+{
+    if classify_unlock_char_vk(ch)
+        && let Some(stroke) = decode_vk_key_scan_result(vk_scan_ex(ch as u16))
+    {
+        return UnlockCharPlan::HardwareVk(stroke);
+    }
+    let mut utf16 = [0u16; 2];
+    let units = ch.encode_utf16(&mut utf16);
+    UnlockCharPlan::UnicodeUtf16(units.to_vec())
+}
+
+/// Discrete keystroke operation emitted by [`run_winlogon_unlock_sequence`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnlockInjectionOp {
+    TriggerSas,
+    TapSpace,
+    CtrlDown,
+    TapA,
+    CtrlUp,
+    TapBackspace,
+    TypeChar { ch: char, plan: UnlockCharPlan },
+    TapReturn,
+}
+
+fn unlock_sleep_interruptible<V>(
+    total: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    verify_winlogon_desktop: &mut V,
+) -> bool
+where
+    V: FnMut() -> bool,
+{
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let slice = Duration::from_millis(15);
+    let start = Instant::now();
+    while start.elapsed() < total {
+        if cancel.load(Ordering::Acquire) || !verify_winlogon_desktop() {
+            return false;
+        }
+        let remain = total.saturating_sub(start.elapsed()).min(slice);
+        if !remain.is_zero() {
+            std::thread::sleep(remain);
+        }
+    }
+    !cancel.load(Ordering::Acquire) && verify_winlogon_desktop()
+}
+
+/// Pure-Rust cancellable and desktop-verified Winlogon unlock driver used by Win32
+/// `dispatch_winlogon_unlock_text_win32` and host regression tests.
 ///
-/// When `wake_curtain_first` is `true`, invokes `SendSAS` + hardware `VK_SPACE` and waits `700ms`
-/// for the lock-screen wallpaper curtain to slide up and focus the credential field, then clears
-/// any stale text with hardware `Ctrl+A` + `Backspace` before typing and optionally submitting
-/// hardware `VK_RETURN`.
-pub fn dispatch_winlogon_unlock_text(text: &str, wake_curtain_first: bool, press_enter: bool) {
+/// Verifies `!cancel.load(Ordering::Acquire) && verify_winlogon_desktop()` immediately before
+/// EVERY operation (`SendSAS`, `Space`, `Ctrl+A`, `Backspace`, every password character, and
+/// `Return`) and during every sleep slice, aborting immediately with zero leakage onto `Default`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_winlogon_unlock_sequence<V, K, E>(
+    text: &str,
+    wake_curtain_first: bool,
+    press_enter: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    wake_sleep: std::time::Duration,
+    clear_step_sleep: std::time::Duration,
+    post_clear_sleep: std::time::Duration,
+    char_sleep: std::time::Duration,
+    pre_enter_sleep: std::time::Duration,
+    mut verify_winlogon_desktop: V,
+    mut vk_scan_ex: K,
+    mut emit: E,
+) -> bool
+where
+    V: FnMut() -> bool,
+    K: FnMut(u16) -> i16,
+    E: FnMut(UnlockInjectionOp),
+{
+    use std::sync::atomic::Ordering;
+
+    let check = |v: &mut V| -> bool { !cancel.load(Ordering::Acquire) && v() };
+
+    if !check(&mut verify_winlogon_desktop) {
+        return false;
+    }
+
+    if wake_curtain_first {
+        emit(UnlockInjectionOp::TriggerSas);
+        if !check(&mut verify_winlogon_desktop) {
+            return false;
+        }
+        emit(UnlockInjectionOp::TapSpace);
+        if !unlock_sleep_interruptible(wake_sleep, cancel, &mut verify_winlogon_desktop) {
+            return false;
+        }
+    }
+
+    // Clear stale credential text with hardware Ctrl+A + Backspace ONLY if still on Winlogon.
+    if !check(&mut verify_winlogon_desktop) {
+        return false;
+    }
+    emit(UnlockInjectionOp::CtrlDown);
+    let ctrl_step_ok =
+        unlock_sleep_interruptible(clear_step_sleep, cancel, &mut verify_winlogon_desktop);
+    if !ctrl_step_ok {
+        // Release Control if Winlogon is still active; NEVER send `A` or Backspace once cancelled.
+        if verify_winlogon_desktop() {
+            emit(UnlockInjectionOp::CtrlUp);
+        }
+        return false;
+    }
+    emit(UnlockInjectionOp::TapA);
+    let after_a_ok =
+        unlock_sleep_interruptible(clear_step_sleep, cancel, &mut verify_winlogon_desktop);
+    if verify_winlogon_desktop() {
+        emit(UnlockInjectionOp::CtrlUp);
+    }
+    if !after_a_ok {
+        return false;
+    }
+    if !unlock_sleep_interruptible(clear_step_sleep, cancel, &mut verify_winlogon_desktop) {
+        return false;
+    }
+    emit(UnlockInjectionOp::TapBackspace);
+    if !unlock_sleep_interruptible(post_clear_sleep, cancel, &mut verify_winlogon_desktop) {
+        return false;
+    }
+
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            continue;
+        }
+        if !check(&mut verify_winlogon_desktop) {
+            return false;
+        }
+        let plan = plan_unlock_char_injection(ch, &mut vk_scan_ex);
+        if !check(&mut verify_winlogon_desktop) {
+            return false;
+        }
+        emit(UnlockInjectionOp::TypeChar { ch, plan });
+        if !unlock_sleep_interruptible(char_sleep, cancel, &mut verify_winlogon_desktop) {
+            return false;
+        }
+    }
+
+    if press_enter {
+        if !unlock_sleep_interruptible(pre_enter_sleep, cancel, &mut verify_winlogon_desktop) {
+            return false;
+        }
+        if !check(&mut verify_winlogon_desktop) {
+            return false;
+        }
+        emit(UnlockInjectionOp::TapReturn);
+    }
+
+    true
+}
+
+/// Cancellable Winlogon unlock typing bound to session liveness & lock state via `cancel`.
+///
+/// Verifies the active input desktop is strictly `"Winlogon"` immediately before EVERY
+/// `SendInput` call (never typing onto `"Default"`), and maps characters via the foreground
+/// window's keyboard layout (`GetKeyboardLayout` + `VkKeyScanExW`) with Unicode fallback.
+pub fn dispatch_winlogon_unlock_text_cancellable(
+    text: &str,
+    wake_curtain_first: bool,
+    press_enter: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
     #[cfg(windows)]
     {
-        windows_impl::dispatch_winlogon_unlock_text_win32(text, wake_curtain_first, press_enter);
+        windows_impl::dispatch_winlogon_unlock_text_win32(
+            text,
+            wake_curtain_first,
+            press_enter,
+            &cancel,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (text, wake_curtain_first, press_enter);
+        let _ = (text, wake_curtain_first, press_enter, cancel);
+        false
     }
+}
+
+/// Types an unlock PIN/password onto Windows `Winlogon` / LogonUI using hardware virtual-key +
+/// scancode `SendInput` events with deliberate pacing so Windows 11 LogonUI never drops input.
+pub fn dispatch_winlogon_unlock_text(text: &str, wake_curtain_first: bool, press_enter: bool) {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _ =
+        dispatch_winlogon_unlock_text_cancellable(text, wake_curtain_first, press_enter, cancel);
 }
 
 /// Encodes a UTF-8 string into UTF-16 code units suitable for Win32 `KEYEVENTF_UNICODE`.
@@ -758,11 +973,13 @@ pub fn translate_input_key(mac_keycode: u16, modifiers: u32) -> Option<Translate
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        KeyAction, KeyboardStateTracker, apply_clamped_delta_in_monitor, classify_unlock_char_vk,
-        encode_unicode_units, is_point_in_monitor, map_norm_to_virtual_desktop,
-        map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
+        KeyAction, KeyboardStateTracker, UnlockCharPlan, UnlockInjectionOp,
+        apply_clamped_delta_in_monitor, encode_unicode_units, is_point_in_monitor,
+        map_norm_to_virtual_desktop, map_screen_px_to_virtual_desktop, map_stylus_to_pen_params,
+        run_winlogon_unlock_sequence,
     };
     use crate::keymap::{TranslatedKeyChord, is_extended_vk, vk};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use vela_protocol::{FastInputPacket, InputEvent, MouseButton};
@@ -772,12 +989,12 @@ mod windows_impl {
         POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
+        KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
         MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanW,
+        MOUSEINPUT, MapVirtualKeyExW, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
     };
     use windows::Win32::UI::Input::Pointer::{
         InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -785,9 +1002,10 @@ mod windows_impl {
         POINTER_INFO, POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
-        PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+        PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
+        PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
     struct SyntheticPenState {
@@ -925,94 +1143,158 @@ mod windows_impl {
         }
     }
 
-    fn hw_vk_input(vk_code: u16, key_up: bool) -> INPUT {
-        vk_input(vk_code, key_up, is_extended_vk(vk_code))
+    fn hw_vk_input_with_hkl(vk_code: u16, key_up: bool, hkl: Option<HKL>) -> INPUT {
+        let scan = unsafe { MapVirtualKeyExW(u32::from(vk_code), MAPVK_VK_TO_VSC, hkl) } as u16;
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if is_extended_vk(vk_code) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk_code),
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn resolve_foreground_keyboard_layout() -> HKL {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            GetKeyboardLayout(tid)
+        }
+    }
+
+    /// Sends `inputs` strictly onto the `"Winlogon"` input desktop — NEVER switching onto
+    /// `"Default"`. Re-verifies active input desktop name immediately before `SendInput`.
+    fn send_inputs_winlogon_only(inputs: &[INPUT]) -> bool {
+        if inputs.is_empty() {
+            return true;
+        }
+        if !crate::lock_screen::switch_current_thread_to_winlogon_desktop_only() {
+            return false;
+        }
+        unsafe {
+            let _ = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+        true
     }
 
     pub fn dispatch_winlogon_unlock_text_win32(
         text: &str,
         wake_curtain_first: bool,
         press_enter: bool,
-    ) {
-        ensure_input_desktop_if_system();
-
-        if wake_curtain_first {
-            let _ = crate::lock_screen::trigger_secure_attention_sequence();
-            send_inputs(&[hw_vk_input(vk::SPACE, false), hw_vk_input(vk::SPACE, true)]);
-            std::thread::sleep(Duration::from_millis(700));
-        }
-
-        ensure_input_desktop_if_system();
-
-        // Clear any stale characters left in LogonUI's PIN/Password box with hardware Ctrl+A + Backspace.
-        send_inputs(&[hw_vk_input(vk::CONTROL, false)]);
-        std::thread::sleep(Duration::from_millis(25));
-        send_inputs(&[
-            hw_vk_input(b'A' as u16, false),
-            hw_vk_input(b'A' as u16, true),
-        ]);
-        std::thread::sleep(Duration::from_millis(25));
-        send_inputs(&[hw_vk_input(vk::CONTROL, true)]);
-        std::thread::sleep(Duration::from_millis(25));
-        send_inputs(&[hw_vk_input(vk::BACK, false), hw_vk_input(vk::BACK, true)]);
-        std::thread::sleep(Duration::from_millis(80));
-
-        for ch in text.chars() {
-            if ch == '\r' || ch == '\n' {
-                continue;
-            }
-            if classify_unlock_char_vk(ch) {
-                let scan_res = unsafe { VkKeyScanW(ch as u16) };
-                if scan_res != -1 && (scan_res & 0xFF) != 0xFF {
-                    let vk_code = (scan_res & 0xFF) as u16;
-                    let need_shift = (scan_res & 0x0100) != 0;
-                    let need_ctrl = (scan_res & 0x0200) != 0;
-                    let need_alt = (scan_res & 0x0400) != 0;
-                    let mut seq = Vec::with_capacity(8);
-                    if need_ctrl {
-                        seq.push(hw_vk_input(vk::CONTROL, false));
+        cancel: &AtomicBool,
+    ) -> bool {
+        run_winlogon_unlock_sequence(
+            text,
+            wake_curtain_first,
+            press_enter,
+            cancel,
+            Duration::from_millis(700),
+            Duration::from_millis(25),
+            Duration::from_millis(80),
+            Duration::from_millis(22),
+            Duration::from_millis(100),
+            crate::lock_screen::switch_current_thread_to_winlogon_desktop_only,
+            |ch_u16| {
+                let hkl = resolve_foreground_keyboard_layout();
+                unsafe { VkKeyScanExW(ch_u16, hkl) }
+            },
+            |op| {
+                let hkl = resolve_foreground_keyboard_layout();
+                match op {
+                    UnlockInjectionOp::TriggerSas => {
+                        let _ = crate::lock_screen::trigger_secure_attention_sequence();
                     }
-                    if need_alt {
-                        seq.push(hw_vk_input(vk::MENU, false));
+                    UnlockInjectionOp::TapSpace => {
+                        let _ = send_inputs_winlogon_only(&[
+                            hw_vk_input_with_hkl(vk::SPACE, false, Some(hkl)),
+                            hw_vk_input_with_hkl(vk::SPACE, true, Some(hkl)),
+                        ]);
                     }
-                    if need_shift {
-                        seq.push(hw_vk_input(vk::SHIFT, false));
+                    UnlockInjectionOp::CtrlDown => {
+                        let _ = send_inputs_winlogon_only(&[hw_vk_input_with_hkl(
+                            vk::CONTROL,
+                            false,
+                            Some(hkl),
+                        )]);
                     }
-                    seq.push(hw_vk_input(vk_code, false));
-                    seq.push(hw_vk_input(vk_code, true));
-                    if need_shift {
-                        seq.push(hw_vk_input(vk::SHIFT, true));
+                    UnlockInjectionOp::TapA => {
+                        let _ = send_inputs_winlogon_only(&[
+                            hw_vk_input_with_hkl(b'A' as u16, false, Some(hkl)),
+                            hw_vk_input_with_hkl(b'A' as u16, true, Some(hkl)),
+                        ]);
                     }
-                    if need_alt {
-                        seq.push(hw_vk_input(vk::MENU, true));
+                    UnlockInjectionOp::CtrlUp => {
+                        let _ = send_inputs_winlogon_only(&[hw_vk_input_with_hkl(
+                            vk::CONTROL,
+                            true,
+                            Some(hkl),
+                        )]);
                     }
-                    if need_ctrl {
-                        seq.push(hw_vk_input(vk::CONTROL, true));
+                    UnlockInjectionOp::TapBackspace => {
+                        let _ = send_inputs_winlogon_only(&[
+                            hw_vk_input_with_hkl(vk::BACK, false, Some(hkl)),
+                            hw_vk_input_with_hkl(vk::BACK, true, Some(hkl)),
+                        ]);
                     }
-                    send_inputs(&seq);
-                    std::thread::sleep(Duration::from_millis(22));
-                    continue;
+                    UnlockInjectionOp::TypeChar { plan, .. } => match plan {
+                        UnlockCharPlan::HardwareVk(stroke) => {
+                            let mut seq = Vec::with_capacity(8);
+                            if stroke.ctrl {
+                                seq.push(hw_vk_input_with_hkl(vk::CONTROL, false, Some(hkl)));
+                            }
+                            if stroke.alt {
+                                seq.push(hw_vk_input_with_hkl(vk::MENU, false, Some(hkl)));
+                            }
+                            if stroke.shift {
+                                seq.push(hw_vk_input_with_hkl(vk::SHIFT, false, Some(hkl)));
+                            }
+                            seq.push(hw_vk_input_with_hkl(stroke.vk, false, Some(hkl)));
+                            seq.push(hw_vk_input_with_hkl(stroke.vk, true, Some(hkl)));
+                            if stroke.shift {
+                                seq.push(hw_vk_input_with_hkl(vk::SHIFT, true, Some(hkl)));
+                            }
+                            if stroke.alt {
+                                seq.push(hw_vk_input_with_hkl(vk::MENU, true, Some(hkl)));
+                            }
+                            if stroke.ctrl {
+                                seq.push(hw_vk_input_with_hkl(vk::CONTROL, true, Some(hkl)));
+                            }
+                            let _ = send_inputs_winlogon_only(&seq);
+                        }
+                        UnlockCharPlan::UnicodeUtf16(units) => {
+                            let mut seq = Vec::with_capacity(units.len() * 2);
+                            for unit in units {
+                                seq.push(unicode_input(unit, false));
+                                seq.push(unicode_input(unit, true));
+                            }
+                            let _ = send_inputs_winlogon_only(&seq);
+                        }
+                    },
+                    UnlockInjectionOp::TapReturn => {
+                        let _ = send_inputs_winlogon_only(&[
+                            hw_vk_input_with_hkl(vk::RETURN, false, Some(hkl)),
+                            hw_vk_input_with_hkl(vk::RETURN, true, Some(hkl)),
+                        ]);
+                    }
                 }
-            }
-
-            let mut utf16 = [0u16; 2];
-            let units = ch.encode_utf16(&mut utf16);
-            let mut seq = Vec::with_capacity(units.len() * 2);
-            for &unit in units.iter() {
-                seq.push(unicode_input(unit, false));
-                seq.push(unicode_input(unit, true));
-            }
-            send_inputs(&seq);
-            std::thread::sleep(Duration::from_millis(22));
-        }
-
-        if press_enter {
-            std::thread::sleep(Duration::from_millis(100));
-            send_inputs(&[
-                hw_vk_input(vk::RETURN, false),
-                hw_vk_input(vk::RETURN, true),
-            ]);
-        }
+            },
+        )
     }
 
     pub fn send_chord_tap(chord: &TranslatedKeyChord) {
@@ -1557,5 +1839,144 @@ mod tests {
         let worker = Win32InputWorker::spawn();
         worker.release_all_keys();
         drop(worker);
+    }
+
+    #[test]
+    fn winlogon_unlock_aborts_immediately_on_desktop_leave_or_cancel_with_zero_default_leak() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // 1. Desktop transitions Winlogon -> Default during wake sleep: ZERO Ctrl+A, Backspace,
+        //    password characters, or Enter may ever be emitted onto Default desktop!
+        let on_winlogon = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut emitted = Vec::new();
+        let on_wl_cb = Arc::clone(&on_winlogon);
+        let completed = run_winlogon_unlock_sequence(
+            "SuperSecret123!",
+            true,
+            true,
+            &cancel,
+            Duration::from_millis(40),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            || on_wl_cb.load(Ordering::SeqCst),
+            |c| c as i16,
+            |op| {
+                if matches!(op, UnlockInjectionOp::TapSpace) {
+                    // Simulate user unlocking locally during wake curtain sleep -> desktop becomes Default.
+                    on_winlogon.store(false, Ordering::SeqCst);
+                }
+                emitted.push(op);
+            },
+        );
+        assert!(!completed);
+        assert!(
+            !emitted.iter().any(|op| matches!(
+                op,
+                UnlockInjectionOp::CtrlDown
+                    | UnlockInjectionOp::TapA
+                    | UnlockInjectionOp::TapBackspace
+                    | UnlockInjectionOp::TypeChar { .. }
+                    | UnlockInjectionOp::TapReturn
+            )),
+            "must emit ZERO Ctrl+A/Backspace/password/Return after leaving Winlogon: {emitted:?}"
+        );
+
+        // 2. Mid-password cancellation (e.g. session disconnect or lock->unlock): stops after first char,
+        //    emitting zero remaining password chars and zero Enter.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_ref = Arc::clone(&cancel2);
+        let mut emitted2 = Vec::new();
+        let completed2 = run_winlogon_unlock_sequence(
+            "Abcd1234",
+            false,
+            true,
+            &cancel2,
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            || true,
+            |c| c as i16,
+            |op| {
+                if matches!(op, UnlockInjectionOp::TypeChar { ch: 'A', .. }) {
+                    cancel2_ref.store(true, Ordering::SeqCst);
+                }
+                emitted2.push(op);
+            },
+        );
+        assert!(!completed2);
+        let typed_chars: Vec<char> = emitted2
+            .iter()
+            .filter_map(|op| match op {
+                UnlockInjectionOp::TypeChar { ch, .. } => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed_chars, vec!['A']);
+        assert!(!emitted2.contains(&UnlockInjectionOp::TapReturn));
+    }
+
+    #[test]
+    fn vk_key_scan_ex_decodes_non_us_layouts_and_unicode_fallback() {
+        // German QWERTZ layout:
+        // - 'z' sits on VK_Y (0x59) without shift
+        // - '@' requires AltGr+Q (Ctrl=0x02 | Alt=0x04 -> 0x0600 | b'Q')
+        // - '!' requires Shift+1 (0x0100 | b'1')
+        // - 'ß' / unmapped returns -1 -> falls back cleanly to UTF-16 Unicode injection
+        let german_qwertz = |ch_u16: u16| -> i16 {
+            match char::from_u32(u32::from(ch_u16)) {
+                Some('z') => 0x0059_u16 as i16,
+                Some('@') => (0x0600_u16 | u16::from(b'Q')) as i16,
+                Some('!') => (0x0100_u16 | u16::from(b'1')) as i16,
+                _ => -1,
+            }
+        };
+
+        assert_eq!(
+            plan_unlock_char_injection('z', german_qwertz),
+            UnlockCharPlan::HardwareVk(VkScanStroke {
+                vk: 0x59,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            plan_unlock_char_injection('@', german_qwertz),
+            UnlockCharPlan::HardwareVk(VkScanStroke {
+                vk: u16::from(b'Q'),
+                shift: false,
+                ctrl: true,
+                alt: true,
+            })
+        );
+        assert_eq!(
+            plan_unlock_char_injection('!', german_qwertz),
+            UnlockCharPlan::HardwareVk(VkScanStroke {
+                vk: u16::from(b'1'),
+                shift: true,
+                ctrl: false,
+                alt: false,
+            })
+        );
+        // Unmapped ASCII falls back to Unicode UTF-16
+        assert_eq!(
+            plan_unlock_char_injection('~', german_qwertz),
+            UnlockCharPlan::UnicodeUtf16(vec![b'~' as u16])
+        );
+        // Non-ASCII character uses Unicode UTF-16 directly
+        assert_eq!(
+            plan_unlock_char_injection('ß', german_qwertz),
+            UnlockCharPlan::UnicodeUtf16(vec!['ß' as u16])
+        );
+        // Invalid/Hankaku shift bits (> 0x07) fall back to Unicode instead of sending broken VK
+        assert_eq!(decode_vk_key_scan_result(0x0841_u16 as i16), None);
+        assert_eq!(decode_vk_key_scan_result(-1), None);
     }
 }
