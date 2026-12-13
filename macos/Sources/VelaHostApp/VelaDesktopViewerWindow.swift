@@ -726,11 +726,11 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     private func applyDisplayColorMetadata(primaries: String?, transfer: String?) {
+        // Keep `canvasView.setHdrMode(...)` strictly owned by `videoPipeline.onHdrModeChanged`
+        // (decoded 10-bit vs 8-bit pixel format) so `DisplayChanged(display_p3, srgb)` during a
+        // 10-bit wide-gamut stream or slot switch never hides `hdrDisplayLayer` and black-screens.
         activeColorPrimaries = primaries
         activeColorTransfer = transfer
-        let normalizedTransfer = transfer?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let isHdrTransfer = normalizedTransfer == "pq" || normalizedTransfer == "hlg"
-        canvasView.setHdrMode(isHdrTransfer)
     }
 
     private func syncPublishedFromPool() {

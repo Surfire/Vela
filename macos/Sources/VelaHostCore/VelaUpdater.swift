@@ -388,10 +388,13 @@ public final class VelaUpdater: Sendable {
             return false
         }
         if host == "github.com" {
+            let prefix = "/surfire/vela/releases/"
             let encodedLower = comps.percentEncodedPath.lowercased()
             let standardizedLower = url.standardized.path.lowercased()
-            return encodedLower.hasPrefix("/surfire/vela/releases/")
-                && standardizedLower.hasPrefix("/surfire/vela/releases/")
+            return encodedLower.hasPrefix(prefix)
+                && encodedLower.count > prefix.count
+                && standardizedLower.hasPrefix(prefix)
+                && standardizedLower.count > prefix.count
         }
         guard allowedDownloadHosts.contains(host) else {
             return false
@@ -418,10 +421,13 @@ public final class VelaUpdater: Sendable {
             return isPinnedOfficialReleaseURL(url)
         }
         if host == "api.github.com" {
+            let prefix = "/repos/surfire/vela/"
             let encodedLower = comps.percentEncodedPath.lowercased()
             let standardizedLower = url.standardized.path.lowercased()
-            return encodedLower.hasPrefix("/repos/surfire/vela/")
-                && standardizedLower.hasPrefix("/repos/surfire/vela/")
+            return encodedLower.hasPrefix(prefix)
+                && encodedLower.count > prefix.count
+                && standardizedLower.hasPrefix(prefix)
+                && standardizedLower.count > prefix.count
         }
         guard allowedMetadataHosts.contains(host) else {
             return false
@@ -429,7 +435,8 @@ public final class VelaUpdater: Sendable {
         return comps.percentEncodedPath.count > 1
     }
 
-    /// Validates that `url` points strictly to Vela's signed `update-feed` branch on `raw.githubusercontent.com`.
+    /// Validates that `url` points strictly to a file inside Vela's signed `update-feed` branch
+    /// on `raw.githubusercontent.com` (rejecting bare prefix URLs with no filename).
     public static func isPinnedRawUpdateFeedURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
@@ -441,13 +448,17 @@ public final class VelaUpdater: Sendable {
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return false
         }
+        let prefix = "/surfire/vela/update-feed/"
         let encodedLower = comps.percentEncodedPath.lowercased()
         let standardizedLower = url.standardized.path.lowercased()
-        return encodedLower.hasPrefix("/surfire/vela/update-feed/")
-            && standardizedLower.hasPrefix("/surfire/vela/update-feed/")
+        return encodedLower.hasPrefix(prefix)
+            && encodedLower.count > prefix.count
+            && standardizedLower.hasPrefix(prefix)
+            && standardizedLower.count > prefix.count
     }
 
-    /// Validates that `url` points strictly to Vela's signed `update-feed` branch on an allowlisted jsDelivr CDN.
+    /// Validates that `url` points strictly to a file inside Vela's signed `update-feed` branch
+    /// on an allowlisted jsDelivr CDN (rejecting bare prefix URLs with no filename).
     public static func isAllowedCDNFeedURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
@@ -459,10 +470,13 @@ public final class VelaUpdater: Sendable {
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return false
         }
+        let prefix = "/gh/surfire/vela@update-feed/"
         let encodedLower = comps.percentEncodedPath.lowercased()
         let standardizedLower = url.standardized.path.lowercased()
-        return encodedLower.hasPrefix("/gh/surfire/vela@update-feed/")
-            && standardizedLower.hasPrefix("/gh/surfire/vela@update-feed/")
+        return encodedLower.hasPrefix(prefix)
+            && encodedLower.count > prefix.count
+            && standardizedLower.hasPrefix(prefix)
+            && standardizedLower.count > prefix.count
     }
 
     /// Validates and normalizes an HTTPS GitHub mirror prefix (e.g. `https://gh-proxy.org/`).
@@ -527,27 +541,70 @@ public final class VelaUpdater: Sendable {
         return URL(string: "\(normalized)\(releaseURL.absoluteString)")
     }
 
-    /// Validates a mirror request or redirect hop: allows ONLY the chosen mirror host,
-    /// pinned GitHub release hosts, or pinned `raw.githubusercontent.com/Surfire/Vela/update-feed/`
-    /// for prerelease mirror fallback.
-    public static func isAllowedMirrorURL(_ url: URL, mirrorHost: String) -> Bool {
+    /// Validates a mirror request or redirect hop: allows ONLY the chosen mirror host (with
+    /// non-empty path and strictly pinned embedded `https://` upstream URLs when `://` appears),
+    /// pinned GitHub release hosts, or (when `allowRawFeed == true`) pinned
+    /// `raw.githubusercontent.com/Surfire/Vela/update-feed/` for prerelease mirror fallback.
+    public static func isAllowedMirrorURL(
+        _ url: URL,
+        mirrorHost: String,
+        allowRawFeed: Bool = true
+    ) -> Bool {
         guard url.scheme?.lowercased() == "https",
               url.user == nil,
               url.password == nil,
               url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
               !host.isEmpty,
-              !hasUnsafePathOrHostEncoding(url) else {
+              !hasUnsafePathOrHostEncoding(url),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return false
         }
         let expected = mirrorHost.lowercased()
         if host == expected {
-            return !isDisallowedMirrorHost(host)
+            guard !isDisallowedMirrorHost(host) else { return false }
+            let rawPath = comps.percentEncodedPath
+            guard rawPath.count > 1 else { return false }
+            if let schemeRange = rawPath.range(of: "://") {
+                let beforeScheme = rawPath[..<schemeRange.lowerBound]
+                guard beforeScheme.lowercased().hasSuffix("/https") else {
+                    return false
+                }
+                let prefixBeforeUpstream = beforeScheme.dropLast(5)
+                guard !prefixBeforeUpstream.contains("://") else {
+                    return false
+                }
+                let upstreamStart = rawPath.index(schemeRange.lowerBound, offsetBy: -5)
+                let upstreamString = String(rawPath[upstreamStart...])
+                guard !upstreamString.dropFirst("https://".count).contains("://"),
+                      let upstreamURL = URL(string: upstreamString) else {
+                    return false
+                }
+                if isPinnedOfficialReleaseURL(upstreamURL) {
+                    return true
+                }
+                return allowRawFeed && isPinnedRawUpdateFeedURL(upstreamURL)
+            }
+            return true
         }
         if host == "raw.githubusercontent.com" {
-            return isPinnedRawUpdateFeedURL(url)
+            return allowRawFeed && isPinnedRawUpdateFeedURL(url)
         }
         return isAllowedDownloadURL(url)
+    }
+
+    private static func isIPv4NumericLabel(_ label: Substring) -> Bool {
+        guard !label.isEmpty else { return false }
+        if label.hasPrefix("0x") || label.hasPrefix("0X") {
+            let hex = label.dropFirst(2)
+            guard !hex.isEmpty else { return false }
+            return hex.utf8.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39)
+                    || (b >= 0x41 && b <= 0x46)
+                    || (b >= 0x61 && b <= 0x66)
+            }
+        }
+        return label.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
     }
 
     private static func isDisallowedMirrorHost(_ host: String) -> Bool {
@@ -591,9 +648,17 @@ public final class VelaUpdater: Sendable {
                 return true
             }
         }
-        // Reject all-numeric/hex/octal host labels and require an alphabetic TLD label.
-        if let lastLabel = labels.last, !lastLabel.unicodeScalars.contains(where: { ($0.value >= 0x61 && $0.value <= 0x7A) }) {
+        // Reject shorthand/hex/octal/decimal IPv4 literals and numeric/0x-hex TLDs (matching `core/vela-domain`).
+        if labels.count <= 4 && labels.allSatisfy(isIPv4NumericLabel) {
             return true
+        }
+        if let lastLabel = labels.last {
+            if isIPv4NumericLabel(lastLabel) {
+                return true
+            }
+            if !lastLabel.unicodeScalars.contains(where: { $0.value >= 0x61 && $0.value <= 0x7A }) {
+                return true
+            }
         }
         return false
     }
@@ -617,10 +682,13 @@ public final class VelaUpdater: Sendable {
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return false
         }
+        let prefix = "/surfire/vela/releases/"
         let encodedLower = comps.percentEncodedPath.lowercased()
         let standardizedLower = url.standardized.path.lowercased()
-        return encodedLower.hasPrefix("/surfire/vela/releases/")
-            && standardizedLower.hasPrefix("/surfire/vela/releases/")
+        return encodedLower.hasPrefix(prefix)
+            && encodedLower.count > prefix.count
+            && standardizedLower.hasPrefix(prefix)
+            && standardizedLower.count > prefix.count
     }
 
     /// Enforces official pinned release URL AND verified Ed25519 manifest provenance
@@ -1143,8 +1211,9 @@ public final class VelaUpdater: Sendable {
                   let mirrorHost = URL(string: normalized)?.host?.lowercased() else {
                 continue
             }
+            let allowRawFeed = (channel == .prerelease)
             let validator: @Sendable (URL) -> Bool = { url in
-                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost)
+                Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost, allowRawFeed: allowRawFeed)
             }
             do {
                 let manifestData = try await downloadBytes(
@@ -1377,7 +1446,7 @@ public final class VelaUpdater: Sendable {
                     continue
                 }
                 let validator: @Sendable (URL) -> Bool = { url in
-                    Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost)
+                    Self.isAllowedMirrorURL(url, mirrorHost: mirrorHost, allowRawFeed: false)
                 }
                 do {
                     let mirrorFile = try await downloadToTemporaryFile(

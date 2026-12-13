@@ -5534,10 +5534,23 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/users/Surfire")!))
 
         // 4. raw.githubusercontent.com/Surfire/Vela/update-feed/ allowed in isAllowedMirrorURL & applyGitHubMirrorPrefix
+        //    + bare prefix URLs, embedded untrusted upstream URLs on mirrorHost, and 0x-hex TLDs MUST be rejected
         let rawPrerelease = URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!
         XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(rawPrerelease, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(rawPrerelease, mirrorHost: "gh-proxy.org", allowRawFeed: false))
         XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://raw.githubusercontent.com/Evil/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "gh-proxy.org"))
         XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://raw.githubusercontent.com/Surfire/Vela/main/README.md")!, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isPinnedRawUpdateFeedURL(URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(URL(string: "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/repos/Surfire/Vela/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v0.6.1/Vela.zip")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/http://127.0.0.1/secret")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "ghfast.top", allowRawFeed: false))
+        XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "ghfast.top", allowRawFeed: true))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://mirror.0x10/"))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://mirror.0xdead/"))
         XCTAssertEqual(
             VelaUpdater.applyGitHubMirrorPrefix("https://gh-proxy.org", to: rawPrerelease)?.absoluteString,
             "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json"
@@ -5640,13 +5653,25 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(parsedEmptyFp.fingerprint, "")
         XCTAssertEqual(parsedEmptyFp.lanIp, "192.168.1.10")
 
-        // Reject invalid fp, wrong version, port 0, and whitespace in fields
+        // Reject invalid fp, wrong version, port 0, and pre-trim leading/trailing/embedded whitespace or control chars
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"zzzz","ips":["192.168.1.10"]}"#))
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(String(repeating: "a", count: 63))","ips":["192.168.1.10"]}"#))
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":2,"name":"Mac","lan":"192.168.1.10","ts":"","port":47890,"fp":"\#(validFp)"}"#))
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":0,"fp":"\#(validFp)","ips":["192.168.1.10"]}"#))
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10 bad"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":[" 192.168.1.10 "]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":1,"name":"Mac","lan":"192.168.1.10\n","ts":"","port":47890,"fp":""}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":1,"name":"Mac","lan":"192.168.1.10","ts":" 100.64.1.2","port":47890,"fp":""}"#))
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10"],"pairing_token":"bad token"}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10"],"pairing_token":" tok123"}"#))
         XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":[]}"#))
+
+        // Blank/whitespace-only optional ts/p2p/pairing_token treated as absent when lan is clean
+        let blankOptionalJSON = #"{"v":1,"name":"Mac","lan":"192.168.1.10","ts":"   ","port":47890,"fp":"","p2p":"   ","pairing_token":"   "}"#
+        let parsedBlankOptional = try XCTUnwrap(VelaPairingInfo.parseQRJSON(blankOptionalJSON))
+        XCTAssertEqual(parsedBlankOptional.lanIp, "192.168.1.10")
+        XCTAssertEqual(parsedBlankOptional.tailscaleIp, "")
+        XCTAssertNil(parsedBlankOptional.p2pEndpointId)
+        XCTAssertNil(parsedBlankOptional.pairingToken)
     }
 }
