@@ -105,7 +105,11 @@ class BackgroundResumeProbeTracker(
 
     @Synchronized
     fun onProbeTimeout(probeId: Long, currentSlotGeneration: Long): Boolean {
-        if (!probeInFlight || probeId <= 0L || probeId != activeProbeId || currentSlotGeneration != probeGeneration) {
+        if (!probeInFlight || probeId <= 0L || probeId != activeProbeId) {
+            return false
+        }
+        if (currentSlotGeneration != probeGeneration) {
+            probeInFlight = false
             return false
         }
         probeInFlight = false
@@ -167,10 +171,11 @@ class RfbSocketLivenessTracker {
 
     @Synchronized
     fun onActivityStoppedWhileRfbOpen(rfbConnected: Boolean, rfbPaused: Boolean) {
-        if (rfbConnected && rfbPaused) {
+        if (!rfbConnected) return
+        suspectStale = true
+        lastBackgroundCount += 1
+        if (rfbPaused) {
             backgroundedWhilePaused = true
-            suspectStale = true
-            lastBackgroundCount += 1
         }
     }
 

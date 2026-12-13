@@ -1600,6 +1600,8 @@ class SessionActivity : FragmentActivity() {
         if (sessionHub.isActive(hostId)) {
             connectGeneration = generation
             helloAckedForCurrentConn = false
+            cancelResumeProbeTimeout()
+            backgroundResumeProbe.reset()
             cancelFirstFrameWatchdog()
             audioPlayer?.resetStream()
             switchTransitionCoordinator.bindTargetGeneration(
@@ -1747,6 +1749,8 @@ class SessionActivity : FragmentActivity() {
     private fun retryManualReconnect() {
         if (intentionalDisconnect || isDestroyed || isFinishing) return
         val activeSlot = sessionHub.activeSlot ?: return
+        cancelResumeProbeTimeout()
+        backgroundResumeProbe.reset()
         slotReconnectRunnables.remove(activeSlot.hostId)?.let { mainHandler.removeCallbacks(it) }
         activeSlot.reconnectBackoff.reset()
         activeSlot.reconnectExhausted = false
@@ -5102,10 +5106,11 @@ class SessionActivity : FragmentActivity() {
                         showToast("已清除已保存的解锁密码", 1600L)
                     },
                     onRetryTypePassword = { pass ->
+                        val nowMs = SystemClock.uptimeMillis()
                         val strategy = rfbSocketLiveness.decideUnlockStrategy(
                             rfbConnected = rfbConnected,
                             showRfbUnlockUi = showRfbUnlockUi,
-                            nowMs = SystemClock.uptimeMillis()
+                            nowMs = nowMs
                         )
                         if (strategy == RfbUnlockStrategy.RECONNECT_FRESH && rfbSuggestedUsername.isNotBlank()) {
                             rfbConnected = false
@@ -5114,11 +5119,19 @@ class SessionActivity : FragmentActivity() {
                             rfbSocketLiveness.onRfbDisconnected()
                             startRfbUnlock(rfbSuggestedUsername, pass, autoType = true)
                         } else {
+                            val gen = rfbSessionGeneration
+                            val passChars = pass.toCharArray()
+                            val retryCopy = passChars.copyOf()
                             rfbPaused = false
-                            rfbSocketLiveness.onReuseUnlockStarted(rfbSessionGeneration, SystemClock.uptimeMillis())
+                            rfbSocketLiveness.onReuseUnlockStarted(gen, nowMs)
+                            scheduleUnlockRetryWatchdog(gen, retryCopy)
                             lifecycleScope.launch(Dispatchers.IO) {
-                                rfbClient.setPaused(false)
-                                rfbClient.typePasswordUnlock(pass)
+                                try {
+                                    rfbClient.setPaused(false)
+                                    rfbClient.typePasswordUnlock(String(passChars))
+                                } finally {
+                                    VelaCredentialVault.wipeChars(passChars)
+                                }
                             }
                         }
                     },

@@ -859,14 +859,25 @@ class TouchpadGestureEngine internal constructor(
                     cancelDragLockAndRelease(dragLockLastNx, dragLockLastNy)
                 }
             }
+            if (sanitized.preset != GesturePreset.MAC_NATIVE &&
+                (threeFingerDragActive || threeFingerDragLifting || dragLockOrigin == DragOrigin.THREE_FINGER)
+            ) {
+                threeFingerDragActive = false
+                threeFingerDragLifting = false
+                threeFingerWorkspace.reset()
+                if (isDragging || dragLockPending || remoteLeftButtonDown) {
+                    cancelDragLockAndRelease(dragLockLastNx, dragLockLastNy)
+                }
+            }
         }
         if (sanitized.threeFingerRole != previous.threeFingerRole &&
-            dragLockOrigin == DragOrigin.THREE_FINGER &&
-            (isDragging || dragLockPending || remoteLeftButtonDown)
+            (threeFingerDragActive || threeFingerDragLifting || dragLockOrigin == DragOrigin.THREE_FINGER)
         ) {
             threeFingerDragActive = false
             threeFingerDragLifting = false
-            cancelDragLockAndRelease(dragLockLastNx, dragLockLastNy)
+            if (isDragging || dragLockPending || remoteLeftButtonDown) {
+                cancelDragLockAndRelease(dragLockLastNx, dragLockLastNy)
+            }
         }
         if (sanitized.chordedSecondaryRole != previous.chordedSecondaryRole &&
             dragLockOrigin == DragOrigin.CHORDED_PRECISION &&

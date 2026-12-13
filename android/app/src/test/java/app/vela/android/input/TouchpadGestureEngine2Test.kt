@@ -1110,6 +1110,49 @@ class TouchpadGestureEngine2Test {
         assertEquals(true, h.anchors.last().active)
         h.engine.updateConfig(TouchpadTuningConfig(preset = GesturePreset.ONE_HANDED_CAPSULE))
         assertEquals(false, h.anchors.last().active)
+
+        // Switching preset away from MAC_NATIVE while 3-finger drag is active (even with threeFingerRole unchanged)
+        // clears threeFingerDragActive and releases the held Left button immediately
+        h.clearRecorded()
+        h.engine.cancelActiveGestures()
+        h.engine.updateConfig(
+            TouchpadTuningConfig(
+                preset = GesturePreset.MAC_NATIVE,
+                threeFingerRole = ThreeFingerRole.THREE_FINGER_DRAG
+            )
+        )
+        h.down1(1000L, 400f, 500f)
+        h.send(MotionEvent.ACTION_POINTER_DOWN, 1010L, Triple(0, 400f, 500f), Triple(1, 500f, 500f), actionIndex = 1)
+        h.send(MotionEvent.ACTION_POINTER_DOWN, 1020L, Triple(0, 400f, 500f), Triple(1, 500f, 500f), Triple(2, 600f, 500f), actionIndex = 2)
+        h.send(MotionEvent.ACTION_MOVE, 1040L, Triple(0, 460f, 500f), Triple(1, 560f, 500f), Triple(2, 660f, 500f))
+        assertEquals(listOf(RecordedButton("Left", true, true)), h.buttons)
+
+        // Switch preset away from MAC_NATIVE while keeping threeFingerRole == THREE_FINGER_DRAG
+        h.engine.updateConfig(
+            TouchpadTuningConfig(
+                preset = GesturePreset.ONE_HANDED_CAPSULE,
+                threeFingerRole = ThreeFingerRole.THREE_FINGER_DRAG
+            )
+        )
+        assertEquals(
+            listOf(
+                RecordedButton("Left", true, true),
+                RecordedButton("Left", false, true)
+            ),
+            h.buttons
+        )
+
+        // Further 3-finger movement (even if switched back to MAC_NATIVE mid-gesture) must not re-engage drag
+        h.clearRecorded()
+        h.send(MotionEvent.ACTION_MOVE, 1060L, Triple(0, 520f, 500f), Triple(1, 620f, 500f), Triple(2, 720f, 500f))
+        h.engine.updateConfig(
+            TouchpadTuningConfig(
+                preset = GesturePreset.MAC_NATIVE,
+                threeFingerRole = ThreeFingerRole.THREE_FINGER_DRAG
+            )
+        )
+        h.send(MotionEvent.ACTION_MOVE, 1080L, Triple(0, 580f, 500f), Triple(1, 680f, 500f), Triple(2, 780f, 500f))
+        assertTrue("3-finger drag must remain inactive after switching preset away from MAC_NATIVE", h.buttons.isEmpty())
     }
 
     @Test

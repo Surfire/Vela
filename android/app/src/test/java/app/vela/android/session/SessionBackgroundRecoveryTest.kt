@@ -108,9 +108,8 @@ class SessionBackgroundRecoveryTest {
             slotGeneration = 4L
         ) as ResumeProbeDecision.ProbeNow
 
-        // Wrong probeId or wrong slotGeneration must NOT trigger reconnect and must keep probe active
+        // Wrong probeId must NOT trigger reconnect and must keep active probe in flight
         assertFalse(tracker.onProbeTimeout(probeId = p1.probeId + 1L, currentSlotGeneration = 4L))
-        assertFalse(tracker.onProbeTimeout(probeId = p1.probeId, currentSlotGeneration = 5L))
         assertTrue(tracker.probeInFlight)
 
         // Exact match triggers reconnect once and clears probeInFlight
@@ -154,6 +153,47 @@ class SessionBackgroundRecoveryTest {
         ) as ResumeProbeDecision.ProbeNow
         assertTrue(p4.probeId > p3.probeId)
         assertFalse(tracker.onProbeTimeout(probeId = p3.probeId, currentSlotGeneration = 6L))
+    }
+
+    @Test
+    fun resumeProbeTimeoutClearsStuckProbeInFlightWhenSlotGenerationSuperseded() {
+        val tracker = BackgroundResumeProbeTracker()
+        val biometric = BiometricAutoUnlockCoordinator()
+        val hostKey = "ab".repeat(32)
+        biometric.onLockEntered(hostKey)
+        biometric.onVaultStateLoaded(hostKey)
+
+        tracker.onEnterBackground(nowMs = 1_000L)
+        val probe = tracker.onResume(
+            nowMs = 6_000L,
+            isConnected = true,
+            lastPongAtMs = 1_000L,
+            slotGeneration = 4L
+        ) as ResumeProbeDecision.ProbeNow
+        assertTrue(tracker.probeInFlight)
+
+        // A wrong probeId with a newer generation must NOT disturb the active probe.
+        assertFalse(tracker.onProbeTimeout(probeId = probe.probeId + 1L, currentSlotGeneration = 5L))
+        assertTrue(tracker.probeInFlight)
+
+        // Defense-in-depth: if the slot already moved to generation 5 (manual/roaming reconnect),
+        // the superseded probe timeout must return false AND clear probeInFlight so auto-unlock
+        // is never stalled waiting for a pong on the old generation.
+        assertFalse(tracker.onProbeTimeout(probeId = probe.probeId, currentSlotGeneration = 5L))
+        assertFalse(tracker.probeInFlight)
+        assertEquals(
+            BiometricTriggerDecision.TRIGGER_NOW,
+            biometric.evaluate(
+                hostKey = hostKey,
+                isLocked = true,
+                hasSavedCredential = true,
+                biometricAvailable = true,
+                isResumed = true,
+                hasWindowFocus = true,
+                transportReady = !tracker.probeInFlight,
+                connectingOrInFlight = false
+            )
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -232,17 +272,36 @@ class SessionBackgroundRecoveryTest {
             tracker.decideUnlockStrategy(rfbConnected = true, showRfbUnlockUi = false, nowMs = 51_000L)
         )
 
-        // Stopping when RFB is disconnected or not paused does not trip backgroundedWhilePaused
+        // Stopping when RFB is disconnected must NOT trip staleness or backgroundedWhilePaused
         tracker.onRfbConnectedFresh()
         tracker.onActivityStoppedWhileRfbOpen(rfbConnected = false, rfbPaused = true)
-        tracker.onActivityStoppedWhileRfbOpen(rfbConnected = true, rfbPaused = false)
+        tracker.onActivityStoppedWhileRfbOpen(rfbConnected = false, rfbPaused = false)
         assertFalse(tracker.backgroundedWhilePaused)
         assertFalse(tracker.suspectStale)
         assertEquals(0, tracker.lastBackgroundCount)
 
-        // markSuspectStale forces RECONNECT_FRESH; onRfbDisconnected resets all fields
-        tracker.onActivityStoppedWhileRfbOpen(rfbConnected = true, rfbPaused = true)
+        // Stopping while live RFB lock screen is open (rfbConnected=true, rfbPaused=false) MUST mark
+        // suspectStale -> RECONNECT_FRESH without flipping backgroundedWhilePaused
+        tracker.onActivityStoppedWhileRfbOpen(rfbConnected = true, rfbPaused = false)
+        assertFalse(tracker.backgroundedWhilePaused)
+        assertTrue(tracker.suspectStale)
         assertEquals(1, tracker.lastBackgroundCount)
+        assertEquals(
+            RfbUnlockStrategy.RECONNECT_FRESH,
+            tracker.decideUnlockStrategy(rfbConnected = true, showRfbUnlockUi = true, nowMs = 52_000L)
+        )
+
+        // Stopping while paused RFB is open sets BOTH backgroundedWhilePaused and suspectStale;
+        // onRfbDisconnected resets all fields
+        tracker.onRfbConnectedFresh()
+        tracker.onActivityStoppedWhileRfbOpen(rfbConnected = true, rfbPaused = true)
+        assertTrue(tracker.backgroundedWhilePaused)
+        assertTrue(tracker.suspectStale)
+        assertEquals(2, tracker.lastBackgroundCount)
+        assertEquals(
+            RfbUnlockStrategy.RECONNECT_FRESH,
+            tracker.decideUnlockStrategy(rfbConnected = true, showRfbUnlockUi = true, nowMs = 53_000L)
+        )
         tracker.onRfbDisconnected()
         assertNull(tracker.rfbPausedAtMs)
         assertFalse(tracker.backgroundedWhilePaused)
