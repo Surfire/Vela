@@ -80,10 +80,10 @@ pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), Domai
         }
     };
 
-    // Reject embedded userinfo (`attacker.com@github.com`) and non-443 ports.
-    if authority.is_empty() || authority.contains('@') {
+    // Reject embedded userinfo (`attacker.com@github.com`), percent-encoding in authority, and non-443 ports.
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return Err(DomainError::InvalidReleaseUrl(
-            "authority must not contain userinfo".into(),
+            "authority must not contain userinfo or percent-encoding".into(),
         ));
     }
     let host = match authority.split_once(':') {
@@ -101,9 +101,14 @@ pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), Domai
         .split(['?', '#'])
         .next()
         .unwrap_or(path_and_query);
-    if path.split('/').any(|seg| seg == "..") {
+    if path.contains('%') {
         return Err(DomainError::InvalidReleaseUrl(
-            "path traversal segment '..' is not permitted".into(),
+            "percent-encoded characters are not permitted in release URL path".into(),
+        ));
+    }
+    if path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(DomainError::InvalidReleaseUrl(
+            "path traversal segments '.' or '..' are not permitted".into(),
         ));
     }
 
@@ -161,9 +166,9 @@ pub fn validate_cdn_feed_url(url: &str) -> Result<(), DomainError> {
             "CDN feed URL must include a path".into(),
         ));
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return Err(DomainError::InvalidReleaseUrl(
-            "CDN feed authority must not contain userinfo".into(),
+            "CDN feed authority must not contain userinfo or percent-encoding".into(),
         ));
     }
     let host = match authority.split_once(':') {
@@ -185,9 +190,14 @@ pub fn validate_cdn_feed_url(url: &str) -> Result<(), DomainError> {
         .split(['?', '#'])
         .next()
         .unwrap_or(path_and_query);
-    if path_only.split('/').any(|seg| seg == "..") {
+    if path_only.contains('%') {
         return Err(DomainError::InvalidReleaseUrl(
-            "path traversal segment '..' is not permitted in CDN feed URL".into(),
+            "percent-encoded characters are not permitted in CDN feed URL path".into(),
+        ));
+    }
+    if path_only.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(DomainError::InvalidReleaseUrl(
+            "path traversal segments '.' or '..' are not permitted in CDN feed URL".into(),
         ));
     }
     let full_path = format!("/{path_only}");
@@ -230,9 +240,14 @@ pub fn validate_mirror_prefix(raw: &str) -> Result<String, DomainError> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return Err(DomainError::InvalidReleaseUrl(
-            "mirror authority must not contain userinfo".into(),
+            "mirror authority must not contain userinfo or percent-encoding".into(),
+        ));
+    }
+    if path.contains('%') {
+        return Err(DomainError::InvalidReleaseUrl(
+            "mirror prefix must not contain percent-encoded characters".into(),
         ));
     }
     let host = match authority.split_once(':') {
@@ -245,26 +260,91 @@ pub fn validate_mirror_prefix(raw: &str) -> Result<String, DomainError> {
         None => authority,
     };
     let host_lower = host.to_ascii_lowercase();
-    let unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
-    if host_lower.is_empty()
-        || host_lower == "localhost"
-        || !host_lower.contains('.')
-        || unbracketed.parse::<IpAddr>().is_ok()
-    {
+    if host_lower.ends_with("..") {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "mirror host has invalid trailing dots: {host_lower}"
+        )));
+    }
+    let normalized_host = host_lower.strip_suffix('.').unwrap_or(&host_lower);
+    let unbracketed = normalized_host
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if !is_valid_public_mirror_host(normalized_host, unbracketed) {
         return Err(DomainError::InvalidReleaseUrl(format!(
             "mirror host must be a public domain name: {host_lower}"
         )));
     }
-    if path.split('/').any(|seg| seg == "..") {
+    if path.split('/').any(|seg| seg == ".." || seg == ".") {
         return Err(DomainError::InvalidReleaseUrl(
-            "mirror prefix must not contain '..' traversal segments".into(),
+            "mirror prefix must not contain '.' or '..' traversal segments".into(),
         ));
     }
-    let mut normalized = format!("https://{host_lower}{path}");
+    let mut normalized = format!("https://{normalized_host}{path}");
     if !normalized.ends_with('/') {
         normalized.push('/');
     }
     Ok(normalized)
+}
+
+/// Returns `true` if a DNS label looks like a canonical or non-canonical IPv4 numeric component
+/// (decimal digits, leading-zero octal, or `0x`/`0X` hex).
+fn is_ipv4_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Rejects IP literals (IPv4/IPv6 including loopback/private/link-local), non-canonical numeric
+/// IPv4 forms (`127.1`, `0x7f.0.0.1`, `0177.0.0.1`, `127.0.1`, `2130706433`), `localhost`/`.localhost`,
+/// and malformed DNS labels.
+fn is_valid_public_mirror_host(normalized_host: &str, unbracketed: &str) -> bool {
+    if normalized_host.is_empty()
+        || normalized_host.len() > 253
+        || normalized_host == "localhost"
+        || normalized_host.ends_with(".localhost")
+        || !normalized_host.contains('.')
+        || normalized_host.starts_with('.')
+        || normalized_host.contains("..")
+    {
+        return false;
+    }
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let labels: Vec<&str> = normalized_host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    // Validate RFC 1123 hostname label characters.
+    for &label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // Reject shorthand/hex/octal/decimal IPv4 literals (1..=4 numeric labels) and numeric TLDs.
+    if labels.len() <= 4 && labels.iter().all(|l| is_ipv4_numeric_label(l)) {
+        return false;
+    }
+    if let Some(&tld) = labels.last()
+        && is_ipv4_numeric_label(tld)
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -605,5 +685,108 @@ mod tests {
         }"#;
         let parsed = parse_mirrors_manifest(mirrors_json).unwrap();
         assert_eq!(parsed, vec!["https://gh-proxy.org/", "https://ghfast.top/"]);
+    }
+
+    #[test]
+    fn url_validators_reject_percent_encoded_traversal_and_noncanonical_ips() {
+        // 1. Percent-encoded traversal in release, redirect, CDN, and mirror URLs (VLA-005)
+        for (url, kind) in [
+            (
+                "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/x.exe",
+                ReleaseUrlKind::Download,
+            ),
+            (
+                "https://github.com/Surfire/Vela/releases/%2E%2E/%2E%2E/EvilOrg/Repo/releases/download/v1/x.exe",
+                ReleaseUrlKind::Download,
+            ),
+            (
+                "https://github.com/Surfire/Vela/releases/download/v1%2f..%2fevil/x.exe",
+                ReleaseUrlKind::Download,
+            ),
+            (
+                "https://api.github.com/repos/Surfire/Vela/%2e%2e/Evil/releases/latest",
+                ReleaseUrlKind::Api,
+            ),
+            (
+                "https://objects.githubusercontent.com/github-production-release-asset/%2e%2e/evil",
+                ReleaseUrlKind::Download,
+            ),
+            (
+                "https://github.com/Surfire/Vela/releases/./download/v1/x.dmg",
+                ReleaseUrlKind::Download,
+            ),
+        ] {
+            assert!(
+                validate_release_url(url, kind).is_err(),
+                "validate_release_url must reject percent-encoded/dot traversal: {url}"
+            );
+            assert!(
+                validate_redirect_url(url, kind).is_err(),
+                "validate_redirect_url must reject percent-encoded/dot traversal: {url}"
+            );
+        }
+
+        // S3 presigned redirect URLs legitimately use percent-encoding in query parameters only
+        assert!(
+            validate_redirect_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Credential=AKIA%2F2026&response-content-disposition=attachment%3B%20filename%3DVela.dmg",
+                ReleaseUrlKind::Download
+            )
+            .is_ok()
+        );
+
+        for cdn_url in [
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/%2e%2e/%2e%2e/EvilOrg/Repo@main/macos-stable.json",
+            "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/%2E%2E/evil.json",
+            "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/a%2fb.json",
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/./macos-stable.json",
+        ] {
+            assert!(
+                validate_cdn_feed_url(cdn_url).is_err(),
+                "validate_cdn_feed_url must reject percent-encoded/dot traversal: {cdn_url}"
+            );
+        }
+
+        // 2. Trailing-dot normalization & non-canonical loopback/private/link-local IP rejection
+        assert_eq!(
+            validate_mirror_prefix("https://gh-proxy.org./").unwrap(),
+            "https://gh-proxy.org/"
+        );
+
+        for bad_mirror in [
+            "https://127.0.0.1./",
+            "https://127.0.0.1../",
+            "https://localhost./",
+            "https://sub.localhost/",
+            "https://sub.localhost./",
+            "https://0x7f.0.0.1/",
+            "https://0x7F.0x00.0x00.0x01/",
+            "https://0177.0.0.1/",
+            "https://0177.0000.0000.0001/",
+            "https://127.1/",
+            "https://127.1./",
+            "https://127.0.1/",
+            "https://2130706433/",
+            "https://10.0.0.1/",
+            "https://10.0.0.1./",
+            "https://192.168.1.1/",
+            "https://192.168.1.1./",
+            "https://169.254.169.254/",
+            "https://169.254.169.254./",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://gh-proxy.org/%2e%2e/",
+            "https://gh-proxy.org/%2E%2E/",
+            "https://gh-proxy.org/proxy%2f/",
+            "https://gh-proxy.org/./",
+            "https://gh-proxy.org../",
+            "https://.gh-proxy.org/",
+            "https://gh..proxy.org/",
+        ] {
+            assert!(
+                validate_mirror_prefix(bad_mirror).is_err(),
+                "validate_mirror_prefix must reject unsafe mirror: {bad_mirror}"
+            );
+        }
     }
 }

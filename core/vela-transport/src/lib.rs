@@ -46,6 +46,21 @@ pub use usb_bridge::{
 pub const REF_FRAME_STALL_MS: u64 = 200;
 /// Max time a disposable non-reference video frame may remain queued before being reset.
 pub const DISPOSABLE_FRAME_STALL_MS: u64 = 80;
+/// Max wait on `conn.open_uni()` when transmitting a video frame so uni-stream quota exhaustion
+/// never stalls keyframe recovery indefinitely.
+pub const VIDEO_OPEN_UNI_TIMEOUT: Duration = Duration::from_millis(500);
+/// Hard cap on pre-authentication `ControlMessage::Hello` frames on Stream-0 (16 KiB).
+pub const MAX_PREAUTH_HELLO_BYTES: usize = 16 * 1024;
+/// Maximum concurrent pre-authentication handshakes driven by `VelaServer::accept()`.
+pub const MAX_CONCURRENT_PREAUTH_HANDSHAKES: usize = 24;
+/// Bounded stack chunk size used for incremental stream reads (zero upfront `vec![0u8; len]`).
+const INCREMENTAL_READ_CHUNK_BYTES: usize = 16 * 1024;
+/// Maximum concurrent `BinaryAsset` (`0x07`) uni-stream readers per session.
+const MAX_CONCURRENT_BINARY_ASSET_READS: usize = 16;
+/// Maximum concurrent heavy (`> 64 KiB`) `BinaryAsset` readers per session.
+const MAX_CONCURRENT_HEAVY_ASSET_READS: usize = 4;
+/// Payload size threshold above which a `BinaryAsset` stream acquires a heavy-asset permit.
+const BINARY_ASSET_HEAVY_THRESHOLD_BYTES: usize = 64 * 1024;
 /// Max out-of-order video frames buffered within a GOP to heal Wi-Fi/Tailscale 120fps stream
 /// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
 pub const MAX_VIDEO_REORDER_FRAMES: usize = 32;
@@ -81,6 +96,79 @@ pub const FILE_STREAM_ACK_OK: u8 = 0x01;
 pub type FileTransferAuthorizer = Arc<dyn Fn(u64, u64) -> bool + Send + Sync>;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_safe_dest_dir(dest_dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "destination directory must not be a symlink or reparse point",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination path exists and is not a directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut cur = dest_dir.parent();
+            while let Some(parent) = cur {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                match std::fs::symlink_metadata(parent) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse_point(&meta) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "destination parent directory is a symlink or reparse point",
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "destination parent exists and is not a directory",
+                            ));
+                        }
+                        break;
+                    }
+                    Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                        cur = parent.parent();
+                    }
+                    Err(pe) => return Err(pe),
+                }
+            }
+            std::fs::create_dir_all(dest_dir)?;
+            let meta = std::fs::symlink_metadata(dest_dir)?;
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "created destination directory is a symlink or reparse point",
+                ));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -539,18 +627,86 @@ fn build_transport_config() -> Arc<TransportConfig> {
     Arc::new(cfg)
 }
 
-async fn read_control_frame(recv: &mut QuicRecvStream) -> Result<ControlMessage, TransportError> {
+/// Reads exactly `target_len - out.len()` bytes incrementally in bounded chunks without ever
+/// pre-allocating `target_len` upfront (0 heap bytes allocated if peer stalls or EOFs early).
+async fn read_exact_into_incremental(
+    recv: &mut QuicRecvStream,
+    out: &mut Vec<u8>,
+    target_len: usize,
+) -> Result<(), TransportError> {
+    let mut chunk = [0u8; INCREMENTAL_READ_CHUNK_BYTES];
+    while out.len() < target_len {
+        let want = (target_len - out.len()).min(chunk.len());
+        match recv.read(&mut chunk[..want]).await? {
+            Some(0) | None => {
+                return Err(TransportError::Read(quinn::ReadExactError::FinishedEarly(
+                    out.len(),
+                )));
+            }
+            Some(n) => {
+                let needed = out.len() + n;
+                if needed > out.capacity() {
+                    let grown = out.capacity().saturating_mul(2).max(needed).min(target_len);
+                    out.reserve_exact(grown - out.len());
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_control_frame_bounded(
+    recv: &mut QuicRecvStream,
+    max_bytes: usize,
+    require_hello_discriminant: bool,
+) -> Result<ControlMessage, TransportError> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_CONTROL_MSG_BYTES {
+    if len > max_bytes {
         return Err(TransportError::Protocol(
             vela_protocol::ProtocolError::MessageTooLarge(len),
         ));
     }
-    let mut body = vec![0u8; len];
-    recv.read_exact(&mut body).await?;
+    let mut body = Vec::new();
+    if require_hello_discriminant {
+        if len == 0 {
+            return Err(TransportError::Unauthorized(
+                "empty pre-auth control frame".into(),
+            ));
+        }
+        // Verify leading postcard enum discriminant == 0 (`ControlMessage::Hello`) BEFORE
+        // allocating/reading the remaining body or running full deserialization.
+        let mut first = [0u8; 1];
+        recv.read_exact(&mut first).await?;
+        if first[0] != 0 {
+            return Err(TransportError::Unauthorized(format!(
+                "pre-auth control frame must be Hello (discriminant 0), got 0x{:02x}",
+                first[0]
+            )));
+        }
+        body.push(first[0]);
+    }
+    if body.len() < len {
+        read_exact_into_incremental(recv, &mut body, len).await?;
+    }
     Ok(decode_control(&body)?)
+}
+
+async fn read_control_frame(recv: &mut QuicRecvStream) -> Result<ControlMessage, TransportError> {
+    read_control_frame_bounded(recv, MAX_CONTROL_MSG_BYTES, false).await
+}
+
+async fn read_preauth_hello_frame(
+    recv: &mut QuicRecvStream,
+) -> Result<ControlMessage, TransportError> {
+    read_control_frame_bounded(recv, MAX_PREAUTH_HELLO_BYTES, true).await
+}
+
+struct AcceptPipeline {
+    ready_rx: Mutex<mpsc::Receiver<VelaSession>>,
+    pump_task: tokio::task::AbortHandle,
 }
 
 pub struct VelaServer {
@@ -559,6 +715,40 @@ pub struct VelaServer {
     auth: Arc<HostAuthManager>,
     p2p_endpoint: Option<iroh::Endpoint>,
     usb_bridge: Option<UsbBridgeServer>,
+    closed: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+    accept_pipeline: std::sync::Mutex<Option<Arc<AcceptPipeline>>>,
+}
+
+async fn accept_incoming_pair(
+    endpoint: &Endpoint,
+    p2p_endpoint: Option<&iroh::Endpoint>,
+    auth: &Arc<HostAuthManager>,
+) -> Option<IncomingClient> {
+    let auth = auth.clone();
+    if let Some(p2p_ep) = p2p_endpoint {
+        tokio::select! {
+            direct = endpoint.accept() => direct.map(|inc| IncomingClient {
+                kind: IncomingKind::Direct(inc),
+                auth,
+            }),
+            p2p_inc = p2p_ep.accept() => match p2p_inc {
+                Some(inc) => Some(IncomingClient {
+                    kind: IncomingKind::P2p(inc),
+                    auth,
+                }),
+                None => endpoint.accept().await.map(|inc| IncomingClient {
+                    kind: IncomingKind::Direct(inc),
+                    auth,
+                }),
+            },
+        }
+    } else {
+        endpoint.accept().await.map(|inc| IncomingClient {
+            kind: IncomingKind::Direct(inc),
+            auth,
+        })
+    }
 }
 
 enum IncomingKind {
@@ -603,9 +793,19 @@ impl IncomingClient {
             }
         };
         let (ctrl_send, mut ctrl_recv) =
-            tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
-                .await
-                .map_err(|_| TransportError::Tls("incoming control stream timed out".into()))??;
+            match tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    conn.close();
+                    return Err(e);
+                }
+                Err(_) => {
+                    conn.close();
+                    return Err(TransportError::Tls(
+                        "incoming control stream timed out".into(),
+                    ));
+                }
+            };
 
         let peer_auth_id = conn.peer_auth_id();
         let mut prefetched_control: Option<ControlMessage> = None;
@@ -621,11 +821,12 @@ impl IncomingClient {
                 ));
             };
             if !self.auth.is_authorized(peer_id) {
-                // Peer is not yet enrolled: require the very first control frame to be `Hello`
-                // carrying a valid host `pairing_token` BEFORE admitting the session.
+                // Peer is not yet enrolled: require the very first control frame to be a bounded
+                // `Hello` (<= 16 KiB, leading postcard discriminant == 0) carrying a valid host
+                // `pairing_token` BEFORE admitting the session.
                 let first_msg = match tokio::time::timeout(
                     Duration::from_secs(5),
-                    read_control_frame(&mut ctrl_recv),
+                    read_preauth_hello_frame(&mut ctrl_recv),
                 )
                 .await
                 {
@@ -718,6 +919,9 @@ impl VelaServer {
             auth,
             p2p_endpoint: None,
             usb_bridge,
+            closed: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(Notify::new()),
+            accept_pipeline: std::sync::Mutex::new(None),
         })
     }
 
@@ -803,44 +1007,132 @@ impl VelaServer {
     /// Races both direct `quinn` and `iroh` P2P endpoints when P2P is enabled.
     /// Returns `None` only when the server endpoint itself has been closed.
     pub async fn accept_incoming(&self) -> Option<IncomingClient> {
-        let auth = self.auth.clone();
-        if let Some(p2p_ep) = &self.p2p_endpoint {
-            tokio::select! {
-                direct = self.endpoint.accept() => direct.map(|inc| IncomingClient {
-                    kind: IncomingKind::Direct(inc),
-                    auth,
-                }),
-                p2p_inc = p2p_ep.accept() => match p2p_inc {
-                    Some(inc) => Some(IncomingClient {
-                        kind: IncomingKind::P2p(inc),
-                        auth,
-                    }),
-                    None => self.endpoint.accept().await.map(|inc| IncomingClient {
-                        kind: IncomingKind::Direct(inc),
-                        auth,
-                    }),
-                },
-            }
-        } else {
-            self.endpoint.accept().await.map(|inc| IncomingClient {
-                kind: IncomingKind::Direct(inc),
-                auth,
-            })
-        }
+        accept_incoming_pair(&self.endpoint, self.p2p_endpoint.as_ref(), &self.auth).await
     }
 
-    /// Accepts the next fully-established client session, skipping any failed/aborted handshakes
-    /// (such as wrong TLS fingerprints or Happy Eyeballs race losers) so the accept loop never dies.
-    pub async fn accept(&self) -> Option<VelaSession> {
-        loop {
-            let incoming = self.accept_incoming().await?;
-            if let Ok(session) = incoming.accept().await {
-                return Some(session);
+    fn get_or_init_accept_pipeline(&self) -> Arc<AcceptPipeline> {
+        let mut guard = self
+            .accept_pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+        let (ready_tx, ready_rx) = mpsc::channel::<VelaSession>(MAX_CONCURRENT_PREAUTH_HANDSHAKES);
+        let endpoint = self.endpoint.clone();
+        let p2p_endpoint = self.p2p_endpoint.clone();
+        let auth = self.auth.clone();
+        let closed = self.closed.clone();
+        let shutdown = self.shutdown.clone();
+
+        let pump_handle = tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_PREAUTH_HANDSHAKES,
+            ));
+            loop {
+                let shutdown_notified = shutdown.notified();
+                tokio::pin!(shutdown_notified);
+                shutdown_notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let permit = tokio::select! {
+                    biased;
+                    _ = shutdown_notified.as_mut() => break,
+                    res = sem.clone().acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
+                let incoming = tokio::select! {
+                    biased;
+                    _ = shutdown_notified.as_mut() => {
+                        drop(permit);
+                        break;
+                    }
+                    inc = accept_incoming_pair(&endpoint, p2p_endpoint.as_ref(), &auth) => match inc {
+                        Some(inc) => inc,
+                        None => {
+                            drop(permit);
+                            break;
+                        }
+                    }
+                };
+                let tx = ready_tx.clone();
+                let task_shutdown = shutdown.clone();
+                let task_closed = closed.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let n = task_shutdown.notified();
+                    tokio::pin!(n);
+                    n.as_mut().enable();
+                    if task_closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let session = tokio::select! {
+                        biased;
+                        _ = n.as_mut() => return,
+                        res = incoming.accept() => match res {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        }
+                    };
+                    if task_closed.load(Ordering::Acquire) {
+                        session.close();
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = n.as_mut() => {
+                            session.close();
+                        }
+                        res = tx.reserve() => match res {
+                            Ok(send_permit) => send_permit.send(session),
+                            Err(_) => session.close(),
+                        }
+                    }
+                });
             }
+        });
+
+        let pipeline = Arc::new(AcceptPipeline {
+            ready_rx: Mutex::new(ready_rx),
+            pump_task: pump_handle.abort_handle(),
+        });
+        *guard = Some(pipeline.clone());
+        pipeline
+    }
+
+    /// Accepts the next fully-established client session, driving pre-auth handshakes concurrently
+    /// behind a bounded semaphore (`MAX_CONCURRENT_PREAUTH_HANDSHAKES`) + channel so stalled or
+    /// unauthorized peers can never head-of-line block valid clients.
+    pub async fn accept(&self) -> Option<VelaSession> {
+        let notified = self.shutdown.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let pipeline = self.get_or_init_accept_pipeline();
+        let mut rx = pipeline.ready_rx.lock().await;
+        tokio::select! {
+            biased;
+            _ = notified => None,
+            sess = rx.recv() => sess,
         }
     }
 
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+        if let Some(pipeline) = self
+            .accept_pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            pipeline.pump_task.abort();
+        }
         if let Some(bridge) = &self.usb_bridge {
             bridge.close();
         }
@@ -859,6 +1151,16 @@ impl VelaServer {
 
 impl Drop for VelaServer {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+        if let Some(pipeline) = self
+            .accept_pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            pipeline.pump_task.abort();
+        }
         if let Some(p2p_ep) = &self.p2p_endpoint
             && !p2p_ep.is_closed()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -1262,9 +1564,83 @@ struct InFlightStream {
 
 #[derive(Default)]
 struct SendVideoState {
-    active_gop: u32,
-    stall_notified_gop: u32,
+    active_gop: Option<u32>,
+    stall_notified_gop: Option<u32>,
+    gop_epoch: u64,
     in_flight: Vec<InFlightStream>,
+}
+
+impl SendVideoState {
+    /// Updates GOP epoch and stall state before opening a uni-stream.
+    /// Returns `None` if `header` already belongs to an obsolete older GOP; otherwise returns
+    /// `Some((captured_epoch, needs_idr))`.
+    fn prepare_frame(&mut self, header: &VideoFrameHeader, now: Instant) -> Option<(u64, bool)> {
+        if self.active_gop.is_some_and(|active| header.gop_id < active) {
+            return None;
+        }
+        if header.is_keyframe() && self.active_gop.is_none_or(|active| header.gop_id > active) {
+            self.active_gop = Some(header.gop_id);
+            self.gop_epoch = self.gop_epoch.wrapping_add(1);
+            // Abort any obsolete streams from older GOPs so they never block bandwidth.
+            for item in &self.in_flight {
+                if item.gop_id < header.gop_id {
+                    item.abort_handle.abort();
+                }
+            }
+            self.in_flight.retain(|item| item.gop_id >= header.gop_id);
+            return Some((self.gop_epoch, false));
+        }
+
+        if self.active_gop.is_none() {
+            self.active_gop = Some(header.gop_id);
+        }
+
+        // Prune finished or stalled streams with strict GOP reference discipline:
+        // disposable frames are cancelled after 80ms; stalled reference frames (>200ms)
+        // request at most ONE new IDR per GOP (including GOP 0) instead of cascading drops.
+        let mut saw_ref_stall = false;
+        self.in_flight.retain(|item| {
+            if item.abort_handle.is_finished() {
+                return false;
+            }
+            let age_ms = now.duration_since(item.started_at).as_millis() as u64;
+            if item.is_disposable && age_ms > DISPOSABLE_FRAME_STALL_MS {
+                item.abort_handle.abort();
+                return false;
+            }
+            if !item.is_disposable && age_ms > REF_FRAME_STALL_MS {
+                saw_ref_stall = true;
+            }
+            true
+        });
+        let mut needs_idr = false;
+        if saw_ref_stall
+            && let Some(active) = self.active_gop
+            && self
+                .stall_notified_gop
+                .is_none_or(|notified| notified < active)
+        {
+            self.stall_notified_gop = Some(active);
+            needs_idr = true;
+        }
+        Some((self.gop_epoch, needs_idr))
+    }
+
+    fn note_open_uni_timeout(&mut self) -> bool {
+        if let Some(active) = self.active_gop
+            && self
+                .stall_notified_gop
+                .is_none_or(|notified| notified < active)
+        {
+            self.stall_notified_gop = Some(active);
+            return true;
+        }
+        false
+    }
+
+    fn is_epoch_current(&self, gop_id: u32, captured_epoch: u64) -> bool {
+        self.gop_epoch == captured_epoch && self.active_gop.is_none_or(|active| gop_id >= active)
+    }
 }
 
 /// RAII guard guaranteeing that any aborted/cancelled video `QuicSendStream` explicitly emits
@@ -1308,13 +1684,17 @@ impl Drop for ResetOnDropStream {
 /// Small bounded GOP-aware reorder buffer that heals minor Wi-Fi/QUIC uni-stream reordering
 /// (e.g. a small P-frame arriving 0.5ms ahead of a larger preceding frame) while ensuring:
 /// - Dropped disposable frames skip with **0ms stall** when stream reset is observed.
-/// - Any other missing frame times out after `VIDEO_REORDER_TIMEOUT` (12ms) instead of stalling
-///   for 16 frames.
+/// - Gap timeouts and overflow drains operate strictly within `self.latest_gop` and NEVER promote
+///   `latest_gop` on a non-IDR frame; future-GOP deltas wait in a bounded side map until their
+///   matching IDR arrives (or are discarded if superseded / cap exceeded without an IDR).
 #[derive(Default)]
 struct VideoReorderBuffer {
     latest_gop: u32,
     next_expected_frame: Option<u32>,
-    buffered: BTreeMap<(u32, u32), (VideoFrameHeader, Bytes)>,
+    /// Out-of-order frames belonging strictly to `self.latest_gop`.
+    buffered: BTreeMap<u32, (VideoFrameHeader, Bytes)>,
+    /// Early non-keyframe deltas from future GOPs (`gop_id > self.latest_gop`).
+    future_gop_buffered: BTreeMap<(u32, u32), (VideoFrameHeader, Bytes)>,
     dropped_disposable: BTreeSet<(u32, u32)>,
     gap_started_at: Option<Instant>,
 }
@@ -1342,6 +1722,9 @@ impl VideoReorderBuffer {
         if gop_id < self.latest_gop {
             return;
         }
+        if self.dropped_disposable.len() >= 256 {
+            self.dropped_disposable.pop_first();
+        }
         self.dropped_disposable.insert((gop_id, frame_id));
         if gop_id == self.latest_gop {
             self.advance_over_dropped_disposable();
@@ -1351,7 +1734,7 @@ impl VideoReorderBuffer {
     fn pop_ready(&mut self) -> Option<(VideoFrameHeader, Bytes)> {
         self.advance_over_dropped_disposable();
         let expected = self.next_expected_frame?;
-        let ready = self.buffered.remove(&(self.latest_gop, expected))?;
+        let ready = self.buffered.remove(&expected)?;
         self.next_expected_frame = Some(expected.wrapping_add(1));
         self.advance_over_dropped_disposable();
         if self.buffered.is_empty() {
@@ -1389,8 +1772,8 @@ impl VideoReorderBuffer {
         if now.saturating_duration_since(started) < timeout {
             return None;
         }
-        let ((gop, fid), item) = self.buffered.pop_first()?;
-        self.latest_gop = gop;
+        // Strictly drain within `self.latest_gop`; NEVER promote `latest_gop` on non-IDR frames.
+        let (fid, item) = self.buffered.pop_first()?;
         self.next_expected_frame = Some(fid.wrapping_add(1));
         self.advance_over_dropped_disposable();
         self.gap_started_at = if self.buffered.is_empty() {
@@ -1437,10 +1820,21 @@ impl VideoReorderBuffer {
             // and drop everything from obsolete older GOPs.
             let new_gop = header.gop_id;
             let key_fid = header.frame_id;
-            self.buffered
-                .retain(|&(g, f), _| g == new_gop && f > key_fid);
+            if new_gop == self.latest_gop {
+                self.buffered.retain(|&f, _| f > key_fid);
+            } else {
+                self.buffered.clear();
+            }
+            let old_future = std::mem::take(&mut self.future_gop_buffered);
+            for ((g, f), item) in old_future {
+                if g == new_gop && f > key_fid {
+                    self.buffered.insert(f, item);
+                } else if g > new_gop {
+                    self.future_gop_buffered.insert((g, f), item);
+                }
+            }
             self.dropped_disposable
-                .retain(|&(g, f)| g == new_gop && f > key_fid);
+                .retain(|&(g, f)| (g == new_gop && f > key_fid) || g > new_gop);
             self.latest_gop = new_gop;
             self.next_expected_frame = Some(key_fid.wrapping_add(1));
             self.advance_over_dropped_disposable();
@@ -1477,27 +1871,50 @@ impl VideoReorderBuffer {
                 }
                 Some(_) => {}
             }
+
+            // Out-of-order P-frame within the current GOP (`self.latest_gop`).
+            self.buffered.insert(header.frame_id, (header, payload));
+            self.refresh_gap_timer(now);
+            if self.buffered.len() > MAX_VIDEO_REORDER_FRAMES
+                && let Some((fid, item)) = self.buffered.pop_first()
+            {
+                self.next_expected_frame = Some(fid.wrapping_add(1));
+                self.advance_over_dropped_disposable();
+                self.gap_started_at = if self.buffered.is_empty() {
+                    None
+                } else {
+                    Some(now)
+                };
+                return Some(item);
+            }
+            return None;
         }
 
-        // Either an out-of-order P-frame in the current GOP or a delta from a newer GOP that beat
-        // its IDR by a fraction of a millisecond. Buffer briefly up to MAX_VIDEO_REORDER_FRAMES
-        // (and at most VIDEO_REORDER_TIMEOUT = 12ms).
-        self.buffered
-            .insert((header.gop_id, header.frame_id), (header, payload));
-        self.refresh_gap_timer(now);
-        if self.buffered.len() > MAX_VIDEO_REORDER_FRAMES
-            && let Some(((gop, fid), item)) = self.buffered.pop_first()
+        // Non-keyframe delta from a future GOP (`header.gop_id > self.latest_gop`) that beat its
+        // IDR. Hold in bounded `future_gop_buffered` without arming `gap_started_at` and NEVER
+        // promote `latest_gop` or emit ahead of the matching IDR.
+        let key = (header.gop_id, header.frame_id);
+        if let std::collections::btree_map::Entry::Occupied(mut e) =
+            self.future_gop_buffered.entry(key)
         {
-            self.latest_gop = gop;
-            self.next_expected_frame = Some(fid.wrapping_add(1));
-            self.advance_over_dropped_disposable();
-            self.gap_started_at = if self.buffered.is_empty() {
-                None
-            } else {
-                Some(now)
-            };
-            return Some(item);
+            e.insert((header, payload));
+            return None;
         }
+        if self.future_gop_buffered.len() >= MAX_VIDEO_REORDER_FRAMES {
+            if let Some(&(min_gop, _)) = self.future_gop_buffered.keys().next() {
+                if min_gop < header.gop_id {
+                    self.future_gop_buffered.pop_first();
+                    self.future_gop_buffered.insert(key, (header, payload));
+                } else if let Some(&max_key) = self.future_gop_buffered.keys().next_back()
+                    && key < max_key
+                {
+                    self.future_gop_buffered.pop_last();
+                    self.future_gop_buffered.insert(key, (header, payload));
+                }
+            }
+            return None;
+        }
+        self.future_gop_buffered.insert(key, (header, payload));
         None
     }
 }
@@ -1592,6 +2009,12 @@ impl VelaSession {
         let demux_latest_gop = latest_video_gop.clone();
         let uni_fast_input_tx = fast_input_tx.clone();
         let uni_cursor_tx = cursor_tx.clone();
+        let binary_asset_sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_BINARY_ASSET_READS,
+        ));
+        let heavy_asset_sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_HEAVY_ASSET_READS,
+        ));
         let demux_handle = tokio::spawn(async move {
             loop {
                 let mut uni = match demux_conn.accept_uni().await {
@@ -1607,6 +2030,8 @@ impl VelaSession {
                 let asset_tx = asset_tx.clone();
                 let client_audio_tx = client_audio_tx.clone();
                 let latest_gop = demux_latest_gop.clone();
+                let binary_asset_sem = binary_asset_sem.clone();
+                let heavy_asset_sem = heavy_asset_sem.clone();
                 tokio::spawn(async move {
                     let mut kind_byte = [0u8; 1];
                     if uni.read_exact(&mut kind_byte).await.is_err() {
@@ -1645,17 +2070,25 @@ impl VelaSession {
                             }
                         }
                         UniStreamKind::StillFrame => {
+                            if still_tx.is_closed() || still_tx.capacity() == 0 {
+                                uni.stop(0);
+                                return;
+                            }
                             let mut hdr_buf = [0u8; StillFrameHeader::WIRE_LEN];
                             if uni.read_exact(&mut hdr_buf).await.is_err() {
                                 return;
                             }
                             let Ok(header) = StillFrameHeader::decode_body(&hdr_buf) else {
+                                uni.stop(0);
                                 return;
                             };
                             let Ok(body) = uni.read_to_end(MAX_MEDIA_FRAME_BYTES).await else {
+                                uni.stop(0);
                                 return;
                             };
-                            let _ = still_tx.send((header, Bytes::from(body))).await;
+                            if still_tx.try_send((header, Bytes::from(body))).is_err() {
+                                uni.stop(0);
+                            }
                         }
                         UniStreamKind::AudioFrame => {
                             let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
@@ -1675,8 +2108,9 @@ impl VelaSession {
                             let mut buf = [0u8; FastInputPacket::WIRE_LEN];
                             while uni.read_exact(&mut buf).await.is_ok() {
                                 if let Ok(pkt) = FastInputPacket::decode(&buf)
-                                    && fast_input_tx.send(pkt).await.is_err()
+                                    && fast_input_tx.try_send(pkt).is_err()
                                 {
+                                    uni.stop(0);
                                     break;
                                 }
                             }
@@ -1685,6 +2119,7 @@ impl VelaSession {
                             let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
                             while uni.read_exact(&mut hdr_buf).await.is_ok() {
                                 let Ok(hdr) = CursorUpdateHeader::decode_body(&hdr_buf) else {
+                                    uni.stop(0);
                                     break;
                                 };
                                 let img_len = hdr.img_len as usize;
@@ -1693,15 +2128,20 @@ impl VelaSession {
                                     break;
                                 }
                                 let png = if img_len > 0 {
-                                    let mut img = vec![0u8; img_len];
-                                    if uni.read_exact(&mut img).await.is_err() {
+                                    let mut img = Vec::new();
+                                    if read_exact_into_incremental(&mut uni, &mut img, img_len)
+                                        .await
+                                        .is_err()
+                                    {
+                                        uni.stop(0);
                                         break;
                                     }
                                     Bytes::from(img)
                                 } else {
                                     Bytes::new()
                                 };
-                                if cursor_tx.send((hdr, png)).await.is_err() {
+                                if cursor_tx.try_send((hdr, png)).is_err() {
+                                    uni.stop(0);
                                     break;
                                 }
                             }
@@ -1720,25 +2160,62 @@ impl VelaSession {
                                 uni.stop(0);
                                 return;
                             }
-                            let mut body = vec![0u8; payload_len];
-                            if payload_len > 0 && uni.read_exact(&mut body).await.is_err() {
+                            if asset_tx.is_closed() || asset_tx.capacity() == 0 {
+                                uni.stop(0);
                                 return;
                             }
-                            let _ = asset_tx.send((header, Bytes::from(body))).await;
+                            let Ok(_asset_permit) = binary_asset_sem.try_acquire_owned() else {
+                                uni.stop(0);
+                                return;
+                            };
+                            let _heavy_permit = if payload_len > BINARY_ASSET_HEAVY_THRESHOLD_BYTES
+                            {
+                                match heavy_asset_sem.try_acquire_owned() {
+                                    Ok(p) => Some(p),
+                                    Err(_) => {
+                                        uni.stop(0);
+                                        return;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let mut body = Vec::new();
+                            if payload_len > 0
+                                && read_exact_into_incremental(&mut uni, &mut body, payload_len)
+                                    .await
+                                    .is_err()
+                            {
+                                uni.stop(0);
+                                return;
+                            }
+                            if asset_tx.try_send((header, Bytes::from(body))).is_err() {
+                                uni.stop(0);
+                            }
                         }
                         UniStreamKind::ClientAudioFrame => {
+                            if client_audio_tx.is_closed() || client_audio_tx.capacity() == 0 {
+                                uni.stop(0);
+                                return;
+                            }
                             let mut hdr_buf = [0u8; AudioFrameHeader::WIRE_LEN];
                             if uni.read_exact(&mut hdr_buf).await.is_err() {
                                 return;
                             }
                             let Ok(header) = AudioFrameHeader::decode_body(&hdr_buf) else {
+                                uni.stop(0);
                                 return;
                             };
                             let Ok(body) = uni.read_to_end(MAX_AUDIO_FRAME_BYTES).await else {
                                 uni.stop(0);
                                 return;
                             };
-                            let _ = client_audio_tx.send((header, Bytes::from(body))).await;
+                            if client_audio_tx
+                                .try_send((header, Bytes::from(body)))
+                                .is_err()
+                            {
+                                uni.stop(0);
+                            }
                         }
                     }
                 });
@@ -1938,54 +2415,62 @@ impl VelaSession {
         header: VideoFrameHeader,
         payload: Bytes,
     ) -> Result<bool, TransportError> {
-        let mut needs_idr = false;
+        self.send_video_frame_inner(header, payload, None).await
+    }
+
+    async fn send_video_frame_inner(
+        &self,
+        header: VideoFrameHeader,
+        payload: Bytes,
+        open_uni_hook: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    ) -> Result<bool, TransportError> {
         let now = Instant::now();
-        {
+        let (captured_epoch, mut needs_idr) = {
             let mut state = self.send_video_state.lock().await;
-            if header.is_keyframe() && header.gop_id > state.active_gop {
-                state.active_gop = header.gop_id;
-                // Abort any obsolete streams from older GOPs so they never block bandwidth.
-                for item in &state.in_flight {
-                    if item.gop_id < header.gop_id {
-                        item.abort_handle.abort();
-                    }
-                }
-                state.in_flight.retain(|item| item.gop_id >= header.gop_id);
-            } else {
-                // Prune finished or stalled streams with strict GOP reference discipline:
-                // disposable frames are cancelled after 80ms; stalled reference frames (>200ms)
-                // request at most ONE new IDR per GOP instead of cascading bitrate drops.
-                let mut saw_ref_stall = false;
-                state.in_flight.retain(|item| {
-                    if item.abort_handle.is_finished() {
-                        return false;
-                    }
-                    let age_ms = now.duration_since(item.started_at).as_millis() as u64;
-                    if item.is_disposable && age_ms > DISPOSABLE_FRAME_STALL_MS {
-                        item.abort_handle.abort();
-                        return false;
-                    }
-                    if !item.is_disposable && age_ms > REF_FRAME_STALL_MS {
-                        saw_ref_stall = true;
-                    }
-                    true
-                });
-                if saw_ref_stall && state.stall_notified_gop < state.active_gop {
-                    state.stall_notified_gop = state.active_gop;
-                    needs_idr = true;
-                }
+            match state.prepare_frame(&header, now) {
+                Some(pair) => pair,
+                None => return Ok(false),
             }
-        }
+        };
 
         let mut head = BytesMut::with_capacity(1 + VideoFrameHeader::WIRE_LEN);
         header.encode(&mut head);
         let head = head.freeze();
 
-        // Open the QUIC unidirectional stream sequentially and assign strictly decreasing
-        // priority per frame_id so QUIC always finishes transmitting frame N before frame N+1
+        if let Some((entered_tx, release_rx)) = open_uni_hook {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+
+        // Open the QUIC unidirectional stream with a bounded timeout so uni-stream quota
+        // exhaustion never hangs keyframe recovery indefinitely.
+        let mut uni = match tokio::time::timeout(VIDEO_OPEN_UNI_TIMEOUT, self.conn.open_uni()).await
+        {
+            Ok(Ok(uni)) => uni,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let mut state = self.send_video_state.lock().await;
+                if state.note_open_uni_timeout() {
+                    needs_idr = true;
+                }
+                return Ok(needs_idr);
+            }
+        };
+
+        // Re-check GOP epoch under lock BEFORE spawning/inserting so an obsolete frame that
+        // raced `open_uni().await` behind a newer GOP IDR is reset rather than transmitted.
+        let mut state = self.send_video_state.lock().await;
+        if !state.is_epoch_current(header.gop_id, captured_epoch) {
+            uni.reset(1);
+            return Ok(needs_idr);
+        }
+
+        // Assign strictly decreasing priority per frame_id so QUIC finishes frame N before N+1
         // instead of round-robinning small P-frames ahead of a larger IDR/P-frame at 120fps.
-        // Clamp below `i32::MAX / 2` so `StillFrame` (`-(i32::MAX / 2)`) stays strictly lower priority.
-        let uni = self.conn.open_uni().await?;
+        // Clamp below `i32::MAX / 2` so `StillFrame` (`-(i32::MAX / 2)`) stays strictly lower.
         let video_priority = -(header.frame_id.min((i32::MAX / 2 - 1) as u32) as i32);
         uni.set_priority(video_priority);
         let handle = tokio::spawn(async move {
@@ -1999,7 +2484,6 @@ impl VelaSession {
             }
         });
 
-        let mut state = self.send_video_state.lock().await;
         state.in_flight.push(InFlightStream {
             gop_id: header.gop_id,
             is_disposable: header.is_disposable(),
@@ -2240,19 +2724,42 @@ impl VelaSession {
 
         let dest_owned = dest_dir.to_path_buf();
         let transfer_id = header.transfer_id;
-        let (mut file, temp_path) = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&dest_owned)?;
+        let create_res = tokio::task::spawn_blocking(move || {
+            ensure_safe_dest_dir(&dest_owned)?;
             let pid = std::process::id();
             for _ in 0..64 {
                 let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let candidate =
-                    dest_owned.join(format!("vela_xfer_{transfer_id}_{pid}_{seq}.part"));
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
+                let mut rnd = [0u8; 8];
+                let rand_u64 = if getrandom::getrandom(&mut rnd).is_ok() {
+                    u64::from_le_bytes(rnd)
+                } else {
+                    seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                };
+                let candidate = dest_owned.join(format!(
+                    "vela_xfer_{transfer_id}_{pid}_{seq}_{rand_u64:016x}.part"
+                ));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(windows)]
                 {
-                    Ok(f) => return Ok::<_, std::io::Error>((f, candidate)),
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        if let Ok(meta) = f.metadata()
+                            && is_symlink_or_reparse_point(&meta)
+                        {
+                            drop(f);
+                            let _ = std::fs::remove_file(&candidate);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing to write to symlink or reparse point",
+                            ));
+                        }
+                        return Ok::<_, std::io::Error>((f, candidate));
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
                 }
@@ -2262,10 +2769,24 @@ impl VelaSession {
                 "could not allocate unique temp file",
             ))
         })
-        .await
-        .map_err(|e| {
-            TransportError::FileTransfer(format!("temp file create task failed: {e}"))
-        })??;
+        .await;
+        let (mut file, temp_path) = match create_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(io_err)) => {
+                let _ = send.write_all(&[0x00]).await;
+                send.finish();
+                recv.stop(1);
+                return Err(TransportError::Io(io_err));
+            }
+            Err(join_err) => {
+                let _ = send.write_all(&[0x00]).await;
+                send.finish();
+                recv.stop(1);
+                return Err(TransportError::FileTransfer(format!(
+                    "temp file create task failed: {join_err}"
+                )));
+            }
+        };
 
         let mut hasher = Sha256::new();
         let mut received: u64 = 0;
@@ -4426,5 +4947,552 @@ mod tests {
             last_fid = fid;
         }
         assert_eq!(idrs, 6, "all 6 GOP IDRs must be delivered");
+    }
+
+    #[test]
+    fn video_reorder_buffer_never_promotes_latest_gop_on_non_idr_timeout_or_overflow() {
+        let make = |gop_id: u32, frame_id: u32, key: bool| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: (gop_id as u64) * 1_000_000 + (frame_id as u64) * 8_333,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: if key { VIDEO_FLAG_KEYFRAME } else { 0 },
+        };
+
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::default();
+
+        // 1. Establish GOP 1 with IDR (1, 0)
+        let f10 = buf
+            .push_at(t0, make(1, 0, true), Bytes::from_static(b"g1-idr"))
+            .expect("gop 1 IDR must emit immediately");
+        assert_eq!((f10.0.gop_id, f10.0.frame_id), (1, 0));
+        assert_eq!(buf.latest_gop, 1);
+
+        // 2. Future-GOP P-frame (2, 1) arrives before IDR (2, 0)
+        assert!(
+            buf.push_at(t0, make(2, 1, false), Bytes::from_static(b"g2-p1"))
+                .is_none()
+        );
+        assert_eq!(buf.latest_gop, 1);
+        assert!(
+            buf.next_gap_deadline_with(VIDEO_REORDER_TIMEOUT_MAX)
+                .is_none(),
+            "future-GOP deltas must not arm current-GOP gap timer"
+        );
+
+        // 3. Advance clock well past VIDEO_REORDER_TIMEOUT_MAX before (2, 0) IDR arrives:
+        //    pop_timed_out_with MUST NOT promote latest_gop or emit (2, 1) ahead of IDR!
+        let t_late = t0 + VIDEO_REORDER_TIMEOUT_MAX + Duration::from_millis(100);
+        assert!(
+            buf.pop_timed_out_with(t_late, VIDEO_REORDER_TIMEOUT_MAX)
+                .is_none(),
+            "pop_timed_out_with must never emit future-GOP non-IDR frame"
+        );
+        assert_eq!(
+            buf.latest_gop, 1,
+            "latest_gop must remain 1 until a real IDR for GOP 2 arrives"
+        );
+
+        // 4. Even flooding > MAX_VIDEO_REORDER_FRAMES future-GOP P-frames without IDR
+        //    must NEVER promote latest_gop or emit any non-IDR frame!
+        for fid in 2..=(MAX_VIDEO_REORDER_FRAMES as u32 + 12) {
+            assert!(
+                buf.push_at(t_late, make(2, fid, false), Bytes::from_static(b"g2-p"))
+                    .is_none(),
+                "future-GOP overflow must never emit non-IDR frame fid={fid}"
+            );
+            assert_eq!(buf.latest_gop, 1);
+        }
+        assert!(buf.future_gop_buffered.len() <= MAX_VIDEO_REORDER_FRAMES);
+
+        // 5. Delayed IDR (2, 0) arrives: delivers (2, 0) first, then (2, 1) in strict order!
+        let f20 = buf
+            .push_at(t_late, make(2, 0, true), Bytes::from_static(b"g2-idr"))
+            .expect("gop 2 IDR must emit immediately");
+        assert_eq!((f20.0.gop_id, f20.0.frame_id), (2, 0));
+        assert_eq!(buf.latest_gop, 2);
+
+        let f21 = buf
+            .pop_ready()
+            .expect("buffered (2, 1) must be delivered strictly after (2, 0) IDR");
+        assert_eq!((f21.0.gop_id, f21.0.frame_id), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn send_video_state_recovers_gop_0_stall_and_aborts_obsolete_open_uni_race() {
+        let make = |gop_id: u32, frame_id: u32, key: bool| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: (gop_id as u64) * 1_000_000 + (frame_id as u64) * 8_333,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags: if key { VIDEO_FLAG_KEYFRAME } else { 0 },
+        };
+
+        // Part 1: Verify gop_id = 0 stall (> REF_FRAME_STALL_MS) sets needs_idr = true exactly once
+        let mut state = SendVideoState::default();
+        let t0 = Instant::now();
+        let (ep0, needs_idr_0) = state
+            .prepare_frame(&make(0, 0, true), t0)
+            .expect("gop 0 IDR must be accepted");
+        assert!(!needs_idr_0);
+        assert_eq!(state.active_gop, Some(0));
+
+        // Simulate an unfinished in-flight reference frame on GOP 0
+        let stalled_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let stalled_abort = stalled_task.abort_handle();
+        state.in_flight.push(InFlightStream {
+            gop_id: 0,
+            is_disposable: false,
+            started_at: t0,
+            abort_handle: stalled_abort.clone(),
+        });
+
+        let t_stalled = t0 + Duration::from_millis(REF_FRAME_STALL_MS + 50);
+        let (ep1, needs_idr_1) = state
+            .prepare_frame(&make(0, 1, false), t_stalled)
+            .expect("gop 0 P-frame must be accepted");
+        assert_eq!(ep1, ep0);
+        assert!(
+            needs_idr_1,
+            "stalled reference frame on gop_id=0 (> REF_FRAME_STALL_MS) MUST set needs_idr=true"
+        );
+
+        // Subsequent P-frame still on GOP 0 must NOT re-fire duplicate IDR signal
+        let (_, needs_idr_dup) = state
+            .prepare_frame(&make(0, 2, false), t_stalled + Duration::from_millis(20))
+            .unwrap();
+        assert!(
+            !needs_idr_dup,
+            "GOP 0 must signal needs_idr at most once per GOP"
+        );
+        stalled_abort.abort();
+
+        // Part 2: Real QUIC loopback race — obsolete gop=1 P-frame awaiting open_uni() while
+        // gop=2 IDR completes MUST be reset/aborted rather than transmitted.
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (srv_done_tx, srv_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server.accept().await.expect("accept"));
+            let _ = sess.recv_control().await.unwrap();
+
+            // Send initial GOP 1 IDR so active_gop = Some(1)
+            sess.send_video_frame(make(1, 0, true), Bytes::from_static(b"g1-idr"))
+                .await
+                .unwrap();
+
+            // Start GOP 1 P-frame (1, 1) and pause it right before `open_uni().await`
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let sess_p = sess.clone();
+            let p_task = tokio::spawn(async move {
+                sess_p
+                    .send_video_frame_inner(
+                        make(1, 1, false),
+                        Bytes::from_static(b"STALE_GOP1_P1_MUST_NOT_TRANSMIT"),
+                        Some((entered_tx, release_rx)),
+                    )
+                    .await
+                    .unwrap()
+            });
+
+            // Wait until gop=1 P-frame has unlocked send_video_state before open_uni()
+            entered_rx.await.unwrap();
+
+            // Concurrently send GOP 2 IDR -> bumps active_gop to Some(2) & increments gop_epoch!
+            sess.send_video_frame(make(2, 0, true), Bytes::from_static(b"g2-idr"))
+                .await
+                .unwrap();
+
+            // Now release the stalled gop=1 P-frame -> it opens uni-stream, sees obsolete epoch,
+            // and MUST reset it without transmitting payload or inserting into in_flight!
+            let _ = release_tx.send(());
+            p_task.await.unwrap();
+            assert!(
+                sess.send_video_state
+                    .lock()
+                    .await
+                    .in_flight
+                    .iter()
+                    .all(|item| item.gop_id >= 2),
+                "obsolete gop=1 stream must never be registered in in_flight under gop=2"
+            );
+
+            // Also send GOP 2 P-frame (2, 1) so client sees clean GOP 2 continuation
+            sess.send_video_frame(make(2, 1, false), Bytes::from_static(b"g2-p1"))
+                .await
+                .unwrap();
+
+            let _ = srv_done_rx.await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            if let ReceivedMedia::Video { header, payload } =
+                tokio::time::timeout(Duration::from_secs(3), client.recv_media())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                assert_ne!(
+                    &payload[..],
+                    b"STALE_GOP1_P1_MUST_NOT_TRANSMIT",
+                    "obsolete gop=1 frame racing open_uni() behind gop=2 IDR must NEVER be transmitted"
+                );
+                received.push((header.gop_id, header.frame_id));
+                if (header.gop_id, header.frame_id) == (2, 1) {
+                    break;
+                }
+            }
+        }
+        assert!(
+            received.contains(&(2, 0)),
+            "gop=2 IDR must arrive: {received:?}"
+        );
+        assert!(
+            received.contains(&(2, 1)),
+            "gop=2 P1 must arrive: {received:?}"
+        );
+        assert!(
+            !received.contains(&(1, 1)),
+            "obsolete (1, 1) must never arrive: {received:?}"
+        );
+
+        let _ = srv_done_tx.send(());
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_accept_concurrent_preauth_not_blocked_by_stalled_or_2mib_rogue_peers() {
+        let cert_dir = std::env::temp_dir().join(format!(
+            "vela_preauth_dos_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&cert_dir);
+
+        let server =
+            Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), Some(&cert_dir)).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let token = server.pairing_token();
+        let pinned = parse_fingerprint_hex(&fp).unwrap();
+
+        let srv_ref = server.clone();
+        let srv_task = tokio::spawn(async move {
+            let sess = srv_ref
+                .accept()
+                .await
+                .expect("valid pinned client must be accepted while rogue peers stall");
+            let hello = sess.recv_control().await.expect("prefetched Hello");
+            assert!(matches!(hello, ControlMessage::Hello { .. }));
+            sess.send_control(&ControlMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                host_name: "HardenedMac".into(),
+                display_width: 1280,
+                display_height: 720,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                active_codec: VideoCodec::Hevc,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        // Helper to dial raw quinn connection without calling open_bi() automatically
+        let dial_raw = |addr: SocketAddr, pinned: [u8; 32]| async move {
+            let rogue_id = ClientIdentity::generate_ephemeral().unwrap();
+            let (udp_sock, is_dual_stack_v6) = create_client_udp_socket(true).unwrap();
+            let mut ep = Endpoint::new(
+                EndpointConfig::default(),
+                None,
+                udp_sock,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let (mut cfg, _) =
+                tls::build_client_config_with_identity(Some(pinned), &rogue_id).unwrap();
+            cfg.transport_config(build_transport_config());
+            ep.set_default_client_config(cfg);
+            let dial_addr = match (is_dual_stack_v6, addr) {
+                (true, SocketAddr::V4(v4)) => {
+                    SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+                }
+                _ => addr,
+            };
+            let conn = ep.connect(dial_addr, "vela.local").unwrap().await.unwrap();
+            (ep, conn)
+        };
+
+        // Rogue Peer 1: completes QUIC handshake and stalls forever without opening Stream-0
+        let (_ep1, rogue1) = dial_raw(addr, pinned).await;
+
+        // Rogue Peer 2: opens Stream-0, sends a 0x00200000 (2 MiB) length prefix and stalls
+        let (_ep2, rogue2) = dial_raw(addr, pinned).await;
+        let (mut r2_send, mut r2_recv) = rogue2.open_bi().await.unwrap();
+        r2_send
+            .write_all(&0x0020_0000u32.to_be_bytes())
+            .await
+            .unwrap();
+
+        // Rogue Peer 3: sends a valid small length prefix with non-Hello discriminant (Ping = 15)
+        let (_ep3, rogue3) = dial_raw(addr, pinned).await;
+        let (mut r3_send, mut r3_recv) = rogue3.open_bi().await.unwrap();
+        let ping_bytes = encode_control(&ControlMessage::Ping { ts_us: 123 }).unwrap();
+        assert_ne!(ping_bytes[4], 0, "Ping discriminant must be non-zero");
+        r3_send.write_all(&ping_bytes).await.unwrap();
+
+        // Give rogue peers a brief head start so server definitely begins handling them first
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Valid pinned client connects concurrently and MUST succeed in < 1s!
+        let valid_id = ClientIdentity::generate_ephemeral().unwrap();
+        let started = Instant::now();
+        let (valid_client, _, _) =
+            connect_direct_with_identity(addr, Some(&fp), &valid_id, Duration::from_secs(2))
+                .await
+                .expect("valid pinned client connect");
+        valid_client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "ValidClient".into(),
+                width: 1280,
+                height: 720,
+                scale: 2,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: Some(token),
+                client_id: Some("valid-1".into()),
+            })
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(1), valid_client.recv_control())
+            .await
+            .expect("valid client MUST complete handshake within <1s despite stalled rogue peers")
+            .expect("HelloAck");
+        assert!(matches!(ack, ControlMessage::HelloAck { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "valid client took {:?} (>= 1s)",
+            started.elapsed()
+        );
+
+        // Verify Rogue Peer 2 (2 MiB prefix) and Rogue Peer 3 (non-Hello discriminant) were rejected immediately
+        let mut tmp = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), r2_recv.read(&mut tmp))
+                .await
+                .expect(
+                    "2 MiB pre-auth prefix must be rejected immediately without waiting for timeout"
+                )
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), r3_recv.read(&mut tmp))
+                .await
+                .expect("non-Hello pre-auth discriminant must be rejected immediately")
+                .is_err()
+        );
+
+        rogue1.close(0u32.into(), b"done");
+        rogue2.close(0u32.into(), b"done");
+        rogue3.close(0u32.into(), b"done");
+        valid_client.close();
+        srv_task.await.unwrap();
+        server.close();
+        let _ = std::fs::remove_dir_all(&cert_dir);
+    }
+
+    #[tokio::test]
+    async fn uni_stream_demux_handles_520_unpolled_binary_assets_and_truncated_8mib_header() {
+        use vela_protocol::{AssetKind, AudioCodec};
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept");
+            let _ = sess.recv_control().await.unwrap();
+
+            // 1. FIRST (while asset_tx is completely empty!) send a truncated BinaryAsset header
+            //    claiming full MAX_BINARY_ASSET_BYTES (8 MiB) followed immediately by stream EOF
+            //    (0 payload bytes) -> exercises `read_exact_into_incremental` without allocating 8 MiB!
+            {
+                let mut uni = sess.conn.open_uni().await.unwrap();
+                let mut head = BytesMut::new();
+                AssetFrameHeader {
+                    asset_kind: AssetKind::WindowThumbnail,
+                    asset_id: 9999,
+                    flags: 0,
+                    payload_len: MAX_BINARY_ASSET_BYTES as u32,
+                }
+                .encode(&mut head);
+                uni.write_all(&head).await.unwrap();
+                uni.finish();
+            }
+
+            // 2. Flood 520 BinaryAsset (0x07) streams (> max_concurrent_uni_streams = 512)
+            //    to a client that NEVER polls recv_binary_asset().
+            for i in 0..520u64 {
+                // Streams dropped via STOP_SENDING may return write error on large payloads,
+                // so ignore per-asset send errors on shed streams.
+                let _ = sess
+                    .send_binary_asset(
+                        AssetFrameHeader {
+                            asset_kind: AssetKind::AppIcon,
+                            asset_id: i,
+                            flags: 0,
+                            payload_len: 0,
+                        },
+                        Bytes::from_static(b"tiny-icon-bytes"),
+                    )
+                    .await;
+            }
+
+            // 3. Send real AudioFrame (0x03) + VideoFrame (0x01) — MUST be delivered promptly!
+            sess.send_audio_frame(
+                AudioFrameHeader {
+                    seq: 42,
+                    pts_us: 100_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AudioCodec::Opus,
+                },
+                Bytes::from_static(b"TIMELY_OPUS_AFTER_520_ASSETS"),
+            )
+            .await
+            .expect("send audio after 520 unpolled BinaryAssets");
+
+            sess.send_video_frame(
+                VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id: 0,
+                    pts_us: 116_666,
+                    width: 1920,
+                    height: 1080,
+                    codec: VideoCodec::Hevc,
+                    flags: VIDEO_FLAG_KEYFRAME,
+                },
+                Bytes::from_static(b"TIMELY_VIDEO_AFTER_520_ASSETS"),
+            )
+            .await
+            .expect("send video after 520 unpolled BinaryAssets");
+
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+
+        // Client deliberately NEVER calls recv_binary_asset()!
+        let mut got_audio = false;
+        let mut got_video = false;
+        while !(got_audio && got_video) {
+            match tokio::time::timeout(Duration::from_secs(3), client.recv_media())
+                .await
+                .expect("AudioFrame & VideoFrame must arrive promptly despite 520 unpolled BinaryAssets")
+                .expect("recv_media")
+            {
+                ReceivedMedia::Audio { header, payload } => {
+                    assert_eq!(header.seq, 42);
+                    assert_eq!(&payload[..], b"TIMELY_OPUS_AFTER_520_ASSETS");
+                    got_audio = true;
+                }
+                ReceivedMedia::Video { header, payload } => {
+                    assert_eq!((header.gop_id, header.frame_id), (1, 0));
+                    assert_eq!(&payload[..], b"TIMELY_VIDEO_AFTER_520_ASSETS");
+                    got_video = true;
+                }
+                ReceivedMedia::Still { .. } => {}
+            }
+        }
+        assert!(got_audio && got_video);
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accept_file_stream_rejects_symlink_dest_dir() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "vela_symlink_dest_test_{}_{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real_target = temp_root.join("real_target");
+        let symlink_dest = temp_root.join("evil_link");
+        let src_file = temp_root.join("payload.bin");
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::os::unix::fs::symlink(&real_target, &symlink_dest).unwrap();
+        std::fs::write(&src_file, b"must-not-write-through-symlink").unwrap();
+
+        // Direct unit check on ensure_safe_dest_dir (both direct symlink and nested non-existent subdir)
+        assert!(ensure_safe_dest_dir(&symlink_dest).is_err());
+        assert!(ensure_safe_dest_dir(&symlink_dest.join("nested").join("dst")).is_err());
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let symlink_srv = symlink_dest.clone();
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.unwrap();
+            let _ = sess.recv_control().await.unwrap();
+            let err = sess
+                .accept_file_stream(&symlink_srv)
+                .await
+                .expect_err("accept_file_stream must reject symlink dest_dir");
+            assert!(
+                err.to_string().contains("symlink") || err.to_string().contains("reparse"),
+                "unexpected error: {err}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+        assert!(client.send_file_stream(77, &src_file).await.is_err());
+
+        srv_task.await.unwrap();
+        assert_eq!(
+            std::fs::read_dir(&real_target).unwrap().count(),
+            0,
+            "zero files may be written through symlink dest_dir"
+        );
+        client.close();
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
