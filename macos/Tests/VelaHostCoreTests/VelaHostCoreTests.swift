@@ -132,7 +132,7 @@ final class VelaHostCoreTests: XCTestCase {
         {"Hello":{"client_name":"Pixel-9","width":1260,"height":2800,"scale":3,"orientation":"Portrait","prefer_codec":"Hevc"}}
         """
         let msg = ProtocolCodec.decodeControl(Data(json.utf8))
-        guard case let .hello(clientName, width, height, scale, orientation, preferCodec) = msg else {
+        guard case let .hello(clientName, width, height, scale, orientation, preferCodec, pairingToken, clientId) = msg else {
             return XCTFail("Expected .hello, got \(String(describing: msg))")
         }
         XCTAssertEqual(clientName, "Pixel-9")
@@ -141,6 +141,8 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(scale, 3)
         XCTAssertEqual(orientation, .portrait)
         XCTAssertEqual(preferCodec, .hevc)
+        XCTAssertNil(pairingToken)
+        XCTAssertNil(clientId)
     }
 
     func testDecodeSetOrientation() throws {
@@ -1553,11 +1555,11 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("..\\..\\Windows\\System32\\cmd.exe"), "cmd.exe")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("/abs/path/to/photo.png"), "photo.png")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("evil\0name\n\r\t.txt"), "evilname.txt")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename(".."), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename("."), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename(""), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename("///"), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename("folder/sub/"), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(".."), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("."), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(""), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("///"), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("folder/sub/"), "sub")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename(".env"), "env")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("设计稿 2026.pdf"), "设计稿 2026.pdf")
 
@@ -1778,7 +1780,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testProtocolCodecV03ControlRoundtrips() throws {
-        // ClientCapabilities
+        // ClientCapabilities (including v0.5 mic & HDR color metadata)
         let capsData = try XCTUnwrap(ProtocolCodec.clientCapabilities(
             maxRefreshHz: 120,
             formFactor: "tablet",
@@ -1786,7 +1788,10 @@ final class VelaHostCoreTests: XCTestCase {
             supportsHevc10Bit: true,
             supportsHevc444: true,
             supportsClientCursor: true,
-            supportsStylus: true
+            supportsStylus: true,
+            supportsClientMic: true,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
         ))
         guard case let .clientCapabilities(
             maxHz,
@@ -1795,7 +1800,10 @@ final class VelaHostCoreTests: XCTestCase {
             hevc10,
             hevc444,
             clientCursor,
-            stylus
+            stylus,
+            clientMic,
+            colorPrimaries,
+            colorTransfer
         ) = ProtocolCodec.decodeControl(capsData) else {
             return XCTFail("Expected .clientCapabilities")
         }
@@ -1806,6 +1814,9 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(hevc444)
         XCTAssertTrue(clientCursor)
         XCTAssertTrue(stylus)
+        XCTAssertTrue(clientMic)
+        XCTAssertEqual(colorPrimaries, "display_p3")
+        XCTAssertEqual(colorTransfer, "pq")
 
         // DisplayPlacementControl
         let placementData = try XCTUnwrap(ProtocolCodec.displayPlacementControl(placement: "left"))
@@ -3138,30 +3149,32 @@ final class VelaHostCoreTests: XCTestCase {
 
         let sha = String(repeating: "c3", count: 32)
         let urlStr = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0.zip"
-        let manifest = VelaReleaseManifest(
-            version: "0.5.0",
-            build: "50",
-            url: URL(string: urlStr)!,
-            sha256: sha,
-            notes: "v0.5.0 release"
-        )
+        let unsignedJSON = """
+        {
+          "version": "0.5.0",
+          "build": "50",
+          "url": "\(urlStr)",
+          "sha256": "\(sha)",
+          "notes": "v0.5.0 release"
+        }
+        """
+        let rawManifestData = Data(unsignedJSON.utf8)
 
         // 1. Direct hex & base64 Ed25519 verification via Rust `vela_domain_verify_manifest_ed25519`
-        let canonical = VelaUpdater.canonicalManifestSigningPayload(for: manifest)
-        let sigBytes = try signingKey.signature(for: canonical)
+        let sigBytes = try signingKey.signature(for: rawManifestData)
         let sigHex = sigBytes.map { String(format: "%02x", $0) }.joined()
         let sigB64 = sigBytes.base64EncodedString()
 
-        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: sigHex))
-        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: sigB64))
-        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: wrongPubHex, message: canonical, signature: sigHex))
+        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: rawManifestData, signature: sigHex))
+        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: rawManifestData, signature: sigB64))
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: wrongPubHex, message: rawManifestData, signature: sigHex))
         XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: Data("tampered".utf8), signature: sigHex))
         var badSig = Data(sigBytes)
         badSig[0] ^= 0xFF
-        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: badSig.base64EncodedString()))
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: rawManifestData, signature: badSig.base64EncodedString()))
 
-        // 2. Embedded manifest `"signature"` verified inside `parseAndCompareManifest`
-        let signedJSON = """
+        // 2. Embedded manifest `"signature"` without detached `.sig` MUST fail closed (dead embedded-sig removed)
+        let embeddedOnlyJSON = """
         {
           "version": "0.5.0",
           "build": "50",
@@ -3171,37 +3184,32 @@ final class VelaHostCoreTests: XCTestCase {
           "signature": "\(sigHex)"
         }
         """
-        let accepted = try VelaUpdater.parseAndCompareManifest(
-            Data(signedJSON.utf8),
-            channel: .stable,
-            currentVersion: "0.3.0",
-            currentBuild: "3",
-            pinnedPublicKey: pubKeyHex
-        )
-        XCTAssertEqual(accepted?.version, "0.5.0")
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                Data(embeddedOnlyJSON.utf8),
+                channel: .stable,
+                currentVersion: "0.3.0",
+                currentBuild: "3",
+                pinnedPublicKey: pubKeyHex
+            )
+        ) { err in
+            XCTAssertTrue((err as? VelaUpdateError)?.isSecurityFailure == true)
+        }
 
         // Wrong pinned key or missing signature MUST throw
         XCTAssertThrowsError(
             try VelaUpdater.parseAndCompareManifest(
-                Data(signedJSON.utf8),
+                rawManifestData,
                 channel: .stable,
                 currentVersion: "0.3.0",
                 currentBuild: "3",
-                pinnedPublicKey: wrongPubHex
+                pinnedPublicKey: wrongPubHex,
+                detachedSignature: sigB64
             )
         )
-        let unsignedJSON = """
-        {
-          "version": "0.5.0",
-          "build": "50",
-          "url": "\(urlStr)",
-          "sha256": "\(sha)",
-          "notes": "unsigned"
-        }
-        """
         XCTAssertThrowsError(
             try VelaUpdater.parseAndCompareManifest(
-                Data(unsignedJSON.utf8),
+                rawManifestData,
                 channel: .stable,
                 currentVersion: "0.3.0",
                 currentBuild: "3",
@@ -3210,17 +3218,16 @@ final class VelaHostCoreTests: XCTestCase {
         )
 
         // 3. Detached signature over raw manifest bytes verified inside `parseAndCompareManifest`
-        let rawManifestData = Data(unsignedJSON.utf8)
-        let detachedSig = try signingKey.signature(for: rawManifestData).base64EncodedString()
         let acceptedDetached = try VelaUpdater.parseAndCompareManifest(
             rawManifestData,
             channel: .stable,
             currentVersion: "0.3.0",
             currentBuild: "3",
             pinnedPublicKey: pubKeyHex,
-            detachedSignature: detachedSig
+            detachedSignature: sigB64
         )
         XCTAssertEqual(acceptedDetached?.version, "0.5.0")
+        XCTAssertTrue(acceptedDetached?.isEd25519Verified(by: pubKeyHex) == true)
     }
 
     func testClientMicReceiverGatingTelemetryAndAudioHeaderDecode() throws {
@@ -3294,98 +3301,229 @@ final class VelaHostCoreTests: XCTestCase {
         let rawData = try Data(contentsOf: vectorsURL)
         let rootObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
         let vectors = try XCTUnwrap(rootObj["vectors"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(vectors.count, 30)
+        XCTAssertGreaterThanOrEqual(vectors.count, 39)
 
-        let clientToHostNames: Set<String> = [
-            "hello_legacy_without_optional_auth_fields",
-            "hello_with_pairing_token_and_client_id",
-            "set_orientation",
-            "input_text_commit_unicode_bracketed_paste",
-            "input_pointer_button",
-            "request_keyframe",
-            "window_list_request",
-            "clipboard_push",
-            "ping",
-            "disconnect",
-            "switch_space",
-            "pinch_zoom",
-            "audio_control",
-            "clipboard_image",
-            "file_offer",
-            "file_response",
-            "file_progress",
-            "client_capabilities_legacy_v03",
-            "client_capabilities_v05_hdr_and_mic",
-            "display_placement_control",
-            "refresh_rate_control",
-            "video_quality_control",
-            "audio_mic_control_default_false",
-            "audio_mic_control_enabled",
-            "display_target_control",
-            "video_stream_control_paused",
-            "display_thumbnails_request",
-        ]
+        // Discriminants that are bidirectional (decoded by BOTH Host `decodeControl` and Client `decodeHostControl`)
+        let bidirectionalDiscriminants: Set<Int> = [14, 17, 29, 30, 31, 32]
+        // Discriminants that are Host -> Client only
+        let hostOnlyDiscriminants: Set<Int> = [1, 3, 5, 6, 9, 13, 16, 20, 21, 23, 24, 25, 38, 42]
 
-        var verifiedClientVectors = 0
+        var verifiedVectors = 0
+        var seenDiscriminants: Set<Int> = []
         for entry in vectors {
             let name = try XCTUnwrap(entry["name"] as? String)
             let canonical = try XCTUnwrap(entry["canonical_json"] as? String)
             let legacy = entry["legacy_json"] as? String
+            let disc = try XCTUnwrap((entry["expected_discriminant"] as? NSNumber)?.intValue)
+            seenDiscriminants.insert(disc)
+            verifiedVectors += 1
 
-            if clientToHostNames.contains(name) {
-                verifiedClientVectors += 1
-                let decodedCanonical = ProtocolCodec.decodeControl(Data(canonical.utf8))
-                XCTAssertNotNil(decodedCanonical, "Failed to decode canonical golden vector: \(name)")
-                if let legacy {
-                    let decodedLegacy = ProtocolCodec.decodeControl(Data(legacy.utf8))
-                    XCTAssertNotNil(decodedLegacy, "Failed to decode legacy golden vector: \(name)")
+            let canonicalData = Data(canonical.utf8)
+            let decodedClient = ProtocolCodec.decodeControl(canonicalData)
+            let decodedHost = ProtocolCodec.decodeHostControl(canonicalData)
+
+            if bidirectionalDiscriminants.contains(disc) {
+                XCTAssertNotNil(decodedClient, "Host decodeControl failed on bidirectional vector: \(name)")
+                XCTAssertNotNil(decodedHost, "Client decodeHostControl failed on bidirectional vector: \(name)")
+            } else if hostOnlyDiscriminants.contains(disc) {
+                XCTAssertNotNil(decodedHost, "Client decodeHostControl failed on Host->Client vector: \(name)")
+            } else {
+                XCTAssertNotNil(decodedClient, "Host decodeControl failed on Client->Host vector: \(name)")
+            }
+
+            if let legacy {
+                let legacyData = Data(legacy.utf8)
+                if bidirectionalDiscriminants.contains(disc) {
+                    XCTAssertNotNil(ProtocolCodec.decodeControl(legacyData), "Legacy decodeControl failed: \(name)")
+                    XCTAssertNotNil(ProtocolCodec.decodeHostControl(legacyData), "Legacy decodeHostControl failed: \(name)")
+                } else if hostOnlyDiscriminants.contains(disc) {
+                    XCTAssertNotNil(ProtocolCodec.decodeHostControl(legacyData), "Legacy decodeHostControl failed: \(name)")
+                } else {
+                    XCTAssertNotNil(ProtocolCodec.decodeControl(legacyData), "Legacy decodeControl failed: \(name)")
+                }
+            }
+
+            // Exact field assertions for key cross-language contracts
+            switch name {
+            case "hello_legacy_without_optional_auth_fields":
+                guard case let .hello(clientName, width, height, scale, ori, codec, token, clientId) = decodedClient else {
+                    return XCTFail("Expected .hello for \(name)")
+                }
+                XCTAssertEqual(clientName, "Pixel 9")
+                XCTAssertEqual(width, 1280)
+                XCTAssertEqual(height, 2856)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .portrait)
+                XCTAssertEqual(codec, .hevc)
+                XCTAssertNil(token)
+                XCTAssertNil(clientId)
+
+            case "hello_with_pairing_token_and_client_id":
+                guard case let .hello(clientName, width, height, scale, ori, codec, token, clientId) = decodedClient else {
+                    return XCTFail("Expected .hello for \(name)")
+                }
+                XCTAssertEqual(clientName, "Pixel 9 Pro")
+                XCTAssertEqual(width, 1280)
+                XCTAssertEqual(height, 2856)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .portrait)
+                XCTAssertEqual(codec, .hevc)
+                XCTAssertEqual(token, "vela-pair-9f3a")
+                XCTAssertEqual(clientId, "android-pixel9")
+
+            case "client_capabilities_legacy_v03":
+                guard case let .clientCapabilities(hz, form, place, h10, h444, cur, sty, mic, prim, xfer) = decodedClient else {
+                    return XCTFail("Expected .clientCapabilities for \(name)")
+                }
+                XCTAssertEqual(hz, 120)
+                XCTAssertEqual(form, "tablet")
+                XCTAssertEqual(place, "right")
+                XCTAssertTrue(h10)
+                XCTAssertFalse(h444)
+                XCTAssertTrue(cur)
+                XCTAssertTrue(sty)
+                XCTAssertFalse(mic)
+                XCTAssertNil(prim)
+                XCTAssertNil(xfer)
+
+            case "client_capabilities_v05_hdr_and_mic":
+                guard case let .clientCapabilities(hz, form, place, h10, h444, cur, sty, mic, prim, xfer) = decodedClient else {
+                    return XCTFail("Expected .clientCapabilities for \(name)")
+                }
+                XCTAssertEqual(hz, 120)
+                XCTAssertEqual(form, "tablet")
+                XCTAssertEqual(place, "right")
+                XCTAssertTrue(h10)
+                XCTAssertTrue(h444)
+                XCTAssertTrue(cur)
+                XCTAssertTrue(sty)
+                XCTAssertTrue(mic)
+                XCTAssertEqual(prim, "display_p3")
+                XCTAssertEqual(xfer, "pq")
+
+            case "display_changed_legacy_without_color_space":
+                guard case let .displayChanged(w, h, scale, ori, prim, xfer) = decodedHost else {
+                    return XCTFail("Expected .displayChanged for \(name)")
+                }
+                XCTAssertEqual(w, 2800)
+                XCTAssertEqual(h, 1752)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .landscape)
+                XCTAssertNil(prim)
+                XCTAssertNil(xfer)
+
+            case "display_changed_with_hdr_p3":
+                guard case let .displayChanged(w, h, scale, ori, prim, xfer) = decodedHost else {
+                    return XCTFail("Expected .displayChanged for \(name)")
+                }
+                XCTAssertEqual(w, 2800)
+                XCTAssertEqual(h, 1752)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .landscape)
+                XCTAssertEqual(prim, "display_p3")
+                XCTAssertEqual(xfer, "pq")
+
+            case "host_capabilities":
+                guard case let .hostCapabilities(os, audio, p2p, fileTransfer) = decodedHost else {
+                    return XCTFail("Expected .hostCapabilities for \(name)")
+                }
+                XCTAssertEqual(os, "macos")
+                XCTAssertTrue(audio)
+                XCTAssertEqual(p2p, "node-xyz")
+                XCTAssertTrue(fileTransfer)
+
+            case "screen_lock_state":
+                guard case let .screenLockState(locked, sharingAvail, username) = decodedHost else {
+                    return XCTFail("Expected .screenLockState for \(name)")
+                }
+                XCTAssertTrue(locked)
+                XCTAssertTrue(sharingAvail)
+                XCTAssertEqual(username, "alice")
+
+            case "hello_ack":
+                guard case let .helloAck(hostName, w, h, scale, ori, codec) = decodedHost else {
+                    return XCTFail("Expected .helloAck for \(name)")
+                }
+                XCTAssertEqual(hostName, "MacBook Pro")
+                XCTAssertEqual(w, 2800)
+                XCTAssertEqual(h, 1752)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .landscape)
+                XCTAssertEqual(codec, .hevc)
+
+            case "active_app_changed":
+                guard case let .activeAppChanged(bundleId, appName, isTerminal) = decodedHost else {
+                    return XCTFail("Expected .activeAppChanged for \(name)")
+                }
+                XCTAssertEqual(bundleId, "com.apple.Terminal")
+                XCTAssertEqual(appName, "Terminal")
+                XCTAssertTrue(isTerminal)
+
+            case "window_list_response":
+                guard case let .windowListResponse(windows) = decodedHost else {
+                    return XCTFail("Expected .windowListResponse for \(name)")
+                }
+                XCTAssertEqual(windows.count, 1)
+                XCTAssertEqual(windows[0].windowId, 42)
+                XCTAssertEqual(windows[0].bundleId, "com.apple.Terminal")
+
+            case "ax_inspect_response":
+                guard case let .axInspectResponse(role, title, text, actions) = decodedHost else {
+                    return XCTFail("Expected .axInspectResponse for \(name)")
+                }
+                XCTAssertEqual(role, "AXButton")
+                XCTAssertEqual(title, "Run")
+                XCTAssertEqual(text, "Run tests")
+                XCTAssertEqual(actions, ["AXPress"])
+
+            case "audio_mic_control_default_false":
+                if case let .audioMicControl(enabled) = decodedClient {
+                    XCTAssertFalse(enabled)
+                } else {
+                    XCTFail("Expected .audioMicControl(false) for \(name)")
+                }
+                if let legacy, case let .audioMicControl(enabledLegacy) = ProtocolCodec.decodeControl(Data(legacy.utf8)) {
+                    XCTAssertFalse(enabledLegacy)
+                } else {
+                    XCTFail("Expected legacy .audioMicControl(false) for \(name)")
                 }
 
-                // Spot-check key v0.5 semantic invariants
-                if name == "audio_mic_control_default_false" {
-                    if case let .audioMicControl(enabled) = decodedCanonical {
-                        XCTAssertFalse(enabled)
-                    } else {
-                        XCTFail("Expected .audioMicControl(false) for \(name)")
-                    }
-                    if let legacy, case let .audioMicControl(enabledLegacy) = ProtocolCodec.decodeControl(Data(legacy.utf8)) {
-                        XCTAssertFalse(enabledLegacy)
-                    } else {
-                        XCTFail("Expected legacy .audioMicControl(false) for \(name)")
-                    }
-                } else if name == "audio_mic_control_enabled" {
-                    if case let .audioMicControl(enabled) = decodedCanonical {
-                        XCTAssertTrue(enabled)
-                    } else {
-                        XCTFail("Expected .audioMicControl(true) for \(name)")
-                    }
-                } else if name == "request_keyframe" {
-                    if case .requestKeyframe = decodedCanonical {
-                    } else {
-                        XCTFail("Expected .requestKeyframe for \(name)")
-                    }
-                } else if name == "display_target_control" {
-                    if case let .displayTargetControl(target) = decodedCanonical {
-                        XCTAssertEqual(target, "primary")
-                    } else {
-                        XCTFail("Expected .displayTargetControl(\"primary\") for \(name)")
-                    }
-                } else if name == "video_stream_control_paused" {
-                    if case let .videoStreamControl(paused) = decodedCanonical {
-                        XCTAssertTrue(paused)
-                    } else {
-                        XCTFail("Expected .videoStreamControl(true) for \(name)")
-                    }
-                } else if name == "display_thumbnails_request" {
-                    if case let .displayThumbnailsRequest(maxWidth, maxHeight) = decodedCanonical {
-                        XCTAssertEqual(maxWidth, 384)
-                        XCTAssertEqual(maxHeight, 240)
-                    } else {
-                        XCTFail("Expected .displayThumbnailsRequest(384, 240) for \(name)")
-                    }
+            case "audio_mic_control_enabled":
+                if case let .audioMicControl(enabled) = decodedClient {
+                    XCTAssertTrue(enabled)
+                } else {
+                    XCTFail("Expected .audioMicControl(true) for \(name)")
                 }
-            } else if name == "host_displays_update" {
-                let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
+
+            case "request_keyframe":
+                if case .requestKeyframe = decodedClient {
+                } else {
+                    XCTFail("Expected .requestKeyframe for \(name)")
+                }
+
+            case "display_target_control":
+                if case let .displayTargetControl(target) = decodedClient {
+                    XCTAssertEqual(target, "primary")
+                } else {
+                    XCTFail("Expected .displayTargetControl(\"primary\") for \(name)")
+                }
+
+            case "video_stream_control_paused":
+                if case let .videoStreamControl(paused) = decodedClient {
+                    XCTAssertTrue(paused)
+                } else {
+                    XCTFail("Expected .videoStreamControl(true) for \(name)")
+                }
+
+            case "display_thumbnails_request":
+                if case let .displayThumbnailsRequest(maxWidth, maxHeight) = decodedClient {
+                    XCTAssertEqual(maxWidth, 384)
+                    XCTAssertEqual(maxHeight, 240)
+                } else {
+                    XCTFail("Expected .displayThumbnailsRequest(384, 240) for \(name)")
+                }
+
+            case "host_displays_update":
                 if case let .hostDisplaysUpdate(displays, activeId, virtualSupported) = decodedHost {
                     XCTAssertEqual(displays.count, 2)
                     XCTAssertEqual(displays[0].id, "virtual")
@@ -3397,8 +3535,8 @@ final class VelaHostCoreTests: XCTestCase {
                 } else {
                     XCTFail("Expected .hostDisplaysUpdate for \(name)")
                 }
-            } else if name == "display_thumbnails_response" {
-                let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
+
+            case "display_thumbnails_response":
                 if case let .displayThumbnailsResponse(thumbnails) = decodedHost {
                     XCTAssertEqual(
                         thumbnails,
@@ -3414,9 +3552,13 @@ final class VelaHostCoreTests: XCTestCase {
                 } else {
                     XCTFail("Expected .displayThumbnailsResponse for \(name)")
                 }
+
+            default:
+                break
             }
         }
-        XCTAssertEqual(verifiedClientVectors, clientToHostNames.count)
+        XCTAssertEqual(verifiedVectors, vectors.count, "Every vector in golden_control_vectors.json must be decoded with zero silent skips")
+        XCTAssertGreaterThanOrEqual(seenDiscriminants.count, 34)
 
         let reqRoundtripData = try XCTUnwrap(ProtocolCodec.displayThumbnailsRequestJSON(maxWidth: 384, maxHeight: 240))
         if case let .displayThumbnailsRequest(maxW, maxH) = ProtocolCodec.decodeControl(reqRoundtripData) {
@@ -5059,7 +5201,10 @@ final class VelaHostCoreTests: XCTestCase {
             supportsHevc10Bit: false,
             supportsHevc444: false,
             supportsClientCursor: false,
-            supportsStylus: true
+            supportsStylus: true,
+            supportsClientMic: false,
+            colorPrimaries: nil,
+            colorTransfer: nil
         ))
         profileStore.flush()
         let updatedSnap = ctrl.testSessionSnapshot
@@ -5186,5 +5331,322 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertGreaterThan(pngBytes.count, 8)
         XCTAssertEqual(Array(pngBytes.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Pre-encoded derivative must be valid PNG")
         XCTAssertEqual(snap.5, ClipboardSyncManager.writeMarkerTypes)
+    }
+
+    // MARK: - Round 3 Convergence Regression Tests (F1, F2, F-03, F3, F4, F-07, VLA-ENT-01..05, RS-06)
+
+    func testR3HostSessionControllerClientIdIsolationFileProgressAndDisplayColorMetadata() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-r3-host-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let profileStore = WorkspaceProfileStore(fileURL: tempDir.appendingPathComponent("profiles.json"))
+        // Save distinct profiles for two devices that share the same mutable clientName ("Pixel 9")
+        // but have distinct stable `clientId` values.
+        profileStore.saveProfile(
+            forClient: "android-device-a",
+            displayPlacement: .left,
+            targetRefreshHz: 120,
+            colorMode: .hdr10Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        profileStore.saveProfile(
+            forClient: "android-device-b",
+            displayPlacement: .right,
+            targetRefreshHz: 60,
+            colorMode: .sdr8Bit420,
+            preferredScale: 1,
+            synchronous: true
+        )
+
+        final class CaptureBox: @unchecked Sendable {
+            let lock = NSLock()
+            var notices: [String] = []
+            var sentControls: [Data] = []
+        }
+        let box = CaptureBox()
+
+        let ctrl = HostSessionController(workspaceProfileStore: profileStore)
+        ctrl.onFileTransferNotice = { msg in
+            box.lock.withLock { box.notices.append(msg) }
+        }
+        ctrl.onControlSentForTest = { data in
+            box.lock.withLock { box.sentControls.append(data) }
+        }
+
+        // 1. WorkspaceProfileStore isolation by clientId (ignoring shared clientName collision)
+        ctrl.testSeedRestoredSessionState(clientName: "Pixel 9", clientId: "android-device-a")
+        XCTAssertEqual(ctrl.testSessionSnapshot.currentClientDeviceKey, WorkspaceProfileStore.normalizeDeviceKey("android-device-a"))
+        XCTAssertEqual(ctrl.testSessionSnapshot.displayPlacement, .left)
+        XCTAssertEqual(ctrl.testSessionSnapshot.targetRefreshHz, 120)
+        XCTAssertEqual(ctrl.testSessionSnapshot.requestedColorMode, .hdr10Bit420)
+
+        ctrl.testSeedRestoredSessionState(clientName: "Pixel 9", clientId: "android-device-b")
+        XCTAssertEqual(ctrl.testSessionSnapshot.currentClientDeviceKey, WorkspaceProfileStore.normalizeDeviceKey("android-device-b"))
+        XCTAssertEqual(ctrl.testSessionSnapshot.displayPlacement, .right)
+        XCTAssertEqual(ctrl.testSessionSnapshot.targetRefreshHz, 60)
+        XCTAssertEqual(ctrl.testSessionSnapshot.requestedColorMode, .sdr8Bit420)
+
+        // Fallback cleanly to clientName when clientId is empty/nil
+        ctrl.testSeedRestoredSessionState(clientName: "Legacy-Phone", clientId: "   ")
+        XCTAssertEqual(ctrl.testSessionSnapshot.currentClientDeviceKey, WorkspaceProfileStore.normalizeDeviceKey("Legacy-Phone"))
+
+        // 2. FileProgress(done:false, error:"") updates progress WITHOUT clearing outgoingFiles or emitting notice
+        let outURL = tempDir.appendingPathComponent("report.pdf")
+        try Data("sample".utf8).write(to: outURL)
+        ctrl.testSeedOutgoingFile(transferId: 401, url: outURL)
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 1)
+
+        ctrl.testProcessControlSync(.fileProgress(transferId: 401, bytesDone: 512, totalBytes: 1024, done: false, error: ""))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 1, "Intermediate done:false progress without error must not clear outgoingFiles")
+        XCTAssertTrue(box.lock.withLock { box.notices.isEmpty })
+
+        // 3. FileProgress(done:false, error:"SHA-256 mismatch") MUST clear outgoingFiles AND surface notice
+        ctrl.testProcessControlSync(.fileProgress(transferId: 401, bytesDone: 1024, totalBytes: 1024, done: false, error: "SHA-256 mismatch"))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 0, "Terminal error with done:false must still clear outgoingFiles")
+        let errNotices = box.lock.withLock { box.notices }
+        XCTAssertEqual(errNotices.count, 1)
+        XCTAssertTrue(errNotices[0].contains("SHA-256 mismatch"))
+
+        // 4. Receiver SHA-256 mismatch in handleFileReceivedEvent discards file AND emits FileProgress(done:true, error)
+        let badFileURL = tempDir.appendingPathComponent("incoming-bad.bin")
+        try Data("corrupted".utf8).write(to: badFileURL)
+        ctrl.testSeedIncomingFile(
+            transferId: 777,
+            filename: "incoming-bad.bin",
+            sizeBytes: 9,
+            sha256Hex: String(repeating: "a", count: 64)
+        )
+        box.lock.withLock { box.sentControls.removeAll() }
+        let receivedMismatchPayload = try JSONSerialization.data(withJSONObject: [
+            "transfer_id": 777,
+            "path": badFileURL.path,
+            "size_bytes": 9,
+            "sha256_hex": String(repeating: "b", count: 64),
+        ])
+        ctrl.testHandleFileReceivedSync(receivedMismatchPayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badFileURL.path), "Mismatched file must be deleted")
+        let sentOnMismatch = box.lock.withLock { box.sentControls }
+        let mismatchProgress = sentOnMismatch.compactMap { ProtocolCodec.decodeHostControl($0) }.first { msg in
+            if case .fileProgress = msg { return true }
+            return false
+        }
+        guard case let .fileProgress(tid, _, totalBytes, done, err) = mismatchProgress else {
+            return XCTFail("Expected receiver SHA-256 mismatch to emit FileProgress error")
+        }
+        XCTAssertEqual(tid, 777)
+        XCTAssertEqual(totalBytes, 9)
+        XCTAssertTrue(done)
+        XCTAssertEqual(err, "SHA-256 mismatch")
+
+        // Unexpected file without accepted offer also emits FileProgress(done:true, error)
+        let unexpectedURL = tempDir.appendingPathComponent("unexpected.bin")
+        try Data("stray".utf8).write(to: unexpectedURL)
+        box.lock.withLock { box.sentControls.removeAll() }
+        let unexpectedPayload = try JSONSerialization.data(withJSONObject: [
+            "transfer_id": 778,
+            "path": unexpectedURL.path,
+            "size_bytes": 5,
+            "sha256_hex": String(repeating: "c", count: 64),
+        ])
+        ctrl.testHandleFileReceivedSync(unexpectedPayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unexpectedURL.path))
+        let unexpectedProgress = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .first { if case .fileProgress = $0 { return true }; return false }
+        guard case let .fileProgress(uTid, _, _, uDone, uErr) = unexpectedProgress else {
+            return XCTFail("Expected unexpected file receive to emit FileProgress error")
+        }
+        XCTAssertEqual(uTid, 778)
+        XCTAssertTrue(uDone)
+        XCTAssertFalse(uErr.isEmpty)
+
+        // 5. DisplayChanged emits colorPrimaries/colorTransfer on HDR/SDR transitions
+        ctrl.testSeedRestoredSessionState(clientName: "ColorTest", width: 2560, height: 1440, scale: 2, orientation: .landscape, codec: .hevc)
+        box.lock.withLock { box.sentControls.removeAll() }
+
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "10bit_420"))
+        let hdrDisplayChanged = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .last { if case .displayChanged = $0 { return true }; return false }
+        guard case let .displayChanged(hw, hh, hscale, hori, hprim, hxfer) = hdrDisplayChanged else {
+            return XCTFail("Expected DisplayChanged on switch to 10bit_420")
+        }
+        XCTAssertEqual(hw, 2560)
+        XCTAssertEqual(hh, 1440)
+        XCTAssertEqual(hscale, 2)
+        XCTAssertEqual(hori, .landscape)
+        XCTAssertEqual(hprim, "display_p3")
+        XCTAssertEqual(hxfer, "srgb")
+
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "sdr_420"))
+        let sdrDisplayChanged = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .last { if case .displayChanged = $0 { return true }; return false }
+        guard case let .displayChanged(_, _, _, _, sprim, sxfer) = sdrDisplayChanged else {
+            return XCTFail("Expected DisplayChanged on switch back to sdr_420")
+        }
+        XCTAssertEqual(sprim, "bt709")
+        XCTAssertEqual(sxfer, "bt709")
+
+        // ClientCapabilities enabling 10-bit in auto mode at 60Hz also emits DisplayChanged with display_p3/srgb
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "auto"))
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.clientCapabilities(
+            maxRefreshHz: 60,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: true,
+            supportsHevc444: false,
+            supportsClientCursor: true,
+            supportsStylus: false,
+            supportsClientMic: false,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
+        ))
+        let capDisplayChanged = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .last { if case .displayChanged = $0 { return true }; return false }
+        guard case let .displayChanged(_, _, _, _, cprim, cxfer) = capDisplayChanged else {
+            return XCTFail("Expected DisplayChanged when ClientCapabilities triggers wide-gamut mode")
+        }
+        XCTAssertEqual(cprim, "display_p3")
+        XCTAssertEqual(cxfer, "srgb")
+    }
+
+    func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
+        // 1. defaultBuild synced to "8"
+        XCTAssertEqual(VelaUpdater.defaultBuild, "8")
+
+        // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
+        XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
+        XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/12345")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Evil/Vela/releases/download/v0.6.1/Vela.zip")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/blob/main/README.md")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/")!))
+
+        // 3. api.github.com pinned to /repos/surfire/vela/ in isAllowedMetadataURL
+        XCTAssertTrue(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/repos/Surfire/Vela/releases?per_page=10")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/repos/Evil/Vela/releases")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/users/Surfire")!))
+
+        // 4. raw.githubusercontent.com/Surfire/Vela/update-feed/ allowed in isAllowedMirrorURL & applyGitHubMirrorPrefix
+        let rawPrerelease = URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!
+        XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(rawPrerelease, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://raw.githubusercontent.com/Evil/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://raw.githubusercontent.com/Surfire/Vela/main/README.md")!, mirrorHost: "gh-proxy.org"))
+        XCTAssertEqual(
+            VelaUpdater.applyGitHubMirrorPrefix("https://gh-proxy.org", to: rawPrerelease)?.absoluteString,
+            "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json"
+        )
+        XCTAssertNil(VelaUpdater.applyGitHubMirrorPrefix("https://gh-proxy.org", to: URL(string: "https://raw.githubusercontent.com/Evil/Vela/update-feed/macos-prerelease.json")!))
+
+        // 5. SemVer trimming, single leading v/V stripping, and §11.4.3 numeric < alphanumeric parity
+        XCTAssertEqual(VelaSemVer.parse(" v0.6.1 "), VelaSemVer.parse("0.6.1"))
+        XCTAssertEqual(VelaSemVer.parse("V0.6.1"), VelaSemVer.parse("0.6.1"))
+        XCTAssertNil(VelaSemVer.parse("vv0.6.1"))
+        XCTAssertNil(VelaSemVer.parse("0.6.1+.."))
+        let preNumeric = try XCTUnwrap(VelaSemVer.parse("0.6.1-0"))
+        let preDashOne = try XCTUnwrap(VelaSemVer.parse("0.6.1--1"))
+        XCTAssertLessThan(preNumeric, preDashOne, "SemVer §11.4.3: numeric '0' must sort below alphanumeric '-1'")
+        XCTAssertEqual(
+            VelaUpdater.compareVersions(currentVersion: " v0.6.0 ", currentBuild: "7", candidateVersion: "V0.6.1", candidateBuild: "8"),
+            true
+        )
+
+        // 6. Prerelease Tier-1 missing macOS asset in /releases JSON MUST fail over to signed Tier-2 CDN
+        let key = Curve25519.Signing.PrivateKey()
+        let pubHex = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let validSha = String(repeating: "ef", count: 32)
+        let prereleaseManifest = Data("""
+        {
+          "version": "9.1.0-rc.1",
+          "build": "910",
+          "url": "https://github.com/Surfire/Vela/releases/download/v9.1.0-rc.1/Vela-macos-arm64.zip",
+          "sha256": "\(validSha)",
+          "notes": "RC via CDN failover"
+        }
+        """.utf8)
+        let detachedSig = try key.signature(for: prereleaseManifest).base64EncodedString()
+        let emptyReleasesJSON = Data("""
+        [
+          {
+            "draft": false,
+            "prerelease": true,
+            "tag_name": "v9.1.0-rc.1",
+            "assets": [
+              {"name": "vela-update-android.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/download/v9.1.0-rc.1/vela-update-android.json"}
+            ]
+          }
+        ]
+        """.utf8)
+
+        let failoverUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "api.github.com" {
+                    return emptyReleasesJSON
+                }
+                if url.host == "fastly.jsdelivr.net" && url.path.hasSuffix("macos-prerelease.json.sig") {
+                    return Data(detachedSig.utf8)
+                }
+                if url.host == "fastly.jsdelivr.net" && url.path.hasSuffix("macos-prerelease.json") {
+                    return prereleaseManifest
+                }
+                throw VelaUpdateError("unexpected URL \(url.absoluteString)")
+            }
+        )
+        let res = try await failoverUpdater.checkForUpdates(channel: .prerelease)
+        XCTAssertEqual(res.release?.version, "9.1.0-rc.1")
+        XCTAssertTrue(res.release?.isEd25519Verified(by: pubHex) == true)
+    }
+
+    func testR3SanitizeFilenameViaNativeDomainAndPairingInfoDualSchema() throws {
+        // 1. ProtocolCodec.sanitizeFilename delegates to native `vela_domain_sanitize_filename`
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("report\u{202E}gpj.exe"), "reportgpj.exe")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("CON.txt"), "_CON.txt")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("nul"), "_nul")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("COM1.log"), "_COM1.log")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("lpt9"), "_lpt9")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("hello<>.pdf"), "hello.pdf")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("hello\0world\n.pdf"), "helloworld.pdf")
+
+        let hugeCjk = String(repeating: "中", count: 120) + ".webp"
+        let sanitizedHuge = ProtocolCodec.sanitizeFilename(hugeCjk)
+        XCTAssertLessThanOrEqual(sanitizedHuge.utf8.count, 200)
+        XCTAssertTrue(sanitizedHuge.hasSuffix(".webp"))
+
+        // 2. VelaPairingInfo.parseQRJSON supports both canonical {host, ips} and legacy {v:1, name, lan, ts}
+        let validFp = String(repeating: "ab", count: 32)
+        let canonicalJSON = """
+        {"host":"MacBook-Pro.local","port":47890,"fp":"\(validFp.uppercased())","os":"macos","ips":["192.168.1.86","100.97.36.39"],"p2p":"node-id-xyz","pairing_token":"tok123"}
+        """
+        let parsedCanonical = try XCTUnwrap(VelaPairingInfo.parseQRJSON(canonicalJSON))
+        XCTAssertEqual(parsedCanonical.hostName, "MacBook-Pro.local")
+        XCTAssertEqual(parsedCanonical.lanIp, "192.168.1.86")
+        XCTAssertEqual(parsedCanonical.tailscaleIp, "100.97.36.39")
+        XCTAssertEqual(parsedCanonical.port, 47890)
+        XCTAssertEqual(parsedCanonical.fingerprint, validFp)
+        XCTAssertEqual(parsedCanonical.p2pEndpointId, "node-id-xyz")
+        XCTAssertEqual(parsedCanonical.pairingToken, "tok123")
+
+        // Empty fp allowed for unpinned, colon-separated 64-hex normalized
+        let emptyFpJSON = #"{"host":"Studio","port":47890,"fp":"","ips":["192.168.1.10"]}"#
+        let parsedEmptyFp = try XCTUnwrap(VelaPairingInfo.parseQRJSON(emptyFpJSON))
+        XCTAssertEqual(parsedEmptyFp.fingerprint, "")
+        XCTAssertEqual(parsedEmptyFp.lanIp, "192.168.1.10")
+
+        // Reject invalid fp, wrong version, port 0, and whitespace in fields
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"zzzz","ips":["192.168.1.10"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(String(repeating: "a", count: 63))","ips":["192.168.1.10"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":2,"name":"Mac","lan":"192.168.1.10","ts":"","port":47890,"fp":"\#(validFp)"}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":0,"fp":"\#(validFp)","ips":["192.168.1.10"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10 bad"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10"],"pairing_token":"bad token"}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":[]}"#))
     }
 }

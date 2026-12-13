@@ -27,11 +27,11 @@ struct VelaPalette {
 
     private var isDark: Bool { scheme == .dark }
 
-    // Surfaces
+    // Surfaces (synced 1:1 with docs/brand/design-tokens.json v2.0.0)
     var sidebarBg: Color { isDark ? Color(hex: 0x161618) : Color(hex: 0xF5F2ED) }
     var canvasBg: Color { isDark ? Color(hex: 0x1C1C1F) : Color(hex: 0xFAF8F5) }
     var cardBg: Color { isDark ? Color(hex: 0x232327) : Color(hex: 0xFFFFFF) }
-    var wellBg: Color { isDark ? Color(hex: 0x2A2A2F) : Color(hex: 0xF1EEE8) }
+    var wellBg: Color { isDark ? Color(hex: 0x2B2B31) : Color(hex: 0xF1EEE8) }
 
     // Borders & Hairlines
     var cardBorder: Color { isDark ? Color.white.opacity(0.085) : Color(hex: 0x1C1917, opacity: 0.085) }
@@ -51,18 +51,18 @@ struct VelaPalette {
 
     // Brand Accent (Abyssal Teal / Cyan)
     var accent: Color { isDark ? Color(hex: 0x2AD1E3) : Color(hex: 0x0F91AB) }
-    var accentSoft: Color { isDark ? Color(hex: 0x2AD1E3, opacity: 0.16) : Color(hex: 0x0F91AB, opacity: 0.12) }
+    var accentSoft: Color { isDark ? Color(hex: 0x2AD1E3, opacity: 0.15) : Color(hex: 0x0F91AB, opacity: 0.12) }
     var primaryCtaFill: Color { isDark ? Color(hex: 0x149EB8) : Color(hex: 0x0C7C94) }
 
-    // Semantic Status
-    var green: Color { isDark ? Color(hex: 0x52C47B) : Color(hex: 0x2D8A4E) }
-    var greenSoft: Color { isDark ? Color(hex: 0x52C47B, opacity: 0.16) : Color(hex: 0x2D8A4E, opacity: 0.12) }
+    // Semantic Status (WCAG AA >= 4.5:1 synced 1:1 with docs/brand/design-tokens.json v2.0.0)
+    var green: Color { isDark ? Color(hex: 0x52C47B) : Color(hex: 0x1F7A3F) }
+    var greenSoft: Color { isDark ? Color(hex: 0x52C47B, opacity: 0.16) : Color(hex: 0x1F7A3F, opacity: 0.12) }
 
-    var amber: Color { isDark ? Color(hex: 0xE09843) : Color(hex: 0xC47B29) }
-    var amberSoft: Color { isDark ? Color(hex: 0xE09843, opacity: 0.17) : Color(hex: 0xC47B29, opacity: 0.13) }
+    var amber: Color { isDark ? Color(hex: 0xF2B645) : Color(hex: 0x9A5B00) }
+    var amberSoft: Color { isDark ? Color(hex: 0xF2B645, opacity: 0.17) : Color(hex: 0x9A5B00, opacity: 0.13) }
 
-    var red: Color { isDark ? Color(hex: 0xEA6A60) : Color(hex: 0xC93B32) }
-    var redSoft: Color { isDark ? Color(hex: 0xEA6A60, opacity: 0.16) : Color(hex: 0xC93B32, opacity: 0.12) }
+    var red: Color { isDark ? Color(hex: 0xFF7A7A) : Color(hex: 0xC42B2B) }
+    var redSoft: Color { isDark ? Color(hex: 0xFF7A7A, opacity: 0.16) : Color(hex: 0xC42B2B, opacity: 0.12) }
 }
 
 /// Static dynamic Light/Dark `VelaTheme` tokens backed by `NSColor(dynamicProvider:)` for AppKit & SwiftUI.
@@ -84,11 +84,11 @@ enum VelaTheme {
         }
     }
 
-    // Surfaces
+    // Surfaces (synced 1:1 with docs/brand/design-tokens.json v2.0.0)
     static let sidebarBg = dynamic(light: 0xF5F2ED, dark: 0x161618)
     static let canvasBg = dynamic(light: 0xFAF8F5, dark: 0x1C1C1F)
     static let cardBg = dynamic(light: 0xFFFFFF, dark: 0x232327)
-    static let wellBg = dynamic(light: 0xF1EEE8, dark: 0x2A2A2F)
+    static let wellBg = dynamic(light: 0xF1EEE8, dark: 0x2B2B31)
     static let cardBorder = dynamic(light: 0x1C1917, lightAlpha: 0.085, dark: 0xFFFFFF, darkAlpha: 0.085)
     static let wellBorder = dynamic(light: 0x1C1917, lightAlpha: 0.065, dark: 0xFFFFFF, darkAlpha: 0.07)
     static let hairline = dynamic(light: 0x1C1917, lightAlpha: 0.075, dark: 0xFFFFFF, darkAlpha: 0.08)
@@ -98,25 +98,25 @@ enum VelaTheme {
     static let inkSecondary = dynamic(light: 0x57534E, dark: 0xA9A9B4)
     static let inkTertiary = dynamic(light: 0x6B655F, dark: 0x92929E)
 
-    // Accents & Semantic
+    // Accents & Semantic (WCAG AA >= 4.5:1 synced 1:1 with docs/brand/design-tokens.json v2.0.0)
     static let accent = dynamic(light: 0x0F91AB, dark: 0x2AD1E3)
-    static let accentSoft = dynamic(light: 0x0F91AB, lightAlpha: 0.12, dark: 0x2AD1E3, darkAlpha: 0.16)
+    static let accentSoft = dynamic(light: 0x0F91AB, lightAlpha: 0.12, dark: 0x2AD1E3, darkAlpha: 0.15)
     static let primaryCtaFill = dynamic(light: 0x0C7C94, dark: 0x149EB8)
-    static let green = dynamic(light: 0x2D8A4E, dark: 0x52C47B)
-    static let greenSoft = dynamic(light: 0x2D8A4E, lightAlpha: 0.12, dark: 0x52C47B, darkAlpha: 0.16)
-    static let amber = dynamic(light: 0xC47B29, dark: 0xE09843)
-    static let amberSoft = dynamic(light: 0xC47B29, lightAlpha: 0.13, dark: 0xE09843, darkAlpha: 0.17)
-    static let red = dynamic(light: 0xC93B32, dark: 0xEA6A60)
-    static let redSoft = dynamic(light: 0xC93B32, lightAlpha: 0.12, dark: 0xEA6A60, darkAlpha: 0.16)
+    static let green = dynamic(light: 0x1F7A3F, dark: 0x52C47B)
+    static let greenSoft = dynamic(light: 0x1F7A3F, lightAlpha: 0.12, dark: 0x52C47B, darkAlpha: 0.16)
+    static let amber = dynamic(light: 0x9A5B00, dark: 0xF2B645)
+    static let amberSoft = dynamic(light: 0x9A5B00, lightAlpha: 0.13, dark: 0xF2B645, darkAlpha: 0.17)
+    static let red = dynamic(light: 0xC42B2B, dark: 0xFF7A7A)
+    static let redSoft = dynamic(light: 0xC42B2B, lightAlpha: 0.12, dark: 0xFF7A7A, darkAlpha: 0.16)
 
     // Window NSColors
     static var sidebarNSColor: NSColor { dynamicNSColor(light: 0xF5F2ED, dark: 0x161618) }
     static var canvasNSColor: NSColor { dynamicNSColor(light: 0xFAF8F5, dark: 0x1C1C1F) }
 
-    // Geometry & Motion
-    static let cornerSM: CGFloat = 6
-    static let cornerMD: CGFloat = 9
-    static let cornerLG: CGFloat = 12
+    // Geometry & Motion (synced with docs/brand/design-tokens.json radii sm/md/lg)
+    static let cornerSM: CGFloat = 8
+    static let cornerMD: CGFloat = 12
+    static let cornerLG: CGFloat = 16
     static let springSnappy: Animation = .spring(response: 0.24, dampingFraction: 0.84)
     static let springSmooth: Animation = .spring(response: 0.30, dampingFraction: 0.86)
 }

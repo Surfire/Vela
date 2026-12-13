@@ -79,27 +79,112 @@ public struct VelaPairingInfo: Sendable, Equatable {
         return str
     }
 
-    /// Parses a compact Vela QR pairing JSON payload for Desktop-to-Desktop connection.
+    private struct FlexibleQRPayload: Decodable {
+        let v: Int?
+        let name: String?
+        let host: String?
+        let os: String?
+        let lan: String?
+        let ts: String?
+        let ips: [String]?
+        let port: UInt16
+        let fp: String?
+        let p2p: String?
+        let pairing_token: String?
+    }
+
+    private static func containsWhitespaceOrControl(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            scalar.value <= 0x20 || scalar.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains(scalar)
+        }
+    }
+
+    private static func isStrictHex64(_ value: String) -> Bool {
+        guard value.count == 64 else { return false }
+        return value.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x46)
+                || (b >= 0x61 && b <= 0x66)
+        }
+    }
+
+    private static func isTailscaleIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              let a = UInt8(parts[0]),
+              let b = UInt8(parts[1]),
+              UInt8(parts[2]) != nil,
+              UInt8(parts[3]) != nil else {
+            return false
+        }
+        return a == 100 && b >= 64 && b <= 127
+    }
+
+    /// Parses both compact QR (`{v:1, name, lan, ts, port, fp, ...}`) and canonical `vela-domain`
+    /// (`{host, ips, port, fp, ...}`) pairing JSON payloads with strict optional `v == 1`,
+    /// 64-hex `fp`, and no-whitespace validation.
     public static func parseQRJSON(_ raw: String) -> VelaPairingInfo? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(QRPayload.self, from: data),
-              decoded.v == 1,
+              let decoded = try? JSONDecoder().decode(FlexibleQRPayload.self, from: data),
               decoded.port > 0 else {
             return nil
         }
-        let lan = decoded.lan.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ts = decoded.ts.trimmingCharacters(in: .whitespacesAndNewlines)
-        let p2p = decoded.p2p?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let version = decoded.v, version != 1 {
+            return nil
+        }
+
+        let hostName = (decoded.name ?? decoded.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if decoded.name == nil && decoded.host != nil && hostName.isEmpty {
+            return nil
+        }
+
+        var lan = (decoded.lan ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var ts = (decoded.ts ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let p2p = (decoded.p2p ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = (decoded.pairing_token ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFp = (decoded.fp ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Reject embedded whitespace/control characters in network endpoints, tokens, or fingerprints.
+        if containsWhitespaceOrControl(lan)
+            || containsWhitespaceOrControl(ts)
+            || containsWhitespaceOrControl(p2p)
+            || containsWhitespaceOrControl(token)
+            || containsWhitespaceOrControl(rawFp) {
+            return nil
+        }
+
+        if let rawIps = decoded.ips {
+            for rawIp in rawIps {
+                let ip = rawIp.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !ip.isEmpty else { continue }
+                if containsWhitespaceOrControl(ip) {
+                    return nil
+                }
+                if isTailscaleIPv4(ip) {
+                    if ts.isEmpty { ts = ip }
+                } else if lan.isEmpty {
+                    lan = ip
+                } else if ts.isEmpty {
+                    ts = ip
+                }
+            }
+        }
+
+        let cleanFp = rawFp.replacingOccurrences(of: ":", with: "").lowercased()
+        if !cleanFp.isEmpty && !isStrictHex64(cleanFp) {
+            return nil
+        }
+
         guard !lan.isEmpty || !ts.isEmpty || !p2p.isEmpty else { return nil }
         return VelaPairingInfo(
-            hostName: decoded.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            hostName: hostName,
             lanIp: lan,
             tailscaleIp: ts,
             port: decoded.port,
-            fingerprint: decoded.fp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            fingerprint: cleanFp,
             p2pEndpointId: p2p.isEmpty ? nil : p2p,
-            pairingToken: decoded.pairing_token
+            pairingToken: token.isEmpty ? nil : token
         )
     }
 

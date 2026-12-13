@@ -52,6 +52,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @Published var remoteBitrateKbps: UInt32 = 0
     @Published var focusNoticeText: String?
     @Published var remoteScreenLocked: Bool = false
+    @Published var remoteScreenSharingAvailable: Bool = false
+    @Published var remoteLockSuggestedUsername: String = ""
+    @Published var activeColorPrimaries: String?
+    @Published var activeColorTransfer: String?
 
     // Display target, display mode, audio & clipboard controls
     @Published var activeHostDisplays: [VelaHostDisplayInfo] = []
@@ -91,6 +95,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private var bridges: [String: VelaClientBridge] = [:]
     private var slotRoutes: [String: SlotRouteHandle] = [:]
+    private var slotScreenLockInfo: [String: (locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)] = [:]
+    private var slotColorMetadata: [String: (primaries: String?, transfer: String?)] = [:]
     private var clipboardSync: ClipboardSyncManager?
     private var pingTimer: Timer?
     private var resizeDebounceWorkItem: DispatchWorkItem?
@@ -106,6 +112,27 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     var canAddMoreHosts: Bool {
         connectedSlots.count < VelaViewerSessionPool.maxConcurrentHosts
+    }
+
+    /// True ONLY when connected to a locked Windows Host whose Winlogon LockGdiPump/unlock path
+    /// is available; locked macOS Hosts stop ScreenCaptureKit and cannot unlock via unprivileged CGEvents.
+    var canTypePasswordToUnlockRemote: Bool {
+        remoteScreenLocked
+            && activeHostOs.lowercased() == "windows"
+            && remoteScreenSharingAvailable
+    }
+
+    var remoteScreenLockBannerText: String {
+        if canTypePasswordToUnlockRemote {
+            return "远程 Windows 已锁屏 · 可直接键入密码解锁"
+        }
+        if activeHostOs.lowercased() == "macos" {
+            if remoteScreenSharingAvailable {
+                return "远程 Mac 已锁屏 · 画面已暂停，请使用「屏幕共享」或在本机解锁"
+            }
+            return "远程 Mac 已锁屏 · 画面已暂停，请先在 Mac 本机解锁"
+        }
+        return "远程电脑已锁屏 · 当前无法远程解锁，请先在远程主机本机解锁"
     }
 
     private var activeBridge: VelaClientBridge? {
@@ -458,6 +485,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
         let localHostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let clientId = "macos-\(localHostName)"
+        let supportsEdr = (activeScreen()?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
+        let advertisedColorPrimaries = "display_p3"
+        let advertisedColorTransfer = supportsEdr ? "pq" : "srgb"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = bridge.connect(
@@ -486,7 +516,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                     supportsHevc10Bit: true,
                     supportsHevc444: false,
                     supportsClientCursor: true,
-                    supportsStylus: false
+                    supportsStylus: false,
+                    supportsClientMic: false,
+                    colorPrimaries: advertisedColorPrimaries,
+                    colorTransfer: advertisedColorTransfer
                 ) {
                     _ = bridge.sendControlJSON(caps)
                 }
@@ -565,6 +598,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             self?.sendReleasedInput(release, toSlotId: outgoingId)
         }
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
+        slotScreenLockInfo.removeValue(forKey: slotId)
+        slotColorMetadata.removeValue(forKey: slotId)
         if let bridge = bridges.removeValue(forKey: slotId) {
             if let bye = ProtocolCodec.disconnectJSON() {
                 _ = bridge.sendControlJSON(bye)
@@ -591,6 +626,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             route.invalidate()
         }
         slotRoutes.removeAll()
+        slotScreenLockInfo.removeAll()
+        slotColorMetadata.removeAll()
         let allIds = sessionPool.clearAll()
         for id in allIds {
             if let bridge = bridges.removeValue(forKey: id) {
@@ -616,6 +653,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         canvasView.isRemoteConnected = incoming?.isConnected ?? false
         executeSlotCommands(commands)
         syncPublishedFromPool()
+        applyDisplayColorMetadata(
+            primaries: slotColorMetadata[incomingId]?.primaries,
+            transfer: slotColorMetadata[incomingId]?.transfer
+        )
         applyLocalAudioPlayerState()
         if sessionPool.shouldApplyAdaptiveResize(for: incomingId) {
             applyCurrentDisplayTargetToRemote(force: false)
@@ -632,6 +673,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
         executeSlotCommands(rem.commands)
         syncPublishedFromPool()
+        if let nextId = rem.nextActiveSlotId {
+            applyDisplayColorMetadata(
+                primaries: slotColorMetadata[nextId]?.primaries,
+                transfer: slotColorMetadata[nextId]?.transfer
+            )
+        } else {
+            applyDisplayColorMetadata(primaries: nil, transfer: nil)
+        }
         applyLocalAudioPlayerState()
         if let nextId = rem.nextActiveSlotId, sessionPool.shouldApplyAdaptiveResize(for: nextId) {
             applyCurrentDisplayTargetToRemote(force: false)
@@ -676,6 +725,14 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
+    private func applyDisplayColorMetadata(primaries: String?, transfer: String?) {
+        activeColorPrimaries = primaries
+        activeColorTransfer = transfer
+        let normalizedTransfer = transfer?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isHdrTransfer = normalizedTransfer == "pq" || normalizedTransfer == "hlg"
+        canvasView.setHdrMode(isHdrTransfer)
+    }
+
     private func syncPublishedFromPool() {
         connectedSlots = sessionPool.orderedSlots
         if let active = sessionPool.activeSlot {
@@ -695,6 +752,12 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteBitrateKbps = active.remoteBitrateKbps
             focusNoticeText = active.focusNoticeText
             remoteScreenLocked = active.remoteScreenLocked
+            let lockInfo = slotScreenLockInfo[active.id]
+            remoteScreenSharingAvailable = lockInfo?.screenSharingAvailable ?? false
+            remoteLockSuggestedUsername = lockInfo?.suggestedUsername ?? ""
+            let colorInfo = slotColorMetadata[active.id]
+            activeColorPrimaries = colorInfo?.primaries
+            activeColorTransfer = colorInfo?.transfer
             activeHostDisplays = active.displays
             activeDisplayTargetId = active.activeDisplayId
             activeHostVirtualSupported = active.virtualSupported
@@ -711,6 +774,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             remoteBitrateKbps = 0
             focusNoticeText = nil
             remoteScreenLocked = false
+            remoteScreenSharingAvailable = false
+            remoteLockSuggestedUsername = ""
+            activeColorPrimaries = nil
+            activeColorTransfer = nil
             activeHostDisplays = []
             activeDisplayTargetId = "primary"
             activeHostVirtualSupported = false
@@ -1023,6 +1090,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         case let .disconnected(reason):
             route.invalidate()
             slotRoutes.removeValue(forKey: rawSlotId)
+            slotScreenLockInfo.removeValue(forKey: rawSlotId)
+            slotColorMetadata.removeValue(forKey: rawSlotId)
             bridges.removeValue(forKey: rawSlotId)?.disconnect()
             let wasActive = sessionPool.isSlotActive(rawSlotId)
             let rem = sessionPool.removeSlot(rawSlotId)
@@ -1127,7 +1196,8 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 connectedSlots = sessionPool.orderedSlots
             }
 
-        case let .displayChanged(width, height, scale, _, _, _):
+        case let .displayChanged(width, height, scale, _, colorPrimaries, colorTransfer):
+            slotColorMetadata[slotId] = (primaries: colorPrimaries, transfer: colorTransfer)
             sessionPool.updateSlot(slotId) { slot in
                 slot.remoteResolvedScale = scale
                 if width > 0 && height > 0 {
@@ -1139,6 +1209,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 if width > 0 && height > 0 {
                     canvasView.remoteVideoSize = CGSize(width: Int(width), height: Int(height))
                 }
+                applyDisplayColorMetadata(primaries: colorPrimaries, transfer: colorTransfer)
                 syncPublishedFromPool()
             }
             maybeAutoCorrectOversizedDpi(slotId: slotId, width: width, height: height, scale: scale)
@@ -1203,13 +1274,36 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: item)
             }
 
-        case let .screenLockState(locked, _, _):
+        case let .screenLockState(locked, screenSharingAvailable, suggestedUsername):
+            slotScreenLockInfo[slotId] = (
+                locked: locked,
+                screenSharingAvailable: screenSharingAvailable,
+                suggestedUsername: suggestedUsername
+            )
             sessionPool.updateSlot(slotId) { $0.remoteScreenLocked = locked }
             if isActive {
                 remoteScreenLocked = locked
+                remoteScreenSharingAvailable = screenSharingAvailable
+                remoteLockSuggestedUsername = suggestedUsername
             }
 
-        case .displayThumbnailsResponse:
+        case let .fileOffer(transferId, filename, _, _):
+            if let reject = ProtocolCodec.fileResponse(
+                transferId: transferId,
+                accepted: false,
+                reason: "desktop_viewer_file_transfer_unsupported"
+            ) {
+                _ = bridges[slotId]?.sendControlJSON(reject)
+            }
+            if isActive {
+                let safeName = ProtocolCodec.sanitizeFilename(filename)
+                statusText = "桌面端暂不支持接收文件（已自动拒收「\(safeName)」）"
+            }
+
+        case .fileResponse, .fileProgress,
+             .activeAppChanged, .windowListResponse, .axInspectResponse,
+             .appIconsResponse, .textInputFocus, .windowThumbnailsResponse,
+             .displayThumbnailsResponse:
             break
 
         case .disconnect:
@@ -1414,9 +1508,17 @@ final class VelaDesktopViewerViewModel: ObservableObject {
                 movedRoute.updateSlotId(recon.finalSlotId)
                 slotRoutes[recon.finalSlotId] = movedRoute
             }
+            if let movedLock = slotScreenLockInfo.removeValue(forKey: slotId) {
+                slotScreenLockInfo[recon.finalSlotId] = movedLock
+            }
+            if let movedColor = slotColorMetadata.removeValue(forKey: slotId) {
+                slotColorMetadata[recon.finalSlotId] = movedColor
+            }
         }
         if let dupId = recon.duplicateSlotIdToClose, dupId != recon.finalSlotId {
             slotRoutes.removeValue(forKey: dupId)?.invalidate()
+            slotScreenLockInfo.removeValue(forKey: dupId)
+            slotColorMetadata.removeValue(forKey: dupId)
             bridges.removeValue(forKey: dupId)?.disconnect()
             _ = sessionPool.removeSlot(dupId)
         }
@@ -1536,8 +1638,8 @@ struct VelaDesktopViewerView: View {
                         HStack(spacing: 7) {
                             Image(systemName: "lock.fill")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                            Text("远程电脑已锁屏 · 可直接键入密码解锁")
+                                .foregroundStyle(model.canTypePasswordToUnlockRemote ? palette.accent : palette.amber)
+                            Text(model.remoteScreenLockBannerText)
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.92))
                         }

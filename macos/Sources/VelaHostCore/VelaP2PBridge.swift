@@ -132,7 +132,7 @@ public final class VelaP2PBridge: @unchecked Sendable {
         do {
             try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         } catch {
-            print("[vela-p2p] Failed to create file download directory \(dirURL.path): \(error)")
+            print("[vela-p2p] Failed to create file download directory \(dirURL.lastPathComponent): \(error.localizedDescription)")
             return false
         }
         lock.withLock { _downloadDir = dirURL.path }
@@ -149,7 +149,8 @@ public final class VelaP2PBridge: @unchecked Sendable {
     @discardableResult
     public func sendFile(handle: OpaquePointer?, transferId: UInt64, filePath: String) -> Bool {
         guard FileManager.default.isReadableFile(atPath: filePath) else {
-            print("[vela-p2p] sendFile rejected: file not readable at \(filePath)")
+            let baseName = URL(fileURLWithPath: filePath).lastPathComponent
+            print("[vela-p2p] sendFile rejected: file not readable (\(baseName))")
             return false
         }
         guard let handle else {
