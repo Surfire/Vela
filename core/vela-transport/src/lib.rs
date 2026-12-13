@@ -61,6 +61,10 @@ const MAX_CONCURRENT_BINARY_ASSET_READS: usize = 16;
 const MAX_CONCURRENT_HEAVY_ASSET_READS: usize = 4;
 /// Payload size threshold above which a `BinaryAsset` stream acquires a heavy-asset permit.
 const BINARY_ASSET_HEAVY_THRESHOLD_BYTES: usize = 64 * 1024;
+/// Maximum concurrent persistent `FastInput` (`0x05`) uni-streams accepted per session.
+const MAX_CONCURRENT_FAST_INPUT_STREAMS: usize = 4;
+/// Maximum concurrent persistent `CursorUpdate` (`0x06`) uni-streams accepted per session.
+const MAX_CONCURRENT_CURSOR_UPDATE_STREAMS: usize = 4;
 /// Max out-of-order video frames buffered within a GOP to heal Wi-Fi/Tailscale 120fps stream
 /// reordering without ever feeding out-of-order IPPP frames to the hardware decoder.
 pub const MAX_VIDEO_REORDER_FRAMES: usize = 32;
@@ -629,12 +633,18 @@ fn build_transport_config() -> Arc<TransportConfig> {
 
 /// Reads exactly `target_len - out.len()` bytes incrementally in bounded chunks without ever
 /// pre-allocating `target_len` upfront (0 heap bytes allocated if peer stalls or EOFs early).
+/// Uses a heap-allocated bounded scratch buffer (`<= 16 KiB`) so awaiting this function inside
+/// `VelaSession`'s uni-stream demuxer never bloats hot-path `VideoFrame`/`AudioFrame` futures.
 async fn read_exact_into_incremental(
     recv: &mut QuicRecvStream,
     out: &mut Vec<u8>,
     target_len: usize,
 ) -> Result<(), TransportError> {
-    let mut chunk = [0u8; INCREMENTAL_READ_CHUNK_BYTES];
+    let remaining = target_len.saturating_sub(out.len());
+    if remaining == 0 {
+        return Ok(());
+    }
+    let mut chunk = vec![0u8; remaining.min(INCREMENTAL_READ_CHUNK_BYTES)];
     while out.len() < target_len {
         let want = (target_len - out.len()).min(chunk.len());
         match recv.read(&mut chunk[..want]).await? {
@@ -2015,6 +2025,12 @@ impl VelaSession {
         let heavy_asset_sem = Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_HEAVY_ASSET_READS,
         ));
+        let fast_input_sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_FAST_INPUT_STREAMS,
+        ));
+        let cursor_update_sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_CURSOR_UPDATE_STREAMS,
+        ));
         let demux_handle = tokio::spawn(async move {
             loop {
                 let mut uni = match demux_conn.accept_uni().await {
@@ -2032,6 +2048,8 @@ impl VelaSession {
                 let latest_gop = demux_latest_gop.clone();
                 let binary_asset_sem = binary_asset_sem.clone();
                 let heavy_asset_sem = heavy_asset_sem.clone();
+                let fast_input_sem = fast_input_sem.clone();
+                let cursor_update_sem = cursor_update_sem.clone();
                 tokio::spawn(async move {
                     let mut kind_byte = [0u8; 1];
                     if uni.read_exact(&mut kind_byte).await.is_err() {
@@ -2105,17 +2123,28 @@ impl VelaSession {
                             let _ = audio_tx.send((header, Bytes::from(body))).await;
                         }
                         UniStreamKind::FastInput => {
+                            let Ok(_fast_permit) = fast_input_sem.try_acquire_owned() else {
+                                uni.stop(0);
+                                return;
+                            };
                             let mut buf = [0u8; FastInputPacket::WIRE_LEN];
                             while uni.read_exact(&mut buf).await.is_ok() {
-                                if let Ok(pkt) = FastInputPacket::decode(&buf)
-                                    && fast_input_tx.try_send(pkt).is_err()
-                                {
-                                    uni.stop(0);
-                                    break;
+                                if let Ok(pkt) = FastInputPacket::decode(&buf) {
+                                    match fast_input_tx.try_send(pkt) {
+                                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            uni.stop(0);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                         UniStreamKind::CursorUpdate => {
+                            let Ok(_cursor_permit) = cursor_update_sem.try_acquire_owned() else {
+                                uni.stop(0);
+                                return;
+                            };
                             let mut hdr_buf = [0u8; CursorUpdateHeader::WIRE_LEN];
                             while uni.read_exact(&mut hdr_buf).await.is_ok() {
                                 let Ok(hdr) = CursorUpdateHeader::decode_body(&hdr_buf) else {
@@ -2140,9 +2169,12 @@ impl VelaSession {
                                 } else {
                                     Bytes::new()
                                 };
-                                if cursor_tx.try_send((hdr, png)).is_err() {
-                                    uni.stop(0);
-                                    break;
+                                match cursor_tx.try_send((hdr, png)) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        uni.stop(0);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -5494,5 +5526,257 @@ mod tests {
         );
         client.close();
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn persistent_cursor_and_fast_input_survive_saturation_and_shed_flooded_streams() {
+        use vela_protocol::AudioCodec;
+
+        // Verify `read_exact_into_incremental` future stays compact (no 16 KiB stack array
+        // bloating every 120fps VideoFrame/AudioFrame demux task).
+        fn assert_compact_future<'a, 'b, F: std::future::Future>(
+            _: fn(&'a mut QuicRecvStream, &'b mut Vec<u8>, usize) -> F,
+        ) {
+            assert!(
+                std::mem::size_of::<F>() < 1024,
+                "read_exact_into_incremental future must not hold a 16 KiB stack buffer (got {} bytes)",
+                std::mem::size_of::<F>()
+            );
+        }
+        assert_compact_future(read_exact_into_incremental);
+
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (drained_cursor_tx, drained_cursor_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drained_fast_tx, drained_fast_rx) = tokio::sync::oneshot::channel::<()>();
+        let (flood_done_tx, flood_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv_task = tokio::spawn(async move {
+            let sess = server.accept().await.expect("accept");
+            let _ = sess.recv_control().await.unwrap();
+
+            // 1. Burst 80 reliable PNG CursorUpdates (> cursor_tx cap 64) while client pauses polling
+            for i in 0..80u64 {
+                sess.send_cursor_update(
+                    CursorUpdateHeader {
+                        visible: true,
+                        hot_x: 1,
+                        hot_y: 1,
+                        width: 16,
+                        height: 16,
+                        x_norm: 0.5,
+                        y_norm: 0.5,
+                        shape_hash: i,
+                        img_len: 4,
+                    },
+                    Bytes::from_static(b"\x89PNG"),
+                )
+                .await
+                .expect("burst cursor update");
+            }
+            // Wait for client to drain the 64 buffered updates, then verify the SAME persistent
+            // 0x06 stream is still alive for update #81!
+            drained_cursor_rx.await.unwrap();
+            sess.send_cursor_update(
+                CursorUpdateHeader {
+                    visible: true,
+                    hot_x: 2,
+                    hot_y: 3,
+                    width: 16,
+                    height: 16,
+                    x_norm: 0.75,
+                    y_norm: 0.25,
+                    shape_hash: 0xDEAD_BEEF,
+                    img_len: 4,
+                },
+                Bytes::from_static(b"LIVE"),
+            )
+            .await
+            .expect("persistent CursorUpdate stream must stay alive after transient Full");
+
+            // 2. Receive 256 buffered FastInput Scroll packets after client burst 270 (> cap 256),
+            //    then signal client to send packet #271 and verify the persistent 0x05 stream survived.
+            let mut count = 0usize;
+            while count < 256 {
+                let _ = tokio::time::timeout(Duration::from_secs(2), sess.recv_fast_input())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                count += 1;
+            }
+            let _ = drained_fast_tx.send(());
+            // Keep reading until sentinel packet `aux == 0xBEEF` arrives on the same persistent stream.
+            loop {
+                let pkt = tokio::time::timeout(Duration::from_secs(2), sess.recv_fast_input())
+                    .await
+                    .expect("persistent FastInput stream must stay alive after transient Full")
+                    .unwrap();
+                if pkt.aux == 0xBEEF {
+                    break;
+                }
+            }
+
+            // 3. Wait for rogue client to flood 520 extra FastInput uni-streams, then verify BOTH
+            //    client->server uni-stream delivery (ClientAudioFrame) AND server->client AudioFrame
+            //    remain completely healthy.
+            flood_done_rx.await.unwrap();
+            let (mic_hdr, mic_bytes) = tokio::time::timeout(
+                Duration::from_secs(2),
+                sess.recv_client_audio_frame(),
+            )
+            .await
+            .expect(
+                "client->server ClientAudioFrame must arrive after 520 flooded FastInput streams",
+            )
+            .unwrap();
+            assert_eq!(mic_hdr.seq, 77);
+            assert_eq!(&mic_bytes[..], b"MIC_AFTER_FAST_INPUT_FLOOD");
+            sess.send_audio_frame(
+                AudioFrameHeader {
+                    seq: 99,
+                    pts_us: 500_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AudioCodec::Opus,
+                },
+                Bytes::from_static(b"AUDIO_AFTER_FAST_INPUT_FLOOD"),
+            )
+            .await
+            .expect("send audio after FastInput flood");
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.close();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .unwrap();
+
+        // Give server's 80-update cursor burst time to saturate cursor_tx (cap 64)
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for _ in 0..64 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let _ = drained_cursor_tx.send(());
+        loop {
+            let (hdr, png) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_cursor_update())
+                    .await
+                    .expect("CursorUpdate #81 must arrive on surviving persistent 0x06 stream")
+                    .unwrap();
+            if hdr.shape_hash == 0xDEAD_BEEF {
+                assert_eq!(&png[..], b"LIVE");
+                break;
+            }
+        }
+
+        // Burst 270 reliable Scroll FastInput packets (> fast_input_tx cap 256)
+        for i in 0..270u16 {
+            client
+                .send_fast_input(FastInputPacket {
+                    op: FastInputOp::Scroll as u8,
+                    flags: 0,
+                    aux: i,
+                    f0: 0.0,
+                    f1: 1.0,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                })
+                .await
+                .expect("burst fast input");
+        }
+        drained_fast_rx.await.unwrap();
+        client
+            .send_fast_input(FastInputPacket {
+                op: FastInputOp::Scroll as u8,
+                flags: 0,
+                aux: 0xBEEF,
+                f0: 0.0,
+                f1: -1.0,
+                f2: 0.0,
+                f3: 0.0,
+                f4: 0.0,
+            })
+            .await
+            .expect("persistent FastInput stream must stay alive after transient Full");
+
+        // Hold the remaining (MAX_CONCURRENT_FAST_INPUT_STREAMS - 1) permits open (1 is already
+        // held by `client.fast_input_send`), then flood 520 excess raw FastInput (0x05) streams:
+        // server MUST immediately shed every excess stream with STOP_SENDING(0), and dropping
+        // each shed stream replenishes QUIC MAX_STREAMS so all 520 + ClientAudioFrame succeed!
+        let mut held_fast_streams = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_FAST_INPUT_STREAMS - 1) {
+            let mut uni = client.conn.open_uni().await.unwrap();
+            uni.write_all(&[UniStreamKind::FastInput as u8])
+                .await
+                .unwrap();
+            held_fast_streams.push(uni);
+        }
+        // Let server demuxer acquire all 4 FastInput permits
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Verify an excess FastInput stream immediately receives STOP_SENDING(0) from server
+        {
+            let mut excess = client.conn.open_uni().await.unwrap();
+            excess
+                .write_all(&[UniStreamKind::FastInput as u8])
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), excess.stopped())
+                .await
+                .expect("excess FastInput stream (> 4 concurrent) must receive STOP_SENDING(0)");
+        }
+
+        // Flood 520 excess FastInput streams (exceeding max_concurrent_uni_streams = 512)
+        for _ in 0..520 {
+            let mut uni = tokio::time::timeout(Duration::from_secs(2), client.conn.open_uni())
+                .await
+                .expect("flooded FastInput streams must be shed so uni-stream quota never exhausts")
+                .unwrap();
+            let _ = uni.write_all(&[UniStreamKind::FastInput as u8]).await;
+            uni.finish();
+        }
+        let _ = flood_done_tx.send(());
+        client
+            .send_client_audio_frame(
+                AudioFrameHeader {
+                    seq: 77,
+                    pts_us: 400_000,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    codec: AudioCodec::Opus,
+                },
+                Bytes::from_static(b"MIC_AFTER_FAST_INPUT_FLOOD"),
+            )
+            .await
+            .expect(
+                "client->server ClientAudioFrame must succeed after 520 flooded FastInput streams",
+            );
+
+        match tokio::time::timeout(Duration::from_secs(2), client.recv_media())
+            .await
+            .expect("AudioFrame must arrive promptly after 520 flooded FastInput streams")
+            .unwrap()
+        {
+            ReceivedMedia::Audio { header, payload } => {
+                assert_eq!(header.seq, 99);
+                assert_eq!(&payload[..], b"AUDIO_AFTER_FAST_INPUT_FLOOD");
+            }
+            other => panic!("expected AudioFrame, got {other:?}"),
+        }
+
+        drop(held_fast_streams);
+        client.close();
+        srv_task.await.unwrap();
     }
 }
