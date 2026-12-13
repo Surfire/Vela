@@ -1,5 +1,6 @@
 package app.vela.android.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -7,8 +8,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -138,7 +143,11 @@ fun BoxScope.SessionBottomDockBar(
     onCollapseDock: () -> Unit,
     onExpandDock: () -> Unit,
     onSendKeyTap: (macKeycode: Int, modifiers: Int) -> Unit,
-    onSwitchSpace: (direction: Int) -> Unit
+    onSwitchSpace: (direction: Int) -> Unit,
+    autoImeLocked: Boolean = false,
+    onToggleAutoImeLock: () -> Unit = {},
+    oneHandedCapsulePreset: Boolean = false,
+    onMissionControlTrigger: () -> Unit = {}
 ) {
     val composeView = LocalView.current
     val density = LocalDensity.current
@@ -159,6 +168,7 @@ fun BoxScope.SessionBottomDockBar(
     val latestItems by rememberUpdatedState(quickSwitcherItems)
     val latestOnQuickSwitcherOpened by rememberUpdatedState(onQuickSwitcherOpened)
     val latestOnSwitchSpace by rememberUpdatedState(onSwitchSpace)
+    val latestOnMissionControlTrigger by rememberUpdatedState(onMissionControlTrigger)
     val latestOnSelectSwitcherItem by rememberUpdatedState<(QuickSwitcherItem) -> Unit> { picked ->
         when (picked) {
             is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
@@ -199,8 +209,12 @@ fun BoxScope.SessionBottomDockBar(
         val expandedThresholds = remember(density.density) {
             CollapsedHandleGestureThresholds.forDensity(density.density)
         }
-        val expandedGestureSm = remember(expandedThresholds) {
-            ExpandedDockGestureStateMachine(expandedThresholds)
+        val expandedGestureSm = remember(expandedThresholds, oneHandedCapsulePreset) {
+            ExpandedDockGestureStateMachine(
+                thresholds = expandedThresholds,
+                allowMissionControlFallback = oneHandedCapsulePreset,
+                quickFlickMissionControlEnabled = oneHandedCapsulePreset
+            )
         }
         val expandedScrubStepPx = expandedThresholds.scrubStepPx(isLandscape)
         val dockButtonSize = layoutSpec.visualButtonSizeDp.dp
@@ -343,17 +357,22 @@ fun BoxScope.SessionBottomDockBar(
                             expandedRowOriginX = pos.x - rootOriginX
                             expandedRowOriginY = pos.y - rootOriginY
                         }
-                        .pointerInput(containerW, expandedThresholds, expandedScrubStepPx) {
+                        .pointerInput(containerW, expandedThresholds, expandedScrubStepPx, expandedGestureSm) {
                             awaitEachGesture {
                                 // Observe in Initial pass WITHOUT consuming DOWN/small moves so child
-                                // clickable buttons still get instant native taps & ripples.
+                                // clickable / combinedClickable buttons still get instant native taps,
+                                // long-presses & ripples.
                                 val down = awaitFirstDown(
                                     requireUnconsumed = false,
                                     pass = PointerEventPass.Initial
                                 )
                                 val downContainerX = expandedRowOriginX + down.position.x
                                 val downContainerY = expandedRowOriginY + down.position.y
-                                expandedGestureSm.onPointerDown(downContainerX, downContainerY)
+                                expandedGestureSm.onPointerDown(
+                                    x = downContainerX,
+                                    y = downContainerY,
+                                    timeMs = SystemClock.uptimeMillis()
+                                )
 
                                 var switcherOpened = false
                                 var lastScrubIdx: Int? = null
@@ -373,13 +392,22 @@ fun BoxScope.SessionBottomDockBar(
                                         if (wasLatched) {
                                             change.consume()
                                         }
-                                        val upEvent = expandedGestureSm.onPointerUp()
-                                        if (upEvent is CollapsedHandleGestureEvent.SwitcherCommitted) {
-                                            val picked = latestItems.getOrNull(upEvent.selectedIndex)
-                                            if (picked != null) {
-                                                VelaHaptics.confirm(composeView)
-                                                latestOnSelectSwitcherItem(picked)
+                                        val upEvent = expandedGestureSm.onPointerUp(
+                                            timeMs = SystemClock.uptimeMillis()
+                                        )
+                                        when (upEvent) {
+                                            is CollapsedHandleGestureEvent.SwitcherCommitted -> {
+                                                val picked = latestItems.getOrNull(upEvent.selectedIndex)
+                                                if (picked != null) {
+                                                    VelaHaptics.confirm(composeView)
+                                                    latestOnSelectSwitcherItem(picked)
+                                                }
                                             }
+                                            CollapsedHandleGestureEvent.TriggerMissionControl -> {
+                                                VelaHaptics.gestureEnd(composeView)
+                                                latestOnMissionControlTrigger()
+                                            }
+                                            else -> Unit
                                         }
                                         pointerUpHandled = true
                                         break
@@ -402,6 +430,10 @@ fun BoxScope.SessionBottomDockBar(
                                         is CollapsedHandleGestureEvent.SwitchSpace -> {
                                             VelaHaptics.gestureEnd(composeView)
                                             latestOnSwitchSpace(moveEvent.direction)
+                                        }
+                                        CollapsedHandleGestureEvent.TriggerMissionControl -> {
+                                            VelaHaptics.gestureEnd(composeView)
+                                            latestOnMissionControlTrigger()
                                         }
                                         is CollapsedHandleGestureEvent.SwitcherScrubUpdated -> {
                                             if (!switcherOpened) {
@@ -476,9 +508,25 @@ fun BoxScope.SessionBottomDockBar(
                                         )
                                         DockActionSlot.KEYBOARD -> SessionCapsuleIconButton(
                                             icon = VelaIcons.Keyboard,
-                                            contentDescription = "打开输入法键盘",
+                                            contentDescription = if (autoImeLocked) {
+                                                "键盘（已锁定禁止自动弹出，长按解锁）"
+                                            } else {
+                                                "键盘（长按可锁定禁止自动弹出）"
+                                            },
                                             buttonSize = dockButtonSize,
                                             iconSize = dockIconSize,
+                                            accentRingColor = if (autoImeLocked) VelaColors.WarningAmber else null,
+                                            badgeIcon = if (autoImeLocked) VelaIcons.Lock else null,
+                                            badgeColor = VelaColors.WarningAmber,
+                                            onLongClickLabel = if (autoImeLocked) {
+                                                "解锁键盘自动弹出"
+                                            } else {
+                                                "锁定禁止键盘自动弹出"
+                                            },
+                                            onLongClick = {
+                                                VelaHaptics.longPress(composeView)
+                                                onToggleAutoImeLock()
+                                            },
                                             onClick = {
                                                 VelaHaptics.tick(composeView)
                                                 onShowKeyboard()
@@ -542,7 +590,17 @@ fun BoxScope.SessionBottomDockBar(
                                 }
                             }
 
-                            // Subtle Space-swipe discovery micro-cue (horizontal drag switches desktop Spaces)
+                            // Subtle Space-swipe / One-Handed Capsule discovery micro-cue
+                            val cueDotColor = if (oneHandedCapsulePreset) {
+                                VelaColors.AccentCyan.copy(alpha = 0.48f)
+                            } else {
+                                VelaColors.TextTertiary.copy(alpha = 0.55f)
+                            }
+                            val cueBarColor = if (oneHandedCapsulePreset) {
+                                VelaColors.AccentCyan.copy(alpha = 0.78f)
+                            } else {
+                                VelaColors.TextTertiary.copy(alpha = 0.65f)
+                            }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -551,18 +609,18 @@ fun BoxScope.SessionBottomDockBar(
                                 Box(
                                     modifier = Modifier
                                         .size(3.dp)
-                                        .background(VelaColors.TextTertiary.copy(alpha = 0.55f), CircleShape)
+                                        .background(cueDotColor, CircleShape)
                                 )
                                 Box(
                                     modifier = Modifier
                                         .width(18.dp)
                                         .height(2.5.dp)
-                                        .background(VelaColors.TextTertiary.copy(alpha = 0.65f), RoundedCornerShape(2.dp))
+                                        .background(cueBarColor, RoundedCornerShape(2.dp))
                                 )
                                 Box(
                                     modifier = Modifier
                                         .size(3.dp)
-                                        .background(VelaColors.TextTertiary.copy(alpha = 0.55f), CircleShape)
+                                        .background(cueDotColor, CircleShape)
                                 )
                             }
                         }
@@ -645,10 +703,13 @@ fun BoxScope.SessionBottomDockBar(
                 is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.hostId, picked.displayId)
             }
         },
+        oneHandedCapsulePreset = oneHandedCapsulePreset,
+        onMissionControlTrigger = onMissionControlTrigger,
         modifier = Modifier.fillMaxSize()
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SessionCapsuleIconButton(
     icon: ImageVector,
@@ -656,8 +717,22 @@ internal fun SessionCapsuleIconButton(
     active: Boolean = false,
     buttonSize: Dp = 40.dp,
     iconSize: Dp = 20.dp,
+    accentRingColor: Color? = null,
+    badgeIcon: ImageVector? = null,
+    badgeColor: Color = VelaColors.WarningAmber,
+    onLongClickLabel: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val interactionModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick,
+            onLongClickLabel = onLongClickLabel
+        )
+    } else {
+        Modifier.clickable(onClick = onClick)
+    }
     Box(
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -665,22 +740,61 @@ internal fun SessionCapsuleIconButton(
                 this.contentDescription = contentDescription
                 role = Role.Button
             }
-            .clickable(onClick = onClick),
+            .then(interactionModifier),
         contentAlignment = Alignment.Center
     ) {
         Box(
-            modifier = Modifier
-                .size(buttonSize)
-                .clip(CircleShape)
-                .background(if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else Color.Transparent),
+            modifier = Modifier.size(buttonSize),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
-                modifier = Modifier.size(iconSize)
-            )
+            val circleBackground = when {
+                active -> VelaColors.AccentCyan.copy(alpha = 0.24f)
+                accentRingColor != null -> accentRingColor.copy(alpha = 0.14f)
+                else -> Color.Transparent
+            }
+            val circleBorder = if (!active && accentRingColor != null) {
+                Modifier.border(0.9.dp, accentRingColor.copy(alpha = 0.48f), CircleShape)
+            } else {
+                Modifier
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(circleBackground)
+                    .then(circleBorder),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = when {
+                        active -> VelaColors.AccentCyan
+                        accentRingColor != null -> VelaColors.TextPrimary.copy(alpha = 0.82f)
+                        else -> VelaColors.TextPrimary
+                    },
+                    modifier = Modifier.size(iconSize)
+                )
+            }
+            if (badgeIcon != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 1.dp, y = 1.dp)
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                        .border(1.dp, VelaColors.CardSurface, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = badgeIcon,
+                        contentDescription = null,
+                        tint = VelaColors.OnAccent,
+                        modifier = Modifier.size(8.5.dp)
+                    )
+                }
+            }
         }
     }
 }

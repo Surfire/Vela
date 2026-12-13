@@ -1,5 +1,9 @@
 package app.vela.android.ui
 
+import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GesturePreset
+import app.vela.android.input.ThreeFingerRole
+import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.SessionHostSummary
 import app.vela.android.session.SessionUiState
@@ -59,5 +63,51 @@ class SessionMoreSheetPolicyTest {
             "60Hz · 4:4:4 · 遥测开 · 主机光标",
             formatMoreSheetAdvancedSummary(customized, maxPanelRefreshHz = 120)
         )
+    }
+
+    @Test
+    fun gestureCheatSheetAdaptsToPresetRoleAndHostOs() {
+        val macNativeWorkspace = buildGestureCheatSheetItems(
+            TouchpadTuningConfig(
+                preset = GesturePreset.MAC_NATIVE,
+                threeFingerRole = ThreeFingerRole.WORKSPACE_GESTURES
+            ),
+            hostOs = "macos"
+        )
+        assertTrue(macNativeWorkspace.any { it.gesture.contains("三指") && it.action.contains("Mission Control") })
+        assertTrue(macNativeWorkspace.any { it.action.contains("⌘[") })
+
+        val macThreeFingerDrag = buildGestureCheatSheetItems(
+            TouchpadTuningConfig(
+                preset = GesturePreset.MAC_NATIVE,
+                threeFingerRole = ThreeFingerRole.THREE_FINGER_DRAG
+            ),
+            hostOs = "macos"
+        )
+        assertTrue(macThreeFingerDrag.any { it.action.contains("三指拖移") })
+        assertFalse(macThreeFingerDrag.any { it.action.contains("Mission Control") })
+
+        val winChordedPrecision = buildGestureCheatSheetItems(
+            TouchpadTuningConfig(
+                preset = GesturePreset.CHORDED_MODIFIER,
+                chordedSecondaryRole = ChordedSecondaryRole.PRECISION_DRAG
+            ),
+            hostOs = "windows"
+        )
+        assertTrue(winChordedPrecision.any { it.action.contains("精准拖移") })
+        assertTrue(winChordedPrecision.any { it.action.contains("Alt+←/→") })
+
+        val oneHanded = buildGestureCheatSheetItems(
+            TouchpadTuningConfig(
+                preset = GesturePreset.ONE_HANDED_CAPSULE,
+                twoFingerBackForwardEnabled = false
+            ),
+            hostOs = "windows"
+        )
+        assertTrue(oneHanded.any { it.gesture.contains("悬浮胶囊") && it.action.contains("任务视图") })
+        assertFalse(oneHanded.any { it.gesture.contains("双指横向快扫") })
+        assertEquals("Mac 原生多指", gesturePresetTitle(GesturePreset.MAC_NATIVE))
+        assertEquals("双手修饰锚点", gesturePresetTitle(GesturePreset.CHORDED_MODIFIER))
+        assertEquals("单手胶囊快扫", gesturePresetTitle(GesturePreset.ONE_HANDED_CAPSULE))
     }
 }

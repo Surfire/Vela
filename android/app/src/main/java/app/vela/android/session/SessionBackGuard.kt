@@ -12,6 +12,7 @@ object SessionBackGuard {
     enum class Action {
         DISMISS_WINDOWS_PASSWORD_DIALOG,
         DISMISS_SHORTCUT_EDITOR,
+        DISMISS_GESTURE_SETTINGS_SHEET,
         DISMISS_MORE_DRAWER,
         DISMISS_WINDOWS_DRAWER,
         DISMISS_VOICE_CAPSULE,
@@ -23,6 +24,7 @@ object SessionBackGuard {
     data class State(
         val showWindowsPasswordDialog: Boolean = false,
         val showShortcutEditorSheet: Boolean = false,
+        val showGestureSettingsSheet: Boolean = false,
         val showMoreSheet: Boolean = false,
         val showWindowsSheet: Boolean = false,
         val hasVoiceCapsule: Boolean = false,
@@ -34,6 +36,7 @@ object SessionBackGuard {
     fun decide(state: State, nowMs: Long, lastBackPressMs: Long): Action = when {
         state.showWindowsPasswordDialog -> Action.DISMISS_WINDOWS_PASSWORD_DIALOG
         state.showShortcutEditorSheet -> Action.DISMISS_SHORTCUT_EDITOR
+        state.showGestureSettingsSheet -> Action.DISMISS_GESTURE_SETTINGS_SHEET
         state.showMoreSheet -> Action.DISMISS_MORE_DRAWER
         state.showWindowsSheet -> Action.DISMISS_WINDOWS_DRAWER
         state.hasVoiceCapsule -> Action.DISMISS_VOICE_CAPSULE

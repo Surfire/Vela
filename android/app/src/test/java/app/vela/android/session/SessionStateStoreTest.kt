@@ -1,5 +1,9 @@
 package app.vela.android.session
 
+import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GesturePreset
+import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.service.KeepaliveHealthStatus
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -749,5 +753,73 @@ class SessionStateStoreTest {
         store.onDisconnected()
         assertEquals(0L, store.current.lastPongAtMs)
         assertEquals(0L, store.current.lastRemoteInputAtMs)
+    }
+
+    @Test
+    fun v07TouchpadConfigAutoImeLockGestureSheetRomConflictAndKeepaliveHealthTransitions() {
+        val store = SessionStateStore()
+        val initialConfig = TouchpadTuningConfig(
+            preset = GesturePreset.CHORDED_MODIFIER,
+            pointerSpeed = 1.4f,
+            scrollSpeed = 0.8f,
+            chordedSecondaryRole = ChordedSecondaryRole.PRECISION_DRAG
+        )
+        val initialKeepalive = KeepaliveHealthStatus(
+            notificationsGranted = false,
+            ignoringBatteryOptimizations = false,
+            fgsRunning = false
+        )
+
+        store.initialize(
+            hostName = "Mac Studio",
+            hostOs = "macos",
+            directTouchMode = false,
+            remoteAudioEnabled = true,
+            preferredRefreshHz = 0,
+            displayPlacement = "right",
+            clientCursorEnabled = true,
+            videoColorMode = "auto",
+            swapCtrlAndCmd = false,
+            sessionAutoAcceptFiles = false,
+            telemetryHudEnabled = false,
+            isPortrait = true,
+            touchpadConfig = initialConfig,
+            autoImeLocked = true,
+            keepaliveHealth = initialKeepalive
+        )
+
+        assertEquals(initialConfig, store.current.touchpadConfig)
+        assertTrue(store.current.autoImeLocked)
+        assertFalse(store.current.showGestureSettingsSheet)
+        assertFalse(store.current.threeFingerRomConflictDetected)
+        assertEquals(initialKeepalive, store.current.keepaliveHealth)
+
+        // setTouchpadConfig sanitizes speeds
+        store.setTouchpadConfig(initialConfig.copy(pointerSpeed = 4.5f, scrollSpeed = 0.1f))
+        assertEquals(TouchpadTuningConfig.MAX_SPEED, store.current.touchpadConfig.pointerSpeed, 0.001f)
+        assertEquals(TouchpadTuningConfig.MIN_SPEED, store.current.touchpadConfig.scrollSpeed, 0.001f)
+
+        // Auto-IME lock, gesture sheet, ROM conflict, and keepalive health mutators
+        store.setAutoImeLocked(false)
+        assertFalse(store.current.autoImeLocked)
+        store.setShowGestureSettingsSheet(true)
+        assertTrue(store.current.showGestureSettingsSheet)
+        store.setThreeFingerRomConflictDetected(true)
+        assertTrue(store.current.threeFingerRomConflictDetected)
+
+        val healthyKeepalive = KeepaliveHealthStatus(
+            notificationsGranted = true,
+            ignoringBatteryOptimizations = true,
+            fgsRunning = true
+        )
+        store.setKeepaliveHealth(healthyKeepalive)
+        assertTrue(store.current.keepaliveHealth.isOptimal)
+        assertEquals(healthyKeepalive, store.current.keepaliveHealth)
+
+        // Disconnect preserves user preferences (touchpadConfig, autoImeLocked, keepaliveHealth)
+        store.onDisconnected()
+        assertEquals(GesturePreset.CHORDED_MODIFIER, store.current.touchpadConfig.preset)
+        assertFalse(store.current.autoImeLocked)
+        assertEquals(healthyKeepalive, store.current.keepaliveHealth)
     }
 }
