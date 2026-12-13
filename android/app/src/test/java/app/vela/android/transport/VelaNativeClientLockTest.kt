@@ -32,6 +32,8 @@ class VelaNativeClientLockTest {
         var currentPathLabel: String? = "p2p-direct:node-abc"
         @Volatile
         var connectHook: (() -> Unit)? = null
+        @Volatile
+        var afterConnectedHook: ((Long, VelaNativeCallback) -> Unit)? = null
 
         override fun connect(
             endpoints: Array<String>,
@@ -45,6 +47,7 @@ class VelaNativeClientLockTest {
             val h = nextHandle.incrementAndGet()
             liveHandles.add(h)
             callback.onConnected("192.168.1.10:47890", "a".repeat(64))
+            afterConnectedHook?.invoke(h, callback)
             return h
         }
 
@@ -360,5 +363,117 @@ class VelaNativeClientLockTest {
         assertFalse(client.sendClientAudio(2, 40_000L, 48_000, 1, byteArrayOf(4, 5)))
         assertEquals(null, client.getCurrentPathLabel())
         assertEquals(0, bridge.useAfterFreeViolations.get())
+    }
+
+    @Test
+    fun connectExBuffersEarlyBackgroundCallbacksAndDeliversOnConnectedStrictlyFirst() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        val events = java.util.Collections.synchronizedList(ArrayList<String>())
+        val sendHelloOk = AtomicBoolean(false)
+
+        bridge.afterConnectedHook = { _, wrappedCb ->
+            // Simulate Rust Tokio ctrl_sess / media_sess firing BEFORE bridge.connect() returns `h`.
+            val earlyDone = CountDownLatch(1)
+            Thread {
+                wrappedCb.onControlJson("""{"HelloAck":{"display_width":1920,"display_height":1080}}""")
+                wrappedCb.onVideoFrame(1, 0, 100L, 1920, 1080, 2, 1, byteArrayOf(1, 2, 3))
+                wrappedCb.onDisconnected("auth rejected 401")
+                earlyDone.countDown()
+            }.start()
+            assertTrue(earlyDone.await(2, TimeUnit.SECONDS))
+        }
+
+        val recordingCallback = object : VelaNativeCallback {
+            override fun onConnected(remoteAddr: String, fingerprintHex: String) {
+                events.add("connected:$remoteAddr")
+                // Handle MUST already be committed so sendHello() succeeds inside onConnected.
+                sendHelloOk.set(client.sendHello("TestPhone", 1080, 2400, 2, portrait = true))
+            }
+            override fun onDisconnected(reason: String) {
+                events.add("disconnected:$reason")
+            }
+            override fun onError(error: String) {
+                events.add("error:$error")
+            }
+            override fun onControlJson(json: String) {
+                events.add("control:$json")
+            }
+            override fun onVideoFrame(
+                gopId: Int,
+                frameId: Int,
+                ptsUs: Long,
+                width: Int,
+                height: Int,
+                codec: Int,
+                flags: Int,
+                payload: ByteArray
+            ) {
+                events.add("video:$gopId:$frameId")
+            }
+            override fun onStillFrame(gopId: Int, frameId: Int, width: Int, height: Int, format: Int, payload: ByteArray) {}
+        }
+
+        assertTrue(client.connect(listOf("192.168.1.10:47890"), "", recordingCallback))
+        assertTrue("sendHello inside onConnected must observe committed handle", sendHelloOk.get())
+        assertEquals(
+            listOf(
+                "connected:192.168.1.10:47890",
+                """control:{"HelloAck":{"display_width":1920,"display_height":1080}}""",
+                "video:1:0",
+                "disconnected:auth rejected 401"
+            ),
+            events
+        )
+        client.disconnect()
+        assertEquals(0, bridge.liveCount())
+    }
+
+    @Test
+    fun closePermanentlyDuringInFlightConnectDropsAllBufferedCallbacksAndFreesHandle() {
+        val bridge = FakeNativeBridge()
+        val client = VelaNativeClient(bridge)
+        val enteredConnect = CountDownLatch(1)
+        val releaseConnect = CountDownLatch(1)
+        val deliveredEvents = AtomicInteger(0)
+
+        bridge.connectHook = {
+            enteredConnect.countDown()
+            releaseConnect.await(3, TimeUnit.SECONDS)
+        }
+        bridge.afterConnectedHook = { _, wrappedCb ->
+            wrappedCb.onControlJson("""{"HostCapabilities":{}}""")
+            wrappedCb.onDisconnected("closed")
+        }
+
+        val recordingCallback = object : VelaNativeCallback {
+            override fun onConnected(remoteAddr: String, fingerprintHex: String) { deliveredEvents.incrementAndGet() }
+            override fun onDisconnected(reason: String) { deliveredEvents.incrementAndGet() }
+            override fun onError(error: String) { deliveredEvents.incrementAndGet() }
+            override fun onControlJson(json: String) { deliveredEvents.incrementAndGet() }
+            override fun onVideoFrame(gopId: Int, frameId: Int, ptsUs: Long, width: Int, height: Int, codec: Int, flags: Int, payload: ByteArray) {
+                deliveredEvents.incrementAndGet()
+            }
+            override fun onStillFrame(gopId: Int, frameId: Int, width: Int, height: Int, format: Int, payload: ByteArray) {
+                deliveredEvents.incrementAndGet()
+            }
+        }
+
+        val connectResult = AtomicBoolean(true)
+        val t = Thread {
+            connectResult.set(client.connect(listOf("192.168.1.10:47890"), "", recordingCallback))
+        }
+        t.start()
+        assertTrue(enteredConnect.await(2, TimeUnit.SECONDS))
+
+        client.closePermanently()
+        releaseConnect.countDown()
+        t.join(3000L)
+
+        assertFalse("connectEx must return false when permanently closed mid-dial", connectResult.get())
+        assertEquals("Stale handle must be immediately freed", 0, bridge.liveCount())
+        assertEquals("All buffered callbacks on stale connect must be dropped", 0, deliveredEvents.get())
+        assertFalse("Subsequent connectEx after closePermanently must abort immediately", client.connect(listOf("192.168.1.10:47890"), "", recordingCallback))
+        assertEquals(0, bridge.liveCount())
     }
 }

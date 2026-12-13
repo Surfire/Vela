@@ -47,7 +47,7 @@ import app.vela.android.security.VelaCredentialVault
 import app.vela.android.transport.DiscoveredVelaHost
 import app.vela.android.transport.VelaMdnsBrowser
 import app.vela.android.transport.VelaPairingPayload
-import app.vela.android.transport.detectLanIpRefresh
+import app.vela.android.transport.resolveEphemeralMdnsLanHints
 import app.vela.android.ui.VelaBrandMark
 import app.vela.android.ui.VelaColors
 import app.vela.android.ui.VelaHaptics
@@ -79,7 +79,7 @@ class MainActivity : FragmentActivity() {
                     refreshNonce = previewRefreshNonce,
                     openQrRequestNonce = openQrRequestNonce,
                     loadPreviewForHost = { hostId -> loadPreviewSnapshot(hostId) },
-                    onConnectHost = { host ->
+                    onConnectHost = { host, ephemeralLanHints ->
                         VelaHostStore.selectHost(this, host.id)
                         val intent = Intent(this, SessionActivity::class.java).apply {
                             putExtra("host_id", host.id)
@@ -92,6 +92,12 @@ class MainActivity : FragmentActivity() {
                             putExtra("host_os", host.normalizedOs)
                             if (host.pairingToken.isNotBlank()) {
                                 putExtra("pairing_token", host.pairingToken.trim())
+                            }
+                            if (ephemeralLanHints.isNotEmpty()) {
+                                putStringArrayListExtra(
+                                    SessionActivity.EXTRA_EPHEMERAL_LAN_HINTS,
+                                    ArrayList(ephemeralLanHints)
+                                )
                             }
                         }
                         startActivity(intent)
@@ -141,13 +147,33 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+internal fun resolveVaultKeysForHostDeletion(
+    persistedHost: SavedVelaHost?,
+    formVaultKey: String
+): Set<String> = buildSet {
+    persistedHost?.let { host ->
+        add(
+            VelaCredentialVault.resolveHostKey(
+                fingerprint = host.fingerprint,
+                lanIp = host.lanIp,
+                remoteIp = host.remoteIp,
+                hostName = host.name
+            )
+        )
+    }
+    val cleanForm = formVaultKey.trim()
+    if (cleanForm.isNotEmpty()) {
+        add(cleanForm)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VelaHomeScreen(
     refreshNonce: Int,
     openQrRequestNonce: Int,
     loadPreviewForHost: (String?) -> ImageBitmap?,
-    onConnectHost: (SavedVelaHost) -> Unit
+    onConnectHost: (SavedVelaHost, List<String>) -> Unit
 ) {
     val context = LocalContext.current
     val hostView = LocalView.current
@@ -208,36 +234,18 @@ private fun VelaHomeScreen(
         }
     }
 
-    // Silently refresh LAN IP & OS metadata for ANY saved host discovered on LAN by matching fingerprint or IP
-    LaunchedEffect(discoveredHosts, savedHosts) {
-        var latest = hostSnapshot
-        var changed = false
-        for (saved in latest.hosts) {
-            val ipRefresh = detectLanIpRefresh(
-                savedFingerprint = saved.fingerprint,
-                currentLanIp = saved.lanIp,
-                discoveredHosts = discoveredHosts
-            )
-            val matchedDisc = ipRefresh ?: discoveredHosts.firstOrNull { disc ->
-                disc.matchesSavedFingerprint(saved.fingerprint) ||
-                    (disc.lanIp.isNotBlank() && disc.lanIp == saved.lanIp && disc.port == saved.port)
-            }
-            val newLan = ipRefresh?.lanIp
-            val newOs = matchedDisc?.hostOs
-                ?.takeIf { it.isNotBlank() && !it.equals(saved.hostOs, ignoreCase = true) }
-            if (newLan != null || newOs != null) {
-                latest = VelaHostStore.updateHostMetadata(
-                    context = context,
-                    hostId = saved.id,
-                    lanIp = newLan,
-                    hostOs = newOs
-                )
-                changed = true
-            }
-        }
-        if (changed) {
-            hostSnapshot = latest
-        }
+    // Security invariant: unauthenticated LAN mDNS broadcasts (even with `fullfp`) MUST NEVER
+    // overwrite persisted `SavedVelaHost.lanIp` or `hostOs`. Instead, matching mDNS IPs are
+    // supplied purely as ephemeral Happy Eyeballs QUIC dial hints at connect time, and the
+    // verified LAN IP is persisted ONLY post-mTLS inside `SessionActivity.onSlotConnected`.
+    fun connectSavedHost(host: SavedVelaHost) {
+        val hints = resolveEphemeralMdnsLanHints(
+            savedFingerprint = host.fingerprint,
+            currentLanIp = host.lanIp,
+            port = host.port,
+            discoveredHosts = discoveredHosts
+        )
+        onConnectHost(host, hints)
     }
 
     // Unpaired LAN computers discovered via mDNS (shown even when 1+ hosts are already paired!)
@@ -436,7 +444,7 @@ private fun VelaHomeScreen(
         if (autoConnect) {
             showQrScanner = false
             showConfigSheet = false
-            onConnectHost(saved)
+            connectSavedHost(saved)
         }
     }
 
@@ -479,7 +487,7 @@ private fun VelaHomeScreen(
         val target = selectedHost
         if (target != null && target.hasAnyEndpoint) {
             VelaHaptics.confirm(hostView)
-            onConnectHost(target)
+            connectSavedHost(target)
         } else {
             showQrScanner = true
         }
@@ -579,7 +587,7 @@ private fun VelaHomeScreen(
                     onPastePairingClick = {
                         VelaHaptics.tick(hostView)
                         if (pastePairingFromClipboard()) {
-                            selectedHost?.let(onConnectHost)
+                            selectedHost?.let(::connectSavedHost)
                         } else {
                             openAddHostSheet(expandManualForm = false)
                         }
@@ -918,7 +926,12 @@ private fun VelaHomeScreen(
                         if (hasSavedBiometric) {
                             TextButton(
                                 onClick = {
-                                    VelaCredentialVault.clearCredential(context, vaultHostKey)
+                                    val persistedHost = editingHostId?.let { id ->
+                                        hostSnapshot.hosts.firstOrNull { it.id == id }
+                                    }
+                                    for (key in resolveVaultKeysForHostDeletion(persistedHost, vaultHostKey)) {
+                                        VelaCredentialVault.clearCredential(context, key)
+                                    }
                                     hasSavedBiometric = false
                                     sheetFeedback = "已清除已保存的解锁密码" to false
                                 },
@@ -930,7 +943,10 @@ private fun VelaHomeScreen(
                         editingHostId?.let { idToDelete ->
                             TextButton(
                                 onClick = {
-                                    VelaCredentialVault.clearCredential(context, vaultHostKey)
+                                    val persistedHost = hostSnapshot.hosts.firstOrNull { it.id == idToDelete }
+                                    for (key in resolveVaultKeysForHostDeletion(persistedHost, vaultHostKey)) {
+                                        VelaCredentialVault.clearCredential(context, key)
+                                    }
                                     hostSnapshot = VelaHostStore.deleteHost(context, idToDelete)
                                     showConfigSheet = false
                                 },
@@ -993,7 +1009,7 @@ private fun VelaHomeScreen(
                                 )
                                 hostSnapshot = updated
                                 showConfigSheet = false
-                                onConnectHost(saved)
+                                connectSavedHost(saved)
                             } else {
                                 sheetFeedback = "请至少填写局域网 IP、远程 IP 或 P2P 节点 ID" to true
                             }

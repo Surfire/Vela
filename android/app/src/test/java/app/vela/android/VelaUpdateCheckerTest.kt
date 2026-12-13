@@ -378,4 +378,196 @@ class VelaUpdateCheckerTest {
         assertFalse(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, ""))
         assertFalse(app.vela.android.transport.VelaFileTransferUtils.verifyIncomingFileSha256(goodSha, "b".repeat(64)))
     }
+
+    @Test
+    fun rejectsPercentEncodedTraversalAndNonCanonicalLoopbackMirrors() {
+        // Percent-encoded path traversal must be rejected across ALL validators
+        val traversalReleaseUrls = listOf(
+            "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/x.apk",
+            "https://github.com/Surfire/Vela/releases/%2E%2E/%2E%2E/EvilOrg/Repo/releases/download/v1/x.apk",
+            "https://github.com/Surfire/Vela/releases/download/v1%2f..%2f..%2fevil.apk",
+            "https://github.com/Surfire/Vela/releases/../../EvilOrg/Repo/releases/download/v1/x.apk",
+            "https://github.com/EvilOrg/Repo/releases/download/v1/x.apk"
+        )
+        for (url in traversalReleaseUrls) {
+            assertFalse("isOfficialGitHubReleaseUrl must reject $url", VelaUpdateChecker.isOfficialGitHubReleaseUrl(url))
+            assertFalse("isAllowedDownloadUrl must reject $url", VelaUpdateChecker.isAllowedDownloadUrl(url))
+        }
+
+        assertFalse(
+            VelaUpdateChecker.isAllowedCdnFeedUrl(
+                "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/%2e%2e/%2e%2e/Evil/Repo/android-stable.json"
+            )
+        )
+        assertFalse(
+            VelaUpdateChecker.isOfficialGitHubRawFeedUrl(
+                "https://raw.githubusercontent.com/Surfire/Vela/update-feed/%2e%2e/evil.json"
+            )
+        )
+
+        val badMirrors = listOf(
+            "https://127.0.0.1./",
+            "https://localhost./",
+            "https://sub.localhost/",
+            "https://sub.localhost./",
+            "https://127.1/",
+            "https://0x7f.0.0.1/",
+            "https://0177.0.0.1/",
+            "https://2130706433/",
+            "https://gh-proxy.org/%2e%2e/",
+            "https://gh-proxy.org./"
+        )
+        for (mirror in badMirrors) {
+            assertNull("validateMirrorPrefix must reject $mirror", VelaUpdateChecker.validateMirrorPrefix(mirror))
+        }
+    }
+
+    @Test
+    fun tier1EnforcesFailClosedEd25519OfficialUrlAndFailsOverOnlyOnTransportOrMissingSig() {
+        val sha = "a".repeat(64)
+        val validManifestJson = """
+            {
+              "version": "0.9.0",
+              "version_code": 99,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk",
+              "sha256": "$sha",
+              "notes": "Signed release",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val nonOfficialUrlManifestJson = """
+            {
+              "version": "0.9.0",
+              "version_code": 99,
+              "url": "https://objects.githubusercontent.com/arbitrary-repo/evil.apk",
+              "sha256": "$sha",
+              "notes": "Non-official release URL",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        // 1. Tier-1 rejects non-official release.url with SecurityException (never bypassed via mirrors)
+        val nonOfficialFetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+            when (url) {
+                VelaUpdateChecker.STABLE_MANIFEST_URL -> nonOfficialUrlManifestJson
+                else -> null
+            }
+        }
+        val nonOfficialResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = nonOfficialFetcher,
+                nativeVerifier = { _, _, _ -> true }
+            )
+        }
+        assertTrue(nonOfficialResult.isFailure)
+        assertTrue(nonOfficialResult.exceptionOrNull() is SecurityException)
+
+        // 2. Tier-1 rejects missing .sig (404) when pinnedManifestPublicKey is set -> fails over to signed Tier-2 CDN
+        val cdnBase = VelaUpdateChecker.UPDATE_FEED_CDN_BASES.first()
+        var cdnAttempted = false
+        val missingSigFailoverFetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+            when (url) {
+                VelaUpdateChecker.STABLE_MANIFEST_URL -> validManifestJson
+                "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> null // 404
+                "${cdnBase}android-stable.json" -> {
+                    cdnAttempted = true
+                    validManifestJson
+                }
+                "${cdnBase}android-stable.json.sig" -> "valid-cdn-sig".toByteArray(Charsets.UTF_8)
+                else -> null
+            }
+        }
+        val failoverResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = missingSigFailoverFetcher,
+                nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "valid-cdn-sig" }
+            )
+        }
+        assertTrue("Missing Tier-1 .sig must fail over to signed Tier-2 CDN", cdnAttempted)
+        assertTrue(failoverResult.isSuccess)
+        assertEquals("0.9.0", failoverResult.getOrNull()?.version)
+
+        // 3. Tier-1 .sig timeout without Tier-2/3 availability MUST fail (never accept unsigned!)
+        val timeoutOnlyFetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+            when (url) {
+                VelaUpdateChecker.STABLE_MANIFEST_URL -> validManifestJson
+                "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> throw java.io.IOException("timeout")
+                else -> null
+            }
+        }
+        val timeoutResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = timeoutOnlyFetcher,
+                nativeVerifier = { _, _, _ -> true }
+            )
+        }
+        assertTrue("Unsigned Tier-1 manifest must NEVER be accepted when .sig times out", timeoutResult.isFailure)
+
+        // 4. Tier-1 .sig redirect SecurityException MUST NOT fall back to CDN/mirrors
+        var cdnCalledAfterSecErr = false
+        val redirectViolationFetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+            when (url) {
+                VelaUpdateChecker.STABLE_MANIFEST_URL -> validManifestJson
+                "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> throw SecurityException("disallowed redirect")
+                "${cdnBase}android-stable.json" -> {
+                    cdnCalledAfterSecErr = true
+                    validManifestJson
+                }
+                "${cdnBase}android-stable.json.sig" -> "valid-cdn-sig".toByteArray(Charsets.UTF_8)
+                else -> null
+            }
+        }
+        val secErrResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = redirectViolationFetcher,
+                nativeVerifier = { _, _, _ -> true }
+            )
+        }
+        assertTrue(secErrResult.isFailure)
+        assertTrue(secErrResult.exceptionOrNull() is SecurityException)
+        assertFalse("SecurityException on .sig redirect must fail closed without CDN fallback", cdnCalledAfterSecErr)
+
+        // 5. Tier-1 invalid Ed25519 signature MUST fail closed with SecurityException (never fall back)
+        val invalidSigFetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+            when (url) {
+                VelaUpdateChecker.STABLE_MANIFEST_URL -> validManifestJson
+                "${VelaUpdateChecker.STABLE_MANIFEST_URL}.sig" -> "bad-sig".toByteArray(Charsets.UTF_8)
+                "${cdnBase}android-stable.json" -> {
+                    cdnCalledAfterSecErr = true
+                    validManifestJson
+                }
+                else -> null
+            }
+        }
+        val invalidSigResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = invalidSigFetcher,
+                nativeVerifier = { _, _, _ -> false }
+            )
+        }
+        assertTrue(invalidSigResult.isFailure)
+        assertTrue(invalidSigResult.exceptionOrNull() is SecurityException)
+        assertFalse(cdnCalledAfterSecErr)
+    }
 }

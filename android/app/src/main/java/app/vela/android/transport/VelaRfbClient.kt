@@ -203,11 +203,74 @@ class VelaRfbClient internal constructor(
             check(nativeLoaded)
         }
 
-        fun buildRfbEndpoints(lanIp: String, remoteIp: String, port: Int = 5900): List<String> = buildList {
-            val lan = lanIp.trim()
-            val remote = remoteIp.trim()
-            if (lan.isNotEmpty()) add("$lan:$port")
-            if (remote.isNotEmpty() && remote != lan) add("$remote:$port")
+        /**
+         * Extracts the verified peer IP address from an mTLS-authenticated `connectedAddr`
+         * (e.g. `"192.168.1.42:47890"` or `"[fe80::1]:47890"`). Returns `null` for relay/P2P
+         * labels (`p2p:*`), USB loopback (`usb:*`, `127.*`, `::1`), or malformed strings.
+         */
+        fun extractVerifiedDirectIp(connectedAddr: String): String? {
+            val trimmed = connectedAddr.trim()
+            if (trimmed.isEmpty()) return null
+            val lower = trimmed.lowercase()
+            if (lower.startsWith("p2p:") || lower.startsWith("p2p-") || lower.startsWith("usb:") || lower.startsWith("iroh:")) {
+                return null
+            }
+            val rawHost = when {
+                trimmed.startsWith("[") -> {
+                    val close = trimmed.indexOf(']')
+                    if (close <= 1) return null
+                    trimmed.substring(1, close)
+                }
+                else -> {
+                    val firstColon = trimmed.indexOf(':')
+                    val lastColon = trimmed.lastIndexOf(':')
+                    if (firstColon > 0 && firstColon == lastColon) {
+                        trimmed.substring(0, firstColon)
+                    } else {
+                        trimmed
+                    }
+                }
+            }.substringBefore('%').trim()
+            if (rawHost.isEmpty() || rawHost.any { it.isWhitespace() }) return null
+            if (rawHost.startsWith("127.") || rawHost == "::1" || rawHost.equals("localhost", ignoreCase = true)) {
+                return null
+            }
+            return rawHost
+        }
+
+        private fun formatHostPort(ip: String, port: Int): String =
+            if (ip.contains(':') && !ip.startsWith("[")) "[$ip]:$port" else "$ip:$port"
+
+        /**
+         * Builds RFB `:5900` dial candidates.
+         *
+         * When [verifiedConnectedAddr] carries an mTLS-authenticated peer IP, it is prioritized
+         * strictly first, followed by the Tailscale/remote IP ([remoteIp]), and finally the
+         * persisted LAN IP ([lanIp]) as fallback.
+         */
+        fun buildRfbEndpoints(
+            lanIp: String,
+            remoteIp: String,
+            port: Int = 5900,
+            verifiedConnectedAddr: String = ""
+        ): List<String> = buildList {
+            val seen = HashSet<String>()
+            fun addIp(raw: String) {
+                val clean = raw.trim()
+                if (clean.isEmpty()) return
+                val ep = formatHostPort(clean, port)
+                if (seen.add(ep)) add(ep)
+            }
+
+            val verifiedIp = extractVerifiedDirectIp(verifiedConnectedAddr)
+            if (verifiedIp != null) {
+                addIp(verifiedIp)
+                addIp(remoteIp)
+                addIp(lanIp)
+            } else {
+                addIp(lanIp)
+                addIp(remoteIp)
+            }
         }
 
         fun charToKeysym(ch: Char): Int? = when {

@@ -22,6 +22,40 @@ class VelaRfbClientTest {
     }
 
     @Test
+    fun buildRfbEndpointsPrioritizesMtlsVerifiedConnectedAddrThenTailscaleThenSavedLan() {
+        assertEquals(
+            listOf("192.168.1.88:5900", "100.64.10.20:5900", "192.168.1.10:5900"),
+            VelaRfbClient.buildRfbEndpoints(
+                lanIp = "192.168.1.10",
+                remoteIp = "100.64.10.20",
+                verifiedConnectedAddr = "192.168.1.88:47890"
+            )
+        )
+        // Deduplicates when verified peer IS the Tailscale IP
+        assertEquals(
+            listOf("100.64.10.20:5900", "192.168.1.10:5900"),
+            VelaRfbClient.buildRfbEndpoints(
+                lanIp = "192.168.1.10",
+                remoteIp = "100.64.10.20",
+                verifiedConnectedAddr = "100.64.10.20:47890"
+            )
+        )
+        // Ignores P2P labels and USB loopback as direct RFB targets
+        assertNull(VelaRfbClient.extractVerifiedDirectIp("p2p:direct:node-123"))
+        assertNull(VelaRfbClient.extractVerifiedDirectIp("p2p:relay:node-123"))
+        assertNull(VelaRfbClient.extractVerifiedDirectIp("127.0.0.1:47890"))
+        assertNull(VelaRfbClient.extractVerifiedDirectIp("[::1]:47890"))
+        assertEquals(
+            listOf("192.168.1.10:5900", "100.64.10.20:5900"),
+            VelaRfbClient.buildRfbEndpoints(
+                lanIp = "192.168.1.10",
+                remoteIp = "100.64.10.20",
+                verifiedConnectedAddr = "p2p:direct:node-123"
+            )
+        )
+    }
+
+    @Test
     fun charToKeysymMapsAsciiControlAndUnicodeCleanly() {
         assertEquals('A'.code, VelaRfbClient.charToKeysym('A'))
         assertEquals('!'.code, VelaRfbClient.charToKeysym('!'))

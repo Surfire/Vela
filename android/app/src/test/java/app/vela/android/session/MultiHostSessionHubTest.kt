@@ -474,6 +474,188 @@ class MultiHostSessionHubTest {
         assertTrue(macTr.events.contains("orientation:landscape:2800x1260@3x"))
     }
 
+    @Test
+    fun standbyDisconnectResetsV06ControlsAndConnectedAddrSoReconnectEmitsNoPreHelloVideoControl() {
+        val (hub, transports) = createHub()
+        val surface = "surface-main"
+
+        hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "virtual"))
+
+        hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = false)
+        hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
+        assertTrue(hub.getSlot("win-1")!!.supportsV06Controls)
+        assertEquals("192.168.1.20:47890", hub.getSlot("win-1")!!.connectedAddr)
+
+        // Disconnect standby slot -> MUST reset supportsV06Controls and clear connectedAddr
+        hub.onSlotDisconnected("win-1", authRejected = false, statusText = "连接已断开")
+        val winSlot = hub.getSlot("win-1")!!
+        assertFalse("onSlotDisconnected must reset supportsV06Controls", winSlot.supportsV06Controls)
+        assertEquals("onSlotDisconnected must clear connectedAddr", "", winSlot.connectedAddr)
+
+        // Standby reconnect: onSlotConnected runs BEFORE sendHello -> MUST emit ZERO VideoStreamControl frames!
+        transports["win-1"]!!.events.clear()
+        hub.onSlotConnected("win-1", "192.168.1.21:47890", "已自动重连", currentSurface = surface)
+        assertFalse(
+            "Standby reconnect must NOT emit VideoStreamControl before Hello",
+            transports["win-1"]!!.events.any { it.startsWith("video_paused:") }
+        )
+
+        // Once HostDisplaysUpdate arrives post-Hello, standby video is paused cleanly
+        val displaysRes = hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
+        assertTrue(displaysRes!!.pausedForStandby)
+        assertTrue(transports["win-1"]!!.events.contains("video_paused:true"))
+    }
+
+    @Test
+    fun concurrentSlotMutationsAndStandbyPingsOrSurfaceDetachesNeverThrow() {
+        val hub = MultiHostSessionHub<String>(
+            isSurfaceValid = { it.isNotBlank() },
+            transportFactory = { FakeTransport() to null }
+        )
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+        val mutatorsDone = java.util.concurrent.CountDownLatch(2)
+        val done = java.util.concurrent.CountDownLatch(6)
+
+        // Mutator threads: openOrGetSlot, onSlotConnected, switchToHost, onSlotDisconnected, closeSlot
+        repeat(2) { workerIdx ->
+            pool.execute {
+                try {
+                    val hostIds = listOf("h-1", "h-2", "h-3", "h-4")
+                    repeat(200) { iter ->
+                        val id = hostIds[(iter + workerIdx) % hostIds.size]
+                        hub.openOrGetSlot(HostSessionSpec(id, "Host $id", "macos"), makeActive = iter % 2 == 0)
+                        hub.onSlotConnected(id, "192.168.1.${10 + iter % 20}:47890", "ok", currentSurface = "surf")
+                        hub.switchToHost(hostIds[(iter + 1) % hostIds.size], currentSurface = "surf")
+                        if (iter % 5 == 0) {
+                            hub.onSlotDisconnected(id)
+                        }
+                        if (iter % 11 == 0) {
+                            hub.closeSlot(id, currentSurface = "surf")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                } finally {
+                    mutatorsDone.countDown()
+                    done.countDown()
+                }
+            }
+        }
+
+        // Background IO readers: sendStandbyKeepalivePings & buildHostSummaries
+        repeat(2) {
+            pool.execute {
+                try {
+                    while (!stop.get()) {
+                        hub.sendStandbyKeepalivePings(System.nanoTime() / 1000L)
+                        hub.buildHostSummaries(emptyList())
+                        hub.hasAnyConnectedOrReconnectingSlot()
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                } finally {
+                    done.countDown()
+                }
+            }
+        }
+
+        // Tokio-like surface detach & thumbnail queries
+        repeat(2) {
+            pool.execute {
+                try {
+                    while (!stop.get()) {
+                        hub.detachAllSurfaces()
+                        hub.requestDisplayThumbnailsFromAllV06Slots(nowMs = System.currentTimeMillis())
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                } finally {
+                    done.countDown()
+                }
+            }
+        }
+
+        assertTrue(mutatorsDone.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        stop.set(true)
+        assertTrue(done.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        pool.shutdownNow()
+        assertTrue("Zero concurrency exceptions permitted, got: $errors", errors.isEmpty())
+    }
+
+    @Test
+    fun foregroundServiceLifecycleStopsOnAuthRejectionOrReconnectExhaustionAndSkipsBackgroundStart() {
+        val (hub, _) = createHub()
+        hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接")
+        assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
+
+        // Backgrounded Activity without running FGS MUST skip startForegroundService
+        assertEquals(
+            VelaSessionService.ForegroundServiceAction.SKIP_BACKGROUND,
+            VelaSessionService.decideForegroundServiceAction(
+                hasConnectedOrReconnectingSlot = hub.hasAnyConnectedOrReconnectingSlot(),
+                intentionalDisconnect = false,
+                activityDestroyedOrFinishing = false,
+                isForegroundEligible = false,
+                serviceAlreadyRunning = false
+            )
+        )
+
+        // Reconciling in onResume() (foreground-eligible) starts/updates FGS
+        assertEquals(
+            VelaSessionService.ForegroundServiceAction.START_OR_UPDATE,
+            VelaSessionService.decideForegroundServiceAction(
+                hasConnectedOrReconnectingSlot = hub.hasAnyConnectedOrReconnectingSlot(),
+                intentionalDisconnect = false,
+                activityDestroyedOrFinishing = false,
+                isForegroundEligible = true,
+                serviceAlreadyRunning = false
+            )
+        )
+
+        // Auth rejection disconnects the only slot -> zero connected/reconnecting -> MUST stop FGS & clear connectedAddr
+        hub.onSlotDisconnected("mac-1", authRejected = true, statusText = "配对验证失败")
+        assertEquals("", hub.getSlot("mac-1")!!.connectedAddr)
+        assertFalse(hub.hasAnyConnectedOrReconnectingSlot())
+        assertEquals(
+            VelaSessionService.ForegroundServiceAction.STOP,
+            VelaSessionService.decideForegroundServiceAction(
+                hasConnectedOrReconnectingSlot = hub.hasAnyConnectedOrReconnectingSlot(),
+                intentionalDisconnect = false,
+                activityDestroyedOrFinishing = false,
+                isForegroundEligible = true,
+                serviceAlreadyRunning = true
+            )
+        )
+
+        // Reconnect exhaustion also leaves zero connected/reconnecting -> MUST stop FGS
+        hub.getSlot("mac-1")!!.status = HostSlotStatus.RECONNECTING
+        assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
+        hub.getSlot("mac-1")!!.status = HostSlotStatus.DISCONNECTED
+        hub.getSlot("mac-1")!!.reconnectExhausted = true
+        assertFalse(hub.hasAnyConnectedOrReconnectingSlot())
+        assertEquals(
+            VelaSessionService.ForegroundServiceAction.STOP,
+            VelaSessionService.decideForegroundServiceAction(
+                hasConnectedOrReconnectingSlot = hub.hasAnyConnectedOrReconnectingSlot(),
+                intentionalDisconnect = false,
+                activityDestroyedOrFinishing = false,
+                isForegroundEligible = true,
+                serviceAlreadyRunning = true
+            )
+        )
+
+        // Locked warm-standby Mac reconciles showRfbUnlockUi = true on switch
+        assertTrue(app.vela.android.shouldShowRfbUnlockUiForSlot("macos", remoteLocked = true, screenSharingAvailable = true))
+        assertFalse(app.vela.android.shouldShowRfbUnlockUiForSlot("macos", remoteLocked = false, screenSharingAvailable = true))
+        assertFalse(app.vela.android.shouldShowRfbUnlockUiForSlot("windows", remoteLocked = true, screenSharingAvailable = true))
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
         override fun getAll(): MutableMap<String, *> = HashMap(data)

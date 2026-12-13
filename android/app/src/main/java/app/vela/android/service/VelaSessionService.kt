@@ -31,7 +31,7 @@ class VelaSessionService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopForegroundSafely()
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_DISCONNECT_REQUEST -> {
@@ -39,14 +39,14 @@ class VelaSessionService : Service() {
                     Intent(ACTION_DISCONNECT_REQUEST).setPackage(packageName)
                 )
                 stopForegroundSafely()
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             else -> {
                 val remoteAddr = intent?.getStringExtra(EXTRA_REMOTE_ADDR).orEmpty()
                 val hostName = intent?.getStringExtra(EXTRA_HOST_NAME).orEmpty()
                 val standbyCount = intent?.getIntExtra(EXTRA_STANDBY_COUNT, 0)?.coerceAtLeast(0) ?: 0
-                startSessionForeground(remoteAddr, hostName, standbyCount)
+                startSessionForeground(remoteAddr, hostName, standbyCount, startId)
                 return START_NOT_STICKY
             }
         }
@@ -59,6 +59,7 @@ class VelaSessionService : Service() {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onTimeout(startId: Int) {
         Log.w(TAG, "Foreground service timeout reached (startId=$startId); releasing FGS cleanly")
+        notifyTimeoutReached()
         stopForegroundSafely()
         stopSelf(startId)
     }
@@ -68,8 +69,16 @@ class VelaSessionService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); releasing FGS cleanly")
+        notifyTimeoutReached()
         stopForegroundSafely()
         stopSelf(startId)
+    }
+
+    private fun notifyTimeoutReached() {
+        try {
+            sendBroadcast(Intent(ACTION_SERVICE_TIMEOUT).setPackage(packageName))
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -88,7 +97,12 @@ class VelaSessionService : Service() {
         super.onDestroy()
     }
 
-    private fun startSessionForeground(remoteAddr: String, hostName: String, standbyCount: Int) {
+    private fun startSessionForeground(
+        remoteAddr: String,
+        hostName: String,
+        standbyCount: Int,
+        startId: Int
+    ) {
         ensureNotificationChannel()
 
         val resumeIntent = Intent(this, SessionActivity::class.java).apply {
@@ -137,9 +151,11 @@ class VelaSessionService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
+            isRunning = true
         } catch (t: Throwable) {
+            isRunning = false
             Log.w(TAG, "Unable to enter foreground for session service: ${t.message}")
-            stopSelf()
+            stopSelf(startId)
         }
     }
 
@@ -160,10 +176,17 @@ class VelaSessionService : Service() {
     }
 
     private fun stopForegroundSafely() {
+        isRunning = false
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
         }
+    }
+
+    enum class ForegroundServiceAction {
+        START_OR_UPDATE,
+        STOP,
+        SKIP_BACKGROUND
     }
 
     companion object {
@@ -173,12 +196,41 @@ class VelaSessionService : Service() {
         const val ACTION_START = "app.vela.android.action.SESSION_START"
         const val ACTION_STOP = "app.vela.android.action.SESSION_STOP"
         const val ACTION_DISCONNECT_REQUEST = "app.vela.android.action.SESSION_DISCONNECT_REQUEST"
+        const val ACTION_SERVICE_TIMEOUT = "app.vela.android.action.SESSION_SERVICE_TIMEOUT"
         const val EXTRA_REMOTE_ADDR = "remote_addr"
         const val EXTRA_HOST_NAME = "host_name"
         const val EXTRA_STANDBY_COUNT = "standby_count"
 
         private const val REQ_RESUME = 2001
         private const val REQ_DISCONNECT = 2002
+
+        @Volatile
+        var isRunning: Boolean = false
+            internal set
+
+        /**
+         * Pure JVM-testable Android 12-16 ForegroundService lifecycle policy:
+         * - Stops the service whenever zero slots are connected or actively reconnecting
+         *   (e.g. auth rejected, reconnect exhausted, or intentional disconnect).
+         * - Skips `startForegroundService` when the Activity is not foreground-eligible
+         *   (`!lifecycle.currentState.isAtLeast(STARTED)`) unless the FGS is already running
+         *   (reconciled in `SessionActivity.onResume()`).
+         */
+        fun decideForegroundServiceAction(
+            hasConnectedOrReconnectingSlot: Boolean,
+            intentionalDisconnect: Boolean,
+            activityDestroyedOrFinishing: Boolean,
+            isForegroundEligible: Boolean,
+            serviceAlreadyRunning: Boolean = isRunning
+        ): ForegroundServiceAction {
+            if (intentionalDisconnect || activityDestroyedOrFinishing || !hasConnectedOrReconnectingSlot) {
+                return ForegroundServiceAction.STOP
+            }
+            if (!isForegroundEligible && !serviceAlreadyRunning) {
+                return ForegroundServiceAction.SKIP_BACKGROUND
+            }
+            return ForegroundServiceAction.START_OR_UPDATE
+        }
 
         internal fun formatNotificationContentText(
             hostName: String,
@@ -218,6 +270,7 @@ class VelaSessionService : Service() {
         }
 
         fun stop(context: Context) {
+            isRunning = false
             try {
                 context.stopService(Intent(context, VelaSessionService::class.java))
             } catch (_: Throwable) {

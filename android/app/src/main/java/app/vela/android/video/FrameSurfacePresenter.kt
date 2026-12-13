@@ -14,8 +14,10 @@ import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
 import android.widget.ImageView
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -403,6 +405,105 @@ internal class VideoDecodeRouteState<S : Any> {
         val surf = activeSurface?.takeIf(isSurfaceValid)
         return VideoFallbackAction(shouldDetachNdk = true, surfaceToReattachToKotlin = surf)
     }
+
+    /**
+     * Atomically transitions [ndkActive] across a host switch so Tokio `onSlotVideoFrame`
+     * callbacks cannot observe an intermediate `ndkActive == false` window while the incoming
+     * slot has already attached the NDK surface and resumed video.
+     */
+    @Synchronized
+    fun <R> withHostSwitchTransition(
+        surface: S?,
+        isSurfaceValid: (S) -> Boolean,
+        performSwitch: () -> Pair<R, Boolean>
+    ): R {
+        ndkActive = false
+        val (result, attachedNdk) = performSwitch()
+        if (surface != null && isSurfaceValid(surface)) {
+            activeSurface = surface
+            ndkActive = attachedNdk
+        } else {
+            ndkActive = false
+        }
+        return result
+    }
+}
+
+/**
+ * Pure JVM-testable synchronous worker-thread drain helper used by [FrameSurfacePresenter] to
+ * guarantee `MediaCodec.stop()/release()` finishes before `surfaceDestroyed()` returns or NDK
+ * `AMediaCodec` claims the same `Surface` BufferQueue (avoiding `-EBUSY` and self-deadlock).
+ */
+internal class SynchronousDrainExecutor(
+    private val isOnWorkerThread: () -> Boolean,
+    private val postWork: (Runnable) -> Boolean
+) {
+    fun runSync(timeoutMs: Long = 500L, block: () -> Unit): Boolean {
+        if (isOnWorkerThread()) {
+            block()
+            return true
+        }
+        val latch = CountDownLatch(1)
+        val posted = postWork(
+            Runnable {
+                try {
+                    block()
+                } finally {
+                    latch.countDown()
+                }
+            }
+        )
+        if (!posted) return false
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+}
+
+/**
+ * Pure JVM-testable MediaCodec create -> configure -> start helper guaranteeing the newly created
+ * decoder instance is ALWAYS released if every `configure()` attempt or `start()` throws.
+ */
+internal inline fun <T> configureAndStartCodecWithCleanup(
+    create: () -> T,
+    attemptCount: Int = 3,
+    configureAttempt: (T, attemptIndex: Int) -> Boolean,
+    start: (T) -> Unit,
+    release: (T) -> Unit
+): T? {
+    val mc = try {
+        create()
+    } catch (_: Throwable) {
+        return null
+    }
+    return try {
+        var configured = false
+        var lastErr: Throwable? = null
+        for (attempt in 0 until attemptCount) {
+            try {
+                if (configureAttempt(mc, attempt)) {
+                    configured = true
+                    break
+                }
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        if (!configured) {
+            throw lastErr ?: IllegalStateException("MediaCodec configure failed")
+        }
+        start(mc)
+        mc
+    } catch (_: Throwable) {
+        try {
+            release(mc)
+        } catch (_: Throwable) {
+        }
+        null
+    }
 }
 
 /**
@@ -473,11 +574,16 @@ class FrameSurfacePresenter(
     companion object {
         private const val PREVIEW_SNAPSHOT_INTERVAL_MS = 15_000L
         private const val PREVIEW_SNAPSHOT_MAX_WIDTH = 480
+        internal const val SURFACE_DRAIN_TIMEOUT_MS = 500L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeThread = HandlerThread("vela-decode").apply { start() }
     private val decodeHandler = Handler(decodeThread.looper)
+    private val decodeSyncExecutor = SynchronousDrainExecutor(
+        isOnWorkerThread = { Looper.myLooper() === decodeThread.looper },
+        postWork = { runnable -> decodeHandler.post(runnable) }
+    )
     private val previewCopyThread = HandlerThread("vela-preview-copy", android.os.Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
     private val previewCopyHandler = Handler(previewCopyThread.looper)
     private val stillExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -493,6 +599,7 @@ class FrameSurfacePresenter(
     private var targetRefreshHz: Float = initialTargetRefreshHz.coerceIn(60f, 120f)
     @Volatile
     private var negotiatedColorSpace: VideoColorSpaceSpec = VideoColorSpaceSpec()
+    @Volatile
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
     private var configuredKey: VideoCodecConfigKey? = null
@@ -500,6 +607,7 @@ class FrameSurfacePresenter(
     private var hasAcceptedFrame = false
     private var lastAcceptedGopId = 0
     private var lastAcceptedFrameId = 0
+    private val videoSizeLock = Any()
     private var lastReportedVideoWidth = 0
     private var lastReportedVideoHeight = 0
 
@@ -514,6 +622,7 @@ class FrameSurfacePresenter(
     // Triple-buffered reusable StillFrame bitmap pool protecting both displayed & in-flight pending bitmaps
     private val stillBitmapPool = StillBitmapPoolTracker<Bitmap>(capacity = 3)
 
+    private val fpsWindowLock = Any()
     private val framesInWindow = AtomicInteger(0)
     private var lastFpsTimestampMs = System.currentTimeMillis()
     private val lastPreviewSavedMs = AtomicLong(0L)
@@ -565,7 +674,7 @@ class FrameSurfacePresenter(
 
     fun detachSurface() {
         if (released.get()) return
-        decodeHandler.post {
+        decodeSyncExecutor.runSync(SURFACE_DRAIN_TIMEOUT_MS) {
             releaseCodecLocked()
             surface = null
         }
@@ -574,15 +683,38 @@ class FrameSurfacePresenter(
     /**
      * Registers a live Surface owned by the NDK Zero-GC decoder solely for `PixelCopy` preview
      * snapshots and refresh-rate hinting, without attaching Kotlin MediaCodec to it.
+     * Synchronously drains any active Kotlin `MediaCodec` before returning so BufferQueue
+     * ownership transitions cleanly.
      */
     fun bindExternalSurfaceForTelemetry(externalSurface: Surface?) {
         if (released.get()) return
-        decodeHandler.post {
-            if (released.get()) return@post
+        decodeSyncExecutor.runSync(SURFACE_DRAIN_TIMEOUT_MS) {
+            if (released.get()) return@runSync
             releaseCodecLocked()
             surface = externalSurface
             applySurfaceFrameRate(externalSurface, targetRefreshHz)
         }
+    }
+
+    private fun resolveAndRecordVideoSize(width: Int, height: Int): Pair<Int, Int> {
+        var sizeChanged = false
+        val effectiveW: Int
+        val effectiveH: Int
+        synchronized(videoSizeLock) {
+            effectiveW = if (width > 0) width else lastReportedVideoWidth
+            effectiveH = if (height > 0) height else lastReportedVideoHeight
+            if (effectiveW > 0 && effectiveH > 0 &&
+                (effectiveW != lastReportedVideoWidth || effectiveH != lastReportedVideoHeight)
+            ) {
+                lastReportedVideoWidth = effectiveW
+                lastReportedVideoHeight = effectiveH
+                sizeChanged = true
+            }
+        }
+        if (sizeChanged) {
+            mainHandler.post { onVideoSizeChanged(effectiveW, effectiveH) }
+        }
+        return effectiveW to effectiveH
     }
 
     /**
@@ -598,18 +730,9 @@ class FrameSurfacePresenter(
         renderedFramesDelta: Int = 1
     ) {
         if (released.get()) return
-        val effectiveW = if (width > 0) width else lastReportedVideoWidth
-        val effectiveH = if (height > 0) height else lastReportedVideoHeight
+        val (effectiveW, effectiveH) = resolveAndRecordVideoSize(width, height)
         val gen = stillGuard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
         currentVideoGeneration.set(gen)
-
-        if (effectiveW > 0 && effectiveH > 0 &&
-            (effectiveW != lastReportedVideoWidth || effectiveH != lastReportedVideoHeight)
-        ) {
-            lastReportedVideoWidth = effectiveW
-            lastReportedVideoHeight = effectiveH
-            mainHandler.post { onVideoSizeChanged(effectiveW, effectiveH) }
-        }
 
         if (stillOverlayVisible.compareAndSet(true, false)) {
             mainHandler.post {
@@ -626,8 +749,7 @@ class FrameSurfacePresenter(
 
     fun onExternalFpsReport(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
         if (released.get()) return
-        val effectiveW = if (width > 0) width else lastReportedVideoWidth
-        val effectiveH = if (height > 0) height else lastReportedVideoHeight
+        val (effectiveW, effectiveH) = resolveAndRecordVideoSize(width, height)
         if (gopId > 0 || frameId > 0) {
             val gen = stillGuard.onVideoFrame(gopId, frameId, effectiveW, effectiveH)
             currentVideoGeneration.set(gen)
@@ -639,17 +761,13 @@ class FrameSurfacePresenter(
                 }
             }
         }
-        if (effectiveW > 0 && effectiveH > 0 &&
-            (effectiveW != lastReportedVideoWidth || effectiveH != lastReportedVideoHeight)
-        ) {
-            lastReportedVideoWidth = effectiveW
-            lastReportedVideoHeight = effectiveH
-            mainHandler.post { onVideoSizeChanged(effectiveW, effectiveH) }
+        val clampedFps = fps.coerceAtLeast(0)
+        synchronized(fpsWindowLock) {
+            currentFps = clampedFps
         }
-        currentFps = fps.coerceAtLeast(0)
         val stillNow = stillOverlayVisible.get()
-        mainHandler.post { onStatsUpdate(currentFps, effectiveW, effectiveH, stillNow) }
-        if (fps > 0 && effectiveW > 0 && effectiveH > 0) {
+        mainHandler.post { onStatsUpdate(clampedFps, effectiveW, effectiveH, stillNow) }
+        if (clampedFps > 0 && effectiveW > 0 && effectiveH > 0) {
             maybeRequestSurfacePreviewSnapshot(effectiveW, effectiveH, System.currentTimeMillis())
         }
     }
@@ -724,16 +842,7 @@ class FrameSurfacePresenter(
             val activeKey = configuredKey ?: desiredKey
             val gen = stillGuard.onVideoFrame(gopId, frameId, activeKey.width, activeKey.height)
             currentVideoGeneration.set(gen)
-
-            if (activeKey.width > 0 && activeKey.height > 0 &&
-                (activeKey.width != lastReportedVideoWidth || activeKey.height != lastReportedVideoHeight)
-            ) {
-                lastReportedVideoWidth = activeKey.width
-                lastReportedVideoHeight = activeKey.height
-                val reportedW = activeKey.width
-                val reportedH = activeKey.height
-                mainHandler.post { onVideoSizeChanged(reportedW, reportedH) }
-            }
+            resolveAndRecordVideoSize(activeKey.width, activeKey.height)
 
             // Hide still overlay immediately when motion video resumes.
             if (stillOverlayVisible.compareAndSet(true, false)) {
@@ -884,17 +993,22 @@ class FrameSurfacePresenter(
     }
 
     private fun recordDecodedFrames(delta: Int, width: Int, height: Int, stillActive: Boolean) {
-        val c = framesInWindow.addAndGet(delta)
         val now = System.currentTimeMillis()
-        val elapsed = now - lastFpsTimestampMs
-        if (elapsed >= 1000L) {
-            currentFps = ((c * 1000L) / elapsed).toInt()
-            framesInWindow.set(0)
-            lastFpsTimestampMs = now
-            val fpsSnapshot = currentFps
-            mainHandler.post { onStatsUpdate(fpsSnapshot, width, height, stillActive) }
-            maybeRequestSurfacePreviewSnapshot(width, height, now)
+        var fpsToReport: Int? = null
+        synchronized(fpsWindowLock) {
+            val c = framesInWindow.addAndGet(delta)
+            val elapsed = now - lastFpsTimestampMs
+            if (elapsed >= 1000L) {
+                val computed = ((c * 1000L) / elapsed).toInt()
+                currentFps = computed
+                framesInWindow.set(0)
+                lastFpsTimestampMs = now
+                fpsToReport = computed
+            }
         }
+        val fpsSnapshot = fpsToReport ?: return
+        mainHandler.post { onStatsUpdate(fpsSnapshot, width, height, stillActive) }
+        maybeRequestSurfacePreviewSnapshot(width, height, now)
     }
 
     private fun maybeRequestSurfacePreviewSnapshot(videoWidth: Int, videoHeight: Int, nowMs: Long) {
@@ -956,112 +1070,120 @@ class FrameSurfacePresenter(
         releaseCodecLocked()
         val mime = if (key.codecId == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val sessionId = ++codecSessionId
-        return try {
-            val mc = MediaCodec.createDecoderByType(mime)
-            val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(60, 120)
-            val buildFormat = { includeOperatingRate: Boolean, includeProfileHint: Boolean ->
-                MediaFormat.createVideoFormat(mime, key.width, key.height).apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    } else {
-                        setInteger("low-latency", 1)
-                    }
-                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFpsInt)
-                    if (includeOperatingRate) {
-                        setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(120, targetFpsInt))
-                    }
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
-                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-                    setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(key.width * key.height, 2 * 1024 * 1024))
-                    if (includeProfileHint && key.codecId == 2) {
-                        when {
-                            key.isChroma444 && key.isTenBit -> setInteger(MediaFormat.KEY_PROFILE, 0x20000)
-                            key.isChroma444 -> setInteger(MediaFormat.KEY_PROFILE, 0x10000)
-                            key.isTenBit -> setInteger(
-                                MediaFormat.KEY_PROFILE,
-                                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-                            )
-                        }
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        val colorSpec = negotiatedColorSpace
-                        val explicitRange = when (colorSpec.colorRange) {
-                            VideoColorSpaceSpec.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
-                            VideoColorSpaceSpec.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
-                            else -> if (colorSpec.isHdr) MediaFormat.COLOR_RANGE_LIMITED else null
-                        }
-                        if (explicitRange != null) {
-                            setInteger(MediaFormat.KEY_COLOR_RANGE, explicitRange)
-                        }
-                        setInteger(MediaFormat.KEY_COLOR_STANDARD, key.colorStandard)
-                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, key.colorTransfer)
+        val targetFpsInt = targetRefreshHz.roundToInt().coerceIn(60, 120)
+        val buildFormat = { includeOperatingRate: Boolean, includeProfileHint: Boolean ->
+            MediaFormat.createVideoFormat(mime, key.width, key.height).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                } else {
+                    setInteger("low-latency", 1)
+                }
+                setInteger(MediaFormat.KEY_FRAME_RATE, targetFpsInt)
+                if (includeOperatingRate) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(120, targetFpsInt))
+                }
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                // Vendor low-latency hints (Qualcomm / MediaTek / Dimensity)
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(key.width * key.height, 2 * 1024 * 1024))
+                if (includeProfileHint && key.codecId == 2) {
+                    when {
+                        key.isChroma444 && key.isTenBit -> setInteger(MediaFormat.KEY_PROFILE, 0x20000)
+                        key.isChroma444 -> setInteger(MediaFormat.KEY_PROFILE, 0x10000)
+                        key.isTenBit -> setInteger(
+                            MediaFormat.KEY_PROFILE,
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                        )
                     }
                 }
-            }
-            mc.setCallback(
-                object : MediaCodec.Callback() {
-                    override fun onInputBufferAvailable(activeCodec: MediaCodec, index: Int) {
-                        if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
-                        availableInputIndices.addLast(index)
-                        drainInputQueueLocked()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val colorSpec = negotiatedColorSpace
+                    val explicitRange = when (colorSpec.colorRange) {
+                        VideoColorSpaceSpec.COLOR_RANGE_FULL -> MediaFormat.COLOR_RANGE_FULL
+                        VideoColorSpaceSpec.COLOR_RANGE_LIMITED -> MediaFormat.COLOR_RANGE_LIMITED
+                        else -> if (colorSpec.isHdr) MediaFormat.COLOR_RANGE_LIMITED else null
                     }
-
-                    override fun onOutputBufferAvailable(
-                        activeCodec: MediaCodec,
-                        index: Int,
-                        info: MediaCodec.BufferInfo
-                    ) {
-                        if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
-                        try {
-                            activeCodec.releaseOutputBuffer(index, true)
-                            val cfg = configuredKey
-                            recordDecodedFrames(1, cfg?.width ?: 0, cfg?.height ?: 0, false)
-                        } catch (_: Throwable) {
-                            releaseCodecLocked()
-                            waitingForKeyframe = true
-                            onRequestKeyframe()
-                        }
+                    if (explicitRange != null) {
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, explicitRange)
                     }
-
-                    override fun onError(activeCodec: MediaCodec, e: MediaCodec.CodecException) {
-                        if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
-                        releaseCodecLocked()
-                        waitingForKeyframe = true
-                        onRequestKeyframe()
-                    }
-
-                    override fun onOutputFormatChanged(activeCodec: MediaCodec, format: MediaFormat) {
-                        // Dimensions are authoritatively tracked from VideoFrameHeader.
-                    }
-                },
-                decodeHandler
-            )
-            val configured = try {
-                mc.configure(buildFormat(true, key.isTenBit || key.isChroma444), s, null, 0)
-                true
-            } catch (_: Throwable) {
-                try {
-                    mc.configure(buildFormat(true, false), s, null, 0)
-                    true
-                } catch (_: Throwable) {
-                    mc.configure(buildFormat(false, false), s, null, 0)
-                    true
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, key.colorStandard)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, key.colorTransfer)
                 }
             }
-            if (!configured) {
-                releaseCodecLocked()
-                return false
-            }
-            mc.start()
-            codec = mc
-            configuredKey = key
-            true
-        } catch (_: Throwable) {
-            releaseCodecLocked()
-            false
         }
+        val startedCodec = configureAndStartCodecWithCleanup(
+            create = {
+                MediaCodec.createDecoderByType(mime).also { mc ->
+                    mc.setCallback(
+                        object : MediaCodec.Callback() {
+                            override fun onInputBufferAvailable(activeCodec: MediaCodec, index: Int) {
+                                if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                                availableInputIndices.addLast(index)
+                                drainInputQueueLocked()
+                            }
+
+                            override fun onOutputBufferAvailable(
+                                activeCodec: MediaCodec,
+                                index: Int,
+                                info: MediaCodec.BufferInfo
+                            ) {
+                                if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                                try {
+                                    activeCodec.releaseOutputBuffer(index, true)
+                                    val cfg = configuredKey
+                                    recordDecodedFrames(1, cfg?.width ?: 0, cfg?.height ?: 0, false)
+                                } catch (_: Throwable) {
+                                    releaseCodecLocked()
+                                    waitingForKeyframe = true
+                                    onRequestKeyframe()
+                                }
+                            }
+
+                            override fun onError(activeCodec: MediaCodec, e: MediaCodec.CodecException) {
+                                if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
+                                releaseCodecLocked()
+                                waitingForKeyframe = true
+                                onRequestKeyframe()
+                            }
+
+                            override fun onOutputFormatChanged(activeCodec: MediaCodec, format: MediaFormat) {
+                                // Dimensions are authoritatively tracked from VideoFrameHeader.
+                            }
+                        },
+                        decodeHandler
+                    )
+                }
+            },
+            attemptCount = 3,
+            configureAttempt = { mc, attempt ->
+                val format = when (attempt) {
+                    0 -> buildFormat(true, key.isTenBit || key.isChroma444)
+                    1 -> buildFormat(true, false)
+                    else -> buildFormat(false, false)
+                }
+                mc.configure(format, s, null, 0)
+                true
+            },
+            start = { mc -> mc.start() },
+            release = { mc ->
+                try {
+                    mc.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    mc.release()
+                } catch (_: Throwable) {
+                }
+            }
+        )
+        if (startedCodec == null) {
+            releaseCodecLocked()
+            return false
+        }
+        codec = startedCodec
+        configuredKey = key
+        return true
     }
 
     private fun releaseCodecLocked() {
