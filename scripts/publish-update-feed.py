@@ -444,6 +444,8 @@ def validate_mirror_prefix(raw: str, label: str) -> str:
         or ".." in host
         or host == "localhost"
         or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
         or "." not in host
     ):
         raise ValueError(f"{label} host must be a public domain without trailing dot: {raw!r}")
@@ -867,6 +869,8 @@ def run_self_test() -> None:
         "https://bad_host.example.com/",
         "https://localhost/",
         "https://sub.localhost/",
+        "https://mirror.local/",
+        "https://mirror.internal/",
         "https://127.0.0.1/",
         "https://127.1/",
         "https://127.0.1/",
