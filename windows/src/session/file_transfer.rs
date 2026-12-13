@@ -176,6 +176,65 @@ pub fn commit_received_file_unique(
     Ok(fallback)
 }
 
+/// Validates a received temporary file against its registered [`PendingFileOffer`], commits it
+/// atomically into `dest_dir` on success (or removes the temporary file on any rejection), and
+/// returns the terminal [`ControlMessage::FileProgress`] packet (`done: true` on BOTH success and
+/// terminal error so cross-platform senders always clear `outgoingFiles` cleanly).
+pub fn finalize_received_file_progress(
+    transfer_id: u64,
+    temp_path: &Path,
+    received: u64,
+    actual_sha: &str,
+    dest_dir: &Path,
+    offers: &PendingFileOfferRegistry,
+) -> ControlMessage {
+    let Some(offer) = offers.take(transfer_id) else {
+        let _ = std::fs::remove_file(temp_path);
+        return ControlMessage::FileProgress {
+            transfer_id,
+            bytes_done: received,
+            total_bytes: received,
+            done: true,
+            error: "unrecognized or unaccepted file transfer_id".into(),
+        };
+    };
+
+    let final_err = if received > MAX_INCOMING_FILE_BYTES {
+        let _ = std::fs::remove_file(temp_path);
+        "received file exceeds 512 MiB safety limit".to_string()
+    } else if received != offer.size_bytes {
+        let _ = std::fs::remove_file(temp_path);
+        format!(
+            "file size mismatch: expected {} bytes, received {received}",
+            offer.size_bytes
+        )
+    } else if !offer.expected_sha256.is_empty()
+        && !actual_sha.eq_ignore_ascii_case(&offer.expected_sha256)
+    {
+        let _ = std::fs::remove_file(temp_path);
+        format!(
+            "SHA-256 mismatch: expected {}, got {actual_sha}",
+            offer.expected_sha256
+        )
+    } else {
+        match commit_received_file_unique(temp_path, dest_dir, &offer.filename) {
+            Ok(_saved_path) => String::new(),
+            Err(e) => {
+                let _ = std::fs::remove_file(temp_path);
+                format!("failed to save file: {e}")
+            }
+        }
+    };
+
+    ControlMessage::FileProgress {
+        transfer_id,
+        bytes_done: received,
+        total_bytes: offer.size_bytes,
+        done: true,
+        error: final_err,
+    }
+}
+
 /// Spawns the single serialized incoming QUIC bi-stream file acceptor for one `VelaSession`.
 pub(crate) fn spawn_file_accept_task(
     session: Arc<VelaSession>,
@@ -198,71 +257,35 @@ pub(crate) fn spawn_file_accept_task(
             }
             match session.accept_file_stream(&dest_dir).await {
                 Ok((rx_id, temp_path, received, actual_sha)) => {
-                    let Some(offer) = offers.take(rx_id) else {
-                        let _ = std::fs::remove_file(&temp_path);
-                        let _ = session
-                            .send_control(&ControlMessage::FileProgress {
+                    let dest_dir_commit = dest_dir.clone();
+                    let offers_commit = offers.clone();
+                    let temp_commit = temp_path.clone();
+                    let progress = match tokio::task::spawn_blocking(move || {
+                        finalize_received_file_progress(
+                            rx_id,
+                            &temp_commit,
+                            received,
+                            &actual_sha,
+                            &dest_dir_commit,
+                            &offers_commit,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(msg) => msg,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&temp_path);
+                            ControlMessage::FileProgress {
                                 transfer_id: rx_id,
                                 bytes_done: received,
                                 total_bytes: received,
-                                done: false,
-                                error: "unrecognized or unaccepted file transfer_id".into(),
-                            })
-                            .await;
-                        continue;
-                    };
-
-                    let final_err = if received > MAX_INCOMING_FILE_BYTES {
-                        let _ = std::fs::remove_file(&temp_path);
-                        "received file exceeds 512 MiB safety limit".to_string()
-                    } else if received != offer.size_bytes {
-                        let _ = std::fs::remove_file(&temp_path);
-                        format!(
-                            "file size mismatch: expected {} bytes, received {received}",
-                            offer.size_bytes
-                        )
-                    } else if !offer.expected_sha256.is_empty()
-                        && !actual_sha.eq_ignore_ascii_case(&offer.expected_sha256)
-                    {
-                        let _ = std::fs::remove_file(&temp_path);
-                        format!(
-                            "SHA-256 mismatch: expected {}, got {actual_sha}",
-                            offer.expected_sha256
-                        )
-                    } else {
-                        let dest_dir_commit = dest_dir.clone();
-                        let filename_commit = offer.filename.clone();
-                        let temp_commit = temp_path.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            commit_received_file_unique(
-                                &temp_commit,
-                                &dest_dir_commit,
-                                &filename_commit,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(_saved_path)) => String::new(),
-                            Ok(Err(e)) => {
-                                let _ = std::fs::remove_file(&temp_path);
-                                format!("failed to save file: {e}")
-                            }
-                            Err(e) => {
-                                let _ = std::fs::remove_file(&temp_path);
-                                format!("file save task failed: {e}")
+                                done: true,
+                                error: format!("file save task failed: {e}"),
                             }
                         }
                     };
 
-                    let _ = session
-                        .send_control(&ControlMessage::FileProgress {
-                            transfer_id: rx_id,
-                            bytes_done: received,
-                            total_bytes: offer.size_bytes,
-                            done: final_err.is_empty(),
-                            error: final_err,
-                        })
-                        .await;
+                    let _ = session.send_control(&progress).await;
                 }
                 Err(TransportError::FileTransfer(reason)) => {
                     warn!("rejected incoming file stream at transport boundary: {reason}");
@@ -390,6 +413,153 @@ mod tests {
         let err3 = commit_received_file_unique(&tmp, &real_dest, "report.pdf").unwrap_err();
         assert_eq!(err3.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&victim).unwrap(), b"safe");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terminal_file_progress_error_responses_always_set_done_true() {
+        let base = std::env::temp_dir().join(format!(
+            "vela-session-file-progress-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let offers = PendingFileOfferRegistry::new();
+
+        // 1. Unrecognized transfer_id MUST emit done=true with non-empty error and delete temp file.
+        let tmp_unknown = base.join("unknown.part");
+        std::fs::write(&tmp_unknown, b"abc").unwrap();
+        let msg_unknown =
+            finalize_received_file_progress(999, &tmp_unknown, 3, "deadbeef", &base, &offers);
+        match msg_unknown {
+            ControlMessage::FileProgress {
+                transfer_id,
+                done,
+                error,
+                ..
+            } => {
+                assert_eq!(transfer_id, 999);
+                assert!(done, "terminal unrecognized-offer error must set done=true");
+                assert!(!error.is_empty());
+            }
+            other => panic!("expected FileProgress, got {other:?}"),
+        }
+        assert!(!tmp_unknown.exists());
+
+        // 2. Size mismatch MUST emit done=true with non-empty error.
+        assert!(offers.register(
+            10,
+            PendingFileOffer {
+                filename: "mismatch.bin".into(),
+                size_bytes: 16,
+                expected_sha256: String::new(),
+            }
+        ));
+        let tmp_size = base.join("size.part");
+        std::fs::write(&tmp_size, b"short").unwrap();
+        let msg_size = finalize_received_file_progress(10, &tmp_size, 5, "", &base, &offers);
+        match msg_size {
+            ControlMessage::FileProgress {
+                transfer_id,
+                done,
+                error,
+                ..
+            } => {
+                assert_eq!(transfer_id, 10);
+                assert!(done, "terminal size-mismatch error must set done=true");
+                assert!(error.contains("size mismatch"), "got error: {error}");
+            }
+            other => panic!("expected FileProgress, got {other:?}"),
+        }
+        assert!(!tmp_size.exists());
+
+        // 3. SHA-256 mismatch MUST emit done=true with non-empty error.
+        assert!(offers.register(
+            11,
+            PendingFileOffer {
+                filename: "badsha.bin".into(),
+                size_bytes: 4,
+                expected_sha256: "aa".repeat(32),
+            }
+        ));
+        let tmp_sha = base.join("sha.part");
+        std::fs::write(&tmp_sha, b"1234").unwrap();
+        let msg_sha =
+            finalize_received_file_progress(11, &tmp_sha, 4, &"bb".repeat(32), &base, &offers);
+        match msg_sha {
+            ControlMessage::FileProgress {
+                transfer_id,
+                done,
+                error,
+                ..
+            } => {
+                assert_eq!(transfer_id, 11);
+                assert!(done, "terminal SHA-256 mismatch error must set done=true");
+                assert!(error.contains("SHA-256 mismatch"), "got error: {error}");
+            }
+            other => panic!("expected FileProgress, got {other:?}"),
+        }
+        assert!(!tmp_sha.exists());
+
+        // 4. Commit failure (missing temp file) MUST emit done=true with non-empty error.
+        assert!(offers.register(
+            12,
+            PendingFileOffer {
+                filename: "missing.bin".into(),
+                size_bytes: 4,
+                expected_sha256: String::new(),
+            }
+        ));
+        let tmp_missing = base.join("does-not-exist.part");
+        let msg_commit = finalize_received_file_progress(12, &tmp_missing, 4, "", &base, &offers);
+        match msg_commit {
+            ControlMessage::FileProgress {
+                transfer_id,
+                done,
+                error,
+                ..
+            } => {
+                assert_eq!(transfer_id, 12);
+                assert!(done, "terminal commit error must set done=true");
+                assert!(error.contains("failed to save file"), "got error: {error}");
+            }
+            other => panic!("expected FileProgress, got {other:?}"),
+        }
+
+        // 5. Valid file commits cleanly and emits done=true with empty error.
+        let body = b"ok-bytes";
+        let sha = vela_domain::sha256_hex(body);
+        assert!(offers.register(
+            13,
+            PendingFileOffer {
+                filename: "good.txt".into(),
+                size_bytes: body.len() as u64,
+                expected_sha256: sha.clone(),
+            }
+        ));
+        let tmp_ok = base.join("ok.part");
+        std::fs::write(&tmp_ok, body).unwrap();
+        let msg_ok =
+            finalize_received_file_progress(13, &tmp_ok, body.len() as u64, &sha, &base, &offers);
+        match msg_ok {
+            ControlMessage::FileProgress {
+                transfer_id,
+                done,
+                error,
+                bytes_done,
+                total_bytes,
+            } => {
+                assert_eq!(transfer_id, 13);
+                assert!(done);
+                assert!(error.is_empty());
+                assert_eq!(bytes_done, body.len() as u64);
+                assert_eq!(total_bytes, body.len() as u64);
+            }
+            other => panic!("expected FileProgress, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(base.join("good.txt")).unwrap(), body);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -39,6 +39,44 @@ pub const TRUSTED_GITHUB_API_PATH_PREFIX: &str = "/repos/Surfire/Vela/";
 /// Asset filename published in GitHub Releases for Windows update checks.
 pub const WINDOWS_MANIFEST_ASSET_NAME: &str = "vela-update-windows.json";
 
+/// Pinned GitHub Raw update-feed prefix serving Ed25519-signed channel manifests.
+pub const GITHUB_RAW_UPDATE_FEED_PREFIX: &str =
+    "https://raw.githubusercontent.com/Surfire/Vela/update-feed/";
+
+/// Direct GitHub Raw URL for the Windows prerelease signed manifest feed (mirrored in Tier 3).
+pub const PRERELEASE_UPDATE_FEED_RAW_URL: &str =
+    "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json";
+
+/// Typed security/origin-policy violation returned by URL, redirect, or signature validation.
+///
+/// Checked via `err.downcast_ref::<SecurityPolicyError>()` (alongside
+/// `err.downcast_ref::<vela_domain::DomainError>()`) so policy rejections always fail closed
+/// without invoking Tier-2/3 fallback fetchers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityPolicyError(pub String);
+
+impl std::fmt::Display for SecurityPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SecurityPolicyError {}
+
+fn security_policy_err(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(SecurityPolicyError(msg.into()))
+}
+
+/// Returns `true` when `err` (or any cause in its chain) represents a typed
+/// [`SecurityPolicyError`] or [`vela_domain::DomainError`] security/policy violation.
+pub fn is_security_policy_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SecurityPolicyError>().is_some()
+        || err.downcast_ref::<vela_domain::DomainError>().is_some()
+        || err.chain().any(|cause| {
+            cause.is::<SecurityPolicyError>() || cause.is::<vela_domain::DomainError>()
+        })
+}
+
 /// Maximum accepted manifest JSON size (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum accepted `mirrors.json` payload size (64 KiB).
@@ -149,46 +187,53 @@ pub fn is_pinned_release_origin(host: &str, path_and_query: &str) -> bool {
 /// custom ports, and untrusted download hosts.
 pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
-    ensure!(
-        !trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace),
-        "download URL must be non-empty without whitespace"
-    );
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(security_policy_err(
+            "download URL must be non-empty without whitespace",
+        ));
+    }
     let (is_https, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r, 443u16)
     } else if allow_loopback_http && let Some(r) = trimmed.strip_prefix("http://") {
         (false, r, 80u16)
     } else {
-        anyhow::bail!("download URL must use https://");
+        return Err(security_policy_err("download URL must use https://"));
     };
 
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    ensure!(
-        !authority.contains('@'),
-        "download URL cannot include userinfo credentials"
-    );
+    if authority.contains('@') || authority.contains('%') {
+        return Err(security_policy_err(
+            "download URL cannot include userinfo credentials or percent-encoding",
+        ));
+    }
     let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        let parsed_port: u16 = p.parse().context("invalid port in download URL")?;
+        let parsed_port: u16 = p
+            .parse()
+            .map_err(|_| security_policy_err("invalid port in download URL"))?;
         (h.to_string(), parsed_port)
     } else {
         (authority.to_string(), default_port)
     };
-    ensure!(!host.is_empty(), "download URL missing host");
+    if host.is_empty() {
+        return Err(security_policy_err("download URL missing host"));
+    }
     let loopback = is_loopback_host(&host);
     if !is_https {
-        ensure!(
-            loopback,
-            "plain HTTP is only permitted for loopback in tests"
-        );
+        if !loopback {
+            return Err(security_policy_err(
+                "plain HTTP is only permitted for loopback in tests",
+            ));
+        }
     } else if !(allow_loopback_http && loopback) {
         let kind = if host.eq_ignore_ascii_case("api.github.com") {
             ReleaseUrlKind::Api
         } else {
             ReleaseUrlKind::Download
         };
-        validate_release_url(trimmed, kind).map_err(|err| anyhow::anyhow!("{err}"))?;
+        validate_release_url(trimmed, kind)?;
     }
 
     Ok(ValidatedDownloadUrl {
@@ -199,6 +244,54 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Val
     })
 }
 
+/// Returns `true` when `url` is strictly HTTPS on `raw.githubusercontent.com` under Vela's
+/// pinned `/Surfire/Vela/update-feed/` branch with no userinfo, custom port, percent-encoding,
+/// or `.`/`..` path traversal segments.
+pub fn is_pinned_raw_update_feed_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
+        return false;
+    }
+    let Ok(parts) = parse_https_parts(trimmed) else {
+        return false;
+    };
+    if !parts.host.eq_ignore_ascii_case("raw.githubusercontent.com") {
+        return false;
+    }
+    let path_only = parts
+        .path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&parts.path_and_query);
+    if path_only.contains('%') || path_only.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    let lower = path_only.to_ascii_lowercase();
+    let prefix = "/surfire/vela/update-feed/";
+    lower.starts_with(prefix) && lower.len() > prefix.len()
+}
+
+/// Rewrites an official `https://github.com/Surfire/Vela/releases/...` URL or a pinned
+/// `https://raw.githubusercontent.com/Surfire/Vela/update-feed/...` URL through a validated
+/// HTTPS mirror prefix.
+pub fn apply_mirror_prefix_for_update_url(mirror_prefix: &str, target_url: &str) -> Result<String> {
+    let prefix = validate_mirror_prefix(mirror_prefix)?;
+    let trimmed = target_url.trim();
+    if is_official_github_release_url(trimmed) {
+        return Ok(apply_github_mirror_prefix(&prefix, trimmed)?);
+    }
+    if is_pinned_raw_update_feed_url(trimmed) {
+        return Ok(format!("{prefix}{trimmed}"));
+    }
+    Err(security_policy_err(
+        "only official GitHub Releases or pinned raw update-feed URLs may be mirrored",
+    ))
+}
+
 /// Validates `raw` against an explicit [`FetchOriginPolicy`] (enforced on both the initial
 /// request and every manual HTTP `Location` redirect hop in WinHTTP).
 pub fn validate_url_for_policy(
@@ -206,48 +299,84 @@ pub fn validate_url_for_policy(
     policy: &FetchOriginPolicy,
 ) -> Result<ValidatedDownloadUrl> {
     let trimmed = raw.trim();
-    ensure!(
-        !trimmed.is_empty()
-            && !trimmed
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7F || b == b'\\'),
-        "URL must be non-empty without whitespace, control, or backslash characters"
-    );
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+    {
+        return Err(security_policy_err(
+            "URL must be non-empty without whitespace, control, or backslash characters",
+        ));
+    }
 
     match policy {
         FetchOriginPolicy::DirectApi => {
-            validate_release_url(trimmed, ReleaseUrlKind::Api)
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            validate_release_url(trimmed, ReleaseUrlKind::Api)?;
             parse_https_parts(trimmed)
         }
         FetchOriginPolicy::DirectDownload => {
-            validate_release_url(trimmed, ReleaseUrlKind::Download)
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            validate_release_url(trimmed, ReleaseUrlKind::Download)?;
             parse_https_parts(trimmed)
         }
         FetchOriginPolicy::CdnFeed => {
-            validate_cdn_feed_url(trimmed).map_err(|err| anyhow::anyhow!("{err}"))?;
-            parse_https_parts(trimmed)
-        }
-        FetchOriginPolicy::Mirror { host: allowed_host } => {
+            validate_cdn_feed_url(trimmed)?;
             let parts = parse_https_parts(trimmed)?;
-            let is_mirror_host = parts.host.eq_ignore_ascii_case(allowed_host);
-            let is_direct_release = validate_release_url(trimmed, ReleaseUrlKind::Download).is_ok();
-            ensure!(
-                is_mirror_host || is_direct_release,
-                "redirected mirror URL host '{}' is neither mirror '{}' nor pinned GitHub release origin",
-                parts.host,
-                allowed_host
-            );
             let path_only = parts
                 .path_and_query
                 .split(['?', '#'])
                 .next()
                 .unwrap_or(&parts.path_and_query);
-            ensure!(
-                !path_only.contains('%') && !path_only.split('/').any(|seg| seg == ".."),
-                "mirror URL must not contain percent-encoding or '..' traversal segments"
-            );
+            let prefix = "/gh/surfire/vela@update-feed/";
+            if path_only.to_ascii_lowercase().len() <= prefix.len() {
+                return Err(security_policy_err(
+                    "CDN feed URL must include a manifest filename under /gh/Surfire/Vela@update-feed/",
+                ));
+            }
+            Ok(parts)
+        }
+        FetchOriginPolicy::Mirror { host: allowed_host } => {
+            let parts = parse_https_parts(trimmed)?;
+            let is_mirror_host = parts.host.eq_ignore_ascii_case(allowed_host);
+            let is_direct_release = validate_release_url(trimmed, ReleaseUrlKind::Download).is_ok();
+            let is_pinned_raw_feed = is_pinned_raw_update_feed_url(trimmed);
+            if !(is_mirror_host || is_direct_release || is_pinned_raw_feed) {
+                return Err(security_policy_err(format!(
+                    "redirected mirror URL host '{}' is neither mirror '{}' nor pinned GitHub release/update-feed origin",
+                    parts.host, allowed_host
+                )));
+            }
+            let path_only = parts
+                .path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&parts.path_and_query);
+            if path_only.len() <= 1
+                || path_only.contains('%')
+                || path_only.split('/').any(|seg| seg == ".." || seg == ".")
+            {
+                return Err(security_policy_err(
+                    "mirror URL must contain a non-empty path without percent-encoding or '.'/'..' traversal segments",
+                ));
+            }
+            if is_mirror_host && let Some(scheme_sep) = parts.path_and_query.find("://") {
+                let prefix_before = &parts.path_and_query[..scheme_sep];
+                let scheme_start = prefix_before.rfind('/').map(|i| i + 1).unwrap_or(0);
+                let embedded_url = &parts.path_and_query[scheme_start..];
+                if !embedded_url.starts_with("https://")
+                    || embedded_url["https://".len()..].contains("://")
+                {
+                    return Err(security_policy_err(
+                        "mirror embedded upstream URL must use a single https:// scheme",
+                    ));
+                }
+                if !(is_official_github_release_url(embedded_url)
+                    || is_pinned_raw_update_feed_url(embedded_url))
+                {
+                    return Err(security_policy_err(
+                        "mirror embedded upstream URL is not in pinned Vela GitHub release or update-feed allowlist",
+                    ));
+                }
+            }
             Ok(parts)
         }
         FetchOriginPolicy::LoopbackTest => validate_download_url(trimmed, true),
@@ -257,21 +386,24 @@ pub fn validate_url_for_policy(
 fn parse_https_parts(trimmed: &str) -> Result<ValidatedDownloadUrl> {
     let rest = trimmed
         .strip_prefix("https://")
-        .context("URL must use https://")?;
+        .ok_or_else(|| security_policy_err("URL must use https://"))?;
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    ensure!(
-        !authority.is_empty() && !authority.contains('@'),
-        "URL authority must be non-empty and must not contain userinfo"
-    );
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+        return Err(security_policy_err(
+            "URL authority must be non-empty and must not contain userinfo or percent-encoding",
+        ));
+    }
     let (host, port) = match authority.split_once(':') {
         Some((h, "443")) => (h.to_string(), 443u16),
-        Some(_) => bail!("custom ports are not permitted"),
+        Some(_) => return Err(security_policy_err("custom ports are not permitted")),
         None => (authority.to_string(), 443u16),
     };
-    ensure!(!host.is_empty(), "URL missing host");
+    if host.is_empty() {
+        return Err(security_policy_err("URL missing host"));
+    }
     Ok(ValidatedDownloadUrl {
         is_https: true,
         host,
@@ -288,7 +420,9 @@ pub fn resolve_redirect_url(
     policy: &FetchOriginPolicy,
 ) -> Result<String> {
     let loc = location.trim();
-    ensure!(!loc.is_empty(), "empty redirect Location header");
+    if loc.is_empty() {
+        return Err(security_policy_err("empty redirect Location header"));
+    }
     let resolved = if loc.starts_with("https://") || loc.starts_with("http://") {
         loc.to_string()
     } else if loc.starts_with('/') {
@@ -300,7 +434,9 @@ pub fn resolve_redirect_url(
             format!("{scheme}://{}:{}{loc}", cur.host, cur.port)
         }
     } else {
-        bail!("unsupported relative redirect Location '{loc}'");
+        return Err(security_policy_err(format!(
+            "unsupported relative redirect Location '{loc}'"
+        )));
     };
     validate_url_for_policy(&resolved, policy)?;
     Ok(resolved)
@@ -363,8 +499,8 @@ pub fn verify_manifest_ed25519_signature(
     manifest_bytes: &[u8],
     signature_encoded: &str,
 ) -> Result<()> {
-    verify_manifest_ed25519_encoded(public_key_encoded, manifest_bytes, signature_encoded)
-        .map_err(|err| anyhow::anyhow!("{err}"))
+    verify_manifest_ed25519_encoded(public_key_encoded, manifest_bytes, signature_encoded)?;
+    Ok(())
 }
 
 /// Verifies a raw 64-byte Ed25519 detached update manifest signature using a 32-byte public key.
@@ -373,8 +509,8 @@ pub fn verify_manifest_ed25519_raw(
     manifest_bytes: &[u8],
     signature_64: &[u8],
 ) -> Result<()> {
-    verify_manifest_ed25519(public_key_32, manifest_bytes, signature_64)
-        .map_err(|err| anyhow::anyhow!("{err}"))
+    verify_manifest_ed25519(public_key_32, manifest_bytes, signature_64)?;
+    Ok(())
 }
 
 /// Computes lowercase SHA-256 hex by streaming a file from disk (never buffers large installers).
@@ -818,21 +954,12 @@ pub fn parse_and_verify_manifest(
 }
 
 enum DirectCheckFailure {
-    /// Transport/HTTP availability error (e.g. timeout, network failure, missing `.sig` 404):
-    /// MUST reject Tier 1 (never accept unsigned) and allow failover to strictly signed CDN/mirrors.
+    /// Transport/HTTP availability error (e.g. timeout, network failure, missing `.sig` 404,
+    /// or empty prerelease Releases API): MUST reject Tier 1 (never accept unsigned) and allow
+    /// failover to strictly signed CDN/mirrors.
     Transport(anyhow::Error),
     /// Cryptographic verification failure or URL/redirect policy violation: fail closed immediately.
     Security(anyhow::Error),
-}
-
-fn is_url_or_redirect_security_error(err: &anyhow::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("redirect")
-        || msg.contains("origin")
-        || msg.contains("traversal")
-        || msg.contains("userinfo")
-        || msg.contains("https://")
-        || msg.contains("disallowed")
 }
 
 fn check_for_updates_inner(
@@ -876,9 +1003,12 @@ where
                 return Ok(outcome);
             }
             // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
-            if let Ok(outcome) =
-                check_signed_mirrors_with_fetcher(current_version, public_key_hex, &mut fetch_bytes)
-            {
+            if let Ok(outcome) = check_signed_mirrors_with_fetcher(
+                current_version,
+                channel,
+                public_key_hex,
+                &mut fetch_bytes,
+            ) {
                 return Ok(outcome);
             }
             Err(direct_err)
@@ -904,7 +1034,7 @@ where
                 &FetchOriginPolicy::DirectApi,
             )
             .map_err(|err| {
-                if is_url_or_redirect_security_error(&err) {
+                if is_security_policy_error(&err) {
                     DirectCheckFailure::Security(err)
                 } else {
                     DirectCheckFailure::Transport(err)
@@ -914,7 +1044,11 @@ where
                 .map_err(DirectCheckFailure::Security)?
             {
                 Some(url) => url,
-                None => DEFAULT_UPDATE_FEED_URL.to_string(),
+                None => {
+                    return Err(DirectCheckFailure::Transport(anyhow::anyhow!(
+                        "GitHub Releases API returned no matching Windows manifest asset for prerelease channel"
+                    )));
+                }
             }
         }
     };
@@ -924,7 +1058,7 @@ where
         &FetchOriginPolicy::DirectDownload,
     )
     .map_err(|err| {
-        if is_url_or_redirect_security_error(&err) {
+        if is_security_policy_error(&err) {
             DirectCheckFailure::Security(err)
         } else {
             DirectCheckFailure::Transport(err)
@@ -938,7 +1072,7 @@ where
             &FetchOriginPolicy::DirectDownload,
         )
         .map_err(|err| {
-            if is_url_or_redirect_security_error(&err) {
+            if is_security_policy_error(&err) {
                 DirectCheckFailure::Security(err)
             } else {
                 DirectCheckFailure::Transport(err.context(
@@ -955,8 +1089,8 @@ where
     )
     .map_err(DirectCheckFailure::Security)?;
     if !is_official_github_release_url(&manifest.url) {
-        return Err(DirectCheckFailure::Security(anyhow::anyhow!(
-            "direct GitHub manifest download URL is not official GitHub release origin"
+        return Err(DirectCheckFailure::Security(security_policy_err(
+            "direct GitHub manifest download URL is not official GitHub release origin",
         )));
     }
     Ok(evaluate_manifest(current_version, manifest))
@@ -1043,6 +1177,7 @@ pub fn resolve_github_mirrors() -> Vec<String> {
 
 fn check_signed_mirrors_with_fetcher<F>(
     current_version: &str,
+    channel: UpdateChannel,
     public_key_hex: &str,
     fetch_bytes: &mut F,
 ) -> Result<UpdateCheckOutcome>
@@ -1050,14 +1185,18 @@ where
     F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
 {
     let mirrors = resolve_github_mirrors_with_fetcher(public_key_hex, fetch_bytes);
-    let direct_sig_url = format!("{DEFAULT_UPDATE_FEED_URL}.sig");
+    let target_feed_url = match channel {
+        UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL,
+        UpdateChannel::Prerelease => PRERELEASE_UPDATE_FEED_RAW_URL,
+    };
+    let target_sig_url = format!("{target_feed_url}.sig");
     let mut last_err = anyhow::anyhow!("all mirror sources failed verification");
     for prefix in mirrors {
-        let Ok(mirrored_manifest) = apply_github_mirror_prefix(&prefix, DEFAULT_UPDATE_FEED_URL)
+        let Ok(mirrored_manifest) = apply_mirror_prefix_for_update_url(&prefix, target_feed_url)
         else {
             continue;
         };
-        let Ok(mirrored_sig) = apply_github_mirror_prefix(&prefix, &direct_sig_url) else {
+        let Ok(mirrored_sig) = apply_mirror_prefix_for_update_url(&prefix, &target_sig_url) else {
             continue;
         };
         let Ok(parsed_prefix) = parse_https_parts(&prefix) else {
@@ -1084,7 +1223,7 @@ where
                 return Ok(evaluate_manifest(current_version, manifest));
             }
             Ok(_) => {
-                last_err = anyhow::anyhow!("mirror manifest URL is not official GitHub");
+                last_err = security_policy_err("mirror manifest URL is not official GitHub");
             }
             Err(err) => {
                 last_err = err;
@@ -1345,7 +1484,9 @@ where
         .context("WinHttpQueryHeaders(STATUS_CODE)")?;
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            ensure!(hop < MAX_REDIRECT_HOPS, "too many HTTP redirects");
+            if hop >= MAX_REDIRECT_HOPS {
+                return Err(security_policy_err("too many HTTP redirects"));
+            }
             let mut loc_bytes: u32 = 0;
             let mut loc_idx: u32 = 0;
             let _ = unsafe {
@@ -1358,10 +1499,11 @@ where
                     &mut loc_idx,
                 )
             };
-            ensure!(
-                loc_bytes > 0 && loc_bytes <= 8192,
-                "redirect missing valid Location header"
-            );
+            if loc_bytes == 0 || loc_bytes > 8192 {
+                return Err(security_policy_err(
+                    "redirect missing valid Location header",
+                ));
+            }
             let mut wide = vec![0u16; (loc_bytes as usize / 2) + 1];
             loc_idx = 0;
             unsafe {
@@ -1414,7 +1556,7 @@ where
         }
         return Ok(());
     }
-    bail!("too many HTTP redirects")
+    Err(security_policy_err("too many HTTP redirects"))
 }
 
 #[cfg(windows)]
@@ -1951,5 +2093,200 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_security_policy_errors_fail_closed_without_tier2_or_tier3_fallback() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+
+        let bad_redirects: &[(&str, &str, FetchOriginPolicy)] = &[
+            (
+                DEFAULT_RELEASES_API_URL,
+                "https://api.github.com:8443/repos/Surfire/Vela/releases?per_page=10",
+                FetchOriginPolicy::DirectApi,
+            ),
+            (
+                DEFAULT_UPDATE_FEED_URL,
+                "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/vela-update-windows.json",
+                FetchOriginPolicy::DirectDownload,
+            ),
+            (
+                DEFAULT_UPDATE_FEED_URL,
+                "https://evil.example.com/Surfire/Vela/releases/latest/download/vela-update-windows.json",
+                FetchOriginPolicy::DirectDownload,
+            ),
+        ];
+
+        for (origin_url, bad_target, policy) in bad_redirects {
+            let err = resolve_redirect_url(origin_url, bad_target, policy).unwrap_err();
+            assert!(
+                is_security_policy_error(&err),
+                "rejection for {bad_target} must be typed SecurityPolicyError or DomainError, got: {err:#}"
+            );
+
+            let mut fallback_invoked = false;
+            let channel = if *policy == FetchOriginPolicy::DirectApi {
+                UpdateChannel::Prerelease
+            } else {
+                UpdateChannel::Stable
+            };
+            let res =
+                check_for_updates_with_fetcher("0.6.1", channel, &pub_hex, |url, _, req_policy| {
+                    if *req_policy == FetchOriginPolicy::DirectApi
+                        || *req_policy == FetchOriginPolicy::DirectDownload
+                    {
+                        resolve_redirect_url(url, bad_target, req_policy)?;
+                        unreachable!()
+                    } else {
+                        fallback_invoked = true;
+                        bail!("fallback must never execute after typed security policy failure")
+                    }
+                });
+            assert!(
+                res.is_err(),
+                "security rejection for {bad_target} must fail closed"
+            );
+            assert!(
+                !fallback_invoked,
+                "Tier-2/3 fallback must NEVER run after typed security policy failure for {bad_target}"
+            );
+        }
+
+        // Also verify direct custom-port error via parse_https_parts / Mirror policy is typed.
+        let mirror_policy = FetchOriginPolicy::Mirror {
+            host: "gh-proxy.org".into(),
+        };
+        let mirror_port_err = validate_url_for_policy(
+            "https://gh-proxy.org:8443/https://github.com/Surfire/Vela/releases/latest/download/vela-update-windows.json",
+            &mirror_policy,
+        )
+        .unwrap_err();
+        assert!(is_security_policy_error(&mirror_port_err));
+
+        // Pinned raw update-feed redirects are allowed under Mirror policy; foreign raw repos fail closed.
+        assert!(
+            resolve_redirect_url(
+                "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+                PRERELEASE_UPDATE_FEED_RAW_URL,
+                &mirror_policy,
+            )
+            .is_ok()
+        );
+        let evil_raw_err = resolve_redirect_url(
+            "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+            "https://raw.githubusercontent.com/EvilOrg/Repo/update-feed/windows-prerelease.json",
+            &mirror_policy,
+        )
+        .unwrap_err();
+        assert!(is_security_policy_error(&evil_raw_err));
+
+        // Mirror host with spoofed embedded upstream URL or bare CDN prefix must fail closed.
+        for bad_mirror_url in [
+            "https://gh-proxy.org/https://github.com/EvilOrg/Vela/releases/download/v1/x.exe",
+            "https://gh-proxy.org/http://127.0.0.1/secret",
+            "https://gh-proxy.org/",
+        ] {
+            let err = validate_url_for_policy(bad_mirror_url, &mirror_policy).unwrap_err();
+            assert!(
+                is_security_policy_error(&err),
+                "spoofed mirror URL {bad_mirror_url} must fail with SecurityPolicyError"
+            );
+        }
+        let bare_cdn_err = validate_url_for_policy(
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
+            &FetchOriginPolicy::CdnFeed,
+        )
+        .unwrap_err();
+        assert!(is_security_policy_error(&bare_cdn_err));
+    }
+
+    #[test]
+    fn prerelease_empty_api_and_tier3_mirrors_route_to_windows_prerelease_json() {
+        let (signer, _) = vela_domain::Ed25519SigningKey::generate().unwrap();
+        let pub_hex = signer.public_key_hex();
+        let rc_manifest = br#"{"version":"0.7.0-rc.1","build":"9","url":"https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.1/Vela-0.7.0-rc.1-win64-setup.exe","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}"#;
+        let rc_sig = signer.sign_base64(rc_manifest).into_bytes();
+
+        // 1. Tier-1 Prerelease Releases API has no matching Windows asset -> MUST NOT downgrade to
+        //    Stable DEFAULT_UPDATE_FEED_URL; MUST fail over to Tier-2 signed CDN windows-prerelease.json!
+        let cdn_pre_url = format!("{}windows-prerelease.json", UPDATE_FEED_CDN_BASES[0]);
+        let cdn_pre_sig = format!("{cdn_pre_url}.sig");
+        let mut requested_urls_cdn = Vec::new();
+        let cdn_outcome = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Prerelease,
+            &pub_hex,
+            |url, _, _| {
+                requested_urls_cdn.push(url.to_string());
+                if url == DEFAULT_RELEASES_API_URL {
+                    // Valid JSON release without Windows asset -> select_manifest_url returns Ok(None)
+                    Ok(br#"[{"tag_name":"v0.7.0-rc.1","draft":false,"prerelease":true,"assets":[]}]"#.to_vec())
+                } else if url == cdn_pre_url {
+                    Ok(rc_manifest.to_vec())
+                } else if url == cdn_pre_sig {
+                    Ok(rc_sig.clone())
+                } else {
+                    bail!("unexpected or unavailable url: {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cdn_outcome,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.1"
+        ));
+        assert!(
+            !requested_urls_cdn
+                .iter()
+                .any(|u| u.contains("vela-update-windows.json")),
+            "Prerelease empty API must NOT silently downgrade to Stable DEFAULT_UPDATE_FEED_URL"
+        );
+
+        // 2. Both Tier-1 (empty API) AND Tier-2 CDN fail -> Tier-3 signed mirrors MUST fetch
+        //    <mirror>https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json!
+        let expected_mirror_manifest = apply_mirror_prefix_for_update_url(
+            DEFAULT_GITHUB_MIRROR_PREFIXES[0],
+            PRERELEASE_UPDATE_FEED_RAW_URL,
+        )
+        .unwrap();
+        let expected_mirror_sig = format!("{expected_mirror_manifest}.sig");
+        assert!(expected_mirror_manifest.ends_with(PRERELEASE_UPDATE_FEED_RAW_URL));
+
+        let mut requested_urls_mirror = Vec::new();
+        let mirror_outcome = check_for_updates_with_fetcher(
+            "0.6.1",
+            UpdateChannel::Prerelease,
+            &pub_hex,
+            |url, _, policy| {
+                requested_urls_mirror.push(url.to_string());
+                if url == DEFAULT_RELEASES_API_URL {
+                    Ok(b"[]".to_vec())
+                } else if url == expected_mirror_manifest {
+                    validate_url_for_policy(url, policy)?;
+                    Ok(rc_manifest.to_vec())
+                } else if url == expected_mirror_sig {
+                    validate_url_for_policy(url, policy)?;
+                    Ok(rc_sig.clone())
+                } else {
+                    bail!("transport unavailable: {url}")
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            mirror_outcome,
+            UpdateCheckOutcome::Available { manifest } if manifest.version == "0.7.0-rc.1"
+        ));
+        assert!(
+            requested_urls_mirror.contains(&expected_mirror_manifest),
+            "Tier-3 Prerelease mirror must query windows-prerelease.json"
+        );
+        assert!(
+            !requested_urls_mirror
+                .iter()
+                .any(|u| u.contains("vela-update-windows.json")),
+            "Tier-3 Prerelease mirror must NEVER query Stable vela-update-windows.json"
+        );
     }
 }

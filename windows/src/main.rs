@@ -67,6 +67,7 @@ struct CliOptions {
     probe_viewer_no_audio: bool,
     open_viewer: bool,
     headless: bool,
+    print_pairing_once: bool,
     start_hidden: bool,
     service: bool,
     install_service: bool,
@@ -125,6 +126,8 @@ where
             opts.open_viewer = true;
         } else if arg == "--headless" {
             opts.headless = true;
+        } else if arg == "--print-pairing-once" {
+            opts.print_pairing_once = true;
         } else if arg == "--background" || arg == "--hidden" {
             opts.start_hidden = true;
         } else if arg == "--service" {
@@ -237,6 +240,18 @@ fn is_session_agent_running() -> bool {
 
 fn is_addr_in_use(err: &TransportError) -> bool {
     matches!(err, TransportError::Io(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// Formats the optional one-time `--headless` pairing stdout line.
+///
+/// Never emits `PAIRING_JSON` or `pairing_token` to stdout by default; callers MUST pass
+/// `--print-pairing-once` explicitly alongside `--headless` to opt in to printing credentials.
+fn format_headless_pairing_stdout(pairing: &PairingPayload, opts: &CliOptions) -> Option<String> {
+    if opts.headless && opts.print_pairing_once {
+        Some(format!("PAIRING_JSON={}", pairing.to_json()))
+    } else {
+        None
+    }
 }
 
 /// Removes `service-state.json` on drop when the `SYSTEM` session agent shuts down.
@@ -1637,8 +1652,12 @@ fn main() -> Result<()> {
             &p2p_endpoint_id,
         )
         .with_pairing_token(initial_pairing_token.clone());
-        if opts.headless {
-            println!("PAIRING_JSON={}", pairing.to_json());
+        if let Some(pairing_line) = format_headless_pairing_stdout(&pairing, &opts) {
+            println!("{pairing_line}");
+        } else if opts.headless {
+            info!(
+                "Headless pairing credentials redacted from stdout by default; pass --print-pairing-once to emit PAIRING_JSON once."
+            );
         }
         info!(
             "Running Vela Windows Host in {} mode (system={}); awaiting termination signal.",
@@ -2989,6 +3008,14 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_cli_args(args(&["--headless", "--print-pairing-once"])).unwrap(),
+            CliOptions {
+                headless: true,
+                print_pairing_once: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
@@ -3024,6 +3051,46 @@ mod tests {
             }
         );
         assert!(parse_cli_args(args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn headless_stdout_omits_pairing_token_unless_print_pairing_once_is_passed() {
+        let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let secret_token = "super-secret-single-use-token-9f8e7d";
+        let pairing = PairingPayload::new(
+            "WIN-HEADLESS",
+            "192.168.1.50",
+            "100.64.0.9",
+            47890,
+            "a".repeat(64),
+            "peer-abc",
+        )
+        .with_pairing_token(Some(secret_token.to_string()));
+
+        // Default `--headless` MUST omit `PAIRING_JSON` and `pairing_token` from stdout.
+        let default_headless = parse_cli_args(args(&["--headless"])).unwrap();
+        assert!(!default_headless.print_pairing_once);
+        let default_out = format_headless_pairing_stdout(&pairing, &default_headless);
+        assert_eq!(default_out, None);
+
+        // `--session-agent` MUST also omit stdout credentials even if `--print-pairing-once` is passed.
+        let session_agent =
+            parse_cli_args(args(&["--session-agent", "--print-pairing-once"])).unwrap();
+        assert_eq!(
+            format_headless_pairing_stdout(&pairing, &session_agent),
+            None
+        );
+
+        // Explicit `--headless --print-pairing-once` emits single-line `PAIRING_JSON=...` with token.
+        let opt_in = parse_cli_args(args(&["--headless", "--print-pairing-once"])).unwrap();
+        let printed = format_headless_pairing_stdout(&pairing, &opt_in)
+            .expect("--print-pairing-once must emit PAIRING_JSON in --headless mode");
+        assert!(printed.starts_with("PAIRING_JSON="));
+        assert!(printed.contains("pairing_token"));
+        assert!(printed.contains(secret_token));
+        let json_part = printed.strip_prefix("PAIRING_JSON=").unwrap();
+        let parsed = PairingPayload::from_json(json_part).unwrap();
+        assert_eq!(parsed.pairing_token.as_deref(), Some(secret_token));
     }
 
     #[test]

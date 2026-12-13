@@ -11,7 +11,9 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 use std::time::{Duration, Instant};
-use vela_protocol::{InputEvent, MouseButton, StillFrameHeader, VideoCodec, VideoFrameHeader};
+use vela_protocol::{
+    ControlMessage, InputEvent, MouseButton, StillFrameHeader, VideoCodec, VideoFrameHeader,
+};
 
 /// Maximum queued video/still frames held by [`ViewerMediaQueue`] before non-blocking backpressure
 /// drops stale/excess frames rather than blocking Tokio network worker threads.
@@ -500,6 +502,107 @@ where
     had_capture
 }
 
+/// Returns `true` ONLY when Windows Desktop Viewer can genuinely unlock a locked remote host by
+/// typing directly into the live remote session (`host_os == "windows"` with LocalSystem Winlogon
+/// `LockGdiPump` / `screen_sharing_available == true`).
+///
+/// Locked macOS Hosts pause `CapturePipeline` and rely on Apple Screen Sharing RFB (`:5900`),
+/// which Desktop Viewers do not run; returning `false` keeps the lock prompt honest.
+pub fn is_remote_lock_live_unlock_available(host_os: &str, screen_sharing_available: bool) -> bool {
+    host_os.trim().eq_ignore_ascii_case("windows") && screen_sharing_available
+}
+
+/// Formats the honest lock-screen status text shown in the Desktop Viewer toolbar/overlay.
+pub fn format_remote_lock_banner_text(
+    host_os: &str,
+    screen_sharing_available: bool,
+    zh: bool,
+) -> String {
+    if is_remote_lock_live_unlock_available(host_os, screen_sharing_available) {
+        if zh {
+            "远程已锁屏 · 可直接输密码".to_string()
+        } else {
+            "Locked · Type to unlock".to_string()
+        }
+    } else if host_os.trim().eq_ignore_ascii_case("macos") {
+        if zh {
+            "远程 Mac 已锁屏 · 请在 Mac 本机或屏幕共享解锁".to_string()
+        } else {
+            "Mac locked · Unlock on Mac or via Screen Sharing".to_string()
+        }
+    } else if zh {
+        "远程已锁屏 · 请在宿主机本地解锁".to_string()
+    } else {
+        "Remote locked · Unlock on host".to_string()
+    }
+}
+
+/// Per-slot lock-screen UI state tracked in `ViewerState` and tested host-side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewerLockUiState {
+    pub locked: bool,
+    pub screen_sharing_available: bool,
+    pub remote_lock_unlock_available: bool,
+}
+
+impl ViewerLockUiState {
+    pub fn apply_screen_lock(
+        &mut self,
+        host_os: &str,
+        locked: bool,
+        screen_sharing_available: bool,
+    ) {
+        self.locked = locked;
+        self.screen_sharing_available = locked && screen_sharing_available;
+        self.remote_lock_unlock_available =
+            locked && is_remote_lock_live_unlock_available(host_os, screen_sharing_available);
+    }
+
+    pub fn refresh_host_os(&mut self, host_os: &str) {
+        self.remote_lock_unlock_available = self.locked
+            && is_remote_lock_live_unlock_available(host_os, self.screen_sharing_available);
+    }
+
+    pub fn status_banner(&self, host_os: &str, zh: bool) -> Option<String> {
+        self.locked
+            .then(|| format_remote_lock_banner_text(host_os, self.screen_sharing_available, zh))
+    }
+}
+
+/// Builds the honest rejection [`ControlMessage::FileResponse`] sent when a Host sends
+/// [`ControlMessage::FileOffer`] to Windows Desktop Viewer so Hosts immediately clear
+/// `outgoingFiles` instead of stranding pending transfers.
+pub fn reject_incoming_file_offer(transfer_id: u64) -> ControlMessage {
+    ControlMessage::FileResponse {
+        transfer_id,
+        accepted: false,
+        reason: "Windows Desktop Viewer does not support receiving files yet".to_string(),
+    }
+}
+
+/// Pure policy handler for `ScreenLockState` and `FileOffer` control messages shared between
+/// `win32::ViewerState::handle_host_control` and cross-platform unit tests.
+pub fn handle_viewer_lock_or_file_control(
+    host_os: &str,
+    lock_state: &mut ViewerLockUiState,
+    msg: &ControlMessage,
+) -> Option<ControlMessage> {
+    match msg {
+        ControlMessage::ScreenLockState {
+            locked,
+            screen_sharing_available,
+            ..
+        } => {
+            lock_state.apply_screen_lock(host_os, *locked, *screen_sharing_available);
+            None
+        }
+        ControlMessage::FileOffer { transfer_id, .. } => {
+            Some(reject_incoming_file_offer(*transfer_id))
+        }
+        _ => None,
+    }
+}
+
 /// Generation-fenced coordinator tracking the active Viewer GUI thread so a timed-out or exiting
 /// earlier thread can NEVER wipe a respawned thread's `tx` / `viewer_hwnd` or leak thread handles.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -839,8 +942,10 @@ impl ViewerWindowController {
 mod win32 {
     use super::{
         HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg, MediaWorkerState,
-        ViewerActiveSlotSummary, ViewerControlMsg, ViewerMediaCmd, ViewerMediaQueue,
-        flush_held_input_to_outgoing_slot, should_show_viewer_canvas,
+        ViewerActiveSlotSummary, ViewerControlMsg, ViewerLockUiState, ViewerMediaCmd,
+        ViewerMediaQueue, flush_held_input_to_outgoing_slot, format_remote_lock_banner_text,
+        handle_viewer_lock_or_file_control, is_remote_lock_live_unlock_available,
+        should_show_viewer_canvas,
     };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
@@ -1215,6 +1320,7 @@ mod win32 {
         slots: RefCell<HashMap<String, ViewerSlotHandle>>,
         next_conn_gen: Cell<u64>,
         slot_generations: RefCell<HashMap<String, u64>>,
+        slot_lock_states: RefCell<HashMap<String, ViewerLockUiState>>,
         active_kf_slot: Arc<Mutex<Option<ViewerSlotHandle>>>,
         media: RefCell<Option<MediaWorkerHandle>>,
         audio: Arc<ViewerAudioPlayer>,
@@ -1570,6 +1676,7 @@ mod win32 {
             self.slot_generations
                 .borrow_mut()
                 .insert(slot_id.clone(), conn_gen);
+            self.slot_lock_states.borrow_mut().remove(&slot_id);
 
             let initial_target = self.plan_target_for(host.display_mode, &host.host_os, false);
             let target_hz = self.effective_refresh_hz(host.preferred_refresh_hz, None, false);
@@ -1813,6 +1920,7 @@ mod win32 {
             }
             let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
             self.slot_generations.borrow_mut().remove(slot_id);
+            self.slot_lock_states.borrow_mut().remove(slot_id);
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
                 h.disconnect();
             }
@@ -1842,6 +1950,7 @@ mod win32 {
             self.release_held_input_to_active_slot(true);
             let ids = self.pool.clear_all();
             self.slot_generations.borrow_mut().clear();
+            self.slot_lock_states.borrow_mut().clear();
             let mut slots = self.slots.borrow_mut();
             for id in ids {
                 if let Some(h) = slots.remove(&id) {
@@ -1918,6 +2027,7 @@ mod win32 {
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
                         }
+                        self.slot_lock_states.borrow_mut().remove(&slot_id);
                         if kind == DisconnectKind::UserRequested {
                             self.slot_generations.borrow_mut().remove(&slot_id);
                             // Explicit local disconnect already removed the slot in disconnect_slot.
@@ -2004,15 +2114,25 @@ mod win32 {
             draft.last_connected_at = now_unix_secs();
             let saved = self.saved_store.upsert(draft);
             let (final_id, dup_id) = self.pool.reconcile_persisted_host(slot_id, saved);
-            if final_id != slot_id
-                && let Some(moved) = self.slots.borrow_mut().remove(slot_id)
-            {
-                self.slots.borrow_mut().insert(final_id.clone(), moved);
+            if final_id != slot_id {
+                {
+                    let mut slots = self.slots.borrow_mut();
+                    if let Some(moved) = slots.remove(slot_id) {
+                        slots.insert(final_id.clone(), moved);
+                    }
+                }
+                {
+                    let mut lock_states = self.slot_lock_states.borrow_mut();
+                    if let Some(moved_lock) = lock_states.remove(slot_id) {
+                        lock_states.insert(final_id.clone(), moved_lock);
+                    }
+                }
             }
             if let Some(dup) = dup_id
                 && dup != final_id
             {
                 self.slot_generations.borrow_mut().remove(&dup);
+                self.slot_lock_states.borrow_mut().remove(&dup);
                 if let Some(h) = self.slots.borrow_mut().remove(&dup) {
                     h.disconnect();
                 }
@@ -2082,9 +2202,11 @@ mod win32 {
                 } => {
                     let mut saved_update = None;
                     let mut should_replan = false;
+                    let mut normalized_host_os = String::new();
                     self.pool.update_slot(slot_id, |s| {
                         let prev_os = s.host_os.clone();
                         s.host_os = host_os.to_ascii_lowercase();
+                        normalized_host_os = s.host_os.clone();
                         s.host_audio_supported = audio_supported;
                         s.saved_host.host_os = s.host_os.clone();
                         if !p2p_endpoint_id.trim().is_empty() {
@@ -2095,6 +2217,9 @@ mod win32 {
                             && s.host_os != "unknown"
                             && s.display_mode == ViewerDisplayMode::Auto;
                     });
+                    if let Some(lock_state) = self.slot_lock_states.borrow_mut().get_mut(slot_id) {
+                        lock_state.refresh_host_os(&normalized_host_os);
+                    }
                     if let Some(su) = saved_update {
                         let _ = self.saved_store.upsert(su);
                     }
@@ -2227,12 +2352,36 @@ mod win32 {
                         self.repaint_toolbar();
                     }
                 }
-                ControlMessage::ScreenLockState { locked, .. } => {
+                msg @ ControlMessage::ScreenLockState { .. } => {
+                    let host_os = self
+                        .pool
+                        .slot(slot_id)
+                        .map(|s| s.host_os)
+                        .unwrap_or_default();
+                    let locked = {
+                        let mut states = self.slot_lock_states.borrow_mut();
+                        let entry = states.entry(slot_id.to_string()).or_default();
+                        let _ = handle_viewer_lock_or_file_control(&host_os, entry, &msg);
+                        let locked = entry.locked;
+                        if !locked {
+                            states.remove(slot_id);
+                        }
+                        locked
+                    };
                     self.pool.update_slot(slot_id, |s| {
                         s.remote_screen_locked = locked;
                     });
                     if is_active {
                         self.repaint_toolbar();
+                    }
+                }
+                msg @ ControlMessage::FileOffer { .. } => {
+                    let mut unused_lock = ViewerLockUiState::default();
+                    if let Some(reply) =
+                        handle_viewer_lock_or_file_control("", &mut unused_lock, &msg)
+                        && let Some(h) = self.slots.borrow().get(slot_id)
+                    {
+                        h.send_control(reply);
                     }
                 }
                 _ => {}
@@ -2998,6 +3147,16 @@ mod win32 {
                     unsafe {
                         SelectObject(hdc, HGDIOBJ(font_small.0));
                     }
+                    let slot_lock_state = self
+                        .slot_lock_states
+                        .borrow()
+                        .get(&slot.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let remote_lock_unlock_available = is_remote_lock_live_unlock_available(
+                        &slot.host_os,
+                        slot_lock_state.screen_sharing_available,
+                    );
                     let mut parts: Vec<String> = Vec::new();
                     if slot.is_disconnected {
                         parts.push(slot.status_text.clone());
@@ -3007,6 +3166,12 @@ mod win32 {
                         } else {
                             "Handshaking…".into()
                         });
+                    } else if slot.remote_screen_locked {
+                        parts.push(format_remote_lock_banner_text(
+                            &slot.host_os,
+                            slot_lock_state.screen_sharing_available,
+                            zh,
+                        ));
                     } else if !slot.has_received_first_frame {
                         parts.push(if zh {
                             "已连接 · 等待首帧…".into()
@@ -3018,12 +3183,6 @@ mod win32 {
                             "点击接管焦点".into()
                         } else {
                             "Click to borrow".into()
-                        });
-                    } else if slot.remote_screen_locked {
-                        parts.push(if zh {
-                            "远程已锁屏 · 可直接输密码".into()
-                        } else {
-                            "Locked · Type to unlock".into()
                         });
                     } else {
                         if slot.live_fps > 0 {
@@ -3046,7 +3205,10 @@ mod win32 {
                         };
                         let color = if slot.is_disconnected {
                             rgb(0xFF, 0x8A, 0x80)
-                        } else if slot.is_connecting || slot.focus_notice_text.is_some() {
+                        } else if slot.is_connecting
+                            || slot.focus_notice_text.is_some()
+                            || (slot.remote_screen_locked && !remote_lock_unlock_available)
+                        {
                             rgb(0xFB, 0xBF, 0x24)
                         } else {
                             rgb(0x7A, 0xF0, 0xFA)
@@ -3178,6 +3340,48 @@ mod win32 {
                         rgb(0x17, 0xC2, 0xD6),
                         None,
                     ),
+                    Some(ref slot) if slot.remote_screen_locked => {
+                        let lock_state = self
+                            .slot_lock_states
+                            .borrow()
+                            .get(&slot.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let can_live_unlock = is_remote_lock_live_unlock_available(
+                            &slot.host_os,
+                            lock_state.screen_sharing_available,
+                        );
+                        let detail = if can_live_unlock {
+                            if zh {
+                                "正在接收 Windows 锁屏画面，可直接键入密码解锁。".to_string()
+                            } else {
+                                "Receiving Windows lock screen; type your password to unlock."
+                                    .to_string()
+                            }
+                        } else if slot.host_os.eq_ignore_ascii_case("macos") {
+                            if zh {
+                                "macOS 锁屏后系统暂停画面采集，桌面端暂不支持 RFB 解锁；请在 Mac 本机或通过屏幕共享解锁后自动恢复。".to_string()
+                            } else {
+                                "macOS pauses screen capture while locked and Desktop Viewer does not support RFB unlock; unlock on the Mac or via Screen Sharing to resume.".to_string()
+                            }
+                        } else if zh {
+                            "当前宿主机未启用后台解锁服务，请在远程电脑本地解锁后自动恢复画面。"
+                                .to_string()
+                        } else {
+                            "Host unlock service is unavailable; unlock the remote PC locally to resume."
+                                .to_string()
+                        };
+                        (
+                            format_remote_lock_banner_text(
+                                &slot.host_os,
+                                lock_state.screen_sharing_available,
+                                zh,
+                            ),
+                            detail,
+                            rgb(0xF5, 0x9E, 0x0B),
+                            None,
+                        )
+                    }
                     Some(ref slot) => (
                         if zh {
                             format!("已与 {} 握手成功", slot.host_name)
@@ -3596,6 +3800,7 @@ mod win32 {
             slots: RefCell::new(HashMap::new()),
             next_conn_gen: Cell::new(0),
             slot_generations: RefCell::new(HashMap::new()),
+            slot_lock_states: RefCell::new(HashMap::new()),
             active_kf_slot,
             media: RefCell::new(Some(media)),
             audio: Arc::new(ViewerAudioPlayer::new()),
@@ -5128,5 +5333,143 @@ mod host_tests {
             should_show_viewer_canvas(Some(&slot)),
             "canvas_hwnd must become SW_SHOW after lock-screen StillFrame renders"
         );
+    }
+
+    #[test]
+    fn screen_lock_state_gates_live_password_prompt_and_file_offer_returns_rejection() {
+        // 1. Windows Host with screen_sharing_available=true -> live-typing unlock enabled!
+        let mut win_lock = ViewerLockUiState::default();
+        let reply = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_lock,
+            &ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: "Alice".into(),
+            },
+        );
+        assert!(reply.is_none());
+        assert!(win_lock.locked);
+        assert!(win_lock.remote_lock_unlock_available);
+        assert_eq!(
+            win_lock.status_banner("windows", true).as_deref(),
+            Some("远程已锁屏 · 可直接输密码")
+        );
+        assert_eq!(
+            win_lock.status_banner("windows", false).as_deref(),
+            Some("Locked · Type to unlock")
+        );
+
+        // 2. Windows Host with screen_sharing_available=false (non-SYSTEM) -> NO live password prompt!
+        let mut win_no_svc = ViewerLockUiState::default();
+        let _ = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_no_svc,
+            &ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: false,
+                suggested_username: "Alice".into(),
+            },
+        );
+        assert!(win_no_svc.locked);
+        assert!(!win_no_svc.remote_lock_unlock_available);
+        assert!(
+            !win_no_svc
+                .status_banner("windows", true)
+                .unwrap()
+                .contains("输密码")
+        );
+        assert!(
+            !win_no_svc
+                .status_banner("windows", false)
+                .unwrap()
+                .contains("Type to unlock")
+        );
+
+        // 3. Locked macOS Host (EVEN with screen_sharing_available=true for RFB :5900) ->
+        //    Desktop Viewer lacks RFB unlock and MUST show honest Mac unlock notice instead of
+        //    a broken live-typing password prompt!
+        for screen_sharing in [false, true] {
+            let mut mac_lock = ViewerLockUiState::default();
+            let _ = handle_viewer_lock_or_file_control(
+                "macos",
+                &mut mac_lock,
+                &ControlMessage::ScreenLockState {
+                    locked: true,
+                    screen_sharing_available: screen_sharing,
+                    suggested_username: "macuser".into(),
+                },
+            );
+            assert!(mac_lock.locked);
+            assert!(
+                !mac_lock.remote_lock_unlock_available,
+                "locked macOS Host must never advertise live-typing unlock in Desktop Viewer"
+            );
+            let zh_banner = mac_lock.status_banner("macos", true).unwrap();
+            let en_banner = mac_lock.status_banner("macos", false).unwrap();
+            assert!(!zh_banner.contains("输密码"), "got: {zh_banner}");
+            assert!(zh_banner.contains("Mac"), "got: {zh_banner}");
+            assert!(!en_banner.contains("Type to unlock"), "got: {en_banner}");
+            assert!(en_banner.contains("Mac"), "got: {en_banner}");
+        }
+
+        // 4. Ordering resilience: ScreenLockState arriving before HostCapabilities resolves once
+        //    HostCapabilities sets host_os="windows".
+        let mut deferred = ViewerLockUiState::default();
+        let _ = handle_viewer_lock_or_file_control(
+            "unknown",
+            &mut deferred,
+            &ControlMessage::ScreenLockState {
+                locked: true,
+                screen_sharing_available: true,
+                suggested_username: String::new(),
+            },
+        );
+        assert!(!deferred.remote_lock_unlock_available);
+        deferred.refresh_host_os("windows");
+        assert!(deferred.remote_lock_unlock_available);
+        deferred.refresh_host_os("macos");
+        assert!(!deferred.remote_lock_unlock_available);
+
+        // Unlock clears lock state.
+        let _ = handle_viewer_lock_or_file_control(
+            "windows",
+            &mut win_lock,
+            &ControlMessage::ScreenLockState {
+                locked: false,
+                screen_sharing_available: false,
+                suggested_username: String::new(),
+            },
+        );
+        assert!(!win_lock.locked);
+        assert!(!win_lock.remote_lock_unlock_available);
+        assert_eq!(win_lock.status_banner("windows", false), None);
+
+        // 5. Incoming ControlMessage::FileOffer MUST immediately emit FileResponse(accepted=false)
+        //    with matching transfer_id and non-empty reason so Hosts clear outgoingFiles cleanly.
+        let mut lock_dummy = ViewerLockUiState::default();
+        let response = handle_viewer_lock_or_file_control(
+            "macos",
+            &mut lock_dummy,
+            &ControlMessage::FileOffer {
+                transfer_id: 7742,
+                filename: "deck.pdf".into(),
+                size_bytes: 123_456,
+                sha256_hex: "aa".repeat(32),
+            },
+        )
+        .expect("FileOffer must emit immediate FileResponse rejection");
+        match response {
+            ControlMessage::FileResponse {
+                transfer_id,
+                accepted,
+                reason,
+            } => {
+                assert_eq!(transfer_id, 7742);
+                assert!(!accepted);
+                assert!(!reason.trim().is_empty());
+            }
+            other => panic!("expected FileResponse, got {other:?}"),
+        }
     }
 }

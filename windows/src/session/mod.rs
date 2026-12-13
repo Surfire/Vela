@@ -3848,7 +3848,7 @@ mod tests {
             client.recv_control().await.unwrap(),
             ControlMessage::FileProgress {
                 transfer_id: 3,
-                done: false,
+                done: true,
                 ref error,
                 ..
             } if error.contains("size mismatch")

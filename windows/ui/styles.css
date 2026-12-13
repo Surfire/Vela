@@ -15,15 +15,15 @@
   --text: #1c1917;
   --text-secondary: #57534e;
   --text-muted: #6b655f;
-  --accent: #0f91ab;
+  --accent: #0c7c94;
   --accent-soft: rgba(15, 145, 171, 0.12);
   --cta-bg: #0c7c94;
-  --green: #2d8a4e;
-  --green-soft: rgba(45, 138, 78, 0.12);
-  --amber: #c47b29;
-  --amber-soft: rgba(196, 123, 41, 0.13);
-  --red: #c93b32;
-  --red-soft: rgba(201, 59, 50, 0.12);
+  --green: #1f7a3f;
+  --green-soft: rgba(31, 122, 63, 0.12);
+  --amber: #9a5b00;
+  --amber-soft: rgba(154, 91, 0, 0.13);
+  --red: #c42b2b;
+  --red-soft: rgba(196, 43, 43, 0.12);
   --hairline: rgba(28, 25, 23, 0.08);
   --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   --font-mono: "Cascadia Code", "Consolas", monospace;
@@ -35,7 +35,7 @@
     --canvas-bg: #1c1c1f;
     --card-bg: #232327;
     --card-border: rgba(255, 255, 255, 0.085);
-    --well-bg: #2a2a2f;
+    --well-bg: #2b2b31;
     --well-border: rgba(255, 255, 255, 0.075);
     --nav-active-bg: #2e3037;
     --nav-active-indicator: #2ad1e3;
@@ -46,14 +46,14 @@
     --text-secondary: #a9a9b4;
     --text-muted: #92929e;
     --accent: #2ad1e3;
-    --accent-soft: rgba(42, 209, 227, 0.16);
+    --accent-soft: rgba(42, 209, 227, 0.15);
     --cta-bg: #149eb8;
     --green: #52c47b;
     --green-soft: rgba(82, 196, 123, 0.16);
-    --amber: #e09843;
-    --amber-soft: rgba(224, 152, 67, 0.17);
-    --red: #ea6a60;
-    --red-soft: rgba(234, 106, 96, 0.16);
+    --amber: #f2b645;
+    --amber-soft: rgba(242, 182, 69, 0.17);
+    --red: #ff7a7a;
+    --red-soft: rgba(255, 122, 122, 0.16);
     --hairline: rgba(255, 255, 255, 0.085);
   }
 }
@@ -573,7 +573,7 @@ body.vela-hydrating .vela-shell {
   padding: 6px 13px;
   border-radius: 999px;
   border: 1px solid var(--well-border);
-  background: linear-gradient(90deg, rgba(219, 84, 102, 0.09), rgba(196, 123, 41, 0.10));
+  background: linear-gradient(90deg, rgba(219, 84, 102, 0.09), rgba(154, 91, 0, 0.10));
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary);
