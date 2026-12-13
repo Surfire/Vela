@@ -5,6 +5,25 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2-rc.5] - 2026-12-13
+
+> **Windows 竖屏旋转/虚拟屏自动重连/切屏防卡死 + macOS Chrome/Electron 原生鼠标滚轮修复（预发布候选版）**——合并社区 PR #9、PR #12 并落地底层 CoreGraphics 滚轮阶段状态机精修（解决 #8、#10），同时针对 Windows Host + Android 大屏平板真机反馈根治竖屏黑屏侧向任务栏、断开后重连需手动重启虚拟屏/偶发连不上以及切屏误断虚拟屏卡死问题。
+
+### Fixed & Upgraded
+
+- **Windows 竖屏采集、缩放与分辨率切换防卡死（Windows Host）**：
+  - 在 `CaptureSource::DxgiDupl` 采集边界新增单次无损 GPU 旋转通道（`GpuRotationBlitter` 整数 `Texture2D::Load` HLSL 像素着色器），按 `DXGI_OUTDUPL_DESC.Rotation` / `DXGI_OUTPUT_DESC.Rotation` 自动校正 `DMDO_90` / `180` / `270` 扫描输出，彻底修复 LocalSystem 服务模式下 Android 平板竖屏显示 90° 侧向任务栏/黑屏异常，同时自动覆盖 NV12、10-bit P010 HDR、StillFrame PNG 与 CPU 回退链路（横屏 `Identity` 零开销）。
+  - 修复 WGC 发生 `ContentSize changed`（切换分辨率/横竖屏）后被后续空帧 `Ok(None)` 清零错误计数导致长期卡死的问题，立即锁存并重建采集流水线；为超过硬件/软编 2160/2304 高度限制的超长竖屏分辨率（如 `1848×2960`）补充等比 2160 兜底编码。
+  - 移除 `apply_devmode_win32` 非法单独 `CDS_NORESET` 调用，改用直接动态切换优先 + 注册表提交兜底，并补充 300ms 模式生效等待避免读取旧几何尺寸。
+- **Windows 虚拟屏（VDD）断开后自动恢复、切屏不误断与重连提速（Windows Host）**：
+  - 升级 `reattach_virtual_display_win32` 以有效色深/刷新率与安全横屏模式重挂，并新增 Windows CCD `SetDisplayConfig` 双层兜底（`QueryDisplayConfig(QDC_ALL_PATHS)` 精准激活虚拟屏路径 + `SDC_TOPOLOGY_EXTEND`）及最长 1500ms 轮询等待 IddCx 交换链就绪，修复断连自动卸载虚拟屏后重连需手动重启虚拟屏的问题；断开自动卸载时跳过冗余双次 DWM 拓扑重置。
+  - 会话中途切换显示目标（`虚拟副屏 ↔ 主屏幕`）不再中途卸载虚拟屏（仅在真正断开会话时按配置自动卸载），切屏后主动唤醒目标屏首帧并延长首帧 `AcquireNextFrame` 等待至 16ms，消除切屏后平板画面卡死。
+  - 升级 `run_server_loop_with_control` 为并发监听新认证连接：重连时立即让出旧半开僵尸会话（无需苦等 20s QUIC 空闲超时），并在接力交接期间保持虚拟屏在线实现秒连。
+- **macOS 原生鼠标滚轮修复（#8、#10，基于社区 PR #9 与 PR #12 精修）**：
+  - 感谢 `@yichao2022` 提交 PR #9 与 PR #12；在其基础上清理误提交补丁文件并移除 `PageUp`/`PageDown` 按键模拟与热路径 `NSWorkspace` IPC，在 `InputAndAXEngine` 中实现真正的 CoreGraphics 离散/连续滚轮状态机（`isScrollGestureActive` + `isScrollInMomentum`）：普通鼠标滚轮发送标准离散事件（`isContinuous = 0, scrollPhase = 0, momentumPhase = 0`），彻底修复 Chrome / Chromium / Electron 无法滚轮滚动的问题，同时完整保留触控板/双指平滑惯性滚动、悬停容器滚动与 `Ctrl+滚轮` 缩放。
+
+---
+
 ## [0.6.2-rc.4] - 2026-12-13
 
 > **三轮全方位多维度安全、实时性能、跨端协议一致性与供应链深度升级（预发布候选版）**——整合 PR #11 全栈三轮红队审计与 MIT Axiomatic 收敛成果：根治内核/FFI/JNI/Windows/Android 高危并发与内存隐患，显著提升弱网视频稳帧、全端蓝牙热插拔音频、全端防卡键/防误执行与多主机体验，补齐全 43 个控制消息黄金契约与 fail-closed 发布门禁。
