@@ -69,6 +69,7 @@ struct CliOptions {
     probe_viewer_no_audio: bool,
     open_viewer: bool,
     headless: bool,
+    print_pairing_once: bool,
     start_hidden: bool,
     service: bool,
     install_service: bool,
@@ -127,6 +128,8 @@ where
             opts.open_viewer = true;
         } else if arg == "--headless" {
             opts.headless = true;
+        } else if arg == "--print-pairing-once" {
+            opts.print_pairing_once = true;
         } else if arg == "--background" || arg == "--hidden" {
             opts.start_hidden = true;
         } else if arg == "--service" {
@@ -239,6 +242,18 @@ fn is_session_agent_running() -> bool {
 
 fn is_addr_in_use(err: &TransportError) -> bool {
     matches!(err, TransportError::Io(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// Formats the optional one-time `--headless` pairing stdout line.
+///
+/// Never emits `PAIRING_JSON` or `pairing_token` to stdout by default; callers MUST pass
+/// `--print-pairing-once` explicitly alongside `--headless` to opt in to printing credentials.
+fn format_headless_pairing_stdout(pairing: &PairingPayload, opts: &CliOptions) -> Option<String> {
+    if opts.headless && opts.print_pairing_once {
+        Some(format!("PAIRING_JSON={}", pairing.to_json()))
+    } else {
+        None
+    }
 }
 
 /// Removes `service-state.json` on drop when the `SYSTEM` session agent shuts down.
@@ -583,9 +598,20 @@ impl HostPlatform for LiveWindowsPlatform {
         self.input_worker.send_input(event.clone(), bounds);
     }
 
-    fn inject_winlogon_unlock_text(&self, text: &str, wake_curtain_first: bool, press_enter: bool) {
+    fn inject_winlogon_unlock_text(
+        &self,
+        text: &str,
+        wake_curtain_first: bool,
+        press_enter: bool,
+        cancel: Arc<AtomicBool>,
+    ) {
         self.focus_arbitrator.record_remote_input_now();
-        input::dispatch_winlogon_unlock_text(text, wake_curtain_first, press_enter);
+        let _ = input::dispatch_winlogon_unlock_text_cancellable(
+            text,
+            wake_curtain_first,
+            press_enter,
+            cancel,
+        );
         self.focus_arbitrator.record_remote_input_now();
     }
 
@@ -970,14 +996,12 @@ fn run_probe_capture(prefer_virtual: bool) -> Result<()> {
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let dir = config::app_data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let log_path = dir.join("vela-win-panic.log");
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
+        let dir = if service::is_running_as_system() {
+            config::program_data_dir()
+        } else {
+            config::app_data_dir()
+        };
+        if let Ok(mut file) = config::open_log_file_hardened(&dir, "vela-win-panic.log") {
             use std::io::Write;
             let _ = writeln!(file, "panic: {info}");
         }
@@ -1013,12 +1037,15 @@ fn wait_session_agent_with_clipboard(
         CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetWindowLongPtrW, HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
         PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW,
         TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-        WM_QUIT, WNDCLASSEXW,
+        WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
     };
     use windows::core::w;
 
@@ -1107,6 +1134,8 @@ fn wait_session_agent_with_clipboard(
     if let Err(err) = clipboard::register_clipboard_listener(hwnd) {
         warn!("session-agent clipboard listener registration failed: {err:#}");
     }
+    let wts_notified =
+        unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
 
     let stop_event = service::open_current_session_stop_event();
     if let Some((sid, _)) = stop_event {
@@ -1114,10 +1143,18 @@ fn wait_session_agent_with_clipboard(
             "Session agent registered Host->Android clipboard listener & stop event for session {sid}"
         );
     }
-    let security_events = service::create_current_session_security_events();
+    let (security_events, initial_user_sid) =
+        match service::create_current_session_security_events() {
+            Some((rot, rev, sid)) => (Some((rot, rev)), sid),
+            None => (None, config::active_interactive_user_sid()),
+        };
     let disconnect_event = service::create_current_session_disconnect_event();
+    let mut acl_tracker = service::SecurityEventAclTracker::new(initial_user_sid.as_deref());
     if security_events.is_some() || disconnect_event.is_some() {
-        info!("Session agent registered ACL-hardened disconnect/rotate/revoke security events.");
+        info!(
+            "Session agent registered ACL-hardened disconnect/rotate/revoke security events (initial_user_sid={:?}).",
+            acl_tracker.applied_user_sid()
+        );
     }
 
     let hwnd_raw = hwnd.0 as isize;
@@ -1204,14 +1241,58 @@ fn wait_session_agent_with_clipboard(
                 running = false;
                 break;
             }
+            if msg.message == WM_WTSSESSION_CHANGE
+                && matches!(msg.wParam.0 as u32, WTS_SESSION_LOGON | WTS_SESSION_LOGOFF)
+            {
+                info!(
+                    "Session agent observed WM_WTSSESSION_CHANGE (event={}); refreshing event DACLs",
+                    msg.wParam.0
+                );
+            }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+
+        // WIN-F7: Reconcile RotateToken/RevokePeers/Disconnect named event DACLs (and service-state.json)
+        // whenever the interactive user SID transitions (e.g. pre-login None -> Some(sid)).
+        if security_events.is_some() || disconnect_event.is_some() {
+            let live_user_sid = config::active_interactive_user_sid();
+            let mut next_tracker = acl_tracker.clone();
+            if let Some(new_sddl) = next_tracker.poll_next_sddl(live_user_sid.as_deref()) {
+                let (rot, rev) = match security_events {
+                    Some((r, v)) => (Some(r), Some(v)),
+                    None => (None, None),
+                };
+                match service::update_current_session_security_events_dacl(
+                    rot,
+                    rev,
+                    disconnect_event,
+                    &new_sddl,
+                ) {
+                    Ok(()) => {
+                        acl_tracker = next_tracker;
+                        info!(
+                            "Updated session security event DACLs for interactive user SID {:?}",
+                            acl_tracker.applied_user_sid()
+                        );
+                        state_refresh_notify.notify_one();
+                    }
+                    Err(err) => {
+                        warn!("Failed to update session security event DACLs: {err:#}");
+                    }
+                }
+            }
+        }
     }
 
     ctrl_c_task.abort();
+    if wts_notified {
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+        }
+    }
     clipboard::unregister_clipboard_listener(hwnd);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1236,6 +1317,28 @@ fn wait_session_agent_with_clipboard(
         }
     }
     drop(clip_box);
+}
+
+/// Coordinates clean host shutdown: closes the accept loop, awaits active session teardown
+/// (bounded well inside SCM's 3s cap to avoid racing dual teardowns), evacuates stranded virtual
+/// display windows asynchronously, restores/detaches VDD topology strictly BEFORE non-blocking
+/// window return, and cleans up `service-state.json`.
+fn shutdown_host_cleanly(
+    server: &VelaServer,
+    session_control: &SessionControlHandle,
+    platform: &Arc<dyn HostPlatform>,
+    vdd: &VirtualDisplayManager,
+    is_service_agent: bool,
+) {
+    server.close();
+    let _ = session_control.disconnect_and_wait_teardown(std::time::Duration::from_millis(1_800));
+    platform.release_all_keys();
+    let _ = platform.evacuate_virtual_display_windows();
+    let _ = vdd.restore_and_release();
+    platform.return_all_windows();
+    if is_service_agent {
+        config::remove_service_state();
+    }
 }
 
 #[cfg(windows)]
@@ -1268,9 +1371,9 @@ unsafe extern "system" fn headless_console_ctrl_handler(ctrl_type: u32) -> windo
             if let Some(ctx) = ctx {
                 ctx.session_control.disconnect_active();
                 ctx.platform.release_all_keys();
-                ctx.platform.return_all_windows();
                 let _ = ctx.platform.evacuate_virtual_display_windows();
                 let _ = ctx.vdd.restore_and_release();
+                ctx.platform.return_all_windows();
                 ctx.shutdown_notify.notify_waiters();
             }
             windows::core::BOOL(1)
@@ -1351,7 +1454,24 @@ fn main() -> Result<()> {
         return service::uninstall_service();
     }
 
-    let mut cfg = HostConfig::load_default().unwrap_or_default();
+    let is_service_agent = opts.session_agent || service::is_running_as_system();
+    let is_smoke_or_probe =
+        opts.smoke || opts.probe_capture || opts.probe_encoder || opts.probe_viewer_addr.is_some();
+    if is_service_agent && !is_smoke_or_probe {
+        // WIN-F1: Verify and harden %ProgramData%\Vela and %ProgramData%\Vela\certs BEFORE reading
+        // system config, recovering VDD snapshots, or binding TLS identity certs.
+        config::ensure_program_data_hardened().context(
+            "refusing to start LocalSystem service agent with untrusted ProgramData dir",
+        )?;
+        config::ensure_program_data_certs_hardened().context(
+            "refusing to start LocalSystem service agent with untrusted ProgramData certs dir",
+        )?;
+    }
+    let mut cfg = if is_service_agent {
+        HostConfig::load_for_service_agent()
+    } else {
+        HostConfig::load_default().unwrap_or_default()
+    };
     if let Some(p) = opts.port_override {
         cfg.port = p;
         cfg.normalize();
@@ -1408,7 +1528,6 @@ fn main() -> Result<()> {
         });
     }
 
-    let is_service_agent = opts.session_agent || service::is_running_as_system();
     let is_normal_gui = !is_service_agent && !opts.headless && !opts.service;
 
     // Single-instance coordination:
@@ -1481,14 +1600,6 @@ fn main() -> Result<()> {
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
     let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.port).into();
-    if is_service_agent {
-        if let Err(err) = config::ensure_program_data_hardened() {
-            warn!("failed to harden %ProgramData%\\Vela DACL: {err:#}");
-        }
-        if let Err(err) = config::ensure_program_data_certs_hardened() {
-            warn!("failed to harden %ProgramData%\\Vela\\certs DACL: {err:#}");
-        }
-    }
     let cert_dir = config::active_cert_dir(is_service_agent);
     let relay_opt = {
         let trimmed = cfg.custom_relay_url.trim();
@@ -1673,14 +1784,13 @@ fn main() -> Result<()> {
                             vela_win::display::vdd::detect_installed_vdd_driver(),
                         )
                         .to_string();
-                        if let Ok(reloaded) = HostConfig::load_default() {
-                            prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
-                            vdd_ref.set_auto_detach_virtual_display(
-                                reloaded.auto_detach_virtual_display,
-                            );
-                            if let Ok(mut guard) = cfg_ref.write() {
-                                *guard = reloaded;
-                            }
+                        let reloaded = HostConfig::load_for_service_agent();
+                        prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
+                        vdd_ref.set_auto_detach_virtual_display(
+                            reloaded.auto_detach_virtual_display,
+                        );
+                        if let Ok(mut guard) = cfg_ref.write() {
+                            *guard = reloaded;
                         }
 
                         let snap = state_rx.borrow().clone();
@@ -1720,8 +1830,12 @@ fn main() -> Result<()> {
             &p2p_endpoint_id,
         )
         .with_pairing_token(initial_pairing_token.clone());
-        if opts.headless {
-            println!("PAIRING_JSON={}", pairing.to_json());
+        if let Some(pairing_line) = format_headless_pairing_stdout(&pairing, &opts) {
+            println!("{pairing_line}");
+        } else if opts.headless {
+            info!(
+                "Headless pairing credentials redacted from stdout by default; pass --print-pairing-once to emit PAIRING_JSON once."
+            );
         }
         info!(
             "Running Vela Windows Host in {} mode (system={}); awaiting termination signal.",
@@ -1764,15 +1878,7 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
-        session_control.disconnect_active();
-        platform.release_all_keys();
-        platform.return_all_windows();
-        let _ = platform.evacuate_virtual_display_windows();
-        let _ = vdd.restore_and_release();
-        if is_service_agent {
-            config::remove_service_state();
-        }
-        server.close();
+        shutdown_host_cleanly(&server, &session_control, &platform, &vdd, is_service_agent);
         return Ok(());
     }
 
@@ -1800,15 +1906,7 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
-        session_control.disconnect_active();
-        platform.release_all_keys();
-        platform.return_all_windows();
-        let _ = platform.evacuate_virtual_display_windows();
-        if is_service_agent {
-            config::remove_service_state();
-        }
-        let _ = vdd.restore_and_release();
-        server.close();
+        shutdown_host_cleanly(&server, &session_control, &platform, &vdd, is_service_agent);
     }
 
     #[cfg(not(windows))]
@@ -1826,15 +1924,7 @@ fn main() -> Result<()> {
         if let Some(task) = service_state_task {
             task.abort();
         }
-        session_control.disconnect_active();
-        platform.release_all_keys();
-        platform.return_all_windows();
-        let _ = platform.evacuate_virtual_display_windows();
-        if is_service_agent {
-            config::remove_service_state();
-        }
-        let _ = vdd.restore_and_release();
-        server.close();
+        shutdown_host_cleanly(&server, &session_control, &platform, &vdd, is_service_agent);
     }
 
     Ok(())
@@ -3144,11 +3234,13 @@ mod windows_shell {
                     }
                     if let Some(ref platform) = state.platform {
                         platform.release_all_keys();
-                        platform.return_all_windows();
                         let _ = platform.evacuate_virtual_display_windows();
                     }
                     if let Some(ref vdd) = state.vdd {
                         let _ = vdd.restore_and_release();
+                    }
+                    if let Some(ref platform) = state.platform {
+                        platform.return_all_windows();
                     }
                     unsafe { PostQuitMessage(0) };
                 }
@@ -3267,6 +3359,14 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_cli_args(args(&["--headless", "--print-pairing-once"])).unwrap(),
+            CliOptions {
+                headless: true,
+                print_pairing_once: true,
+                ..default_opts.clone()
+            }
+        );
+        assert_eq!(
             parse_cli_args(args(&["--smoke"])).unwrap(),
             CliOptions {
                 smoke: true,
@@ -3302,6 +3402,46 @@ mod tests {
             }
         );
         assert!(parse_cli_args(args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn headless_stdout_omits_pairing_token_unless_print_pairing_once_is_passed() {
+        let args = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let secret_token = "super-secret-single-use-token-9f8e7d";
+        let pairing = PairingPayload::new(
+            "WIN-HEADLESS",
+            "192.168.1.50",
+            "100.64.0.9",
+            47890,
+            "a".repeat(64),
+            "peer-abc",
+        )
+        .with_pairing_token(Some(secret_token.to_string()));
+
+        // Default `--headless` MUST omit `PAIRING_JSON` and `pairing_token` from stdout.
+        let default_headless = parse_cli_args(args(&["--headless"])).unwrap();
+        assert!(!default_headless.print_pairing_once);
+        let default_out = format_headless_pairing_stdout(&pairing, &default_headless);
+        assert_eq!(default_out, None);
+
+        // `--session-agent` MUST also omit stdout credentials even if `--print-pairing-once` is passed.
+        let session_agent =
+            parse_cli_args(args(&["--session-agent", "--print-pairing-once"])).unwrap();
+        assert_eq!(
+            format_headless_pairing_stdout(&pairing, &session_agent),
+            None
+        );
+
+        // Explicit `--headless --print-pairing-once` emits single-line `PAIRING_JSON=...` with token.
+        let opt_in = parse_cli_args(args(&["--headless", "--print-pairing-once"])).unwrap();
+        let printed = format_headless_pairing_stdout(&pairing, &opt_in)
+            .expect("--print-pairing-once must emit PAIRING_JSON in --headless mode");
+        assert!(printed.starts_with("PAIRING_JSON="));
+        assert!(printed.contains("pairing_token"));
+        assert!(printed.contains(secret_token));
+        let json_part = printed.strip_prefix("PAIRING_JSON=").unwrap();
+        let parsed = PairingPayload::from_json(json_part).unwrap();
+        assert_eq!(parsed.pairing_token.as_deref(), Some(secret_token));
     }
 
     #[test]

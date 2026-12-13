@@ -41,11 +41,14 @@ jobs:
       - name: Verify scripts, design tokens, site/UI gates, FFI header parity, version sync, and privacy scan
         run: |
           diff -u core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
+          cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
           sh -n scripts/package-macos-release.sh
           bash -n scripts/build-macos-app.sh scripts/build-rust-macos.sh scripts/build-rust-android.sh scripts/package-android-release.sh scripts/privacy-scan.sh scripts/setup-local-signing.sh
           python3 -B -m py_compile scripts/*.py
           python3 -B scripts/publish-update-feed.py --self-test
-          python3 -B scripts/check-version-sync.py
+          python3 -B scripts/check-version-sync.py --self-test
+          python3 -B scripts/check-version-sync.py --strict
+          python3 -B scripts/check-design-tokens.py --self-test
           python3 -B scripts/check-design-tokens.py
           python3 -B scripts/check-site-and-ui.py --require-node
           python3 -B scripts/collect-baseline.py --self-test
@@ -76,8 +79,8 @@ jobs:
       - name: Build Rust vela-ffi for macOS arm64
         run: ./scripts/build-rust-macos.sh
 
-      - name: Run Swift tests
-        run: cd macos && swift test
+      - name: Build and test Swift packages (warnings as errors)
+        run: cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors
 
       - name: Verify macOS DMG/ZIP/SHA256 packaging pipeline
         run: |
@@ -100,6 +103,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: aarch64-linux-android
 
       - name: Cache Cargo and Gradle dependencies
@@ -132,6 +136,14 @@ jobs:
           fi
           echo "Using Android NDK: $NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Lint Rust vela-ffi for Android arm64-v8a
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android29-clang"
+          cargo clippy --manifest-path core/Cargo.toml -p vela-ffi --locked --target aarch64-linux-android -- -D warnings
 
       - name: Build Rust vela-ffi for Android arm64-v8a
         run: ./scripts/build-rust-android.sh
@@ -171,3 +183,45 @@ jobs:
           cargo test --manifest-path windows/Cargo.toml --locked
           cargo build --manifest-path windows/Cargo.toml --locked --release
           .\windows\target\release\vela-win.exe --smoke
+
+      - name: Verify Windows Inno Setup installer compilation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Find-Iscc {
+            $candidates = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe',
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+            )
+            $real = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($real) { return $real }
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+          $isccPath = Find-Iscc
+          if (-not $isccPath) {
+            Write-Host 'Installing Inno Setup 6 via Chocolatey...'
+            choco install innosetup -y --no-progress
+            $isccPath = Find-Iscc
+          }
+          if (-not $isccPath) {
+            throw "Inno Setup compiler (ISCC.exe) not found on windows-latest runner"
+          }
+          $issText = Get-Content -Raw -Path "windows/installer/vela.iss"
+          if ($issText -notmatch '#define\s+MyAppVersion\s+"([^"]+)"') {
+            throw "Could not parse MyAppVersion from windows/installer/vela.iss"
+          }
+          $version = $Matches[1]
+          $exe = Resolve-Path "windows/target/release/vela-win.exe"
+          New-Item -ItemType Directory -Force -Path windows-ci-dist | Out-Null
+          $outDir = Resolve-Path "windows-ci-dist"
+          Write-Host "Compiling windows/installer/vela.iss with $isccPath (v$version)..."
+          & $isccPath "/DMyAppVersion=$version" "/DMySourceExe=$exe" "/DMyOutputDir=$outDir" "windows/installer/vela.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $installerPath = Join-Path $outDir "Vela-$version-win64-setup.exe"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            throw "Expected installer not produced: $installerPath"
+          }

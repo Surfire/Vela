@@ -1,10 +1,11 @@
 {
-  "schema_version": "0.5.0",
-  "description": "Canonical cross-platform JSON & Postcard golden test vectors for Vela ControlMessage variants (shared across Rust, Swift, Kotlin, and Windows).",
+  "schema_version": "0.6.0",
+  "description": "Canonical cross-platform JSON & Postcard golden test vectors for all 43 Vela ControlMessage discriminants (0..=42), all 8 InputEvent variants, and frozen legacy v0.1/v0.3 Postcard wire frames (shared across Rust, Swift, Kotlin, and Windows).",
   "vectors": [
     {
       "name": "hello_legacy_without_optional_auth_fields",
       "legacy_json": "{\"Hello\":{\"protocol_version\":1,\"client_name\":\"Pixel 9\",\"width\":1280,\"height\":2856,\"scale\":2,\"orientation\":\"Portrait\",\"prefer_codec\":\"Hevc\"}}",
+      "legacy_postcard_hex": "000107506978656c2039800aa816020001",
       "canonical_json": "{\"Hello\":{\"protocol_version\":1,\"client_name\":\"Pixel 9\",\"width\":1280,\"height\":2856,\"scale\":2,\"orientation\":\"Portrait\",\"prefer_codec\":\"Hevc\",\"pairing_token\":null,\"client_id\":null}}",
       "expected_discriminant": 0
     },
@@ -26,6 +27,7 @@
     {
       "name": "display_changed_legacy_without_color_space",
       "legacy_json": "{\"DisplayChanged\":{\"width\":2800,\"height\":1752,\"scale\":2,\"orientation\":\"Landscape\"}}",
+      "legacy_postcard_hex": "03f015d80d0201",
       "canonical_json": "{\"DisplayChanged\":{\"width\":2800,\"height\":1752,\"scale\":2,\"orientation\":\"Landscape\",\"color_primaries\":null,\"color_transfer\":null}}",
       "expected_discriminant": 3
     },
@@ -42,6 +44,36 @@
     {
       "name": "input_pointer_button",
       "canonical_json": "{\"Input\":{\"PointerButton\":{\"x_norm\":0.5,\"y_norm\":0.25,\"button\":\"Left\",\"down\":true,\"use_current_pos\":false}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_pointer_move",
+      "canonical_json": "{\"Input\":{\"PointerMove\":{\"x_norm\":0.5,\"y_norm\":0.25}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_pointer_delta",
+      "canonical_json": "{\"Input\":{\"PointerDelta\":{\"dx\":12.5,\"dy\":-4.5}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_scroll",
+      "canonical_json": "{\"Input\":{\"Scroll\":{\"x_norm\":0.5,\"y_norm\":0.5,\"dx\":0.0,\"dy\":-16.5,\"phase\":\"Changed\"}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_key",
+      "canonical_json": "{\"Input\":{\"Key\":{\"mac_keycode\":36,\"modifiers\":1048576,\"down\":true}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_semantic_tap",
+      "canonical_json": "{\"Input\":{\"SemanticTap\":{\"x_norm\":0.25,\"y_norm\":0.75}}}",
+      "expected_discriminant": 4
+    },
+    {
+      "name": "input_confirm_focus_borrow",
+      "canonical_json": "{\"Input\":{\"ConfirmFocusBorrow\":{\"x_norm\":0.5,\"y_norm\":0.5,\"button\":\"Left\"}}}",
       "expected_discriminant": 4
     },
     {
@@ -70,6 +102,21 @@
       "expected_discriminant": 9
     },
     {
+      "name": "pull_window",
+      "canonical_json": "{\"PullWindow\":{\"window_id\":42}}",
+      "expected_discriminant": 10
+    },
+    {
+      "name": "return_window",
+      "canonical_json": "{\"ReturnWindow\":{\"window_id\":42}}",
+      "expected_discriminant": 11
+    },
+    {
+      "name": "ax_inspect_request",
+      "canonical_json": "{\"AxInspectRequest\":{\"x_norm\":0.5,\"y_norm\":0.25}}",
+      "expected_discriminant": 12
+    },
+    {
       "name": "ax_inspect_response",
       "canonical_json": "{\"AxInspectResponse\":{\"role\":\"AXButton\",\"title\":\"Run\",\"text\":\"Run tests\",\"actions\":[\"AXPress\"]}}",
       "expected_discriminant": 13
@@ -93,6 +140,36 @@
       "name": "disconnect",
       "canonical_json": "\"Disconnect\"",
       "expected_discriminant": 17
+    },
+    {
+      "name": "return_all_windows",
+      "canonical_json": "\"ReturnAllWindows\"",
+      "expected_discriminant": 18
+    },
+    {
+      "name": "focus_window",
+      "canonical_json": "{\"FocusWindow\":{\"window_id\":42}}",
+      "expected_discriminant": 19
+    },
+    {
+      "name": "app_icons_response",
+      "canonical_json": "{\"AppIconsResponse\":{\"icons\":[{\"bundle_id\":\"com.apple.Terminal\",\"png_base64\":\"iVBORw0KGgo=\"}]}}",
+      "expected_discriminant": 20
+    },
+    {
+      "name": "text_input_focus",
+      "canonical_json": "{\"TextInputFocus\":{\"active\":true,\"y_norm\":0.75}}",
+      "expected_discriminant": 21
+    },
+    {
+      "name": "window_thumbnails_request",
+      "canonical_json": "{\"WindowThumbnailsRequest\":{\"max_width\":360,\"max_height\":240}}",
+      "expected_discriminant": 22
+    },
+    {
+      "name": "window_thumbnails_response",
+      "canonical_json": "{\"WindowThumbnailsResponse\":{\"thumbnails\":[{\"window_id\":42,\"width\":360,\"height\":225,\"jpeg_base64\":\"/9j/4AAQ\"}]}}",
+      "expected_discriminant": 23
     },
     {
       "name": "screen_lock_state",
@@ -142,6 +219,7 @@
     {
       "name": "client_capabilities_legacy_v03",
       "legacy_json": "{\"ClientCapabilities\":{\"max_refresh_hz\":120,\"form_factor\":\"tablet\",\"display_placement\":\"right\",\"supports_hevc_10bit\":true,\"supports_hevc_444\":false,\"supports_client_cursor\":true,\"supports_stylus\":true}}",
+      "legacy_postcard_hex": "2178067461626c657405726967687401000101",
       "canonical_json": "{\"ClientCapabilities\":{\"max_refresh_hz\":120,\"form_factor\":\"tablet\",\"display_placement\":\"right\",\"supports_hevc_10bit\":true,\"supports_hevc_444\":false,\"supports_client_cursor\":true,\"supports_stylus\":true,\"supports_client_mic\":false,\"color_primaries\":null,\"color_transfer\":null}}",
       "expected_discriminant": 33
     },

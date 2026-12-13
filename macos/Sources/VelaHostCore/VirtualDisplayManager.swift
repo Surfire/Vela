@@ -36,6 +36,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     private let lock = NSLock()
     private var shim: VelaVirtualDisplayShim?
     private var teardownWorkItem: DispatchWorkItem?
+    private var teardownGeneration: UInt64 = 0
     private var logicalLong: UInt32 = 1200
     private var logicalShort: UInt32 = 540
     private var currentScale: UInt8 = 2
@@ -131,6 +132,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         placement: VelaDisplayPlacement = .corner
     ) -> (CGDirectDisplayID, UInt16, UInt16, UInt8)? {
         lock.lock()
+        teardownGeneration &+= 1
         teardownWorkItem?.cancel()
         teardownWorkItem = nil
 
@@ -275,28 +277,56 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return result
     }
 
+    internal var currentTeardownGeneration: UInt64 {
+        lock.withLock { teardownGeneration }
+    }
+
+    private func isTeardownGenerationCurrent(_ expected: UInt64) -> Bool {
+        lock.withLock { teardownGeneration == expected }
+    }
+
     /// Schedules short reconnect-grace teardown (default 20 seconds) after an unexpected disconnect;
     /// invokes `beforeTeardown` to return any pulled windows to their physical displays first.
-    public func scheduleLazyTeardown(afterSeconds: TimeInterval = 20, beforeTeardown: @escaping @Sendable () -> Void) {
+    /// Fenced by a monotonic `teardownGeneration` checked BOTH before `beforeTeardown` AND inside
+    /// `teardownNow(expectedGeneration:)` so concurrent reconnects can never be torn down.
+    public func scheduleLazyTeardown(
+        afterSeconds: TimeInterval = 20,
+        beforeTeardown: @escaping @Sendable () -> Void,
+        afterTeardown: (@Sendable () -> Void)? = nil
+    ) {
         lock.lock()
         teardownWorkItem?.cancel()
+        teardownGeneration &+= 1
+        let expectedGen = teardownGeneration
         let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isTeardownGenerationCurrent(expectedGen) else { return }
             beforeTeardown()
-            self?.teardownNow()
+            if self.teardownNow(expectedGeneration: expectedGen) {
+                afterTeardown?()
+            }
         }
         teardownWorkItem = item
         lock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + afterSeconds, execute: item)
     }
 
-    public func teardownNow() {
+    /// Tears down the virtual display immediately. When `expectedGeneration` is supplied,
+    /// returns `false` without tearing down if a newer `ensureDisplay`, `teardownNow`, or
+    /// `scheduleLazyTeardown` call has already superseded that generation.
+    @discardableResult
+    public func teardownNow(expectedGeneration: UInt64? = nil) -> Bool {
         autoreleasepool {
             lock.lock()
+            defer { lock.unlock() }
+            if let expected = expectedGeneration, teardownGeneration != expected {
+                return false
+            }
+            teardownGeneration &+= 1
             teardownWorkItem?.cancel()
             teardownWorkItem = nil
             shim?.teardown()
             shim = nil
-            lock.unlock()
+            return true
         }
     }
 }

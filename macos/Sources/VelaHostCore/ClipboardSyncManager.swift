@@ -20,7 +20,36 @@ public protocol VelaPasteboardControlling: AnyObject, Sendable {
 public final class SystemVelaPasteboard: VelaPasteboardControlling, @unchecked Sendable {
     public static let jpegType = NSPasteboard.PasteboardType("public.jpeg")
 
-    public init() {}
+    internal typealias PngDerivativeEncoder = @Sendable (Data) -> Data?
+    internal typealias ImagePasteboardWriter = @Sendable (
+        _ primaryType: NSPasteboard.PasteboardType,
+        _ primaryData: Data,
+        _ pngDerivative: Data?,
+        _ markerTypes: [NSPasteboard.PasteboardType]
+    ) -> Void
+
+    private let pngDerivativeEncoder: PngDerivativeEncoder
+    private let imagePasteboardWriter: ImagePasteboardWriter?
+
+    public init() {
+        self.pngDerivativeEncoder = Self.defaultTranscodeToPNGDerivative
+        self.imagePasteboardWriter = nil
+    }
+
+    internal init(
+        pngDerivativeEncoder: @escaping PngDerivativeEncoder = SystemVelaPasteboard.defaultTranscodeToPNGDerivative,
+        imagePasteboardWriter: ImagePasteboardWriter? = nil
+    ) {
+        self.pngDerivativeEncoder = pngDerivativeEncoder
+        self.imagePasteboardWriter = imagePasteboardWriter
+    }
+
+    public static func defaultTranscodeToPNGDerivative(_ data: Data) -> Data? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else { return nil }
+        return ClipboardSyncManager.encodePNG(cgImg)
+    }
 
     public var changeCount: Int {
         onMainSync { NSPasteboard.general.changeCount }
@@ -69,20 +98,24 @@ public final class SystemVelaPasteboard: VelaPasteboardControlling, @unchecked S
     }
 
     public func writeTransientImage(_ data: Data, mime: String, markerTypes: [NSPasteboard.PasteboardType]) {
+        let lowerMime = mime.lowercased()
+        let isJpeg = lowerMime.contains("jpeg") || lowerMime.contains("jpg")
+        // Pre-encode PNG derivative off MainActor BEFORE entering `onMainSync`
+        // so large JPEG->PNG transcodes never block the macOS UI thread.
+        let pngDerivative: Data? = isJpeg ? pngDerivativeEncoder(data) : nil
+        let primaryType: NSPasteboard.PasteboardType = isJpeg ? Self.jpegType : .png
+        let customWriter = imagePasteboardWriter
+
         onMainSync {
+            if let customWriter {
+                customWriter(primaryType, data, pngDerivative, markerTypes)
+                return
+            }
             let pb = NSPasteboard.general
             pb.clearContents()
-            let lowerMime = mime.lowercased()
-            if lowerMime.contains("jpeg") || lowerMime.contains("jpg") {
-                pb.setData(data, forType: Self.jpegType)
-                // Also attach PNG when decodable so legacy macOS apps accept Cmd+V seamlessly.
-                if let src = CGImageSourceCreateWithData(data as CFData, nil),
-                   let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-                   let png = ClipboardSyncManager.encodePNG(cgImg) {
-                    pb.setData(png, forType: .png)
-                }
-            } else {
-                pb.setData(data, forType: .png)
+            pb.setData(data, forType: primaryType)
+            if isJpeg, let pngDerivative {
+                pb.setData(pngDerivative, forType: .png)
             }
             for marker in markerTypes {
                 pb.setData(Data(), forType: marker)

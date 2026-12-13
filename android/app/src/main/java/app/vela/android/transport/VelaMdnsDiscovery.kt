@@ -119,20 +119,66 @@ fun parseTxtAttributes(
 }
 
 /**
- * Pure JVM-testable helper: returns a matching discovered host when the saved host's
- * certificate fingerprint matches AND its LAN IP has changed.
+ * Pure JVM-testable helper: returns a matching discovered host ONLY when both the saved host
+ * and the discovered advertisement carry an exact 64-hex `fullFingerprint` match AND the LAN IP
+ * differs.
+ *
+ * Security note: LAN mDNS TXT records (including `fullfp`) are unauthenticated plaintext
+ * broadcasts and MUST NEVER be used to overwrite persisted `SavedVelaHost.lanIp` or `hostOs`.
+ * Callers should pass matching candidate IPs strictly as ephemeral Happy Eyeballs QUIC dial hints
+ * via [resolveEphemeralMdnsLanHints] and persist the verified LAN IP only after QUIC mTLS
+ * certificate pinning succeeds.
  */
 fun detectLanIpRefresh(
     savedFingerprint: String,
     currentLanIp: String,
     discoveredHosts: List<DiscoveredVelaHost>
 ): DiscoveredVelaHost? {
+    val cleanSaved = savedFingerprint.trim().lowercase()
+    if (!isHexString(cleanSaved, exactLen = 64)) return null
     val cleanCurrentIp = currentLanIp.trim()
     return discoveredHosts.firstOrNull { candidate ->
         candidate.lanIp.isNotBlank() &&
             candidate.lanIp != cleanCurrentIp &&
-            candidate.matchesSavedFingerprint(savedFingerprint)
+            candidate.fullFingerprint.length == 64 &&
+            candidate.fullFingerprint.equals(cleanSaved, ignoreCase = true)
     }
+}
+
+/**
+ * Pure JVM-testable helper returning ephemeral Happy Eyeballs dial hints (`"ip:port"`) from
+ * unauthenticated mDNS advertisements whose fingerprint matches [savedFingerprint].
+ *
+ * These hints are NEVER persisted to `VelaHostStore` and NEVER passed to unpinned RFB `:5900`;
+ * they only participate in mTLS-pinned QUIC connection racing.
+ */
+fun resolveEphemeralMdnsLanHints(
+    savedFingerprint: String,
+    currentLanIp: String,
+    port: Int,
+    discoveredHosts: List<DiscoveredVelaHost>
+): List<String> {
+    val cleanSaved = savedFingerprint.trim().lowercase()
+    if (cleanSaved.length < 16) return emptyList()
+    val cleanCurrentIp = currentLanIp.trim()
+    val seen = HashSet<String>()
+    val hints = ArrayList<String>()
+    for (candidate in discoveredHosts) {
+        val candidateIp = candidate.lanIp.trim()
+        if (candidateIp.isEmpty() || candidateIp == cleanCurrentIp) continue
+        if (candidateIp.any { it.isWhitespace() }) continue
+        if (!candidate.matchesSavedFingerprint(cleanSaved)) continue
+        val effectivePort = if (candidate.port in 1..65535) candidate.port else port
+        val endpoint = if (candidateIp.contains(':') && !candidateIp.startsWith("[")) {
+            "[$candidateIp]:$effectivePort"
+        } else {
+            "$candidateIp:$effectivePort"
+        }
+        if (seen.add(endpoint)) {
+            hints.add(endpoint)
+        }
+    }
+    return hints
 }
 
 private fun stripIpv6Zone(ip: String): String {

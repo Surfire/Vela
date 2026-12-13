@@ -1,11 +1,14 @@
 package app.vela.android.transport
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
- * Compact QR / clipboard pairing payload shared byte-for-byte with macOS/Windows Vela Host:
- * `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<endpointId>","pairing_token":"<token>"}`
+ * Compact QR / clipboard pairing payload shared across macOS Host, Windows Host, Android Client,
+ * and `core/vela-domain`:
+ * - Legacy / QR format: `{"v":1,"name":"<hostName>","lan":"<lanIpv4>","ts":"<tailscaleIpv4>","port":47890,"fp":"<64-hex-sha256>","p2p":"<endpointId>","pairing_token":"<token>"}`
+ * - Canonical `vela-domain` format: `{"host":"<hostName>","port":47890,"fp":"<64-hex-sha256>","os":"macos","ips":["192.168.1.42","100.64.12.34"],"p2p":"<endpointId>","pairing_token":"<token>"}`
  */
 data class VelaPairingPayload(
     val name: String,
@@ -15,7 +18,11 @@ data class VelaPairingPayload(
     val fingerprint: String,
     val p2pEndpointId: String = "",
     val hostOs: String = "",
-    val pairingToken: String = ""
+    val pairingToken: String = "",
+    val ips: List<String> = listOfNotNull(
+        lanIp.takeIf { it.isNotBlank() },
+        tailscaleIp.takeIf { it.isNotBlank() && it != lanIp }
+    )
 ) {
     companion object {
         const val DEFAULT_PORT: Int = 47890
@@ -36,14 +43,21 @@ data class VelaPairingPayload(
                     if (version != SUPPORTED_VERSION) return null
                 }
 
-                val name = obj.optCleanString("name") ?: return null
-                val lanIp = obj.optCleanString("lan") ?: return null
-                val tailscaleIp = obj.optCleanString("ts") ?: return null
+                val explicitName = obj.optCleanString("name") ?: return null
+                val canonicalHost = obj.optCleanString("host") ?: return null
+                if (obj.has("host") && !obj.isNull("host") && canonicalHost.isEmpty() && explicitName.isEmpty()) {
+                    return null
+                }
+                val name = explicitName.ifEmpty { canonicalHost }
+
+                val rawLanIp = obj.optNoWhitespaceString("lan") ?: return null
+                val rawTsIp = obj.optNoWhitespaceString("ts") ?: return null
+                val parsedIps = obj.optCleanStringList("ips") ?: return null
                 val fpRaw = obj.optCleanString("fp") ?: return null
-                val p2pEndpointId = obj.optCleanString("p2p") ?: return null
-                val hostOs = (obj.optCleanString("os") ?: "").lowercase()
-                val explicitToken = obj.optCleanString("pairing_token") ?: return null
-                val shortToken = obj.optCleanString("token") ?: return null
+                val p2pEndpointId = obj.optNoWhitespaceString("p2p") ?: return null
+                val hostOs = (obj.optCleanString("os") ?: return null).lowercase()
+                val explicitToken = obj.optNoWhitespaceString("pairing_token") ?: return null
+                val shortToken = obj.optNoWhitespaceString("token") ?: return null
                 val pairingToken = explicitToken.ifEmpty { shortToken }
 
                 val port = if (obj.has("port") && !obj.isNull("port")) {
@@ -53,13 +67,40 @@ data class VelaPairingPayload(
                 }
 
                 if (port !in 1..65535) return null
-                if (lanIp.isEmpty() && tailscaleIp.isEmpty() && p2pEndpointId.isEmpty()) return null
-                if (lanIp.any { it.isWhitespace() } ||
-                    tailscaleIp.any { it.isWhitespace() } ||
+                if (rawLanIp.any { it.isWhitespace() } ||
+                    rawTsIp.any { it.isWhitespace() } ||
                     p2pEndpointId.any { it.isWhitespace() } ||
                     pairingToken.any { it.isWhitespace() }
                 ) return null
                 if (fpRaw.isNotEmpty() && !isValidSha256Hex(fpRaw)) return null
+
+                var lanIp = rawLanIp
+                var tailscaleIp = rawTsIp
+                for (ip in parsedIps) {
+                    val isTailscale = ConnectionPathClassifier.classify(ip) == ConnectionPathKind.TAILSCALE_DIRECT
+                    if (isTailscale) {
+                        if (tailscaleIp.isEmpty()) tailscaleIp = ip
+                    } else {
+                        if (lanIp.isEmpty()) lanIp = ip
+                    }
+                }
+                if (lanIp.isNotEmpty() && tailscaleIp.isEmpty()) {
+                    val secondary = parsedIps.firstOrNull { it != lanIp }
+                    if (secondary != null) {
+                        tailscaleIp = secondary
+                    }
+                }
+
+                val normalizedIps = ArrayList<String>(parsedIps.size + 2)
+                for (ip in parsedIps) {
+                    if (ip !in normalizedIps) normalizedIps.add(ip)
+                }
+                if (lanIp.isNotEmpty() && lanIp !in normalizedIps) normalizedIps.add(lanIp)
+                if (tailscaleIp.isNotEmpty() && tailscaleIp !in normalizedIps) normalizedIps.add(tailscaleIp)
+
+                if (lanIp.isEmpty() && tailscaleIp.isEmpty() && p2pEndpointId.isEmpty() && normalizedIps.isEmpty()) {
+                    return null
+                }
 
                 VelaPairingPayload(
                     name = name,
@@ -69,7 +110,8 @@ data class VelaPairingPayload(
                     fingerprint = fpRaw.lowercase(),
                     p2pEndpointId = p2pEndpointId,
                     hostOs = hostOs,
-                    pairingToken = pairingToken
+                    pairingToken = pairingToken,
+                    ips = normalizedIps
                 )
             } catch (_: Throwable) {
                 null
@@ -81,6 +123,30 @@ data class VelaPairingPayload(
             val value = get(key)
             if (value !is String) return null
             return value.trim()
+        }
+
+        private fun JSONObject.optNoWhitespaceString(key: String): String? {
+            if (!has(key) || isNull(key)) return ""
+            val value = get(key)
+            if (value !is String) return null
+            if (value.trim().isEmpty()) return ""
+            if (value.any { it.isWhitespace() }) return null
+            return value
+        }
+
+        private fun JSONObject.optCleanStringList(key: String): List<String>? {
+            if (!has(key) || isNull(key)) return emptyList()
+            val value = get(key)
+            if (value !is JSONArray) return null
+            val out = ArrayList<String>(value.length())
+            for (i in 0 until value.length()) {
+                val item = value.get(i)
+                if (item !is String) return null
+                if (item.isEmpty()) continue
+                if (item.any { it.isWhitespace() }) return null
+                if (item !in out) out.add(item)
+            }
+            return out
         }
 
         private fun JSONObject.optStrictInt(key: String): Int? {

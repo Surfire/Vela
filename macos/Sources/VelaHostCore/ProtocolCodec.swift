@@ -1,3 +1,4 @@
+import CVelaCore
 import Foundation
 
 public enum VelaOrientation: String, Sendable {
@@ -143,7 +144,7 @@ public struct FastInputPacket: Sendable, Equatable {
     }
 }
 
-public struct VelaWindowInfo: Sendable {
+public struct VelaWindowInfo: Sendable, Equatable {
     public let windowId: UInt32
     public let pid: Int32
     public let appName: String
@@ -151,6 +152,24 @@ public struct VelaWindowInfo: Sendable {
     public let title: String
     public let displayIndex: UInt8
     public let isOnVirtualDisplay: Bool
+
+    public init(
+        windowId: UInt32,
+        pid: Int32,
+        appName: String,
+        bundleId: String,
+        title: String,
+        displayIndex: UInt8,
+        isOnVirtualDisplay: Bool
+    ) {
+        self.windowId = windowId
+        self.pid = pid
+        self.appName = appName
+        self.bundleId = bundleId
+        self.title = title
+        self.displayIndex = displayIndex
+        self.isOnVirtualDisplay = isOnVirtualDisplay
+    }
 
     public func toDict() -> [String: Any] {
         [
@@ -165,7 +184,7 @@ public struct VelaWindowInfo: Sendable {
     }
 }
 
-public struct VelaWindowThumbnail: Sendable {
+public struct VelaWindowThumbnail: Sendable, Equatable {
     public let windowId: UInt32
     public let width: UInt16
     public let height: UInt16
@@ -247,8 +266,32 @@ public struct VelaHostDisplayInfo: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct VelaAppIconEntry: Codable, Sendable, Equatable {
+    public let bundleId: String
+    public let pngBase64: String
+
+    enum CodingKeys: String, CodingKey {
+        case bundleId = "bundle_id"
+        case pngBase64 = "png_base64"
+    }
+
+    public init(bundleId: String, pngBase64: String) {
+        self.bundleId = bundleId
+        self.pngBase64 = pngBase64
+    }
+}
+
 public enum IncomingControl: Sendable {
-    case hello(clientName: String, width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, preferCodec: VelaVideoCodec)
+    case hello(
+        clientName: String,
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation,
+        preferCodec: VelaVideoCodec,
+        pairingToken: String?,
+        clientId: String?
+    )
     case setOrientation(orientation: VelaOrientation, width: UInt16, height: UInt16, scale: UInt8)
     case pointerMove(xNorm: Double, yNorm: Double)
     case pointerDelta(dx: Double, dy: Double)
@@ -282,7 +325,10 @@ public enum IncomingControl: Sendable {
         supportsHevc10Bit: Bool,
         supportsHevc444: Bool,
         supportsClientCursor: Bool,
-        supportsStylus: Bool
+        supportsStylus: Bool,
+        supportsClientMic: Bool,
+        colorPrimaries: String?,
+        colorTransfer: String?
     )
     case displayPlacementControl(placement: String)
     case refreshRateControl(targetHz: UInt16)
@@ -316,7 +362,18 @@ public enum ProtocolCodec {
             let s = UInt8((o["scale"] as? NSNumber)?.intValue ?? 2)
             let ori = VelaOrientation(rawValue: o["orientation"] as? String ?? "Portrait") ?? .portrait
             let codec = VelaVideoCodec(rawValue: o["prefer_codec"] as? String ?? "Hevc") ?? .hevc
-            return .hello(clientName: name, width: w, height: h, scale: s, orientation: ori, preferCodec: codec)
+            let pairingToken = o["pairing_token"] as? String
+            let clientId = o["client_id"] as? String
+            return .hello(
+                clientName: name,
+                width: w,
+                height: h,
+                scale: s,
+                orientation: ori,
+                preferCodec: codec,
+                pairingToken: pairingToken,
+                clientId: clientId
+            )
 
         case "SetOrientation":
             guard let o = val as? [String: Any] else { return nil }
@@ -481,7 +538,10 @@ public enum ProtocolCodec {
                 supportsHevc10Bit: (o["supports_hevc_10bit"] as? Bool) ?? false,
                 supportsHevc444: (o["supports_hevc_444"] as? Bool) ?? false,
                 supportsClientCursor: (o["supports_client_cursor"] as? Bool) ?? false,
-                supportsStylus: (o["supports_stylus"] as? Bool) ?? false
+                supportsStylus: (o["supports_stylus"] as? Bool) ?? false,
+                supportsClientMic: (o["supports_client_mic"] as? Bool) ?? false,
+                colorPrimaries: o["color_primaries"] as? String,
+                colorTransfer: o["color_transfer"] as? String
             )
 
         case "DisplayPlacementControl":
@@ -876,33 +936,21 @@ public enum ProtocolCodec {
         ])
     }
 
-    /// Strips directory traversal (`/`, `\`, `..`), hidden leading dots, and ASCII control characters
-    /// from an untrusted peer filename, returning a safe single path component.
+    /// Delegates untrusted peer filename sanitization directly to shared Rust `core/vela-domain`
+    /// (`vela_domain_sanitize_filename`) so macOS, Windows, and Android enforce identical RTLO/bidi,
+    /// Windows reserved stem, traversal, control-character, and <=200-byte UTF-8 boundary rules.
     public static func sanitizeFilename(_ raw: String) -> String {
-        let normalized = raw.replacingOccurrences(of: "\\", with: "/")
-        if normalized.hasSuffix("/") {
-            return "vela-file"
+        // C strings terminate at NUL; strip embedded NULs first so inputs like "evil\0name.txt"
+        // preserve the trailing suffix identically to Rust `vela_domain::sanitize_filename`.
+        let withoutNul = raw.replacingOccurrences(of: "\0", with: "")
+        var buf = [CChar](repeating: 0, count: 512)
+        let written = withoutNul.withCString { cStr in
+            vela_domain_sanitize_filename(cStr, &buf, buf.count)
         }
-        let lastComponent = normalized.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
-        let withoutControls = String(lastComponent.unicodeScalars.filter { scalar in
-            scalar.value >= 0x20 && scalar.value != 0x7F
-        })
-        let trimmed = withoutControls.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else {
-            return "vela-file"
+        if written > 0 {
+            return String(decoding: buf.prefix(written).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }
-        var cleaned = trimmed
-        while cleaned.hasPrefix(".") {
-            cleaned.removeFirst()
-        }
-        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, cleaned != ".", cleaned != ".." else {
-            return "vela-file"
-        }
-        if cleaned.unicodeScalars.count > 200 {
-            cleaned = String(cleaned.unicodeScalars.prefix(200))
-        }
-        return cleaned
+        return "vela_file"
     }
 
     public static func clientCapabilities(
@@ -912,19 +960,28 @@ public enum ProtocolCodec {
         supportsHevc10Bit: Bool,
         supportsHevc444: Bool,
         supportsClientCursor: Bool,
-        supportsStylus: Bool
+        supportsStylus: Bool,
+        supportsClientMic: Bool = false,
+        colorPrimaries: String? = nil,
+        colorTransfer: String? = nil
     ) -> Data? {
-        encodeJSON([
-            "ClientCapabilities": [
-                "max_refresh_hz": maxRefreshHz,
-                "form_factor": formFactor,
-                "display_placement": displayPlacement,
-                "supports_hevc_10bit": supportsHevc10Bit,
-                "supports_hevc_444": supportsHevc444,
-                "supports_client_cursor": supportsClientCursor,
-                "supports_stylus": supportsStylus,
-            ]
-        ])
+        var body: [String: Any] = [
+            "max_refresh_hz": maxRefreshHz,
+            "form_factor": formFactor,
+            "display_placement": displayPlacement,
+            "supports_hevc_10bit": supportsHevc10Bit,
+            "supports_hevc_444": supportsHevc444,
+            "supports_client_cursor": supportsClientCursor,
+            "supports_stylus": supportsStylus,
+            "supports_client_mic": supportsClientMic,
+        ]
+        if let colorPrimaries, !colorPrimaries.isEmpty {
+            body["color_primaries"] = colorPrimaries
+        }
+        if let colorTransfer, !colorTransfer.isEmpty {
+            body["color_transfer"] = colorTransfer
+        }
+        return encodeJSON(["ClientCapabilities": body])
     }
 
     public static func displayPlacementControl(placement: String) -> Data? {
@@ -1185,6 +1242,107 @@ public enum ProtocolCodec {
                 virtualSupported: virtualSupported
             )
 
+        case "ActiveAppChanged":
+            guard let o = val as? [String: Any] else { return nil }
+            return .activeAppChanged(
+                bundleId: o["bundle_id"] as? String ?? "",
+                appName: o["app_name"] as? String ?? "",
+                isTerminal: (o["is_terminal"] as? Bool) ?? false
+            )
+
+        case "WindowListResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawWindows = o["windows"] as? [[String: Any]] ?? []
+            var parsed: [VelaWindowInfo] = []
+            parsed.reserveCapacity(rawWindows.count)
+            for item in rawWindows {
+                let win = VelaWindowInfo(
+                    windowId: clampedUInt32(item["window_id"]),
+                    pid: Int32((item["pid"] as? NSNumber)?.intValue ?? 0),
+                    appName: item["app_name"] as? String ?? "",
+                    bundleId: item["bundle_id"] as? String ?? "",
+                    title: item["title"] as? String ?? "",
+                    displayIndex: clampedUInt8(item["display_index"]),
+                    isOnVirtualDisplay: (item["is_on_virtual_display"] as? Bool) ?? false
+                )
+                parsed.append(win)
+            }
+            return .windowListResponse(windows: parsed)
+
+        case "AxInspectResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let actions = o["actions"] as? [String] ?? []
+            return .axInspectResponse(
+                role: o["role"] as? String ?? "",
+                title: o["title"] as? String ?? "",
+                text: o["text"] as? String ?? "",
+                actions: actions
+            )
+
+        case "AppIconsResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawIcons = o["icons"] as? [[String: Any]] ?? []
+            var parsed: [VelaAppIconEntry] = []
+            parsed.reserveCapacity(rawIcons.count)
+            for item in rawIcons {
+                let entry = VelaAppIconEntry(
+                    bundleId: item["bundle_id"] as? String ?? "",
+                    pngBase64: item["png_base64"] as? String ?? ""
+                )
+                parsed.append(entry)
+            }
+            return .appIconsResponse(icons: parsed)
+
+        case "TextInputFocus":
+            guard let o = val as? [String: Any] else { return nil }
+            return .textInputFocus(
+                active: (o["active"] as? Bool) ?? false,
+                yNorm: (o["y_norm"] as? NSNumber)?.doubleValue ?? 0.5
+            )
+
+        case "WindowThumbnailsResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            let rawThumbs = o["thumbnails"] as? [[String: Any]] ?? []
+            var parsed: [VelaWindowThumbnail] = []
+            parsed.reserveCapacity(rawThumbs.count)
+            for item in rawThumbs {
+                let thumb = VelaWindowThumbnail(
+                    windowId: clampedUInt32(item["window_id"]),
+                    width: clampedUInt16(item["width"]),
+                    height: clampedUInt16(item["height"]),
+                    jpegBase64: item["jpeg_base64"] as? String ?? ""
+                )
+                parsed.append(thumb)
+            }
+            return .windowThumbnailsResponse(thumbnails: parsed)
+
+        case "FileOffer":
+            guard let o = val as? [String: Any] else { return nil }
+            return .fileOffer(
+                transferId: (o["transfer_id"] as? NSNumber)?.uint64Value ?? 0,
+                filename: o["filename"] as? String ?? "",
+                sizeBytes: (o["size_bytes"] as? NSNumber)?.uint64Value ?? 0,
+                sha256Hex: o["sha256_hex"] as? String ?? ""
+            )
+
+        case "FileResponse":
+            guard let o = val as? [String: Any] else { return nil }
+            return .fileResponse(
+                transferId: (o["transfer_id"] as? NSNumber)?.uint64Value ?? 0,
+                accepted: (o["accepted"] as? Bool) ?? false,
+                reason: o["reason"] as? String ?? ""
+            )
+
+        case "FileProgress":
+            guard let o = val as? [String: Any] else { return nil }
+            return .fileProgress(
+                transferId: (o["transfer_id"] as? NSNumber)?.uint64Value ?? 0,
+                bytesDone: (o["bytes_done"] as? NSNumber)?.uint64Value ?? 0,
+                totalBytes: (o["total_bytes"] as? NSNumber)?.uint64Value ?? 0,
+                done: (o["done"] as? Bool) ?? false,
+                error: o["error"] as? String ?? ""
+            )
+
         case "DisplayThumbnailsResponse":
             guard let o = val as? [String: Any] else { return nil }
             let rawThumbs = o["thumbnails"] as? [[String: Any]] ?? []
@@ -1239,6 +1397,15 @@ public enum VelaHostControlMessage: Sendable, Equatable {
     case clipboardPush(text: String)
     case clipboardImage(mime: String, dataBase64: String, contentHash: String)
     case focusRequiredNotice(reason: String, xNorm: Double, yNorm: Double)
+    case activeAppChanged(bundleId: String, appName: String, isTerminal: Bool)
+    case windowListResponse(windows: [VelaWindowInfo])
+    case axInspectResponse(role: String, title: String, text: String, actions: [String])
+    case appIconsResponse(icons: [VelaAppIconEntry])
+    case textInputFocus(active: Bool, yNorm: Double)
+    case windowThumbnailsResponse(thumbnails: [VelaWindowThumbnail])
+    case fileOffer(transferId: UInt64, filename: String, sizeBytes: UInt64, sha256Hex: String)
+    case fileResponse(transferId: UInt64, accepted: Bool, reason: String)
+    case fileProgress(transferId: UInt64, bytesDone: UInt64, totalBytes: UInt64, done: Bool, error: String)
     case screenLockState(locked: Bool, screenSharingAvailable: Bool, suggestedUsername: String)
     case hostDisplaysUpdate(displays: [VelaHostDisplayInfo], activeDisplayId: String, virtualSupported: Bool)
     case displayThumbnailsResponse(thumbnails: [VelaDisplayThumbnailEntry])

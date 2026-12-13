@@ -131,18 +131,37 @@ impl Default for AudioPacketizer {
 
 impl AudioPacketizer {
     pub fn with_sample_rate(sample_rate: u32) -> Self {
+        let mut p = Self {
+            buf: Vec::new(),
+            seq: 0,
+            sample_rate: TARGET_SAMPLE_RATE,
+            packet_bytes: PACKET_BYTES,
+            packet_duration_us: 20_000,
+            next_pts_us: None,
+        };
+        p.reconfigure_sample_rate(sample_rate);
+        p
+    }
+
+    /// Reconfigures the packetizer for a newly opened/reopened WASAPI endpoint while preserving
+    /// strictly monotonic `seq` across default-output switches (preventing receiver jitter-buffer
+    /// stale-packet drops), discarding leftover partial PCM from the old endpoint, and resyncing
+    /// sample-clock PTS cleanly to the new stream.
+    pub fn reconfigure_sample_rate(&mut self, sample_rate: u32) {
         let sr = sample_rate.clamp(8_000, 192_000);
         // 20ms stereo 16-bit PCM frame = (sr / 50) frames * 2 channels * 2 bytes.
         let frames_20ms = (sr as usize / 50).max(160);
         let packet_duration_us = ((frames_20ms as u64) * 1_000_000) / (sr as u64);
-        Self {
-            buf: Vec::new(),
-            seq: 0,
-            sample_rate: sr,
-            packet_bytes: frames_20ms * (TARGET_CHANNELS as usize) * 2,
-            packet_duration_us: packet_duration_us.max(1_000),
-            next_pts_us: None,
-        }
+        self.buf.clear();
+        self.sample_rate = sr;
+        self.packet_bytes = frames_20ms * (TARGET_CHANNELS as usize) * 2;
+        self.packet_duration_us = packet_duration_us.max(1_000);
+        self.next_pts_us = None;
+    }
+
+    /// Returns the most recently emitted packet sequence number (`0` before the first packet).
+    pub fn current_seq(&self) -> u32 {
+        self.seq
     }
 
     pub fn push_and_drain(&mut self, pcm_le: &[u8], pts_us: u64) -> Vec<(AudioFrameHeader, Bytes)> {
@@ -339,6 +358,9 @@ mod windows_impl {
 
         let started = Instant::now();
         let mut scratch = Vec::with_capacity(8192);
+        // Persist a single AudioPacketizer across WASAPI endpoint switches/reopens so `seq` stays
+        // strictly monotonic (never resetting to 0 and tripping receiver jitter-buffer stale drops).
+        let mut packetizer = AudioPacketizer::default();
 
         while running.load(Ordering::SeqCst) {
             let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
@@ -398,7 +420,7 @@ mod windows_impl {
                 continue;
             }
 
-            let mut packetizer = AudioPacketizer::with_sample_rate(sample_rate);
+            packetizer.reconfigure_sample_rate(sample_rate);
             let mut last_endpoint_check = Instant::now();
             let mut needs_reopen = false;
 
@@ -569,5 +591,49 @@ mod tests {
         // After a 120ms silent pause (> 40ms), PTS must resync to wall-clock instead of lagging behind
         let p2 = pkt.push_and_drain(&pcm, 160_000);
         assert_eq!(p2[0].0.pts_us, 160_000);
+    }
+
+    #[test]
+    fn audio_packetizer_preserves_monotonic_seq_across_wasapi_endpoint_reopens() {
+        let mut pkt = AudioPacketizer::with_sample_rate(48_000);
+        let frame_48k = vec![0x11u8; PACKET_BYTES];
+
+        // Endpoint #1 (48kHz): emit 3 full packets + leave an incomplete half-packet buffered.
+        let mut seqs = Vec::new();
+        for i in 0..3u64 {
+            let emitted = pkt.push_and_drain(&frame_48k, 20_000 + i * 20_000);
+            assert_eq!(emitted.len(), 1);
+            seqs.push(emitted[0].0.seq);
+        }
+        assert_eq!(seqs, vec![1, 2, 3]);
+        assert_eq!(pkt.current_seq(), 3);
+        assert!(
+            pkt.push_and_drain(&frame_48k[..PACKET_BYTES / 2], 80_000)
+                .is_empty()
+        );
+
+        // Simulate WASAPI default-output endpoint switch -> reopen at 44.1kHz.
+        // Leftover partial 48kHz bytes MUST be flushed and `seq` MUST continue strictly at 4, 5!
+        pkt.reconfigure_sample_rate(44_100);
+        let bytes_44k_20ms = (44_100usize / 50) * 4;
+        let frame_44k = vec![0x22u8; bytes_44k_20ms];
+        let after_reopen_1 = pkt.push_and_drain(&frame_44k, 200_000);
+        assert_eq!(after_reopen_1.len(), 1);
+        assert_eq!(after_reopen_1[0].0.seq, 4);
+        assert_eq!(after_reopen_1[0].0.sample_rate, 44_100);
+        assert_eq!(after_reopen_1[0].0.pts_us, 200_000);
+        assert_eq!(after_reopen_1[0].1.len(), bytes_44k_20ms);
+
+        let after_reopen_2 = pkt.push_and_drain(&frame_44k, 220_000);
+        assert_eq!(after_reopen_2.len(), 1);
+        assert_eq!(after_reopen_2[0].0.seq, 5);
+
+        // Second reopen back to 48kHz continues strictly at seq=6.
+        pkt.reconfigure_sample_rate(48_000);
+        let after_reopen_3 = pkt.push_and_drain(&frame_48k, 350_000);
+        assert_eq!(after_reopen_3.len(), 1);
+        assert_eq!(after_reopen_3[0].0.seq, 6);
+        assert_eq!(after_reopen_3[0].0.sample_rate, 48_000);
+        assert_eq!(after_reopen_3[0].0.pts_us, 350_000);
     }
 }

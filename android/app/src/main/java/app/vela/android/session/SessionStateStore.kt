@@ -239,6 +239,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
                 fileTransferBanner = null,
+                pendingIncomingFileOffer = null,
+                voiceCapsuleText = null,
+                isListeningVoice = false,
+                focusNotice = null,
                 axInspectSnapshot = null
             )
         }
@@ -249,12 +253,18 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             it.copy(
                 isConnected = false,
                 isHandshaking = false,
+                hasFirstFrame = false,
                 waitingForFrameRecovery = false,
                 micStreamingEnabled = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
                 lastError = error,
                 fileTransferBanner = null,
+                pendingIncomingFileOffer = null,
+                voiceCapsuleText = null,
+                isListeningVoice = false,
+                focusNotice = null,
+                axInspectSnapshot = null,
                 statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText
             )
         }
@@ -275,6 +285,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 negotiatedColorTransfer = null,
                 lastError = message,
                 fileTransferBanner = null,
+                pendingIncomingFileOffer = null,
+                voiceCapsuleText = null,
+                isListeningVoice = false,
+                focusNotice = null,
                 axInspectSnapshot = null,
                 statusText = message
             )
@@ -664,7 +678,9 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         negotiatedColorPrimaries: String?,
         negotiatedColorTransfer: String?,
         remoteAudioEnabled: Boolean,
-        rttMs: Float
+        rttMs: Float,
+        pendingIncomingFileOffer: PendingIncomingFileOffer? = null,
+        fileTransferBanner: String? = null
     ) {
         rttWindow.reset()
         if (rttMs > 0f) {
@@ -689,6 +705,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 liveStillActive = false,
                 hasReceivedFpsSample = false,
                 micStreamingEnabled = false,
+                fileTransferBanner = fileTransferBanner,
+                pendingIncomingFileOffer = pendingIncomingFileOffer,
+                voiceCapsuleText = null,
+                isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
                 hostAudioSupported = hostAudioSupported,

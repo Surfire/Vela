@@ -1,0 +1,324 @@
+{
+  "schema_version": "0.6.0",
+  "description": "Canonical cross-platform domain golden test vectors shared across Rust (vela-domain), macOS Swift, Android Kotlin, Windows, and Python release scripts.",
+  "semver_parse": [
+    { "input": "0.6.1", "valid": true, "canonical": "0.6.1" },
+    { "input": "v0.6.1", "valid": true, "canonical": "0.6.1" },
+    { "input": " V0.6.1 ", "valid": true, "canonical": "0.6.1" },
+    { "input": "0.6.1-rc.1+build.42", "valid": true, "canonical": "0.6.1-rc.1+build.42" },
+    { "input": "0.6.1--1", "valid": true, "canonical": "0.6.1--1" },
+    { "input": "9999999999.0.0", "valid": true, "canonical": "9999999999.0.0" },
+    { "input": "0.6.1-9999999999", "valid": true, "canonical": "0.6.1-9999999999" },
+    { "input": "", "valid": false },
+    { "input": "0.6", "valid": false },
+    { "input": "01.0.0", "valid": false },
+    { "input": "0.01.0", "valid": false },
+    { "input": "0.6.00", "valid": false },
+    { "input": "vv0.6.1", "valid": false },
+    { "input": "0.6.1.0", "valid": false },
+    { "input": "0.6.1-", "valid": false },
+    { "input": "0.6.1+", "valid": false },
+    { "input": "0.6.1-01", "valid": false },
+    { "input": "0.6.1-rc..1", "valid": false },
+    { "input": "0.6.1+..", "valid": false },
+    { "input": "0.6.1+a..b", "valid": false },
+    { "input": "0.6.1+$", "valid": false }
+  ],
+  "semver_compare": [
+    { "current": "0.6.1-0", "candidate": "0.6.1--1", "expected_cmp": "greater", "expected_newer": true },
+    { "current": "0.6.1-rc.2", "candidate": "0.6.1-rc.10", "expected_cmp": "greater", "expected_newer": true },
+    { "current": "0.6.1-alpha.1", "candidate": "0.6.1-alpha.beta", "expected_cmp": "greater", "expected_newer": true },
+    { "current": "0.6.1-rc.9", "candidate": "0.6.1", "expected_cmp": "greater", "expected_newer": true },
+    { "current": "0.6.1", "candidate": "0.6.1-rc.9", "expected_cmp": "less", "expected_newer": false },
+    { "current": "v0.6.1+build.1", "candidate": "0.6.1+build.2", "expected_cmp": "equal", "expected_newer": false },
+    { "current": "v0.6.1", "current_build": 8, "candidate": "0.6.1", "candidate_build": 9, "expected_cmp": "equal", "expected_newer": true },
+    { "current": "0.6.1", "current_build": 8, "candidate": "0.6.1", "candidate_build": 8, "expected_cmp": "equal", "expected_newer": false },
+    { "current": "0.6.1", "current_build": 8, "candidate": "0.6.1-rc.9", "candidate_build": 999, "expected_cmp": "less", "expected_newer": false },
+    { "current": "0.6.1", "candidate": "9999999999.0.0", "expected_cmp": "greater", "expected_newer": true }
+  ],
+  "release_urls": [
+    { "kind": "api", "url": "https://api.github.com/repos/Surfire/Vela/releases/latest", "valid": true },
+    { "kind": "api", "url": "https://api.github.com/repos/Surfire/Vela/releases?per_page=10", "valid": true },
+    { "kind": "api", "url": "https://api.github.com/repos/EvilOrg/Vela/releases/latest", "valid": false },
+    { "kind": "api", "url": "https://api.github.com:8443/repos/Surfire/Vela/releases/latest", "valid": false },
+    { "kind": "api", "url": "https://api.github.com/repos/Surfire/Vela/%2e%2e/Evil/releases/latest", "valid": false },
+    { "kind": "api", "url": "https://api.github.com@evil.example/repos/Surfire/Vela/releases/latest", "valid": false },
+    { "kind": "api", "url": "http://api.github.com/repos/Surfire/Vela/releases/latest", "valid": false },
+    { "kind": "download", "url": "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-0.6.1.dmg", "valid": true },
+    { "kind": "download", "url": "https://github.com/Surfire/Vela/releases/latest/download/vela-update-windows.json", "valid": true },
+    { "kind": "download", "url": "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Credential=AKIA%2F2026", "valid": true },
+    { "kind": "download", "url": "https://release-assets.githubusercontent.com/assets/Vela-0.6.1-win64-setup.exe", "valid": true },
+    { "kind": "download", "url": "https://github.com/EvilOrg/Vela/releases/download/v0.6.1/Vela.dmg", "valid": false },
+    { "kind": "download", "url": "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/x.exe", "valid": false },
+    { "kind": "download", "url": "https://github.com/Surfire/Vela/releases/%2E%2E/Evil/x.exe", "valid": false },
+    { "kind": "download", "url": "https://github.com/Surfire/Vela/releases/../../Evil/a.dmg", "valid": false },
+    { "kind": "download", "url": "https://github.com:8443/Surfire/Vela/releases/download/v0.6.1/Vela.dmg", "valid": false },
+    { "kind": "download", "url": "http://github.com/Surfire/Vela/releases/download/v0.6.1/Vela.dmg", "valid": false },
+    { "kind": "download", "url": "https://github.com@evil.example/Surfire/Vela/releases/download/v0.6.1/Vela.dmg", "valid": false }
+  ],
+  "cdn_feed_urls": [
+    { "url": "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json", "valid": true },
+    { "url": "https://gcore.jsdelivr.net/gh/Surfire/Vela@update-feed/windows-prerelease.json.sig", "valid": true },
+    { "url": "https://cdn.jsdelivr.net/gh/Surfire/Vela@update-feed/mirrors.json", "valid": true },
+    { "url": "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/", "valid": false },
+    { "url": "https://evil.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json", "valid": false },
+    { "url": "https://fastly.jsdelivr.net/gh/Other/Repo@update-feed/macos-stable.json", "valid": false },
+    { "url": "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/%2e%2e/evil.json", "valid": false },
+    { "url": "https://fastly.jsdelivr.net:8443/gh/Surfire/Vela@update-feed/macos-stable.json", "valid": false },
+    { "url": "http://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos-stable.json", "valid": false }
+  ],
+  "raw_feed_urls": [
+    { "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json", "valid": true },
+    { "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json.sig", "valid": true },
+    { "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/android-prerelease.json", "valid": true },
+    { "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/", "valid": false },
+    { "url": "https://raw.githubusercontent.com/Surfire/Vela/main/windows-prerelease.json", "valid": false },
+    { "url": "https://raw.githubusercontent.com/EvilOrg/Vela/update-feed/windows-prerelease.json", "valid": false },
+    { "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/%2e%2e/main/evil.json", "valid": false },
+    { "url": "https://raw.githubusercontent.com:8443/Surfire/Vela/update-feed/windows-prerelease.json", "valid": false },
+    { "url": "http://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json", "valid": false }
+  ],
+  "mirror_prefixes": [
+    { "input": "https://gh-proxy.org", "valid": true, "normalized": "https://gh-proxy.org/" },
+    { "input": "https://ghfast.top/", "valid": true, "normalized": "https://ghfast.top/" },
+    { "input": "https://hk.gh-proxy.com:443/proxy", "valid": true, "normalized": "https://hk.gh-proxy.com/proxy/" },
+    { "input": "http://gh-proxy.org/", "valid": false },
+    { "input": "https://gh-proxy.org:8443/", "valid": false },
+    { "input": "https://user:pass@gh-proxy.org/", "valid": false },
+    { "input": "https://gh-proxy.org./", "valid": false },
+    { "input": "https://gh-proxy.org../", "valid": false },
+    { "input": "https://127.0.0.1/", "valid": false },
+    { "input": "https://127.0.0.1./", "valid": false },
+    { "input": "https://127.1/", "valid": false },
+    { "input": "https://0x7f.0.0.1/", "valid": false },
+    { "input": "https://0177.0.0.1/", "valid": false },
+    { "input": "https://2130706433/", "valid": false },
+    { "input": "https://[::1]/", "valid": false },
+    { "input": "https://localhost/", "valid": false },
+    { "input": "https://sub.localhost/", "valid": false },
+    { "input": "https://evil.123/", "valid": false },
+    { "input": "https://mirror.0x10/", "valid": false },
+    { "input": "https://-bad.example.com/", "valid": false },
+    { "input": "https://bad_host.example.com/", "valid": false },
+    { "input": "https://gh-proxy.org/%2e%2e/", "valid": false },
+    { "input": "https://gh-proxy.org/?q=1", "valid": false }
+  ],
+  "apply_mirror_prefix": [
+    {
+      "mirror_prefix": "https://ghfast.top/",
+      "target_url": "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-0.6.1-win64-setup.exe",
+      "valid": true,
+      "expected": "https://ghfast.top/https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-0.6.1-win64-setup.exe"
+    },
+    {
+      "mirror_prefix": "https://gh-proxy.org",
+      "target_url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+      "valid": true,
+      "expected": "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json"
+    },
+    {
+      "mirror_prefix": "https://gh-proxy.org/",
+      "target_url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json.sig",
+      "valid": true,
+      "expected": "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json.sig"
+    },
+    {
+      "mirror_prefix": "https://gh-proxy.org/",
+      "target_url": "https://github.com/EvilOrg/Vela/releases/download/v1.0.0/x.exe",
+      "valid": false
+    },
+    {
+      "mirror_prefix": "https://gh-proxy.org/",
+      "target_url": "https://raw.githubusercontent.com/EvilOrg/Vela/update-feed/windows-prerelease.json",
+      "valid": false
+    },
+    {
+      "mirror_prefix": "https://gh-proxy.org/",
+      "target_url": "https://objects.githubusercontent.com/asset/1",
+      "valid": false
+    },
+    {
+      "mirror_prefix": "https://127.0.0.1./",
+      "target_url": "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela.dmg",
+      "valid": false
+    }
+  ],
+  "mirror_request_urls": [
+    {
+      "url": "https://ghfast.top/https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-0.6.1-win64-setup.exe",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": false,
+      "valid": true
+    },
+    {
+      "url": "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": true,
+      "valid": true
+    },
+    {
+      "url": "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": false,
+      "valid": false
+    },
+    {
+      "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": true,
+      "valid": true
+    },
+    {
+      "url": "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": false,
+      "valid": false
+    },
+    {
+      "url": "https://objects.githubusercontent.com/github-production-release-asset/123?sig=abc%2Fdef",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": false,
+      "valid": true
+    },
+    {
+      "url": "https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v1.0.0/x.exe",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": true,
+      "valid": false
+    },
+    {
+      "url": "https://ghfast.top/http://127.0.0.1/secret",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": true,
+      "valid": false
+    },
+    {
+      "url": "https://github.com/EvilOrg/Vela/releases/download/v1.0.0/x.exe",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": true,
+      "valid": false
+    },
+    {
+      "url": "https://ghfast.top:8443/https://github.com/Surfire/Vela/releases/download/v0.6.1/a.exe",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": false,
+      "valid": false
+    },
+    {
+      "url": "https://ghfast.top/https://github.com/Surfire/Vela/releases/%2e%2e/Evil/a.exe",
+      "mirror_host": "ghfast.top",
+      "allow_raw_feed": false,
+      "valid": false
+    },
+    {
+      "url": "https://evil.123/https://github.com/Surfire/Vela/releases/download/v0.6.1/a.exe",
+      "mirror_host": "evil.123",
+      "allow_raw_feed": false,
+      "valid": false
+    }
+  ],
+  "filename_sanitization": [
+    { "input": "../../etc/passwd", "expected": "passwd" },
+    { "input": "C:\\Users\\bob\\..\\..\\secret.txt", "expected": "secret.txt" },
+    { "input": "report\u202Egpj.exe", "expected": "reportgpj.exe" },
+    { "input": "CON.txt", "expected": "_CON.txt" },
+    { "input": "CON", "expected": "_CON" },
+    { "input": "nul.txt", "expected": "_nul.txt" },
+    { "input": "COM1.log", "expected": "_COM1.log" },
+    { "input": "lpt9", "expected": "_lpt9" },
+    { "input": "hello<>:\"|?*.pdf", "expected": "hello.pdf" },
+    { "input": "  ...  ", "expected": "vela_file" },
+    { "input": "设计稿 2026.png", "expected": "设计稿 2026.png" },
+    {
+      "input": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中.webp",
+      "expected": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中.webp",
+      "max_utf8_bytes": 200,
+      "expected_suffix": ".webp"
+    }
+  ],
+  "pairing_payloads": [
+    {
+      "name": "canonical_host_ips_full",
+      "json": "{\"host\":\"MacBook-Pro.local\",\"port\":47890,\"fp\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"os\":\"macos\",\"ips\":[\"192.168.1.86\",\"100.97.36.39\"],\"p2p\":\"node-iroh-abc123\",\"pairing_token\":\"tok_abc123\"}",
+      "valid": true,
+      "expected_host": "MacBook-Pro.local",
+      "expected_port": 47890,
+      "expected_fp": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected_os": "macos",
+      "expected_ips": ["192.168.1.86", "100.97.36.39"],
+      "expected_p2p": "node-iroh-abc123",
+      "expected_pairing_token": "tok_abc123"
+    },
+    {
+      "name": "legacy_v1_name_lan_ts",
+      "json": "{\"v\":1,\"name\":\"M4 MacBook Pro\",\"os\":\"macos\",\"lan\":\"192.168.1.42\",\"ts\":\"100.64.12.34\",\"port\":47890,\"fp\":\"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\",\"p2p\":\"node-mac-1\"}",
+      "valid": true,
+      "expected_host": "M4 MacBook Pro",
+      "expected_port": 47890,
+      "expected_fp": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "expected_os": "macos",
+      "expected_ips": ["192.168.1.42", "100.64.12.34"],
+      "expected_p2p": "node-mac-1"
+    },
+    {
+      "name": "windows_dual_v1_with_ips_and_lan_ts",
+      "json": "{\"v\":1,\"name\":\"WIN-STUDIO\",\"os\":\"windows\",\"lan\":\"192.168.1.62\",\"ts\":\"\",\"port\":47890,\"fp\":\"\",\"ips\":[\"192.168.1.62\"],\"p2p\":\"\"}",
+      "valid": true,
+      "expected_host": "WIN-STUDIO",
+      "expected_port": 47890,
+      "expected_fp": "",
+      "expected_os": "windows",
+      "expected_ips": ["192.168.1.62"]
+    },
+    {
+      "name": "reject_unsupported_version_v2",
+      "json": "{\"v\":2,\"name\":\"Mac\",\"lan\":\"192.168.1.10\",\"port\":47890,\"fp\":\"\"}",
+      "valid": false
+    },
+    {
+      "name": "reject_unsupported_version_v0",
+      "json": "{\"v\":0,\"name\":\"Mac\",\"lan\":\"192.168.1.10\",\"port\":47890,\"fp\":\"\"}",
+      "valid": false
+    },
+    {
+      "name": "reject_port_zero",
+      "json": "{\"host\":\"mac.local\",\"port\":0,\"fp\":\"\",\"ips\":[\"192.168.1.10\"]}",
+      "valid": false
+    },
+    {
+      "name": "reject_short_fp",
+      "json": "{\"host\":\"mac.local\",\"port\":47890,\"fp\":\"abcdef\",\"ips\":[\"192.168.1.10\"]}",
+      "valid": false
+    },
+    {
+      "name": "reject_non_hex_fp",
+      "json": "{\"host\":\"mac.local\",\"port\":47890,\"fp\":\"g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"ips\":[\"192.168.1.10\"]}",
+      "valid": false
+    },
+    {
+      "name": "reject_whitespace_in_ips",
+      "json": "{\"host\":\"mac.local\",\"port\":47890,\"fp\":\"\",\"ips\":[\"192.168.1.10 10.0.0.1\"]}",
+      "valid": false
+    },
+    {
+      "name": "reject_whitespace_in_lan",
+      "json": "{\"v\":1,\"name\":\"Mac\",\"lan\":\"192.168.1.10\\n\",\"port\":47890,\"fp\":\"\"}",
+      "valid": false
+    },
+    {
+      "name": "reject_whitespace_in_p2p",
+      "json": "{\"v\":1,\"name\":\"Mac\",\"lan\":\"192.168.1.10\",\"port\":47890,\"fp\":\"\",\"p2p\":\"bad id\"}",
+      "valid": false
+    },
+    {
+      "name": "reject_whitespace_in_pairing_token",
+      "json": "{\"v\":1,\"name\":\"Mac\",\"lan\":\"192.168.1.10\",\"port\":47890,\"fp\":\"\",\"pairing_token\":\"bad token\"}",
+      "valid": false
+    },
+    {
+      "name": "reject_empty_host",
+      "json": "{\"host\":\"   \",\"port\":47890,\"fp\":\"\",\"ips\":[\"192.168.1.10\"]}",
+      "valid": false
+    }
+  ]
+}

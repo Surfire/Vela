@@ -33,11 +33,11 @@ use vela_transport::{
     connect_race_with_p2p,
 };
 
-use crate::SafeRuntime;
 use crate::android_aaudio::{AaudioPcmSink, PCM16_RING_CAPACITY};
 use crate::android_ndk_codec::{
-    NdkCallbacks, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
+    NdkCallbacks, NdkDecoderSlot, NdkTelemetry, NdkVideoConfig, NdkVideoDecoder, SubmitOutcome,
 };
+use crate::{CallbackBarrier, SafeRuntime};
 
 fn jni_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
@@ -83,6 +83,30 @@ fn call_void_cached(
     if res.is_err() {
         clear_jni_exception(env);
     }
+}
+
+/// Attaches the current thread once as a JVM daemon thread (avoiding per-packet
+/// `AttachCurrentThread`/`DetachCurrentThread` churn while auto-detaching on thread exit)
+/// and executes `f` inside a bounded JNI local reference frame (`PushLocalFrame(16)` /
+/// `PopLocalFrame`) so permanently attached Tokio worker threads never leak ART local refs.
+fn with_jni_local_frame(vm: &jni::JavaVM, f: impl FnOnce(&mut JNIEnv)) {
+    let Ok(mut env) = vm.attach_current_thread_as_daemon() else {
+        return;
+    };
+    let res: jni::errors::Result<()> = env.with_local_frame(16, |env| {
+        f(env);
+        Ok(())
+    });
+    if res.is_err() {
+        clear_jni_exception(&mut env);
+    }
+}
+
+/// Runs a callback into Java gated by `barrier` inside a daemon-attached bounded local frame.
+fn emit_gated_jni(vm: &jni::JavaVM, barrier: &CallbackBarrier, f: impl FnOnce(&mut JNIEnv)) {
+    barrier.run(|| {
+        with_jni_local_frame(vm, f);
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -186,12 +210,13 @@ struct AndroidClientHandle {
     control_tx: mpsc::Sender<ControlMessage>,
     fast_input_tx: mpsc::Sender<FastInputPacket>,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
-    ndk_decoder: Arc<Mutex<Option<NdkVideoDecoder>>>,
+    ndk_slot: Arc<NdkDecoderSlot<NdkVideoDecoder>>,
     ndk_config: Arc<Mutex<NdkVideoConfig>>,
     ndk_telemetry: Arc<NdkTelemetry>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
     authorized_file_transfers: Arc<Mutex<HashMap<u64, u64>>>,
+    barrier: Arc<CallbackBarrier>,
     cb_ref: GlobalRef,
     cb_ids: NativeCallbackIds,
 }
@@ -270,6 +295,7 @@ fn connect_impl(
         clear_jni_exception(&mut env);
         return 0;
     };
+    let vm = Arc::new(vm);
     let cb_ids = NativeCallbackIds::resolve(&mut env, &callback_obj);
     let Ok(cb_ref) = env.new_global_ref(callback_obj) else {
         clear_jni_exception(&mut env);
@@ -367,12 +393,20 @@ fn connect_impl(
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(256);
     let (fast_input_tx, mut fast_input_rx) = mpsc::channel::<FastInputPacket>(256);
     let (client_audio_tx, mut client_audio_rx) = mpsc::channel::<(AudioFrameHeader, Bytes)>(64);
-    let ndk_decoder: Arc<Mutex<Option<NdkVideoDecoder>>> = Arc::new(Mutex::new(None));
+    let ndk_slot = Arc::new(NdkDecoderSlot::<NdkVideoDecoder>::new());
     let ndk_config: Arc<Mutex<NdkVideoConfig>> = Arc::new(Mutex::new(NdkVideoConfig::default()));
     let ndk_telemetry = Arc::new(NdkTelemetry::default());
     let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let download_dir_notify = Arc::new(Notify::new());
-    emit_connected(&vm, &cb_ref, cb_ids, &connected_label, &observed_fp);
+    let barrier = Arc::new(CallbackBarrier::new());
+    emit_connected(
+        &vm,
+        &cb_ref,
+        cb_ids,
+        &barrier,
+        &connected_label,
+        &observed_fp,
+    );
 
     // Strictly ordered bounded FIFO control sender pump (zero per-message `rt.spawn`)
     let ctrl_send_sess = session.clone();
@@ -411,64 +445,44 @@ fn connect_impl(
 
     // Spawn control receive loop
     let ctrl_sess = session.clone();
-    let Ok(ctrl_vm) = env.get_java_vm() else {
-        session.close();
-        rt.shutdown_background();
-        return 0;
-    };
+    let ctrl_vm = vm.clone();
     let ctrl_cb = cb_ref.clone();
+    let ctrl_barrier = barrier.clone();
     rt.spawn(async move {
         loop {
             match ctrl_sess.recv_control().await {
                 Ok(ControlMessage::Disconnect) => break,
                 Ok(msg) => {
                     if let Ok(json) = serde_json::to_string(&msg) {
-                        emit_control(&ctrl_vm, &ctrl_cb, cb_ids, &json);
+                        emit_control(&ctrl_vm, &ctrl_cb, cb_ids, &ctrl_barrier, &json);
                     }
                 }
                 Err(e) => {
-                    emit_disconnected(&ctrl_vm, &ctrl_cb, cb_ids, &e.to_string());
+                    emit_disconnected(&ctrl_vm, &ctrl_cb, cb_ids, &ctrl_barrier, &e.to_string());
                     return;
                 }
             }
         }
-        emit_disconnected(&ctrl_vm, &ctrl_cb, cb_ids, "closed");
+        emit_disconnected(&ctrl_vm, &ctrl_cb, cb_ids, &ctrl_barrier, "closed");
     });
 
     // Spawn media receive loop (Video Stream-per-Frame + Still WebP overlays + Audio frames)
     // When `NdkVideoDecoder` is attached, video frames enqueue non-blockingly to `vela-ndk-feeder`
     // (ZERO byte[] / GC and ZERO Tokio blocking on `dequeueInputBuffer` or HAL `configure`).
     let media_sess = session.clone();
-    let media_ndk = ndk_decoder.clone();
+    let media_ndk = ndk_slot.clone();
     let media_ctrl_tx = control_tx.clone();
-    let Ok(media_vm) = env.get_java_vm() else {
-        session.close();
-        rt.shutdown_background();
-        return 0;
-    };
+    let media_vm = vm.clone();
     let media_cb = cb_ref.clone();
+    let media_barrier = barrier.clone();
     rt.spawn(async move {
         loop {
             match media_sess.recv_media().await {
                 Ok(ReceivedMedia::Video { header, payload }) => {
                     let skipped = media_sess.take_skipped_disposable_frames();
-                    let outcome = {
-                        let mut guard = media_ndk.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(dec) = guard.as_ref() {
-                            if !skipped.is_empty() {
-                                dec.record_skipped_disposable(&skipped);
-                            }
-                            let res = dec.submit_frame(header, payload.clone());
-                            if res == SubmitOutcome::FallbackToJava
-                                && let Some(old) = guard.take()
-                            {
-                                old.request_shutdown();
-                            }
-                            Some(res)
-                        } else {
-                            None
-                        }
-                    };
+                    let outcome = media_ndk
+                        .submit_frame_or_fallback(&skipped, header, &payload)
+                        .await;
                     match outcome {
                         Some(SubmitOutcome::Submitted)
                         | Some(SubmitOutcome::DroppedAwaitingKeyframe) => {}
@@ -476,15 +490,36 @@ fn connect_impl(
                             let _ = media_ctrl_tx.try_send(ControlMessage::RequestKeyframe);
                         }
                         Some(SubmitOutcome::FallbackToJava) | None => {
-                            emit_video(&media_vm, &media_cb, cb_ids, header, &payload);
+                            emit_video(
+                                &media_vm,
+                                &media_cb,
+                                cb_ids,
+                                &media_barrier,
+                                header,
+                                &payload,
+                            );
                         }
                     }
                 }
                 Ok(ReceivedMedia::Still { header, payload }) => {
-                    emit_still(&media_vm, &media_cb, cb_ids, header, &payload);
+                    emit_still(
+                        &media_vm,
+                        &media_cb,
+                        cb_ids,
+                        &media_barrier,
+                        header,
+                        &payload,
+                    );
                 }
                 Ok(ReceivedMedia::Audio { header, payload }) => {
-                    emit_audio(&media_vm, &media_cb, cb_ids, header, &payload);
+                    emit_audio(
+                        &media_vm,
+                        &media_cb,
+                        cb_ids,
+                        &media_barrier,
+                        header,
+                        &payload,
+                    );
                 }
                 Err(_) => break,
             }
@@ -493,26 +528,20 @@ fn connect_impl(
 
     // Spawn client-rendered cursor update receive loop (`0x06` uni-stream + QUIC datagrams)
     let cursor_sess = session.clone();
-    let Ok(cursor_vm) = env.get_java_vm() else {
-        session.close();
-        rt.shutdown_background();
-        return 0;
-    };
+    let cursor_vm = vm.clone();
     let cursor_cb = cb_ref.clone();
+    let cursor_barrier = barrier.clone();
     rt.spawn(async move {
         while let Ok((hdr, png)) = cursor_sess.recv_cursor_update().await {
-            emit_cursor_update(&cursor_vm, &cursor_cb, cb_ids, hdr, &png);
+            emit_cursor_update(&cursor_vm, &cursor_cb, cb_ids, &cursor_barrier, hdr, &png);
         }
     });
 
     // Spawn incoming file receive loop (activates once nativeSetDownloadDir is called)
     let file_sess = session.clone();
-    let Ok(file_vm) = env.get_java_vm() else {
-        session.close();
-        rt.shutdown_background();
-        return 0;
-    };
+    let file_vm = vm.clone();
     let file_cb = cb_ref.clone();
+    let file_barrier = barrier.clone();
     let dl_slot = download_dir.clone();
     let dl_notify = download_dir_notify.clone();
     rt.spawn(async move {
@@ -529,6 +558,7 @@ fn connect_impl(
                         &file_vm,
                         &file_cb,
                         cb_ids,
+                        &file_barrier,
                         transfer_id,
                         &path_str,
                         size_bytes,
@@ -550,12 +580,13 @@ fn connect_impl(
         control_tx,
         fast_input_tx,
         client_audio_tx,
-        ndk_decoder,
+        ndk_slot,
         ndk_config,
         ndk_telemetry,
         download_dir,
         download_dir_notify,
         authorized_file_transfers,
+        barrier,
         cb_ref,
         cb_ids,
     }))
@@ -808,14 +839,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             color_transfer,
         );
         *h.ndk_config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
-        if let Some(dec) = h
-            .ndk_decoder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            dec.set_config(cfg);
-        }
+        h.ndk_slot.set_config(cfg);
         JNI_TRUE
     })
 }
@@ -902,6 +926,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
         };
         let local_cb = h.cb_ref.clone();
         let cb_ids = h.cb_ids;
+        let barrier = h.barrier.clone();
         let sess = h.session.clone();
         let control_tx = h.control_tx.clone();
         rt_handle.spawn(async move {
@@ -914,7 +939,22 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             };
             let _ = control_tx.send(start_msg).await;
 
-            let final_msg = match sess.send_file_stream(xfer_id, &path).await {
+            let final_msg = match sess
+                .send_file_stream_with_progress(xfer_id, &path, |bytes_done, total| {
+                    let progress_msg = ControlMessage::FileProgress {
+                        transfer_id: xfer_id,
+                        bytes_done,
+                        total_bytes: total,
+                        done: false,
+                        error: String::new(),
+                    };
+                    let _ = control_tx.try_send(progress_msg.clone());
+                    if let Ok(json) = serde_json::to_string(&progress_msg) {
+                        emit_control(&vm, &local_cb, cb_ids, &barrier, &json);
+                    }
+                })
+                .await
+            {
                 Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
                     transfer_id: xfer_id,
                     bytes_done: sent_bytes,
@@ -932,7 +972,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             };
             let _ = control_tx.send(final_msg.clone()).await;
             if let Ok(json) = serde_json::to_string(&final_msg) {
-                emit_control(&vm, &local_cb, cb_ids, &json);
+                emit_control(&vm, &local_cb, cb_ids, &barrier, &json);
             }
         });
         JNI_TRUE
@@ -964,14 +1004,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             cfg.target_fps = (*target_hz).clamp(30, 120) as u8;
             let updated = *cfg;
             drop(cfg);
-            if let Some(dec) = h
-                .ndk_decoder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                dec.set_config(updated);
-            }
+            h.ndk_slot.set_config(updated);
         }
 
         if h.control_tx.try_send(msg).is_ok() {
@@ -996,6 +1029,9 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAt
         let Some(h) = lookup_client_handle(handle) else {
             return JNI_FALSE;
         };
+        if h.barrier.is_stopped() {
+            return JNI_FALSE;
+        }
         let Ok(vm) = env.get_java_vm() else {
             clear_jni_exception(&mut env);
             return JNI_FALSE;
@@ -1004,47 +1040,23 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeAt
         let kf_tx = h.control_tx.clone();
         let cb_ref = h.cb_ref.clone();
         let cb_ids = h.cb_ids;
+        let first_frame_barrier = h.barrier.clone();
         let callbacks = NdkCallbacks {
             on_needs_keyframe: Arc::new(move || {
                 let _ = kf_tx.try_send(ControlMessage::RequestKeyframe);
             }),
             on_first_frame: Arc::new(move |w, h_px| {
-                emit_ndk_first_frame(&vm, &cb_ref, cb_ids, w, h_px);
+                emit_ndk_first_frame(&vm, &cb_ref, cb_ids, &first_frame_barrier, w, h_px);
             }),
         };
 
-        // Detach and synchronously join any previous NdkVideoDecoder BEFORE attaching the new one
-        // so `AMediaCodec` disconnects cleanly from `ANativeWindow` (prevents `-EBUSY` HAL failure).
-        let prev = h
-            .ndk_decoder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(old) = prev {
-            old.shutdown_and_join();
-        }
-
-        let decoder = unsafe {
-            NdkVideoDecoder::attach(
-                env.get_raw().cast(),
-                surface.as_raw().cast(),
-                initial_cfg,
-                h.ndk_telemetry.clone(),
-                callbacks,
-            )
-        };
-        let Some(dec) = decoder else {
-            return JNI_FALSE;
-        };
-        let replaced = h
-            .ndk_decoder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(dec);
-        if let Some(old) = replaced {
-            old.shutdown_and_join();
-        }
-        JNI_TRUE
+        let env_raw = env.get_raw().cast();
+        let surface_raw = surface.as_raw().cast();
+        let telemetry = h.ndk_telemetry.clone();
+        let attached = h.ndk_slot.attach_with(&h.barrier, || unsafe {
+            NdkVideoDecoder::attach(env_raw, surface_raw, initial_cfg, telemetry, callbacks)
+        });
+        if attached { JNI_TRUE } else { JNI_FALSE }
     })
 }
 
@@ -1058,14 +1070,7 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDe
         let Some(h) = lookup_client_handle(handle) else {
             return;
         };
-        let prev = h
-            .ndk_decoder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(old) = prev {
-            old.shutdown_and_join();
-        }
+        h.ndk_slot.detach_and_join();
     });
 }
 
@@ -1213,26 +1218,36 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeDi
         let Some(h) = remove_client_handle(handle) else {
             return;
         };
-        if let Some(dec) = h
-            .ndk_decoder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            dec.request_shutdown();
-        }
+        // 1. Mark stopped BEFORE closing session or tearing down NDK so intentional disconnect
+        //    suppresses spurious `onDisconnected` and late `onNdkFirstFrame` emissions.
+        h.barrier.mark_stopped();
+        // 2. Close QUIC session so background receive/send loops wake and exit promptly.
         h.session.close();
+        // 3. Serialize against concurrent surface attach/detach and synchronously join NDK
+        //    feeder/drain threads BEFORE draining the callback barrier so an in-flight
+        //    `onNdkFirstFrame` cannot stall shutdown.
+        h.ndk_slot.detach_and_join();
+        // 4. Wait deterministically for every sibling in-flight JNI callback to exit.
+        h.barrier.drain();
+        // 5. Shut down the Tokio runtime cleanly.
         h.rt.shutdown();
         drop(h);
     });
 }
 
-fn emit_connected(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, addr: &str, fp: &str) {
-    if let Ok(mut env) = vm.attach_current_thread() {
+fn emit_connected(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
+    addr: &str,
+    fp: &str,
+) {
+    emit_gated_jni(vm, barrier, |env| {
         match (env.new_string(addr), env.new_string(fp)) {
             (Ok(ja), Ok(jfp)) => {
                 call_void_cached(
-                    &mut env,
+                    env,
                     cb,
                     ids.on_connected,
                     "onConnected",
@@ -1240,99 +1255,107 @@ fn emit_connected(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, addr
                     &[JValue::Object(&ja), JValue::Object(&jfp)],
                 );
             }
-            _ => clear_jni_exception(&mut env),
+            _ => clear_jni_exception(env),
         }
-    }
+    });
 }
 
-fn emit_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, reason: &str) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.new_string(reason) {
-            Ok(jr) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_disconnected,
-                    "onDisconnected",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jr)],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+fn emit_disconnected(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
+    reason: &str,
+) {
+    emit_gated_jni(vm, barrier, |env| match env.new_string(reason) {
+        Ok(jr) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_disconnected,
+                "onDisconnected",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jr)],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
 fn emit_error(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, err: &str) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.new_string(err) {
-            Ok(je) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_error,
-                    "onError",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&je)],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+    with_jni_local_frame(vm, |env| match env.new_string(err) {
+        Ok(je) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_error,
+                "onError",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&je)],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
-fn emit_control(vm: &jni::JavaVM, cb: &GlobalRef, ids: NativeCallbackIds, json: &str) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.new_string(json) {
-            Ok(jj) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_control_json,
-                    "onControlJson",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jj)],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+fn emit_control(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
+    json: &str,
+) {
+    emit_gated_jni(vm, barrier, |env| match env.new_string(json) {
+        Ok(jj) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_control_json,
+                "onControlJson",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jj)],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
 fn emit_ndk_first_frame(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
     width: u32,
     height: u32,
 ) {
     let Some(mid) = ids.on_ndk_first_frame else {
         return;
     };
-    if let Ok(mut env) = vm.attach_current_thread() {
+    emit_gated_jni(vm, barrier, |env| {
         call_void_cached(
-            &mut env,
+            env,
             cb,
             Some(mid),
             "onNdkFirstFrame",
             "(II)V",
             &[JValue::Int(width as i32), JValue::Int(height as i32)],
         );
-    }
+    });
 }
 
 fn emit_video(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
     h: vela_protocol::VideoFrameHeader,
     payload: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
+    emit_gated_jni(vm, barrier, |env| {
         match env.byte_array_from_slice(payload) {
             Ok(arr) => {
                 call_void_cached(
-                    &mut env,
+                    env,
                     cb,
                     ids.on_video_frame,
                     "onVideoFrame",
@@ -1349,23 +1372,24 @@ fn emit_video(
                     ],
                 );
             }
-            Err(_) => clear_jni_exception(&mut env),
+            Err(_) => clear_jni_exception(env),
         }
-    }
+    });
 }
 
 fn emit_still(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
     h: vela_protocol::StillFrameHeader,
     payload: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
+    emit_gated_jni(vm, barrier, |env| {
         match env.byte_array_from_slice(payload) {
             Ok(arr) => {
                 call_void_cached(
-                    &mut env,
+                    env,
                     cb,
                     ids.on_still_frame,
                     "onStillFrame",
@@ -1380,23 +1404,24 @@ fn emit_still(
                     ],
                 );
             }
-            Err(_) => clear_jni_exception(&mut env),
+            Err(_) => clear_jni_exception(env),
         }
-    }
+    });
 }
 
 fn emit_audio(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
     h: vela_protocol::AudioFrameHeader,
     payload: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
+    emit_gated_jni(vm, barrier, |env| {
         match env.byte_array_from_slice(payload) {
             Ok(arr) => {
                 call_void_cached(
-                    &mut env,
+                    env,
                     cb,
                     ids.on_audio_frame,
                     "onAudioFrame",
@@ -1411,25 +1436,27 @@ fn emit_audio(
                     ],
                 );
             }
-            Err(_) => clear_jni_exception(&mut env),
+            Err(_) => clear_jni_exception(env),
         }
-    }
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_file_received(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
     transfer_id: u64,
     path: &str,
     size_bytes: u64,
     sha256_hex: &str,
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
+    emit_gated_jni(vm, barrier, |env| {
         match (env.new_string(path), env.new_string(sha256_hex)) {
             (Ok(jpath), Ok(jsha)) => {
                 call_void_cached(
-                    &mut env,
+                    env,
                     cb,
                     ids.on_file_received,
                     "onFileReceived",
@@ -1442,32 +1469,33 @@ fn emit_file_received(
                     ],
                 );
             }
-            _ => clear_jni_exception(&mut env),
+            _ => clear_jni_exception(env),
         }
-    }
+    });
 }
 
 fn emit_cursor_update(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: NativeCallbackIds,
+    barrier: &CallbackBarrier,
     hdr: CursorUpdateHeader,
     png: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
+    emit_gated_jni(vm, barrier, |env| {
         let png_obj = if png.is_empty() {
             JObject::null()
         } else {
             match env.byte_array_from_slice(png) {
                 Ok(arr) => JObject::from(arr),
                 Err(_) => {
-                    clear_jni_exception(&mut env);
+                    clear_jni_exception(env);
                     return;
                 }
             }
         };
         call_void_cached(
-            &mut env,
+            env,
             cb,
             ids.on_cursor_update,
             "onCursorUpdate",
@@ -1484,14 +1512,15 @@ fn emit_cursor_update(
                 JValue::Object(&png_obj),
             ],
         );
-    }
+    });
 }
 
 // MARK: - Apple RFB 3.8/3.889 Lock-Screen Unlock & Screen Sharing Fallback JNI
 
 struct AndroidRfbHandle {
-    _rt: SafeRuntime,
+    rt: SafeRuntime,
     client: vela_rfb::RfbClientHandle,
+    barrier: Arc<CallbackBarrier>,
 }
 
 static NEXT_RFB_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1593,6 +1622,8 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbCo
             return 0;
         };
         let cb_clone = cb_ref.clone();
+        let barrier = Arc::new(CallbackBarrier::new());
+        let cb_barrier = barrier.clone();
         let auto_unlock = auto_type_unlock != JNI_FALSE;
 
         let res = rt.block_on(async move {
@@ -1607,17 +1638,27 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbCo
                         width,
                         height,
                         server_name,
-                    } => emit_rfb_connected(&cb_vm, &cb_clone, cb_ids, width, height, &server_name),
+                    } => emit_rfb_connected(
+                        &cb_vm,
+                        &cb_clone,
+                        cb_ids,
+                        &cb_barrier,
+                        width,
+                        height,
+                        &server_name,
+                    ),
                     vela_rfb::RfbEvent::Frame {
                         width,
                         height,
                         rgba,
-                    } => emit_rfb_frame(&cb_vm, &cb_clone, cb_ids, width, height, &rgba),
+                    } => {
+                        emit_rfb_frame(&cb_vm, &cb_clone, cb_ids, &cb_barrier, width, height, &rgba)
+                    }
                     vela_rfb::RfbEvent::Error(msg) => {
-                        emit_rfb_error(&cb_vm, &cb_clone, cb_ids, &msg)
+                        emit_rfb_error(&cb_vm, &cb_clone, cb_ids, &cb_barrier, &msg)
                     }
                     vela_rfb::RfbEvent::Disconnected(msg) => {
-                        emit_rfb_disconnected(&cb_vm, &cb_clone, cb_ids, &msg)
+                        emit_rfb_disconnected(&cb_vm, &cb_clone, cb_ids, &cb_barrier, &msg)
                     }
                 },
             )
@@ -1626,11 +1667,14 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbCo
 
         match res {
             Ok(client) => register_rfb_handle(Arc::new(AndroidRfbHandle {
-                _rt: SafeRuntime::new(rt),
+                rt: SafeRuntime::new(rt),
                 client,
+                barrier,
             })),
             Err(e) => {
-                emit_rfb_error(&vm, &cb_ref, cb_ids, &e.to_string());
+                emit_rfb_error(&vm, &cb_ref, cb_ids, &barrier, &e.to_string());
+                barrier.mark_stopped();
+                barrier.drain();
                 rt.shutdown_background();
                 0
             }
@@ -1716,8 +1760,12 @@ pub extern "system" fn Java_app_vela_android_transport_VelaRfbClient_nativeRfbDi
         let Some(h) = remove_rfb_handle(handle) else {
             return;
         };
+        // Mark stopped BEFORE closing client so intentional disconnect suppresses spurious
+        // `onRfbDisconnected` and deterministically drains all in-flight RFB callbacks.
+        h.barrier.mark_stopped();
         h.client.close();
-        h._rt.shutdown();
+        h.barrier.drain();
+        h.rt.shutdown();
         drop(h);
     });
 }
@@ -1726,94 +1774,100 @@ fn emit_rfb_connected(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: RfbCallbackIds,
+    barrier: &CallbackBarrier,
     width: u16,
     height: u16,
     name: &str,
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.new_string(name) {
-            Ok(jn) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_connected,
-                    "onRfbConnected",
-                    "(IILjava/lang/String;)V",
-                    &[
-                        JValue::Int(width as i32),
-                        JValue::Int(height as i32),
-                        JValue::Object(&jn),
-                    ],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+    emit_gated_jni(vm, barrier, |env| match env.new_string(name) {
+        Ok(jn) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_connected,
+                "onRfbConnected",
+                "(IILjava/lang/String;)V",
+                &[
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Object(&jn),
+                ],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
 fn emit_rfb_frame(
     vm: &jni::JavaVM,
     cb: &GlobalRef,
     ids: RfbCallbackIds,
+    barrier: &CallbackBarrier,
     width: u16,
     height: u16,
     rgba: &[u8],
 ) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.byte_array_from_slice(rgba) {
-            Ok(arr) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_frame,
-                    "onRfbFrame",
-                    "(II[B)V",
-                    &[
-                        JValue::Int(width as i32),
-                        JValue::Int(height as i32),
-                        JValue::Object(&arr),
-                    ],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+    emit_gated_jni(vm, barrier, |env| match env.byte_array_from_slice(rgba) {
+        Ok(arr) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_frame,
+                "onRfbFrame",
+                "(II[B)V",
+                &[
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Object(&arr),
+                ],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
-fn emit_rfb_error(vm: &jni::JavaVM, cb: &GlobalRef, ids: RfbCallbackIds, msg: &str) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.new_string(msg) {
-            Ok(jm) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_error,
-                    "onRfbError",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jm)],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+fn emit_rfb_error(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: RfbCallbackIds,
+    barrier: &CallbackBarrier,
+    msg: &str,
+) {
+    emit_gated_jni(vm, barrier, |env| match env.new_string(msg) {
+        Ok(jm) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_error,
+                "onRfbError",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jm)],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
-fn emit_rfb_disconnected(vm: &jni::JavaVM, cb: &GlobalRef, ids: RfbCallbackIds, reason: &str) {
-    if let Ok(mut env) = vm.attach_current_thread() {
-        match env.new_string(reason) {
-            Ok(jr) => {
-                call_void_cached(
-                    &mut env,
-                    cb,
-                    ids.on_disconnected,
-                    "onRfbDisconnected",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jr)],
-                );
-            }
-            Err(_) => clear_jni_exception(&mut env),
+fn emit_rfb_disconnected(
+    vm: &jni::JavaVM,
+    cb: &GlobalRef,
+    ids: RfbCallbackIds,
+    barrier: &CallbackBarrier,
+    reason: &str,
+) {
+    emit_gated_jni(vm, barrier, |env| match env.new_string(reason) {
+        Ok(jr) => {
+            call_void_cached(
+                env,
+                cb,
+                ids.on_disconnected,
+                "onRfbDisconnected",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jr)],
+            );
         }
-    }
+        Err(_) => clear_jni_exception(env),
+    });
 }
 
 // ============================================================================

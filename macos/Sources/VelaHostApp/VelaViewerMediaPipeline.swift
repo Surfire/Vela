@@ -3,290 +3,12 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
-import ImageIO
-import os
 import VelaHostCore
 
-// MARK: - Throttled Video Telemetry Snapshot
-
-struct VelaViewerVideoStats: Sendable, Equatable {
-    let width: UInt16
-    let height: UInt16
-    let codec: VelaVideoCodec
-    let fps: Int
-    let isTenBit: Bool
-    let isChroma444: Bool
-}
-
-// MARK: - Thread-Safe Latest-Frame IOSurface Latch
-
-/// Holds the latest decoded zero-copy `CVPixelBuffer` (retained until presented on `MainActor`)
-/// so micro-bursts on WAN links always display the freshest decoded frame with zero queue lag.
-private final class LatestDecodedFrameSlot: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pendingBuffer: CVPixelBuffer?
-    private var scheduled = false
-
-    func storeAndShouldSchedule(_ buffer: CVPixelBuffer) -> Bool {
-        lock.withLock {
-            pendingBuffer = buffer
-            if scheduled {
-                return false
-            }
-            scheduled = true
-            return true
-        }
-    }
-
-    func take() -> CVPixelBuffer? {
-        lock.withLock {
-            scheduled = false
-            let buf = pendingBuffer
-            pendingBuffer = nil
-            return buf
-        }
-    }
-
-    func clear() {
-        lock.withLock {
-            pendingBuffer = nil
-            scheduled = false
-        }
-    }
-}
-
-// MARK: - Strict-FIFO Off-Main-Thread Hardware Video Pipeline
-
-/// Zero-copy, strict-FIFO off-MainActor hardware video pipeline powered directly by
-/// `VelaHardwareVideoDecoder` (`VTDecompressionSession`).
-///
-/// Why this replaces feeding compressed HEVC directly into `AVSampleBufferDisplayLayer`:
-/// - `VelaHardwareVideoDecoder` enforces strict `(gopId, frameId)` IPPP continuity and checks
-///   synchronous `OSStatus` on every frame (eliminating 150-frame `-12909` silent drop freezes).
-/// - 8-bit SDR frames present their decoded `IOSurface` directly via `CALayer.contents`
-///   (zero `FigVideoQueue` buffering, zero `IQ-CA` eviction, zero CPU pixel copy).
-/// - 10-bit HDR frames wrap the already-decoded `CVPixelBuffer` cleanly into an uncompressed
-///   `AVSampleBufferDisplayLayer` without ever exposing compressed bitstreams to `FigVideoQueue`.
-final class VelaViewerVideoPipeline: @unchecked Sendable {
-    private static let maxInFlightBeforeDisposableDrop: Int = 4
-    private static let keyframeRequestCooldownSec: CFAbsoluteTime = 0.28
-    private static let statsEmitIntervalSec: CFAbsoluteTime = 0.50
-
-    private let videoQueue = DispatchQueue(label: "app.vela.viewer.video", qos: .userInteractive)
-    private let stillQueue = DispatchQueue(label: "app.vela.viewer.still", qos: .utility)
-
-    private let decoder = VelaHardwareVideoDecoder()
-    private let hdrRenderer: AVSampleBufferVideoRenderer
-    private let latestSdrFrame = LatestDecodedFrameSlot()
-    private let inFlightCount = OSAllocatedUnfairLock(initialState: 0)
-    private let latestVideoAnchor = OSAllocatedUnfairLock(initialState: (gopId: UInt32(0), frameId: UInt32(0)))
-
-    // Video-queue-owned mutable state (strictly serialized on `videoQueue`).
-    private var lastKeyframeRequestTime: CFAbsoluteTime = 0
-    private var windowFrameCount: Int = 0
-    private var lastStatsTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-    private var lastEmittedWidth: UInt16 = 0
-    private var lastEmittedHeight: UInt16 = 0
-    private var lastEmittedCodec: VelaVideoCodec?
-    private var lastEmittedTenBit: Bool = false
-
-    var onStats: (@Sendable (VelaViewerVideoStats) -> Void)?
-    var onRequestKeyframe: (@Sendable () -> Void)?
-    var onPresentSdrPixelBuffer: (@MainActor @Sendable (CVPixelBuffer?) -> Void)?
-    var onHdrModeChanged: (@Sendable (Bool) -> Void)?
-    var onStillImageReady: (@Sendable (CGImage?) -> Void)?
-
-    @MainActor
-    init(hdrDisplayLayer: AVSampleBufferDisplayLayer) {
-        self.hdrRenderer = hdrDisplayLayer.sampleBufferRenderer
-    }
-
-    /// Resets decoder state & clears rendered frame cleanly (called on disconnect / reconnect).
-    func reset(removingDisplayedImage: Bool = true) {
-        latestVideoAnchor.withLock { $0 = (0, 0) }
-        latestSdrFrame.clear()
-        if removingDisplayedImage {
-            DispatchQueue.main.async { [weak self] in
-                self?.onPresentSdrPixelBuffer?(nil)
-            }
-        }
-        onStillImageReady?(nil)
-        onHdrModeChanged?(false)
-        videoQueue.async { [weak self] in
-            guard let self else { return }
-            self.decoder.reset()
-            self.lastKeyframeRequestTime = 0
-            self.windowFrameCount = 0
-            self.lastStatsTime = CFAbsoluteTimeGetCurrent()
-            self.lastEmittedWidth = 0
-            self.lastEmittedHeight = 0
-            self.lastEmittedCodec = nil
-            self.lastEmittedTenBit = false
-            self.hdrRenderer.flush(
-                removingDisplayedImage: removingDisplayedImage,
-                completionHandler: nil
-            )
-        }
-    }
-
-    /// Called synchronously on `VelaClientBridge`'s Rust callback thread — preserves strict FIFO order.
-    func enqueueVideoFrame(_ frame: VelaDecodedVideoFrame) {
-        let queued = inFlightCount.withLock { count -> Int in
-            count += 1
-            return count
-        }
-
-        // Obey Vela's GOP red line: NEVER silently drop an ordinary reference P-frame.
-        if queued > Self.maxInFlightBeforeDisposableDrop && frame.isDisposable && !frame.isKeyframe {
-            inFlightCount.withLock { $0 = max(0, $0 - 1) }
-            return
-        }
-
-        videoQueue.async { [weak self] in
-            guard let self else { return }
-            defer {
-                self.inFlightCount.withLock { $0 = max(0, $0 - 1) }
-            }
-            self.processVideoFrameLocked(frame)
-        }
-    }
-
-    /// Decodes a crisp 4:4:4 idle `StillFrame` off-MainActor and delivers it only if no newer
-    /// live motion frame has superseded `(gopId, frameId)`.
-    func enqueueStillFrame(_ still: VelaDecodedStillFrame) {
-        guard !still.payload.isEmpty else { return }
-        stillQueue.async { [weak self] in
-            guard let self else { return }
-            let anchor = self.latestVideoAnchor.withLock { $0 }
-            if anchor.gopId > still.gopId || (anchor.gopId == still.gopId && anchor.frameId > still.frameId) {
-                return
-            }
-            guard let source = CGImageSourceCreateWithData(still.payload as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-            else { return }
-            let postAnchor = self.latestVideoAnchor.withLock { $0 }
-            if postAnchor.gopId > still.gopId || (postAnchor.gopId == still.gopId && postAnchor.frameId > still.frameId) {
-                return
-            }
-            self.onStillImageReady?(image)
-        }
-    }
-
-    // MARK: - Private Serialized Hardware Decode & Zero-Copy Present
-
-    private func processVideoFrameLocked(_ frame: VelaDecodedVideoFrame) {
-        let outcome = decoder.decode(frame)
-        switch outcome {
-        case .ignored:
-            return
-
-        case .needsKeyframe, .decodeError:
-            requestKeyframeIfAllowedLocked()
-            return
-
-        case let .decoded(pixelBuffer, isTenBit):
-            if isTenBit {
-                presentUncompressedHdrLocked(pixelBuffer)
-            } else {
-                if lastEmittedTenBit {
-                    onHdrModeChanged?(false)
-                }
-                if latestSdrFrame.storeAndShouldSchedule(pixelBuffer) {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, let latest = self.latestSdrFrame.take() else { return }
-                        self.onPresentSdrPixelBuffer?(latest)
-                    }
-                }
-            }
-
-            // Clear any idle lossless still overlay as soon as live motion resumes.
-            latestVideoAnchor.withLock { $0 = (frame.gopId, frame.frameId) }
-            onStillImageReady?(nil)
-
-            // Publish real decoded FPS + geometry at <= 2 Hz.
-            windowFrameCount += 1
-            let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = now - lastStatsTime
-            let w = UInt16(min(Int(UInt16.max), CVPixelBufferGetWidth(pixelBuffer)))
-            let h = UInt16(min(Int(UInt16.max), CVPixelBufferGetHeight(pixelBuffer)))
-            let effW = w > 0 ? w : frame.width
-            let effH = h > 0 ? h : frame.height
-            let geometryChanged = (effW != lastEmittedWidth)
-                || (effH != lastEmittedHeight)
-                || (frame.codec != lastEmittedCodec)
-                || (isTenBit != lastEmittedTenBit)
-
-            if geometryChanged || elapsed >= Self.statsEmitIntervalSec {
-                let fps = elapsed > 0.05 ? Int((Double(windowFrameCount) / elapsed).rounded()) : 0
-                windowFrameCount = 0
-                lastStatsTime = now
-                lastEmittedWidth = effW
-                lastEmittedHeight = effH
-                lastEmittedCodec = frame.codec
-                lastEmittedTenBit = isTenBit
-                onStats?(
-                    VelaViewerVideoStats(
-                        width: effW,
-                        height: effH,
-                        codec: frame.codec,
-                        fps: fps,
-                        isTenBit: isTenBit,
-                        isChroma444: frame.isChroma444
-                    )
-                )
-            }
-        }
-    }
-
-    private func presentUncompressedHdrLocked(_ pixelBuffer: CVPixelBuffer) {
-        if !lastEmittedTenBit {
-            onHdrModeChanged?(true)
-        }
-        var formatDesc: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDesc
-        ) == noErr, let formatDesc else {
-            return
-        }
-        var timing = CMSampleTimingInfo(
-            duration: .invalid,
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
-            decodeTimeStamp: .invalid
-        )
-        var sampleBuffer: CMSampleBuffer?
-        guard CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescription: formatDesc,
-            sampleTiming: &timing,
-            sampleBufferOut: &sampleBuffer
-        ) == noErr, let sampleBuffer else {
-            return
-        }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-        if hdrRenderer.status == .failed || hdrRenderer.requiresFlushToResumeDecoding {
-            hdrRenderer.flush()
-        }
-        hdrRenderer.enqueue(sampleBuffer)
-    }
-
-    private func requestKeyframeIfAllowedLocked() {
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastKeyframeRequestTime >= Self.keyframeRequestCooldownSec else { return }
-        lastKeyframeRequestTime = now
-        onRequestKeyframe?()
-    }
-}
+// Note: `VelaViewerVideoStats` and `VelaViewerVideoPipeline` (with monotonic `pipelineGeneration`
+// fencing across `videoQueue`, `stillQueue`, and MainActor presentation/stats callbacks) are
+// defined publicly in `VelaHostCore/VelaViewerSessionPool.swift` so both `VelaHostApp` and
+// `VelaHostCoreTests` exercise the exact same production pipeline implementation.
 
 // MARK: - Hardware-Plane Remote NSCursor Cache
 
@@ -380,7 +102,7 @@ final class VelaViewerCanvasNSView: NSView {
         didSet {
             if !isRemoteConnected {
                 clearPendingPointerMove()
-                commandHeldKeyCodes.removeAll()
+                heldInputs.clearWithoutEmitting()
                 remoteCursor = nil
                 remoteCursorVisible = true
                 isPointerInside = false
@@ -406,17 +128,15 @@ final class VelaViewerCanvasNSView: NSView {
     private var lastPointerSendTime: CFAbsoluteTime = 0
     private var pendingPointerNorm: (Float, Float)?
     private var pointerFlushWorkItem: DispatchWorkItem?
-    /// Tracks keycodes pressed while `Command` was held (AppKit suppresses `keyUp` for Cmd+Key chords).
-    private var commandHeldKeyCodes: Set<UInt16> = []
-    /// Tracks modifier keycodes currently pressed remotely so local viewer shortcuts (`⌃⌘F`, `⌘1..4`)
-    /// never leave remote modifier keys stuck down when focus/Space changes.
-    private var activeRemoteModifierKeyCodes: Set<UInt16> = []
+    /// Tracks held regular keys, modifier keys, Command-chord keys, and mouse buttons for the active slot.
+    let heldInputs = VelaViewerHeldInputTracker()
 
     var onPointerMove: ((Float, Float) -> Void)?
     var onMouseButton: ((Double, Double, VelaMouseButton, Bool) -> Void)?
     var onScroll: ((Float, Float, Float, Float, UInt8) -> Void)?
     var onPinchZoom: ((Double, Double, Double) -> Void)?
     var onKeyEvent: ((UInt16, UInt32, Bool) -> Void)?
+    var onResignFirstResponderFlush: (() -> Void)?
     var onTopEdgeHoverChanged: ((Bool) -> Void)?
     var onToggleFullScreenRequested: (() -> Void)?
     var onSwitchHostTabShortcut: ((Int) -> Bool)?
@@ -454,6 +174,30 @@ final class VelaViewerCanvasNSView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func resignFirstResponder() -> Bool {
+        if let onResignFirstResponderFlush {
+            onResignFirstResponderFlush()
+        } else {
+            flushHeldInputsToActiveCallbacks()
+        }
+        return super.resignFirstResponder()
+    }
+
+    func flushHeldInputsToActiveCallbacks() {
+        guard isRemoteConnected else {
+            heldInputs.clearWithoutEmitting()
+            return
+        }
+        for release in heldInputs.releaseAll() {
+            switch release.kind {
+            case let .mouseUp(xNorm, yNorm, button):
+                onMouseButton?(xNorm, yNorm, button, false)
+            case let .keyUp(keycode, modifiers):
+                onKeyEvent?(keycode, modifiers, false)
+            }
+        }
+    }
 
     override func layout() {
         super.layout()
@@ -494,6 +238,9 @@ final class VelaViewerCanvasNSView: NSView {
     }
 
     func setStillOverlayImage(_ image: CGImage?) {
+        if image == nil && stillOverlayLayer.contents == nil {
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         stillOverlayLayer.frame = Self.aspectFittedVideoRect(videoSize: remoteVideoSize, in: bounds)
@@ -660,24 +407,28 @@ final class VelaViewerCanvasNSView: NSView {
         updateFullScreenTopEdgeHover(for: event)
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
     override func rightMouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
     override func otherMouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
@@ -686,6 +437,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.recordMouseDown(button: .left, xNorm: x, yNorm: y)
         onMouseButton?(x, y, .left, true)
     }
 
@@ -693,6 +445,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        guard heldInputs.recordMouseUp(button: .left, xNorm: x, yNorm: y) else { return }
         onMouseButton?(x, y, .left, false)
     }
 
@@ -701,6 +454,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.recordMouseDown(button: .right, xNorm: x, yNorm: y)
         onMouseButton?(x, y, .right, true)
     }
 
@@ -708,6 +462,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        guard heldInputs.recordMouseUp(button: .right, xNorm: x, yNorm: y) else { return }
         onMouseButton?(x, y, .right, false)
     }
 
@@ -716,6 +471,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.recordMouseDown(button: .middle, xNorm: x, yNorm: y)
         onMouseButton?(x, y, .middle, true)
     }
 
@@ -723,6 +479,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        guard heldInputs.recordMouseUp(button: .middle, xNorm: x, yNorm: y) else { return }
         onMouseButton?(x, y, .middle, false)
     }
 
@@ -756,27 +513,13 @@ final class VelaViewerCanvasNSView: NSView {
         onPinchZoom?(Double(event.magnification), x, y)
     }
 
-    /// Releases any remote modifier / Cmd-held keys before executing a local viewer shortcut
-    /// (such as toggling native fullscreen or switching host tabs).
+    /// Releases any held remote keys, modifiers, and mouse buttons before executing a local viewer
+    /// shortcut (such as toggling native fullscreen or switching host tabs).
     func releaseHeldRemoteModifiers() {
-        guard isRemoteConnected else {
-            commandHeldKeyCodes.removeAll()
-            activeRemoteModifierKeyCodes.removeAll()
-            return
-        }
-        if !commandHeldKeyCodes.isEmpty {
-            let held = commandHeldKeyCodes
-            commandHeldKeyCodes.removeAll()
-            for code in held {
-                onKeyEvent?(code, 0, false)
-            }
-        }
-        if !activeRemoteModifierKeyCodes.isEmpty {
-            let mods = activeRemoteModifierKeyCodes
-            activeRemoteModifierKeyCodes.removeAll()
-            for code in mods {
-                onKeyEvent?(code, 0, false)
-            }
+        if let onResignFirstResponderFlush {
+            onResignFirstResponderFlush()
+        } else {
+            flushHeldInputsToActiveCallbacks()
         }
     }
 
@@ -822,10 +565,8 @@ final class VelaViewerCanvasNSView: NSView {
             return super.performKeyEquivalent(with: event)
         }
         let mask = Self.modifierMask(for: event.modifierFlags)
+        heldInputs.recordKeyDown(keycode: event.keyCode, commandHeld: mods.contains(.command))
         onKeyEvent?(event.keyCode, mask, true)
-        if mods.contains(.command) {
-            commandHeldKeyCodes.insert(event.keyCode)
-        }
         return true
     }
 
@@ -841,10 +582,8 @@ final class VelaViewerCanvasNSView: NSView {
             return
         }
         let mask = Self.modifierMask(for: event.modifierFlags)
+        heldInputs.recordKeyDown(keycode: event.keyCode, commandHeld: mods.contains(.command))
         onKeyEvent?(event.keyCode, mask, true)
-        if mods.contains(.command) {
-            commandHeldKeyCodes.insert(event.keyCode)
-        }
     }
 
     override func keyUp(with event: NSEvent) {
@@ -855,7 +594,7 @@ final class VelaViewerCanvasNSView: NSView {
             super.keyUp(with: event)
             return
         }
-        commandHeldKeyCodes.remove(event.keyCode)
+        guard heldInputs.recordKeyUp(keycode: event.keyCode) else { return }
         onKeyEvent?(event.keyCode, Self.modifierMask(for: event.modifierFlags), false)
     }
 
@@ -870,18 +609,12 @@ final class VelaViewerCanvasNSView: NSView {
         case 55, 54: isDown = event.modifierFlags.contains(.command)
         default: return
         }
-        if isDown {
-            activeRemoteModifierKeyCodes.insert(event.keyCode)
-        } else {
-            activeRemoteModifierKeyCodes.remove(event.keyCode)
+        let decision = heldInputs.recordModifierChanged(keycode: event.keyCode, isDown: isDown)
+        for code in decision.flushedCommandKeys {
+            onKeyEvent?(code, mask, false)
         }
-        if (event.keyCode == 55 || event.keyCode == 54) && !isDown && !commandHeldKeyCodes.isEmpty {
-            let held = commandHeldKeyCodes
-            commandHeldKeyCodes.removeAll()
-            for code in held {
-                onKeyEvent?(code, mask, false)
-            }
+        if decision.shouldEmitModifier {
+            onKeyEvent?(event.keyCode, mask, isDown)
         }
-        onKeyEvent?(event.keyCode, mask, isDown)
     }
 }

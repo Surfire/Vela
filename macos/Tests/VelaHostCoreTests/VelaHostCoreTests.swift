@@ -100,17 +100,29 @@ final class VelaHostCoreTests: XCTestCase {
         let engine = InputAndAXEngine()
         let bounds = CGRect(x: 1920, y: -200, width: 1260, height: 2800)
 
-        // Corners & center
-        XCTAssertEqual(engine.mapNormalized(0.0, 0.0, in: bounds), CGPoint(x: 1920, y: -200))
-        XCTAssertEqual(engine.mapNormalized(1.0, 0.0, in: bounds), CGPoint(x: 3180, y: -200))
-        XCTAssertEqual(engine.mapNormalized(0.0, 1.0, in: bounds), CGPoint(x: 1920, y: 2600))
-        XCTAssertEqual(engine.mapNormalized(1.0, 1.0, in: bounds), CGPoint(x: 3180, y: 2600))
-        XCTAssertEqual(engine.mapNormalized(0.5, 0.5, in: bounds), CGPoint(x: 2550, y: 1200))
+        // Corners & center (right/bottom edges clamped to maxX-1 / maxY-1 so CGRect.contains is always true!)
+        let topLeft = engine.mapNormalized(0.0, 0.0, in: bounds)
+        let topRight = engine.mapNormalized(1.0, 0.0, in: bounds)
+        let bottomLeft = engine.mapNormalized(0.0, 1.0, in: bounds)
+        let bottomRight = engine.mapNormalized(1.0, 1.0, in: bounds)
+        let center = engine.mapNormalized(0.5, 0.5, in: bounds)
+
+        XCTAssertEqual(topLeft, CGPoint(x: 1920, y: -200))
+        XCTAssertEqual(topRight, CGPoint(x: 3179, y: -200))
+        XCTAssertEqual(bottomLeft, CGPoint(x: 1920, y: 2599))
+        XCTAssertEqual(bottomRight, CGPoint(x: 3179, y: 2599))
+        XCTAssertEqual(center, CGPoint(x: 2550, y: 1200))
+
+        XCTAssertTrue(bounds.contains(topLeft))
+        XCTAssertTrue(bounds.contains(topRight))
+        XCTAssertTrue(bounds.contains(bottomLeft))
+        XCTAssertTrue(bounds.contains(bottomRight))
+        XCTAssertTrue(bounds.contains(center))
 
         // Out-of-range clamping
         XCTAssertEqual(engine.mapNormalized(-0.5, -10.0, in: bounds), CGPoint(x: 1920, y: -200))
-        XCTAssertEqual(engine.mapNormalized(1.5, 99.0, in: bounds), CGPoint(x: 3180, y: 2600))
-        XCTAssertEqual(engine.mapNormalized(-1.0, 2.0, in: bounds), CGPoint(x: 1920, y: 2600))
+        XCTAssertEqual(engine.mapNormalized(1.5, 99.0, in: bounds), CGPoint(x: 3179, y: 2599))
+        XCTAssertEqual(engine.mapNormalized(-1.0, 2.0, in: bounds), CGPoint(x: 1920, y: 2599))
     }
 
     // MARK: - ProtocolCodec
@@ -120,7 +132,7 @@ final class VelaHostCoreTests: XCTestCase {
         {"Hello":{"client_name":"Pixel-9","width":1260,"height":2800,"scale":3,"orientation":"Portrait","prefer_codec":"Hevc"}}
         """
         let msg = ProtocolCodec.decodeControl(Data(json.utf8))
-        guard case let .hello(clientName, width, height, scale, orientation, preferCodec) = msg else {
+        guard case let .hello(clientName, width, height, scale, orientation, preferCodec, pairingToken, clientId) = msg else {
             return XCTFail("Expected .hello, got \(String(describing: msg))")
         }
         XCTAssertEqual(clientName, "Pixel-9")
@@ -129,6 +141,8 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(scale, 3)
         XCTAssertEqual(orientation, .portrait)
         XCTAssertEqual(preferCodec, .hevc)
+        XCTAssertNil(pairingToken)
+        XCTAssertNil(clientId)
     }
 
     func testDecodeSetOrientation() throws {
@@ -1032,8 +1046,11 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(pipeline.updateBitrate(kbps: 24_000, fps: 60))
         XCTAssertEqual(pipeline.currentBitrateKbps, 24_000)
         XCTAssertFalse(pipeline.updateBitrate(kbps: 24_000, fps: 60))
-        XCTAssertTrue(pipeline.updateBitrate(kbps: 50_000, fps: 60))
-        XCTAssertEqual(pipeline.currentBitrateKbps, 25_000)
+        // Round 2 USB ABR handoff: allow ABR-provided kbps up to maxHighRefreshBitrateKbps (50_000) even at 60fps
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 45_000, fps: 60))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 45_000)
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 90_000, fps: 60))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 50_000)
         XCTAssertTrue(pipeline.updateBitrate(kbps: 100, fps: 30))
         XCTAssertEqual(pipeline.currentBitrateKbps, 2_000)
 
@@ -1615,11 +1632,11 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("..\\..\\Windows\\System32\\cmd.exe"), "cmd.exe")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("/abs/path/to/photo.png"), "photo.png")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("evil\0name\n\r\t.txt"), "evilname.txt")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename(".."), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename("."), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename(""), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename("///"), "vela-file")
-        XCTAssertEqual(ProtocolCodec.sanitizeFilename("folder/sub/"), "vela-file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(".."), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("."), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename(""), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("///"), "vela_file")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("folder/sub/"), "sub")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename(".env"), "env")
         XCTAssertEqual(ProtocolCodec.sanitizeFilename("设计稿 2026.pdf"), "设计稿 2026.pdf")
 
@@ -1840,7 +1857,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testProtocolCodecV03ControlRoundtrips() throws {
-        // ClientCapabilities
+        // ClientCapabilities (including v0.5 mic & HDR color metadata)
         let capsData = try XCTUnwrap(ProtocolCodec.clientCapabilities(
             maxRefreshHz: 120,
             formFactor: "tablet",
@@ -1848,7 +1865,10 @@ final class VelaHostCoreTests: XCTestCase {
             supportsHevc10Bit: true,
             supportsHevc444: true,
             supportsClientCursor: true,
-            supportsStylus: true
+            supportsStylus: true,
+            supportsClientMic: true,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
         ))
         guard case let .clientCapabilities(
             maxHz,
@@ -1857,7 +1877,10 @@ final class VelaHostCoreTests: XCTestCase {
             hevc10,
             hevc444,
             clientCursor,
-            stylus
+            stylus,
+            clientMic,
+            colorPrimaries,
+            colorTransfer
         ) = ProtocolCodec.decodeControl(capsData) else {
             return XCTFail("Expected .clientCapabilities")
         }
@@ -1868,6 +1891,9 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(hevc444)
         XCTAssertTrue(clientCursor)
         XCTAssertTrue(stylus)
+        XCTAssertTrue(clientMic)
+        XCTAssertEqual(colorPrimaries, "display_p3")
+        XCTAssertEqual(colorTransfer, "pq")
 
         // DisplayPlacementControl
         let placementData = try XCTUnwrap(ProtocolCodec.displayPlacementControl(placement: "left"))
@@ -2447,14 +2473,28 @@ final class VelaHostCoreTests: XCTestCase {
             XCTAssertFalse(payload.contains("\u{1B}[201~"))
         }
 
+        // IDEs hosting integrated terminals (VS Code, Cursor, etc.) route multiline text safely via
+        // TransientClipboard without literal \x1b[200~ escapes; non-IDE AX-excluded apps (Chrome) stay on CGEventUnicode.
         let vscodeShortMultiline = InputAndAXEngine.planTextInjection(
             text: "let a = 1\nlet b = 2",
             bundleId: "com.microsoft.VSCode",
             bracketedPasteIfMultiline: true,
             canUseAX: true
         )
-        XCTAssertEqual(vscodeShortMultiline, .cgEventUnicode(text: "let a = 1\nlet b = 2"))
-        if case let .cgEventUnicode(payload) = vscodeShortMultiline {
+        XCTAssertEqual(vscodeShortMultiline, .transientClipboardPaste(text: "let a = 1\nlet b = 2"))
+        if case let .transientClipboardPaste(payload) = vscodeShortMultiline {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+        }
+
+        let chromeShortMultiline = InputAndAXEngine.planTextInjection(
+            text: "let a = 1\nlet b = 2",
+            bundleId: "com.google.Chrome",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(chromeShortMultiline, .cgEventUnicode(text: "let a = 1\nlet b = 2"))
+        if case let .cgEventUnicode(payload) = chromeShortMultiline {
             XCTAssertFalse(payload.contains("\u{1B}[200~"))
             XCTAssertFalse(payload.contains("\u{1B}[201~"))
         }
@@ -3733,30 +3773,32 @@ final class VelaHostCoreTests: XCTestCase {
 
         let sha = String(repeating: "c3", count: 32)
         let urlStr = "https://github.com/Surfire/Vela/releases/download/v0.5.0/Vela-0.5.0.zip"
-        let manifest = VelaReleaseManifest(
-            version: "0.5.0",
-            build: "50",
-            url: URL(string: urlStr)!,
-            sha256: sha,
-            notes: "v0.5.0 release"
-        )
+        let unsignedJSON = """
+        {
+          "version": "0.5.0",
+          "build": "50",
+          "url": "\(urlStr)",
+          "sha256": "\(sha)",
+          "notes": "v0.5.0 release"
+        }
+        """
+        let rawManifestData = Data(unsignedJSON.utf8)
 
         // 1. Direct hex & base64 Ed25519 verification via Rust `vela_domain_verify_manifest_ed25519`
-        let canonical = VelaUpdater.canonicalManifestSigningPayload(for: manifest)
-        let sigBytes = try signingKey.signature(for: canonical)
+        let sigBytes = try signingKey.signature(for: rawManifestData)
         let sigHex = sigBytes.map { String(format: "%02x", $0) }.joined()
         let sigB64 = sigBytes.base64EncodedString()
 
-        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: sigHex))
-        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: sigB64))
-        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: wrongPubHex, message: canonical, signature: sigHex))
+        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: rawManifestData, signature: sigHex))
+        XCTAssertTrue(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: rawManifestData, signature: sigB64))
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: wrongPubHex, message: rawManifestData, signature: sigHex))
         XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: Data("tampered".utf8), signature: sigHex))
         var badSig = Data(sigBytes)
         badSig[0] ^= 0xFF
-        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: canonical, signature: badSig.base64EncodedString()))
+        XCTAssertFalse(VelaUpdater.verifyManifestEd25519(publicKey: pubKeyHex, message: rawManifestData, signature: badSig.base64EncodedString()))
 
-        // 2. Embedded manifest `"signature"` verified inside `parseAndCompareManifest`
-        let signedJSON = """
+        // 2. Embedded manifest `"signature"` without detached `.sig` MUST fail closed (dead embedded-sig removed)
+        let embeddedOnlyJSON = """
         {
           "version": "0.5.0",
           "build": "50",
@@ -3766,37 +3808,32 @@ final class VelaHostCoreTests: XCTestCase {
           "signature": "\(sigHex)"
         }
         """
-        let accepted = try VelaUpdater.parseAndCompareManifest(
-            Data(signedJSON.utf8),
-            channel: .stable,
-            currentVersion: "0.3.0",
-            currentBuild: "3",
-            pinnedPublicKey: pubKeyHex
-        )
-        XCTAssertEqual(accepted?.version, "0.5.0")
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                Data(embeddedOnlyJSON.utf8),
+                channel: .stable,
+                currentVersion: "0.3.0",
+                currentBuild: "3",
+                pinnedPublicKey: pubKeyHex
+            )
+        ) { err in
+            XCTAssertTrue((err as? VelaUpdateError)?.isSecurityFailure == true)
+        }
 
         // Wrong pinned key or missing signature MUST throw
         XCTAssertThrowsError(
             try VelaUpdater.parseAndCompareManifest(
-                Data(signedJSON.utf8),
+                rawManifestData,
                 channel: .stable,
                 currentVersion: "0.3.0",
                 currentBuild: "3",
-                pinnedPublicKey: wrongPubHex
+                pinnedPublicKey: wrongPubHex,
+                detachedSignature: sigB64
             )
         )
-        let unsignedJSON = """
-        {
-          "version": "0.5.0",
-          "build": "50",
-          "url": "\(urlStr)",
-          "sha256": "\(sha)",
-          "notes": "unsigned"
-        }
-        """
         XCTAssertThrowsError(
             try VelaUpdater.parseAndCompareManifest(
-                Data(unsignedJSON.utf8),
+                rawManifestData,
                 channel: .stable,
                 currentVersion: "0.3.0",
                 currentBuild: "3",
@@ -3805,17 +3842,16 @@ final class VelaHostCoreTests: XCTestCase {
         )
 
         // 3. Detached signature over raw manifest bytes verified inside `parseAndCompareManifest`
-        let rawManifestData = Data(unsignedJSON.utf8)
-        let detachedSig = try signingKey.signature(for: rawManifestData).base64EncodedString()
         let acceptedDetached = try VelaUpdater.parseAndCompareManifest(
             rawManifestData,
             channel: .stable,
             currentVersion: "0.3.0",
             currentBuild: "3",
             pinnedPublicKey: pubKeyHex,
-            detachedSignature: detachedSig
+            detachedSignature: sigB64
         )
         XCTAssertEqual(acceptedDetached?.version, "0.5.0")
+        XCTAssertTrue(acceptedDetached?.isEd25519Verified(by: pubKeyHex) == true)
     }
 
     func testClientMicReceiverGatingTelemetryAndAudioHeaderDecode() throws {
@@ -3889,98 +3925,229 @@ final class VelaHostCoreTests: XCTestCase {
         let rawData = try Data(contentsOf: vectorsURL)
         let rootObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
         let vectors = try XCTUnwrap(rootObj["vectors"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(vectors.count, 30)
+        XCTAssertGreaterThanOrEqual(vectors.count, 39)
 
-        let clientToHostNames: Set<String> = [
-            "hello_legacy_without_optional_auth_fields",
-            "hello_with_pairing_token_and_client_id",
-            "set_orientation",
-            "input_text_commit_unicode_bracketed_paste",
-            "input_pointer_button",
-            "request_keyframe",
-            "window_list_request",
-            "clipboard_push",
-            "ping",
-            "disconnect",
-            "switch_space",
-            "pinch_zoom",
-            "audio_control",
-            "clipboard_image",
-            "file_offer",
-            "file_response",
-            "file_progress",
-            "client_capabilities_legacy_v03",
-            "client_capabilities_v05_hdr_and_mic",
-            "display_placement_control",
-            "refresh_rate_control",
-            "video_quality_control",
-            "audio_mic_control_default_false",
-            "audio_mic_control_enabled",
-            "display_target_control",
-            "video_stream_control_paused",
-            "display_thumbnails_request",
-        ]
+        // Discriminants that are bidirectional (decoded by BOTH Host `decodeControl` and Client `decodeHostControl`)
+        let bidirectionalDiscriminants: Set<Int> = [14, 17, 29, 30, 31, 32]
+        // Discriminants that are Host -> Client only
+        let hostOnlyDiscriminants: Set<Int> = [1, 3, 5, 6, 9, 13, 16, 20, 21, 23, 24, 25, 38, 42]
 
-        var verifiedClientVectors = 0
+        var verifiedVectors = 0
+        var seenDiscriminants: Set<Int> = []
         for entry in vectors {
             let name = try XCTUnwrap(entry["name"] as? String)
             let canonical = try XCTUnwrap(entry["canonical_json"] as? String)
             let legacy = entry["legacy_json"] as? String
+            let disc = try XCTUnwrap((entry["expected_discriminant"] as? NSNumber)?.intValue)
+            seenDiscriminants.insert(disc)
+            verifiedVectors += 1
 
-            if clientToHostNames.contains(name) {
-                verifiedClientVectors += 1
-                let decodedCanonical = ProtocolCodec.decodeControl(Data(canonical.utf8))
-                XCTAssertNotNil(decodedCanonical, "Failed to decode canonical golden vector: \(name)")
-                if let legacy {
-                    let decodedLegacy = ProtocolCodec.decodeControl(Data(legacy.utf8))
-                    XCTAssertNotNil(decodedLegacy, "Failed to decode legacy golden vector: \(name)")
+            let canonicalData = Data(canonical.utf8)
+            let decodedClient = ProtocolCodec.decodeControl(canonicalData)
+            let decodedHost = ProtocolCodec.decodeHostControl(canonicalData)
+
+            if bidirectionalDiscriminants.contains(disc) {
+                XCTAssertNotNil(decodedClient, "Host decodeControl failed on bidirectional vector: \(name)")
+                XCTAssertNotNil(decodedHost, "Client decodeHostControl failed on bidirectional vector: \(name)")
+            } else if hostOnlyDiscriminants.contains(disc) {
+                XCTAssertNotNil(decodedHost, "Client decodeHostControl failed on Host->Client vector: \(name)")
+            } else {
+                XCTAssertNotNil(decodedClient, "Host decodeControl failed on Client->Host vector: \(name)")
+            }
+
+            if let legacy {
+                let legacyData = Data(legacy.utf8)
+                if bidirectionalDiscriminants.contains(disc) {
+                    XCTAssertNotNil(ProtocolCodec.decodeControl(legacyData), "Legacy decodeControl failed: \(name)")
+                    XCTAssertNotNil(ProtocolCodec.decodeHostControl(legacyData), "Legacy decodeHostControl failed: \(name)")
+                } else if hostOnlyDiscriminants.contains(disc) {
+                    XCTAssertNotNil(ProtocolCodec.decodeHostControl(legacyData), "Legacy decodeHostControl failed: \(name)")
+                } else {
+                    XCTAssertNotNil(ProtocolCodec.decodeControl(legacyData), "Legacy decodeControl failed: \(name)")
+                }
+            }
+
+            // Exact field assertions for key cross-language contracts
+            switch name {
+            case "hello_legacy_without_optional_auth_fields":
+                guard case let .hello(clientName, width, height, scale, ori, codec, token, clientId) = decodedClient else {
+                    return XCTFail("Expected .hello for \(name)")
+                }
+                XCTAssertEqual(clientName, "Pixel 9")
+                XCTAssertEqual(width, 1280)
+                XCTAssertEqual(height, 2856)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .portrait)
+                XCTAssertEqual(codec, .hevc)
+                XCTAssertNil(token)
+                XCTAssertNil(clientId)
+
+            case "hello_with_pairing_token_and_client_id":
+                guard case let .hello(clientName, width, height, scale, ori, codec, token, clientId) = decodedClient else {
+                    return XCTFail("Expected .hello for \(name)")
+                }
+                XCTAssertEqual(clientName, "Pixel 9 Pro")
+                XCTAssertEqual(width, 1280)
+                XCTAssertEqual(height, 2856)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .portrait)
+                XCTAssertEqual(codec, .hevc)
+                XCTAssertEqual(token, "vela-pair-9f3a")
+                XCTAssertEqual(clientId, "android-pixel9")
+
+            case "client_capabilities_legacy_v03":
+                guard case let .clientCapabilities(hz, form, place, h10, h444, cur, sty, mic, prim, xfer) = decodedClient else {
+                    return XCTFail("Expected .clientCapabilities for \(name)")
+                }
+                XCTAssertEqual(hz, 120)
+                XCTAssertEqual(form, "tablet")
+                XCTAssertEqual(place, "right")
+                XCTAssertTrue(h10)
+                XCTAssertFalse(h444)
+                XCTAssertTrue(cur)
+                XCTAssertTrue(sty)
+                XCTAssertFalse(mic)
+                XCTAssertNil(prim)
+                XCTAssertNil(xfer)
+
+            case "client_capabilities_v05_hdr_and_mic":
+                guard case let .clientCapabilities(hz, form, place, h10, h444, cur, sty, mic, prim, xfer) = decodedClient else {
+                    return XCTFail("Expected .clientCapabilities for \(name)")
+                }
+                XCTAssertEqual(hz, 120)
+                XCTAssertEqual(form, "tablet")
+                XCTAssertEqual(place, "right")
+                XCTAssertTrue(h10)
+                XCTAssertTrue(h444)
+                XCTAssertTrue(cur)
+                XCTAssertTrue(sty)
+                XCTAssertTrue(mic)
+                XCTAssertEqual(prim, "display_p3")
+                XCTAssertEqual(xfer, "pq")
+
+            case "display_changed_legacy_without_color_space":
+                guard case let .displayChanged(w, h, scale, ori, prim, xfer) = decodedHost else {
+                    return XCTFail("Expected .displayChanged for \(name)")
+                }
+                XCTAssertEqual(w, 2800)
+                XCTAssertEqual(h, 1752)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .landscape)
+                XCTAssertNil(prim)
+                XCTAssertNil(xfer)
+
+            case "display_changed_with_hdr_p3":
+                guard case let .displayChanged(w, h, scale, ori, prim, xfer) = decodedHost else {
+                    return XCTFail("Expected .displayChanged for \(name)")
+                }
+                XCTAssertEqual(w, 2800)
+                XCTAssertEqual(h, 1752)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .landscape)
+                XCTAssertEqual(prim, "display_p3")
+                XCTAssertEqual(xfer, "pq")
+
+            case "host_capabilities":
+                guard case let .hostCapabilities(os, audio, p2p, fileTransfer) = decodedHost else {
+                    return XCTFail("Expected .hostCapabilities for \(name)")
+                }
+                XCTAssertEqual(os, "macos")
+                XCTAssertTrue(audio)
+                XCTAssertEqual(p2p, "node-xyz")
+                XCTAssertTrue(fileTransfer)
+
+            case "screen_lock_state":
+                guard case let .screenLockState(locked, sharingAvail, username) = decodedHost else {
+                    return XCTFail("Expected .screenLockState for \(name)")
+                }
+                XCTAssertTrue(locked)
+                XCTAssertTrue(sharingAvail)
+                XCTAssertEqual(username, "alice")
+
+            case "hello_ack":
+                guard case let .helloAck(hostName, w, h, scale, ori, codec) = decodedHost else {
+                    return XCTFail("Expected .helloAck for \(name)")
+                }
+                XCTAssertEqual(hostName, "MacBook Pro")
+                XCTAssertEqual(w, 2800)
+                XCTAssertEqual(h, 1752)
+                XCTAssertEqual(scale, 2)
+                XCTAssertEqual(ori, .landscape)
+                XCTAssertEqual(codec, .hevc)
+
+            case "active_app_changed":
+                guard case let .activeAppChanged(bundleId, appName, isTerminal) = decodedHost else {
+                    return XCTFail("Expected .activeAppChanged for \(name)")
+                }
+                XCTAssertEqual(bundleId, "com.apple.Terminal")
+                XCTAssertEqual(appName, "Terminal")
+                XCTAssertTrue(isTerminal)
+
+            case "window_list_response":
+                guard case let .windowListResponse(windows) = decodedHost else {
+                    return XCTFail("Expected .windowListResponse for \(name)")
+                }
+                XCTAssertEqual(windows.count, 1)
+                XCTAssertEqual(windows[0].windowId, 42)
+                XCTAssertEqual(windows[0].bundleId, "com.apple.Terminal")
+
+            case "ax_inspect_response":
+                guard case let .axInspectResponse(role, title, text, actions) = decodedHost else {
+                    return XCTFail("Expected .axInspectResponse for \(name)")
+                }
+                XCTAssertEqual(role, "AXButton")
+                XCTAssertEqual(title, "Run")
+                XCTAssertEqual(text, "Run tests")
+                XCTAssertEqual(actions, ["AXPress"])
+
+            case "audio_mic_control_default_false":
+                if case let .audioMicControl(enabled) = decodedClient {
+                    XCTAssertFalse(enabled)
+                } else {
+                    XCTFail("Expected .audioMicControl(false) for \(name)")
+                }
+                if let legacy, case let .audioMicControl(enabledLegacy) = ProtocolCodec.decodeControl(Data(legacy.utf8)) {
+                    XCTAssertFalse(enabledLegacy)
+                } else {
+                    XCTFail("Expected legacy .audioMicControl(false) for \(name)")
                 }
 
-                // Spot-check key v0.5 semantic invariants
-                if name == "audio_mic_control_default_false" {
-                    if case let .audioMicControl(enabled) = decodedCanonical {
-                        XCTAssertFalse(enabled)
-                    } else {
-                        XCTFail("Expected .audioMicControl(false) for \(name)")
-                    }
-                    if let legacy, case let .audioMicControl(enabledLegacy) = ProtocolCodec.decodeControl(Data(legacy.utf8)) {
-                        XCTAssertFalse(enabledLegacy)
-                    } else {
-                        XCTFail("Expected legacy .audioMicControl(false) for \(name)")
-                    }
-                } else if name == "audio_mic_control_enabled" {
-                    if case let .audioMicControl(enabled) = decodedCanonical {
-                        XCTAssertTrue(enabled)
-                    } else {
-                        XCTFail("Expected .audioMicControl(true) for \(name)")
-                    }
-                } else if name == "request_keyframe" {
-                    if case .requestKeyframe = decodedCanonical {
-                    } else {
-                        XCTFail("Expected .requestKeyframe for \(name)")
-                    }
-                } else if name == "display_target_control" {
-                    if case let .displayTargetControl(target) = decodedCanonical {
-                        XCTAssertEqual(target, "primary")
-                    } else {
-                        XCTFail("Expected .displayTargetControl(\"primary\") for \(name)")
-                    }
-                } else if name == "video_stream_control_paused" {
-                    if case let .videoStreamControl(paused) = decodedCanonical {
-                        XCTAssertTrue(paused)
-                    } else {
-                        XCTFail("Expected .videoStreamControl(true) for \(name)")
-                    }
-                } else if name == "display_thumbnails_request" {
-                    if case let .displayThumbnailsRequest(maxWidth, maxHeight) = decodedCanonical {
-                        XCTAssertEqual(maxWidth, 384)
-                        XCTAssertEqual(maxHeight, 240)
-                    } else {
-                        XCTFail("Expected .displayThumbnailsRequest(384, 240) for \(name)")
-                    }
+            case "audio_mic_control_enabled":
+                if case let .audioMicControl(enabled) = decodedClient {
+                    XCTAssertTrue(enabled)
+                } else {
+                    XCTFail("Expected .audioMicControl(true) for \(name)")
                 }
-            } else if name == "host_displays_update" {
-                let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
+
+            case "request_keyframe":
+                if case .requestKeyframe = decodedClient {
+                } else {
+                    XCTFail("Expected .requestKeyframe for \(name)")
+                }
+
+            case "display_target_control":
+                if case let .displayTargetControl(target) = decodedClient {
+                    XCTAssertEqual(target, "primary")
+                } else {
+                    XCTFail("Expected .displayTargetControl(\"primary\") for \(name)")
+                }
+
+            case "video_stream_control_paused":
+                if case let .videoStreamControl(paused) = decodedClient {
+                    XCTAssertTrue(paused)
+                } else {
+                    XCTFail("Expected .videoStreamControl(true) for \(name)")
+                }
+
+            case "display_thumbnails_request":
+                if case let .displayThumbnailsRequest(maxWidth, maxHeight) = decodedClient {
+                    XCTAssertEqual(maxWidth, 384)
+                    XCTAssertEqual(maxHeight, 240)
+                } else {
+                    XCTFail("Expected .displayThumbnailsRequest(384, 240) for \(name)")
+                }
+
+            case "host_displays_update":
                 if case let .hostDisplaysUpdate(displays, activeId, virtualSupported) = decodedHost {
                     XCTAssertEqual(displays.count, 2)
                     XCTAssertEqual(displays[0].id, "virtual")
@@ -3992,8 +4159,8 @@ final class VelaHostCoreTests: XCTestCase {
                 } else {
                     XCTFail("Expected .hostDisplaysUpdate for \(name)")
                 }
-            } else if name == "display_thumbnails_response" {
-                let decodedHost = ProtocolCodec.decodeHostControl(Data(canonical.utf8))
+
+            case "display_thumbnails_response":
                 if case let .displayThumbnailsResponse(thumbnails) = decodedHost {
                     XCTAssertEqual(
                         thumbnails,
@@ -4009,9 +4176,13 @@ final class VelaHostCoreTests: XCTestCase {
                 } else {
                     XCTFail("Expected .displayThumbnailsResponse for \(name)")
                 }
+
+            default:
+                break
             }
         }
-        XCTAssertEqual(verifiedClientVectors, clientToHostNames.count)
+        XCTAssertEqual(verifiedVectors, vectors.count, "Every vector in golden_control_vectors.json must be decoded with zero silent skips")
+        XCTAssertGreaterThanOrEqual(seenDiscriminants.count, 34)
 
         let reqRoundtripData = try XCTUnwrap(ProtocolCodec.displayThumbnailsRequestJSON(maxWidth: 384, maxHeight: 240))
         if case let .displayThumbnailsRequest(maxW, maxH) = ProtocolCodec.decodeControl(reqRoundtripData) {
@@ -4712,6 +4883,1452 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(summary.0, "Expected HelloAck from remote host")
         XCTAssertGreaterThan(summary.2, 0, "Expected >0 Apple Silicon VideoToolbox decoded frames")
         XCTAssertEqual(summary.3, 0, "Expected 0 VideoToolbox decode errors")
+    }
+
+    // MARK: - Round 1 Security, Lifetime & Concurrency Regression Tests (MAC-01..MAC-08, F2)
+
+    func testMAC01UpdaterURLCanonicalizationFailClosedTier1AndLocalSignerProvenance() async throws {
+        // 1. Official release URL & CDN URL reject '..', '%2e%2e', '%2f', and non-Surfire/Vela paths
+        XCTAssertTrue(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.2/Vela-macos-arm64.zip")!
+            )
+        )
+        XCTAssertTrue(
+            VelaUpdater.isPinnedOfficialReleaseURL(
+                URL(string: "https://github.com/surfire/vela/releases/download/v0.6.2/Vela-macos-arm64.zip")!
+            )
+        )
+        for badRelease in [
+            "https://github.com/Surfire/Vela/releases/../../EvilOrg/Repo/releases/download/v1/evil.zip",
+            "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/EvilOrg/Repo/releases/download/v1/evil.zip",
+            "https://github.com/Surfire/Vela/releases/%2E%2E/%2E%2E/EvilOrg/Repo/releases/download/v1/evil.zip",
+            "https://github.com/Surfire/Vela/releases/download%2fv1/evil.zip",
+            "https://github.com/OtherOrg/Vela/releases/download/v1/evil.zip",
+            "https://github.com./Surfire/Vela/releases/download/v1/evil.zip",
+        ] {
+            if let url = URL(string: badRelease) {
+                XCTAssertFalse(VelaUpdater.isPinnedOfficialReleaseURL(url), "Should reject pinned release URL: \(badRelease)")
+            }
+        }
+        for badCdn in [
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/../../Evil/Repo@main/macos-stable.json",
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/%2e%2e/%2e%2e/Evil/Repo@main/macos-stable.json",
+            "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/macos%2fstable.json",
+        ] {
+            if let url = URL(string: badCdn) {
+                XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(url), "Should reject CDN URL: \(badCdn)")
+            }
+        }
+
+        // 2. validateMirrorPrefix rejects trailing-dot, non-canonical IPv4, loopback, private, and '%'
+        for badMirror in [
+            "https://127.0.0.1./",
+            "https://localhost./",
+            "https://sub.localhost/",
+            "https://0x7f.0.0.1/",
+            "https://0177.0.0.1/",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://[::1]/",
+            "https://10.0.0.1/",
+            "https://192.168.1.1/",
+            "https://gh-proxy.org/%2e%2e/",
+            "https://gh-proxy.org./",
+        ] {
+            XCTAssertNil(VelaUpdater.validateMirrorPrefix(badMirror), "Should reject mirror prefix: \(badMirror)")
+        }
+
+        // 3. selectManifestAssetURL and parseAndCompareManifest enforce pinned official Surfire/Vela on github.com
+        let traversalReleasesJSON = Data("""
+        [
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "v9.9.9",
+            "assets": [
+              {"name": "vela-update-macos.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/../../Evil/Repo/releases/download/v9.9.9/vela-update-macos.json"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "v9.9.8",
+            "assets": [
+              {"name": "vela-update-macos.json", "browser_download_url": "https://github.com/Evil/Vela/releases/download/v9.9.8/vela-update-macos.json"}
+            ]
+          }
+        ]
+        """.utf8)
+        XCTAssertNil(VelaUpdater.selectManifestAssetURL(fromReleasesJSON: traversalReleasesJSON, channel: .stable))
+
+        let validSha = String(repeating: "ab", count: 32)
+        let traversalManifestJSON = Data("""
+        {
+          "version": "9.0.0",
+          "build": "900",
+          "url": "https://github.com/Surfire/Vela/releases/%2e%2e/%2e%2e/Evil/Repo/releases/download/v9.0.0/Vela.zip",
+          "sha256": "\(validSha)",
+          "notes": "traversal"
+        }
+        """.utf8)
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(traversalManifestJSON, channel: .stable, currentVersion: "0.1.0", currentBuild: "1")
+        )
+
+        // 4. parseAndCompareManifest fails closed whenever pinnedPublicKey is non-empty (even if requireSignature: false!)
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let goodManifestData = Data("""
+        {
+          "version": "9.0.0",
+          "build": "900",
+          "url": "https://github.com/Surfire/Vela/releases/download/v9.0.0/Vela-macos-arm64.zip",
+          "sha256": "\(validSha)",
+          "notes": "signed release"
+        }
+        """.utf8)
+        let validDetachedSig = try signingKey.signature(for: goodManifestData).base64EncodedString()
+
+        XCTAssertThrowsError(
+            try VelaUpdater.parseAndCompareManifest(
+                goodManifestData,
+                channel: .stable,
+                currentVersion: "0.1.0",
+                currentBuild: "1",
+                pinnedPublicKey: pubHex,
+                detachedSignature: nil,
+                requireSignature: false
+            )
+        ) { err in
+            XCTAssertTrue((err as? VelaUpdateError)?.isSecurityFailure == true)
+        }
+
+        let verifiedManifest = try XCTUnwrap(
+            try VelaUpdater.parseAndCompareManifest(
+                goodManifestData,
+                channel: .stable,
+                currentVersion: "0.1.0",
+                currentBuild: "1",
+                pinnedPublicKey: pubHex,
+                detachedSignature: validDetachedSig
+            )
+        )
+        XCTAssertTrue(verifiedManifest.isEd25519Verified(by: pubHex))
+
+        // 5. Tier-1 direct GitHub check MUST fail over to signed Tier-2 CDN when .sig 404s (never accepts unsigned)
+        let failoverUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" && url.path.hasSuffix(".sig") {
+                    throw VelaUpdateError("暂未发布对应渠道的更新清单。", isSecurityFailure: false)
+                }
+                if url.host == "github.com" {
+                    return goodManifestData
+                }
+                if url.host == "fastly.jsdelivr.net" && url.path.hasSuffix(".sig") {
+                    return Data(validDetachedSig.utf8)
+                }
+                if url.host == "fastly.jsdelivr.net" {
+                    return goodManifestData
+                }
+                throw VelaUpdateError("unexpected URL \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: false
+        )
+        let failoverResult = try await failoverUpdater.checkForUpdates(channel: .stable)
+        XCTAssertEqual(failoverResult.release?.version, "9.0.0")
+        XCTAssertTrue(failoverResult.release?.isEd25519Verified(by: pubHex) == true)
+
+        // 6. Tier-1 direct GitHub bad Ed25519 signature MUST throw security failure and NEVER fail over
+        let badSigB64 = Data(repeating: 0xAA, count: 64).base64EncodedString()
+        let badSigUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" && url.path.hasSuffix(".sig") {
+                    return Data(badSigB64.utf8)
+                }
+                if url.host == "github.com" {
+                    return goodManifestData
+                }
+                XCTFail("Must not fail over to CDN/mirror after Tier-1 cryptographic signature failure")
+                throw VelaUpdateError("should not reach CDN")
+            },
+            preferCDNRaceOverride: false
+        )
+        do {
+            _ = try await badSigUpdater.checkForUpdates(channel: .stable)
+            XCTFail("Expected bad Tier-1 signature to throw security failure")
+        } catch let err as VelaUpdateError {
+            XCTAssertTrue(err.isSecurityFailure)
+        }
+
+        // 6b. CN race mode: cryptographic signature failure aborts race immediately and NEVER falls over to mirrors
+        let badSigRaceUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" && url.path.hasSuffix(".sig") {
+                    return Data(badSigB64.utf8)
+                }
+                if url.host == "github.com" {
+                    return goodManifestData
+                }
+                if let host = url.host, VelaUpdater.allowedCDNHosts.contains(host) {
+                    throw VelaUpdateError("cdn timeout", isSecurityFailure: false)
+                }
+                XCTFail("Must not fall over to mirrors after cryptographic signature failure in CN race mode")
+                throw VelaUpdateError("should not reach mirrors")
+            },
+            preferCDNRaceOverride: true
+        )
+        do {
+            _ = try await badSigRaceUpdater.checkForUpdates(channel: .stable)
+            XCTFail("Expected bad signature in CN race mode to throw security failure")
+        } catch let err as VelaUpdateError {
+            XCTAssertTrue(err.isSecurityFailure)
+        }
+
+        // 7. .localSigner mode in installInPlace MUST refuse manifests lacking Ed25519 provenance
+        let unverifiedManifest = VelaReleaseManifest(
+            version: "9.0.0",
+            build: "900",
+            url: URL(string: "https://github.com/Surfire/Vela/releases/download/v9.0.0/Vela-macos-arm64.zip")!,
+            sha256: validSha,
+            notes: "forged"
+        )
+        XCTAssertFalse(unverifiedManifest.isEd25519Verified)
+        XCTAssertThrowsError(
+            try VelaUpdater.validateLocalSignerReleaseProvenance(unverifiedManifest, requiredPublicKeyHex: pubHex)
+        ) { err in
+            XCTAssertTrue((err as? VelaUpdateError)?.isSecurityFailure == true)
+        }
+        XCTAssertNoThrow(
+            try VelaUpdater.validateLocalSignerReleaseProvenance(verifiedManifest, requiredPublicKeyHex: pubHex)
+        )
+
+        var dummyReq: SecRequirement?
+        XCTAssertEqual(SecRequirementCreateWithString("identifier \"app.vela.host\"" as CFString, [], &dummyReq), errSecSuccess)
+        let localSignerUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            signingModeOverride: .localSigner(requirement: try XCTUnwrap(dummyReq), bundleId: VelaUpdater.bundleIdentifier, signerName: VelaUpdater.localSignerCommonName)
+        )
+        do {
+            _ = try await localSignerUpdater.installInPlace(unverifiedManifest)
+            XCTFail("installInPlace in .localSigner mode must refuse unverified manifest before downloading")
+        } catch let err as VelaUpdateError {
+            XCTAssertTrue(err.isSecurityFailure)
+        }
+    }
+
+    func testF2HostSessionControllerDeinitUnderActiveCallbacksAndDoubleStartSafety() throws {
+        let certDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-f2-ctrl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: certDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: certDir) }
+
+        // 1. Calling start() twice stops the prior handle cleanly without leaking it
+        let doubleStartCtrl = HostSessionController(
+            workspaceProfileStore: WorkspaceProfileStore(fileURL: certDir.appendingPathComponent("profiles-1.json"))
+        )
+        let first = try XCTUnwrap(doubleStartCtrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+        let firstHandle = doubleStartCtrl.currentServerHandle()
+        XCTAssertNotNil(firstHandle)
+
+        let second = try XCTUnwrap(doubleStartCtrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+        let secondHandle = doubleStartCtrl.currentServerHandle()
+        XCTAssertNotNil(secondHandle)
+        XCTAssertNotEqual(firstHandle, secondHandle)
+        XCTAssertGreaterThan(first.port, 0)
+        XCTAssertGreaterThan(second.port, 0)
+        doubleStartCtrl.stop()
+        XCTAssertNil(doubleStartCtrl.currentServerHandle())
+
+        // 2. Drop all strong references WITHOUT calling stop() while a loopback client streams
+        //    FastInput + Ping callbacks -> must NOT crash with ARC resurrection or [weak self]-in-deinit!
+        weak var weakCtrl: HostSessionController?
+        let pongReceived = expectation(description: "loopback client received live Pong through CallbackBox before deinit")
+        final class PongTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var firedFirst = false
+            private var countAfterMark = 0
+            private var marked = false
+
+            func onControl(_ data: Data, firstPong: () -> Void) {
+                guard case .pong = ProtocolCodec.decodeHostControl(data) else { return }
+                let shouldFireFirst: Bool = lock.withLock {
+                    if marked { countAfterMark += 1 }
+                    guard !firedFirst else { return false }
+                    firedFirst = true
+                    return true
+                }
+                if shouldFireFirst { firstPong() }
+            }
+
+            func markPostDeinit() {
+                lock.withLock {
+                    marked = true
+                    countAfterMark = 0
+                }
+            }
+
+            var postDeinitPongs: Int {
+                lock.withLock { countAfterMark }
+            }
+        }
+        let pongTracker = PongTracker()
+        let bridge = VelaClientBridge { event in
+            if case let .controlJSON(data) = event {
+                pongTracker.onControl(data) { pongReceived.fulfill() }
+            }
+        }
+        defer { bridge.disconnect() }
+
+        let sendDone = DispatchGroup()
+        do {
+            let ctrl = HostSessionController(
+                workspaceProfileStore: WorkspaceProfileStore(fileURL: certDir.appendingPathComponent("profiles-2.json"))
+            )
+            weakCtrl = ctrl
+            let started = try XCTUnwrap(ctrl.start(bindAddr: "127.0.0.1:0", certDir: certDir.path, enableP2P: false))
+            let token = ctrl.pairingToken
+            XCTAssertTrue(
+                bridge.connect(
+                    candidatesCSV: "127.0.0.1:\(started.port)",
+                    pinnedFingerprintHex: started.fingerprint
+                )
+            )
+            if let hello = ProtocolCodec.hello(
+                clientName: "F2StressClient",
+                width: 1280,
+                height: 720,
+                scale: 1,
+                orientation: .landscape,
+                preferCodec: .hevc,
+                pairingToken: token
+            ) {
+                _ = bridge.sendControlJSON(hello)
+            }
+            if let ping = ProtocolCodec.ping(tsUs: 42_000) {
+                _ = bridge.sendControlJSON(ping)
+            }
+            wait(for: [pongReceived], timeout: 3.0)
+
+            // Stream active FastInput + Ping traffic concurrently across the deinit boundary
+            sendDone.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                defer { sendDone.leave() }
+                for i in 0..<100 {
+                    _ = bridge.sendFastInput(op: .pointerMove, flags: 0, a: Float(i) / 100.0, b: 0.5)
+                    if let ping = ProtocolCodec.ping(tsUs: UInt64(i + 1) * 1000) {
+                        _ = bridge.sendControlJSON(ping)
+                    }
+                    usleep(1_000)
+                }
+            }
+            usleep(10_000)
+            // Intentionally exit scope WITHOUT calling ctrl.stop() -> invokes HostSessionController.deinit!
+        }
+
+        // Wait briefly for any in-flight workQueue handler to unwind so deinit runs deterministically
+        let deadline = Date().addingTimeInterval(3.0)
+        while weakCtrl != nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertNil(weakCtrl, "HostSessionController must deallocate cleanly without retain cycle or crash")
+        _ = sendDone.wait(timeout: .now() + 2.0)
+
+        // After deinit called vela_server_stop, further Pings must receive zero Pongs
+        pongTracker.markPostDeinit()
+        if let postPing = ProtocolCodec.ping(tsUs: 999_999) {
+            _ = bridge.sendControlJSON(postPing)
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        XCTAssertEqual(pongTracker.postDeinitPongs, 0, "Stopped HostSessionController must emit zero callbacks after deinit")
+    }
+
+    func testMAC02VirtualDisplayManagerLazyTeardownGenerationGatesConcurrentReconnect() {
+        let manager = VirtualDisplayManager()
+        let initial = manager.ensureDisplay(physWidth: 1280, physHeight: 720, scale: 2, orientation: .landscape)
+        defer { _ = manager.teardownNow() }
+
+        final class TeardownTracker: @unchecked Sendable {
+            let lock = NSLock()
+            var beforeStarted = false
+            var beforeFinished = false
+            var afterCalled = false
+            let beforeStartedSem = DispatchSemaphore(value: 0)
+            let beforeFinishedSem = DispatchSemaphore(value: 0)
+        }
+        let tracker = TeardownTracker()
+
+        // 1. Schedule lazy teardown(0.05s) with a 60ms beforeTeardown; race ensureDisplay concurrently
+        //    right after beforeTeardown begins -> newly ensured display MUST survive!
+        manager.scheduleLazyTeardown(
+            afterSeconds: 0.05,
+            beforeTeardown: {
+                tracker.lock.withLock { tracker.beforeStarted = true }
+                tracker.beforeStartedSem.signal()
+                Thread.sleep(forTimeInterval: 0.06)
+                tracker.lock.withLock { tracker.beforeFinished = true }
+                tracker.beforeFinishedSem.signal()
+            },
+            afterTeardown: {
+                tracker.lock.withLock { tracker.afterCalled = true }
+            }
+        )
+
+        XCTAssertEqual(tracker.beforeStartedSem.wait(timeout: .now() + 2.0), .success)
+        let staleGen = manager.currentTeardownGeneration
+
+        // Reconnect while beforeTeardown is mid-flight!
+        let reconnected = manager.ensureDisplay(physWidth: 1280, physHeight: 720, scale: 2, orientation: .landscape)
+        XCTAssertNotEqual(manager.currentTeardownGeneration, staleGen)
+
+        // Wait until the stale lazy teardown finishes running beforeTeardown and calls teardownNow(expectedGeneration:)
+        XCTAssertEqual(tracker.beforeFinishedSem.wait(timeout: .now() + 2.0), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+
+        XCTAssertFalse(tracker.lock.withLock { tracker.afterCalled }, "Stale lazy teardown must NOT execute teardown after reconnect")
+        XCTAssertFalse(manager.teardownNow(expectedGeneration: staleGen), "teardownNow(expectedGeneration:) must reject stale generation")
+        if initial != nil {
+            XCTAssertNotNil(reconnected)
+            XCTAssertNotNil(manager.displayID, "Newly ensured CGVirtualDisplay must survive stale lazy teardown")
+        }
+
+        // 2. Cancelling before the timer fires must skip beforeTeardown completely
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var value = 0
+        }
+        let cancelledBeforeCalls = Counter()
+        manager.scheduleLazyTeardown(
+            afterSeconds: 0.05,
+            beforeTeardown: {
+                cancelledBeforeCalls.lock.withLock { cancelledBeforeCalls.value += 1 }
+            }
+        )
+        _ = manager.ensureDisplay(physWidth: 1280, physHeight: 720, scale: 2, orientation: .landscape)
+        Thread.sleep(forTimeInterval: 0.12)
+        XCTAssertEqual(cancelledBeforeCalls.lock.withLock { cancelledBeforeCalls.value }, 0)
+
+        // 3. Matching expectedGeneration tears down cleanly
+        let currentGen = manager.currentTeardownGeneration
+        XCTAssertTrue(manager.teardownNow(expectedGeneration: currentGen))
+        XCTAssertNil(manager.displayID)
+    }
+
+    func testMAC04CapturePipelineEncoderGenerationFenceAndDeinitInvalidation() async throws {
+        let callbacks = EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        )
+
+        // 1. Race stale gen-1 recovery against gen-2 orientation/resolution switch -> latest generation wins
+        let pipeline = CapturePipeline(callbacks: callbacks)
+        let startedGen1 = try await pipeline.enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { gen, _ in
+                _ = try pipeline.configureEncoder(width: 640, height: 360, codec: .hevc, colorMode: .sdr8Bit420, expectedGen: gen)
+                return gen
+            },
+            activate: { _ in },
+            startResource: { _ in },
+            cleanup: { _ in }
+        ).value
+        XCTAssertTrue(startedGen1)
+        let gen1 = pipeline.currentLifecycleGeneration
+        let snap1 = pipeline.activeEncoderSnapshot
+        XCTAssertTrue(snap1.hasSession)
+        XCTAssertEqual(snap1.generation, gen1)
+        XCTAssertEqual(snap1.width, 640)
+        XCTAssertEqual(snap1.height, 360)
+
+        // Trigger gen-2 resolution switch (landscape 1280x720) while racing a stale gen-1 recovery
+        let gen2Task = pipeline.enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { gen, _ in
+                _ = try pipeline.configureEncoder(width: 1280, height: 720, codec: .hevc, colorMode: .sdr8Bit420, expectedGen: gen)
+                return gen
+            },
+            activate: { _ in },
+            startResource: { _ in },
+            cleanup: { _ in }
+        )
+
+        let recoveryDone = expectation(description: "stale gen-1 recovery finishes without overwriting gen-2")
+        final class BoolBox: @unchecked Sendable {
+            let lock = NSLock()
+            var value = false
+        }
+        let staleApplied = BoolBox()
+        pipeline.enqueueCompressionRecovery(
+            width: 640,
+            height: 360,
+            codec: .hevc,
+            colorMode: .sdr8Bit420,
+            expectedGen: gen1
+        ) { applied in
+            staleApplied.lock.withLock { staleApplied.value = applied }
+            recoveryDone.fulfill()
+        }
+
+        let startedGen2 = try await gen2Task.value
+        await fulfillment(of: [recoveryDone], timeout: 3.0)
+        XCTAssertTrue(startedGen2)
+        XCTAssertFalse(staleApplied.lock.withLock { staleApplied.value }, "Stale gen-1 recovery must be rejected")
+
+        let gen2 = pipeline.currentLifecycleGeneration
+        let snap2 = pipeline.activeEncoderSnapshot
+        XCTAssertTrue(snap2.hasSession)
+        XCTAssertEqual(snap2.generation, gen2)
+        XCTAssertEqual(snap2.width, 1280)
+        XCTAssertEqual(snap2.height, 720)
+        await pipeline.stop()
+
+        // 2. Deallocating CapturePipeline after configureEncoder MUST invalidate VTCompressionSession in deinit
+        final class InvalidateCount: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let invalidated = InvalidateCount()
+        weak var weakPipe: CapturePipeline?
+        do {
+            let transient = CapturePipeline(callbacks: callbacks)
+            weakPipe = transient
+            transient.onEncoderInvalidatedForTest = {
+                invalidated.lock.withLock { invalidated.count += 1 }
+            }
+            let gen = transient.currentLifecycleGeneration
+            let mode = try transient.configureEncoder(width: 640, height: 360, codec: .hevc, colorMode: .sdr8Bit420, expectedGen: gen)
+            XCTAssertNotNil(mode)
+            XCTAssertTrue(transient.activeEncoderSnapshot.hasSession)
+            // Drop without calling stop() -> deinit must invalidate VTCompressionSession!
+        }
+        XCTAssertNil(weakPipe)
+        XCTAssertEqual(invalidated.lock.withLock { invalidated.count }, 1, "VTCompressionSession must be invalidated on CapturePipeline deinit")
+    }
+
+    func testMAC08InputAndAXEngineSafeCFCastsHidGuardOnTextCommitAndNonBlockingFastQueue() {
+        // 1. Safe CF downcasts reject CFNull, CFString, and mismatched AXValue subtypes without SIGTRAP
+        XCTAssertNil(InputAndAXEngine.safeAXUIElement(from: nil))
+        XCTAssertNil(InputAndAXEngine.safeAXUIElement(from: kCFNull))
+        XCTAssertNil(InputAndAXEngine.safeAXUIElement(from: "not-an-element" as CFString))
+        XCTAssertNotNil(InputAndAXEngine.safeAXUIElement(from: AXUIElementCreateSystemWide()))
+
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: nil))
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: kCFNull))
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: "not-a-point" as CFString))
+        XCTAssertNil(InputAndAXEngine.safeAXSize(from: kCFNull))
+
+        var rect = CGRect(x: 1, y: 2, width: 3, height: 4)
+        let rectVal = AXValueCreate(.cgRect, &rect)
+        XCTAssertNil(InputAndAXEngine.safeAXPoint(from: rectVal), "AXValue(.cgRect) must not decode as .cgPoint")
+        XCTAssertNil(InputAndAXEngine.safeAXSize(from: rectVal), "AXValue(.cgRect) must not decode as .cgSize")
+
+        var pt = CGPoint(x: 123, y: 456)
+        let ptVal = AXValueCreate(.cgPoint, &pt)
+        XCTAssertEqual(InputAndAXEngine.safeAXPoint(from: ptVal), CGPoint(x: 123, y: 456))
+
+        var sz = CGSize(width: 320, height: 240)
+        let szVal = AXValueCreate(.cgSize, &sz)
+        XCTAssertEqual(InputAndAXEngine.safeAXSize(from: szVal), CGSize(width: 320, height: 240))
+
+        // 2. injectUnicodeText enforces 1.5s HID guard (does NOT touch NSPasteboard or inject CGEvents while Mac HID active)
+        let activeHidEngine = InputAndAXEngine(hidIdleProvider: { 0.25 })
+        let pbBefore = NSPasteboard.general.changeCount
+        let bulkText = String(repeating: "你好世界Vela", count: 30) // >100 UTF-16 -> would use TransientClipboard if ungated
+        let activeHidResult = activeHidEngine.injectUnicodeText(bulkText, bracketedPasteIfMultiline: true)
+        XCTAssertEqual(activeHidResult, .blockedByLocalHid)
+        XCTAssertFalse(activeHidResult.didInject)
+        XCTAssertEqual(NSPasteboard.general.changeCount, pbBefore, "Active Mac HID must block injectUnicodeText from mutating NSPasteboard")
+
+        // 3. inputFastQueue click handling returns <5ms even while axQueue is completely blocked!
+        let axBlocker = DispatchSemaphore(value: 0)
+        let axEntered = DispatchSemaphore(value: 0)
+        activeHidEngine.testEnqueueOnAxQueue {
+            axEntered.signal()
+            _ = axBlocker.wait(timeout: .now() + 2.0)
+        }
+        XCTAssertEqual(axEntered.wait(timeout: .now() + 1.0), .success)
+        defer { axBlocker.signal() }
+
+        let fastQueue = DispatchQueue(label: "test.vela.input.fast", qos: .userInteractive)
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let fastDone = expectation(description: "inputFastQueue click returns without blocking on axQueue")
+        final class TimingBox: @unchecked Sendable {
+            let lock = NSLock()
+            var elapsedMs: Double = .infinity
+            var result: InputAndAXEngine.PointerButtonDispatchResult = .handled
+        }
+        let timing = TimingBox()
+
+        fastQueue.async {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let res = activeHidEngine.dispatchPointerButton(
+                xNorm: 0.5,
+                yNorm: 0.5,
+                button: .left,
+                down: true,
+                useCurrentPos: false,
+                displayBounds: bounds,
+                forceBorrow: false,
+                onAsyncSemanticResult: { _ in }
+            )
+            let dtMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            timing.lock.withLock {
+                timing.elapsedMs = dtMs
+                timing.result = res
+            }
+            fastDone.fulfill()
+        }
+
+        wait(for: [fastDone], timeout: 1.0)
+        let snap = timing.lock.withLock { (timing.elapsedMs, timing.result) }
+        XCTAssertEqual(snap.1, .deferredSemanticPress)
+        XCTAssertLessThan(snap.0, 5.0, "inputFastQueue click handling must return <5ms even while axQueue is saturated (took \(snap.0)ms)")
+    }
+
+    // MARK: - Round 2 Host Upgrades Regression Tests (V-INP-1/3, V-CUR-8, V-CLIP-6, V-FILE-7, f3, f5, f8, VELA-R2-004/006)
+
+    func testR2InputAndAXEngineResetPressedButtonsMultiButtonEdgeClampAndIdePaste() {
+        final class EventCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [InputAndAXEngine.PostedSyntheticEvent] = []
+            func append(_ ev: InputAndAXEngine.PostedSyntheticEvent) { lock.withLock { events.append(ev) } }
+            func clear() { lock.withLock { events.removeAll() } }
+            func snapshot() -> [InputAndAXEngine.PostedSyntheticEvent] { lock.withLock { events } }
+        }
+
+        let collector = EventCollector()
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 })
+        engine.syntheticEventInterceptorForTest = { collector.append($0) }
+        let bounds = CGRect(x: 100, y: 50, width: 1920, height: 1080)
+
+        // 1. Hold Shift (56) + A (0) AND concurrent Left + Right mouse buttons, then resetPressedButtons()
+        XCTAssertTrue(engine.handleKey(macKeycode: 56, modifiers: 0x01, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 0, modifiers: 0x01, down: true))
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.5, yNorm: 0.5, button: .left, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.5, yNorm: 0.5, button: .right, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        collector.clear()
+
+        engine.resetPressedButtons()
+        let resetEvents = collector.snapshot()
+
+        // Must emit key-ups with empty flags, non-modifier A (0) strictly BEFORE modifier Shift (56)
+        let keyUps = resetEvents.compactMap { ev -> (UInt16, UInt64)? in
+            if case let .key(code, down, flags) = ev, !down { return (code, flags) }
+            return nil
+        }
+        XCTAssertEqual(keyUps.map(\.0), [0, 56], "Non-modifier keys must release before modifier keys")
+        XCTAssertEqual(keyUps.map(\.1), [0, 0], "Synthetic key-ups must carry empty CGEventFlags")
+
+        // Must emit BOTH leftMouseUp and rightMouseUp
+        let mouseUpTypes = resetEvents.compactMap { ev -> UInt32? in
+            if case let .mouse(typeRaw, _, _, _) = ev { return typeRaw }
+            return nil
+        }
+        XCTAssertEqual(
+            mouseUpTypes,
+            [CGEventType.leftMouseUp.rawValue, CGEventType.rightMouseUp.rawValue],
+            "Both concurrently held Left and Right mouse buttons must be released on reset"
+        )
+
+        // 2. Concurrent multi-button independent release: releasing Left leaves Right held until reset
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.25, yNorm: 0.25, button: .left, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.25, yNorm: 0.25, button: .right, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.25, yNorm: 0.25, button: .left, down: false, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        collector.clear()
+        engine.resetPressedButtons()
+        let remainingMouseUps = collector.snapshot().compactMap { ev -> UInt32? in
+            if case let .mouse(typeRaw, _, _, _) = ev { return typeRaw }
+            return nil
+        }
+        XCTAssertEqual(remainingMouseUps, [CGEventType.rightMouseUp.rawValue])
+
+        // 3. mapNormalized(1.0, 1.0, in: rect) satisfies rect.contains(pt) and equals (maxX - 1, maxY - 1)
+        let edgePt = engine.mapNormalized(1.0, 1.0, in: bounds)
+        XCTAssertEqual(edgePt, CGPoint(x: bounds.maxX - 1, y: bounds.maxY - 1))
+        XCTAssertTrue(bounds.contains(edgePt))
+
+        let degenerate = CGRect(x: 40, y: 60, width: 0, height: 0)
+        XCTAssertEqual(engine.mapNormalized(1.0, 1.0, in: degenerate), CGPoint(x: 40, y: 60))
+
+        // 4. Multiline IDE / Electron pastes route to .transientClipboardPaste when bracketedPasteIfMultiline == true
+        let ideBundles = [
+            "com.microsoft.VSCode",
+            "com.microsoft.VSCodeInsiders",
+            "com.todesktop.230313mzl4w4u92",
+            "com.exafunction.windsurf",
+            "com.google.antigravity",
+            "com.jetbrains.intellij",
+            "com.apple.dt.Xcode",
+        ]
+        for bid in ideBundles {
+            let route = InputAndAXEngine.planTextInjection(
+                text: "rm -rf a\r\necho b",
+                bundleId: bid,
+                bracketedPasteIfMultiline: true,
+                canUseAX: false
+            )
+            XCTAssertEqual(
+                route,
+                .transientClipboardPaste(text: "rm -rf a\necho b"),
+                "Expected multiline paste in \(bid) to use transient clipboard paste"
+            )
+        }
+        // Single-line VS Code remains Tier-2 CGEventUnicode (zero clipboard churn)
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "echo hi",
+                bundleId: "com.microsoft.VSCode",
+                bracketedPasteIfMultiline: true,
+                canUseAX: false
+            ),
+            .cgEventUnicode(text: "echo hi")
+        )
+        // Explicit bracketedPasteIfMultiline == false keeps CGEventUnicode for short text
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "a\nb",
+                bundleId: "com.microsoft.VSCode",
+                bracketedPasteIfMultiline: false,
+                canUseAX: false
+            ),
+            .cgEventUnicode(text: "a\nb")
+        )
+    }
+
+    func testR2CapturePipelineWarmPauseAbrSyncZeroCopyAndHostSessionControllerUpgrades() async throws {
+        // 1. CapturePipeline: enqueueStart + concurrent warm-pause preserves isWarmPaused=true and aborts live capture start
+        let callbacks = EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        )
+        let pipeline = CapturePipeline(callbacks: callbacks)
+        final class AsyncGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func open() {
+                let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+                    opened = true
+                    let w = waiters
+                    waiters.removeAll()
+                    return w
+                }
+                for c in toResume { c.resume() }
+            }
+
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let alreadyOpen: Bool = lock.withLock {
+                        if opened { return true }
+                        waiters.append(cont)
+                        return false
+                    }
+                    if alreadyOpen { cont.resume() }
+                }
+            }
+        }
+        let prepareEntered = AsyncGate()
+        let releasePrepare = AsyncGate()
+        final class CounterBox: @unchecked Sendable {
+            let lock = NSLock()
+            var startResourceCalls = 0
+            var cleanupCalls = 0
+        }
+        let counters = CounterBox()
+
+        let startTask = pipeline.enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { _, _ in
+                prepareEntered.open()
+                await releasePrepare.wait()
+                return "prepared-stream"
+            },
+            activate: { _ in },
+            startResource: { _ in
+                counters.lock.withLock { counters.startResourceCalls += 1 }
+            },
+            cleanup: { _ in
+                counters.lock.withLock { counters.cleanupCalls += 1 }
+            }
+        )
+
+        await prepareEntered.wait()
+        // Simulate concurrent VideoStreamControl(paused: true) while prepare is pending
+        pipeline.setWarmPaused(true)
+        XCTAssertTrue(pipeline.isWarmPaused)
+        releasePrepare.open()
+
+        let didStart = try await startTask.value
+        XCTAssertFalse(didStart, "Concurrent warm-pause during prepare must prevent live capture commit")
+        XCTAssertTrue(pipeline.isWarmPaused, "stopActiveResources()/cleanup must preserve desired isWarmPaused=true")
+        XCTAssertEqual(counters.lock.withLock { counters.startResourceCalls }, 0)
+        XCTAssertEqual(counters.lock.withLock { counters.cleanupCalls }, 1)
+
+        // 2. CapturePipeline: cached ABR (bitrate, fps) reapplies across restarts & 60Hz USB retains 45 Mbps
+        pipeline.setWarmPaused(false)
+        pipeline.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps // 25_000 host cap for 60Hz
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 45_000, fps: 60))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 45_000, "60Hz USB ABR 45 Mbps boost must not be clamped to 25 Mbps")
+        XCTAssertEqual(pipeline.currentTargetFps, 60)
+
+        let restartUsb = pipeline.applyStartupAbrTargetForTesting(requestedFps: 60)
+        XCTAssertEqual(restartUsb.bitrateKbps, 45_000, "Capture restart must retain cached 45 Mbps USB ABR target")
+        XCTAssertEqual(restartUsb.targetFps, 60)
+
+        // Congested WAN ABR (4 Mbps / 30fps) also survives capture restart instead of spiking to 20 Mbps / 60fps
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 4_000, fps: 30))
+        let restartWan = pipeline.applyStartupAbrTargetForTesting(requestedFps: 60)
+        XCTAssertEqual(restartWan.bitrateKbps, 4_000)
+        XCTAssertEqual(restartWan.targetFps, 30)
+
+        // Session disconnect reset clears ABR cache back to default 20 Mbps / requested FPS
+        pipeline.resetAbrTarget()
+        let freshStart = pipeline.applyStartupAbrTargetForTesting(requestedFps: 60)
+        XCTAssertEqual(freshStart.bitrateKbps, CapturePipeline.initialBitrateKbps)
+        XCTAssertEqual(freshStart.targetFps, 60)
+
+        // 3. Zero-copy CapturePipeline.handleEncodedSampleBuffer -> EncodedVideoCallback(onVideoBorrowed:)
+        //    feeds a real VideoToolbox-encoded HEVC CMSampleBuffer directly via UnsafeBufferPointer<UInt8>
+        final class BorrowedCaptureRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var frameCount = 0
+            var totalBytes = 0
+            var sawStartCode = false
+            var sawKeyframeFlag = false
+        }
+        let borrowedRec = BorrowedCaptureRecorder()
+        let borrowedCallbacks = EncodedVideoCallback(
+            onVideoBorrowed: { _, _, _, _, _, _, flags, buf in
+                borrowedRec.lock.withLock {
+                    borrowedRec.frameCount += 1
+                    borrowedRec.totalBytes += buf.count
+                    if buf.count >= 4 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 1 {
+                        borrowedRec.sawStartCode = true
+                    }
+                    if (flags & CapturePipeline.videoFlagKeyframe) != 0 {
+                        borrowedRec.sawKeyframeFlag = true
+                    }
+                }
+            },
+            onStill: { _, _, _, _, _, _ in }
+        )
+        XCTAssertNotNil(borrowedCallbacks.onVideoBorrowed)
+        XCTAssertNil(borrowedCallbacks.onVideo)
+        let borrowedPipeline = CapturePipeline(callbacks: borrowedCallbacks)
+        var vtCompOpt: VTCompressionSession?
+        let vtCreate = VTCompressionSessionCreate(
+            allocator: nil,
+            width: 320,
+            height: 180,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &vtCompOpt
+        )
+        if vtCreate == noErr, let vtComp = vtCompOpt {
+            defer { VTCompressionSessionInvalidate(vtComp) }
+            VTSessionSetProperty(vtComp, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(vtComp, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            VTCompressionSessionPrepareToEncodeFrames(vtComp)
+            var pbOpt: CVPixelBuffer?
+            let pbSt = CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pbOpt)
+            XCTAssertEqual(pbSt, kCVReturnSuccess)
+            if let pb = pbOpt {
+                let encSt = VTCompressionSessionEncodeFrame(
+                    vtComp,
+                    imageBuffer: pb,
+                    presentationTimeStamp: CMTime(value: 16_666, timescale: 1_000_000),
+                    duration: .invalid,
+                    frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary,
+                    infoFlagsOut: nil
+                ) { status, _, sb in
+                    guard status == noErr, let sb else { return }
+                    borrowedPipeline.handleEncodedSampleBuffer(sb, sourceFrameRefcon: nil)
+                }
+                XCTAssertEqual(encSt, noErr)
+                VTCompressionSessionCompleteFrames(vtComp, untilPresentationTimeStamp: .invalid)
+            }
+            let borrowedSnap = borrowedRec.lock.withLock {
+                (borrowedRec.frameCount, borrowedRec.totalBytes, borrowedRec.sawStartCode, borrowedRec.sawKeyframeFlag)
+            }
+            XCTAssertEqual(borrowedSnap.0, 1, "handleEncodedSampleBuffer must emit via zero-copy onVideoBorrowed")
+            XCTAssertGreaterThan(borrowedSnap.1, 16)
+            XCTAssertTrue(borrowedSnap.2, "Annex-B borrowed buffer must start with 0x00000001 start code")
+            XCTAssertTrue(borrowedSnap.3, "Encoded IDR must carry videoFlagKeyframe")
+        }
+
+        // 4. HostSessionController: sendVideo false on non-disposable frame triggers rate-limited requestKeyframe()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-r2-host-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let profileStore = WorkspaceProfileStore(fileURL: tempDir.appendingPathComponent("profiles.json"))
+        let ctrl = HostSessionController(workspaceProfileStore: profileStore)
+        let ctrlPipe = try XCTUnwrap(ctrl.testCapturePipeline)
+
+        ctrlPipe.clearPendingKeyframeRequestForTest()
+        XCTAssertFalse(ctrl.handleSendVideoOutcome(sent: true, flags: 0x00, nowNs: 1_000_000_000))
+        XCTAssertFalse(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // Disposable drop must NOT trigger keyframe request
+        XCTAssertFalse(ctrl.handleSendVideoOutcome(sent: false, flags: CapturePipeline.videoFlagDisposable, nowNs: 1_000_000_000))
+        XCTAssertFalse(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // Non-disposable reference frame drop MUST request keyframe
+        XCTAssertTrue(ctrl.handleSendVideoOutcome(sent: false, flags: 0x00, nowNs: 1_000_000_000))
+        XCTAssertTrue(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // Within 250ms cooldown -> rate-limited
+        ctrlPipe.clearPendingKeyframeRequestForTest()
+        XCTAssertFalse(ctrl.handleSendVideoOutcome(sent: false, flags: 0x00, nowNs: 1_100_000_000))
+        XCTAssertFalse(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // After 250ms cooldown -> requests keyframe again
+        XCTAssertTrue(ctrl.handleSendVideoOutcome(sent: false, flags: 0x00, nowNs: 1_300_000_000))
+        XCTAssertTrue(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // 5. HostSessionController: pre-unlock SetOrientation updates pendingLockedDisplaySpec AND persists scale
+        ctrl.testSeedLockedSessionState(
+            clientName: "Pixel-9-Locked",
+            width: 1260,
+            height: 2800,
+            scale: 2,
+            orientation: .portrait,
+            codec: .hevc
+        )
+        ctrl.testProcessControlSync(.setOrientation(orientation: .landscape, width: 2800, height: 1260, scale: 1))
+        profileStore.flush()
+
+        let lockedSnap = ctrl.testSessionSnapshot
+        XCTAssertEqual(lockedSnap.pendingLockedOrientation, .landscape)
+        XCTAssertEqual(lockedSnap.pendingLockedWidth, 2800)
+        XCTAssertEqual(lockedSnap.pendingLockedHeight, 1260)
+        XCTAssertEqual(lockedSnap.pendingLockedScale, 1)
+        XCTAssertEqual(profileStore.profile(forClient: "Pixel-9-Locked")?.preferredScale, 1)
+
+        // 6. HostSessionController: restoredSavedWorkspaceProfile does NOT trap explicit ClientCapabilities,
+        //    and redundant HelloAck resync controls skip capture restarts when effective config is unchanged.
+        profileStore.saveProfile(
+            forClient: "Pixel-9-Saved",
+            displayPlacement: .corner,
+            targetRefreshHz: 60,
+            colorMode: .sdr8Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        ctrl.testSeedRestoredSessionState(clientName: "Pixel-9-Saved", width: 1920, height: 1080, codec: .hevc)
+        // Same effective config controls must NOT trigger redundant capture restarts
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "auto"))
+        ctrl.testProcessControlSync(.refreshRateControl(targetHz: 60))
+        ctrl.testProcessControlSync(.displayPlacementControl(placement: "corner"))
+        XCTAssertEqual(ctrl.testSessionSnapshot.captureStartCount, 0, "Unchanged HelloAck resync controls must skip redundant capture restarts")
+
+        // Explicit ClientCapabilities with higher 120Hz and "right" placement MUST override stale saved profile!
+        ctrl.testProcessControlSync(.clientCapabilities(
+            maxRefreshHz: 120,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: false,
+            supportsHevc444: false,
+            supportsClientCursor: false,
+            supportsStylus: true,
+            supportsClientMic: false,
+            colorPrimaries: nil,
+            colorTransfer: nil
+        ))
+        profileStore.flush()
+        let updatedSnap = ctrl.testSessionSnapshot
+        XCTAssertEqual(updatedSnap.targetRefreshHz, 120, "restoredSavedWorkspaceProfile must not clamp explicit 120Hz ClientCapabilities to 60Hz")
+        XCTAssertEqual(updatedSnap.displayPlacement, .right, "restoredSavedWorkspaceProfile must not ignore explicit displayPlacement")
+        XCTAssertEqual(updatedSnap.captureStartCount, 1)
+        XCTAssertEqual(profileStore.profile(forClient: "Pixel-9-Saved")?.targetRefreshHz, 120)
+        XCTAssertEqual(profileStore.profile(forClient: "Pixel-9-Saved")?.resolvedPlacement, .right)
+
+        // 7. HostSessionController: sendFileToClient rejects >512 MiB BEFORE computing SHA-256
+        let oversizedURL = tempDir.appendingPathComponent("too-large.bin")
+        let fd = open(oversizedURL.path, O_CREAT | O_RDWR | O_TRUNC, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        let oversizedBytes = off_t(HostSessionController.maxFileTransferBytes) + 1024
+        XCTAssertEqual(ftruncate(fd, oversizedBytes), 0)
+        close(fd)
+
+        final class HashCallCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let hashCounter = HashCallCounter()
+        ctrl.fileSha256ProviderForTest = { _ in
+            hashCounter.lock.withLock { hashCounter.count += 1 }
+            return String(repeating: "0", count: 64)
+        }
+
+        let rejectExp = expectation(description: "sendFileToClient rejects >512 MiB file before SHA-256")
+        final class ErrorBox: @unchecked Sendable {
+            let lock = NSLock()
+            var error: NSError?
+        }
+        let errBox = ErrorBox()
+        ctrl.sendFileToClient(url: oversizedURL) { result in
+            if case let .failure(err) = result {
+                errBox.lock.withLock { errBox.error = err as NSError }
+            }
+            rejectExp.fulfill()
+        }
+        await fulfillment(of: [rejectExp], timeout: 2.0)
+
+        let capturedErr = errBox.lock.withLock { errBox.error }
+        XCTAssertNotNil(capturedErr)
+        XCTAssertEqual(capturedErr?.code, 4, "Oversized >512 MiB file must fail with size-limit error code 4")
+        XCTAssertEqual(hashCounter.lock.withLock { hashCounter.count }, 0, "SHA-256 must NOT run on files exceeding 512 MiB")
+    }
+
+    func testR2ClipboardSyncSystemPasteboardPreEncodesPngOffMainThread() throws {
+        // Generate real 8x8 JPEG data for transcoding
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 8,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 32,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let jpegData = try XCTUnwrap(ClipboardSyncManager.encodeJPEG(cgImage, quality: 0.85))
+
+        final class ThreadAudit: @unchecked Sendable {
+            let lock = NSLock()
+            var encodeOnMainThread: Bool?
+            var writeOnMainThread: Bool?
+            var order: [String] = []
+            var writtenPrimaryType: NSPasteboard.PasteboardType?
+            var writtenPngDerivative: Data?
+            var writtenMarkers: [NSPasteboard.PasteboardType] = []
+        }
+        let audit = ThreadAudit()
+
+        let pasteboard = SystemVelaPasteboard(
+            pngDerivativeEncoder: { rawJpeg in
+                let isMain = Thread.isMainThread
+                let png = SystemVelaPasteboard.defaultTranscodeToPNGDerivative(rawJpeg)
+                audit.lock.withLock {
+                    audit.encodeOnMainThread = isMain
+                    audit.order.append("encode")
+                }
+                return png
+            },
+            imagePasteboardWriter: { primaryType, _, pngDerivative, markers in
+                let isMain = Thread.isMainThread
+                audit.lock.withLock {
+                    audit.writeOnMainThread = isMain
+                    audit.order.append("write")
+                    audit.writtenPrimaryType = primaryType
+                    audit.writtenPngDerivative = pngDerivative
+                    audit.writtenMarkers = markers
+                }
+            }
+        )
+
+        let exp = expectation(description: "writeTransientImage completes from background utility queue")
+        DispatchQueue.global(qos: .utility).async {
+            pasteboard.writeTransientImage(
+                jpegData,
+                mime: "image/jpeg",
+                markerTypes: ClipboardSyncManager.writeMarkerTypes
+            )
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 3.0)
+
+        let snap = audit.lock.withLock {
+            (
+                audit.encodeOnMainThread,
+                audit.writeOnMainThread,
+                audit.order,
+                audit.writtenPrimaryType,
+                audit.writtenPngDerivative,
+                audit.writtenMarkers
+            )
+        }
+        XCTAssertEqual(snap.0, false, "JPEG->PNG transcode MUST execute off MainActor before entering onMainSync")
+        XCTAssertEqual(snap.1, true, "Pasteboard mutation MUST execute inside onMainSync on the main thread")
+        XCTAssertEqual(snap.2, ["encode", "write"], "PNG encoding must finish before main-thread pasteboard write begins")
+        XCTAssertEqual(snap.3, SystemVelaPasteboard.jpegType)
+        let pngBytes = try XCTUnwrap(snap.4)
+        XCTAssertGreaterThan(pngBytes.count, 8)
+        XCTAssertEqual(Array(pngBytes.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Pre-encoded derivative must be valid PNG")
+        XCTAssertEqual(snap.5, ClipboardSyncManager.writeMarkerTypes)
+    }
+
+    // MARK: - Round 3 Convergence Regression Tests (F1, F2, F-03, F3, F4, F-07, VLA-ENT-01..05, RS-06)
+
+    func testR3HostSessionControllerClientIdIsolationFileProgressAndDisplayColorMetadata() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-r3-host-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let profileStore = WorkspaceProfileStore(fileURL: tempDir.appendingPathComponent("profiles.json"))
+        // Save distinct profiles for two devices that share the same mutable clientName ("Pixel 9")
+        // but have distinct stable `clientId` values.
+        profileStore.saveProfile(
+            forClient: "android-device-a",
+            displayPlacement: .left,
+            targetRefreshHz: 120,
+            colorMode: .hdr10Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        profileStore.saveProfile(
+            forClient: "android-device-b",
+            displayPlacement: .right,
+            targetRefreshHz: 60,
+            colorMode: .sdr8Bit420,
+            preferredScale: 1,
+            synchronous: true
+        )
+
+        final class CaptureBox: @unchecked Sendable {
+            let lock = NSLock()
+            var notices: [String] = []
+            var sentControls: [Data] = []
+        }
+        let box = CaptureBox()
+
+        let ctrl = HostSessionController(workspaceProfileStore: profileStore)
+        ctrl.onFileTransferNotice = { msg in
+            box.lock.withLock { box.notices.append(msg) }
+        }
+        ctrl.onControlSentForTest = { data in
+            box.lock.withLock { box.sentControls.append(data) }
+        }
+
+        // 1. WorkspaceProfileStore isolation by clientId (ignoring shared clientName collision)
+        ctrl.testSeedRestoredSessionState(clientName: "Pixel 9", clientId: "android-device-a")
+        XCTAssertEqual(ctrl.testSessionSnapshot.currentClientDeviceKey, WorkspaceProfileStore.normalizeDeviceKey("android-device-a"))
+        XCTAssertEqual(ctrl.testSessionSnapshot.displayPlacement, .left)
+        XCTAssertEqual(ctrl.testSessionSnapshot.targetRefreshHz, 120)
+        XCTAssertEqual(ctrl.testSessionSnapshot.requestedColorMode, .hdr10Bit420)
+
+        ctrl.testSeedRestoredSessionState(clientName: "Pixel 9", clientId: "android-device-b")
+        XCTAssertEqual(ctrl.testSessionSnapshot.currentClientDeviceKey, WorkspaceProfileStore.normalizeDeviceKey("android-device-b"))
+        XCTAssertEqual(ctrl.testSessionSnapshot.displayPlacement, .right)
+        XCTAssertEqual(ctrl.testSessionSnapshot.targetRefreshHz, 60)
+        XCTAssertEqual(ctrl.testSessionSnapshot.requestedColorMode, .sdr8Bit420)
+
+        // Fallback cleanly to clientName when clientId is empty/nil
+        ctrl.testSeedRestoredSessionState(clientName: "Legacy-Phone", clientId: "   ")
+        XCTAssertEqual(ctrl.testSessionSnapshot.currentClientDeviceKey, WorkspaceProfileStore.normalizeDeviceKey("Legacy-Phone"))
+
+        // 2. FileProgress(done:false, error:"") updates progress WITHOUT clearing outgoingFiles or emitting notice
+        let outURL = tempDir.appendingPathComponent("report.pdf")
+        try Data("sample".utf8).write(to: outURL)
+        ctrl.testSeedOutgoingFile(transferId: 401, url: outURL)
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 1)
+
+        ctrl.testProcessControlSync(.fileProgress(transferId: 401, bytesDone: 512, totalBytes: 1024, done: false, error: ""))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 1, "Intermediate done:false progress without error must not clear outgoingFiles")
+        XCTAssertTrue(box.lock.withLock { box.notices.isEmpty })
+
+        // 3. FileProgress(done:false, error:"SHA-256 mismatch") MUST clear outgoingFiles AND surface notice
+        ctrl.testProcessControlSync(.fileProgress(transferId: 401, bytesDone: 1024, totalBytes: 1024, done: false, error: "SHA-256 mismatch"))
+        XCTAssertEqual(ctrl.testOutgoingFileCount, 0, "Terminal error with done:false must still clear outgoingFiles")
+        let errNotices = box.lock.withLock { box.notices }
+        XCTAssertEqual(errNotices.count, 1)
+        XCTAssertTrue(errNotices[0].contains("SHA-256 mismatch"))
+
+        // 4. Receiver SHA-256 mismatch in handleFileReceivedEvent discards file AND emits FileProgress(done:true, error)
+        let badFileURL = tempDir.appendingPathComponent("incoming-bad.bin")
+        try Data("corrupted".utf8).write(to: badFileURL)
+        ctrl.testSeedIncomingFile(
+            transferId: 777,
+            filename: "incoming-bad.bin",
+            sizeBytes: 9,
+            sha256Hex: String(repeating: "a", count: 64)
+        )
+        box.lock.withLock { box.sentControls.removeAll() }
+        let receivedMismatchPayload = try JSONSerialization.data(withJSONObject: [
+            "transfer_id": 777,
+            "path": badFileURL.path,
+            "size_bytes": 9,
+            "sha256_hex": String(repeating: "b", count: 64),
+        ])
+        ctrl.testHandleFileReceivedSync(receivedMismatchPayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badFileURL.path), "Mismatched file must be deleted")
+        let sentOnMismatch = box.lock.withLock { box.sentControls }
+        let mismatchProgress = sentOnMismatch.compactMap { ProtocolCodec.decodeHostControl($0) }.first { msg in
+            if case .fileProgress = msg { return true }
+            return false
+        }
+        guard case let .fileProgress(tid, _, totalBytes, done, err) = mismatchProgress else {
+            return XCTFail("Expected receiver SHA-256 mismatch to emit FileProgress error")
+        }
+        XCTAssertEqual(tid, 777)
+        XCTAssertEqual(totalBytes, 9)
+        XCTAssertTrue(done)
+        XCTAssertEqual(err, "SHA-256 mismatch")
+
+        // Unexpected file without accepted offer also emits FileProgress(done:true, error)
+        let unexpectedURL = tempDir.appendingPathComponent("unexpected.bin")
+        try Data("stray".utf8).write(to: unexpectedURL)
+        box.lock.withLock { box.sentControls.removeAll() }
+        let unexpectedPayload = try JSONSerialization.data(withJSONObject: [
+            "transfer_id": 778,
+            "path": unexpectedURL.path,
+            "size_bytes": 5,
+            "sha256_hex": String(repeating: "c", count: 64),
+        ])
+        ctrl.testHandleFileReceivedSync(unexpectedPayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unexpectedURL.path))
+        let unexpectedProgress = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .first { if case .fileProgress = $0 { return true }; return false }
+        guard case let .fileProgress(uTid, _, _, uDone, uErr) = unexpectedProgress else {
+            return XCTFail("Expected unexpected file receive to emit FileProgress error")
+        }
+        XCTAssertEqual(uTid, 778)
+        XCTAssertTrue(uDone)
+        XCTAssertFalse(uErr.isEmpty)
+
+        // 5. DisplayChanged emits colorPrimaries/colorTransfer on HDR/SDR transitions
+        ctrl.testSeedRestoredSessionState(clientName: "ColorTest", width: 2560, height: 1440, scale: 2, orientation: .landscape, codec: .hevc)
+        box.lock.withLock { box.sentControls.removeAll() }
+
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "10bit_420"))
+        let hdrDisplayChanged = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .last { if case .displayChanged = $0 { return true }; return false }
+        guard case let .displayChanged(hw, hh, hscale, hori, hprim, hxfer) = hdrDisplayChanged else {
+            return XCTFail("Expected DisplayChanged on switch to 10bit_420")
+        }
+        XCTAssertEqual(hw, 2560)
+        XCTAssertEqual(hh, 1440)
+        XCTAssertEqual(hscale, 2)
+        XCTAssertEqual(hori, .landscape)
+        XCTAssertEqual(hprim, "display_p3")
+        XCTAssertEqual(hxfer, "srgb")
+
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "sdr_420"))
+        let sdrDisplayChanged = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .last { if case .displayChanged = $0 { return true }; return false }
+        guard case let .displayChanged(_, _, _, _, sprim, sxfer) = sdrDisplayChanged else {
+            return XCTFail("Expected DisplayChanged on switch back to sdr_420")
+        }
+        XCTAssertEqual(sprim, "bt709")
+        XCTAssertEqual(sxfer, "bt709")
+
+        // ClientCapabilities enabling 10-bit in auto mode at 60Hz also emits DisplayChanged with display_p3/srgb
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "auto"))
+        box.lock.withLock { box.sentControls.removeAll() }
+        ctrl.testProcessControlSync(.clientCapabilities(
+            maxRefreshHz: 60,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: true,
+            supportsHevc444: false,
+            supportsClientCursor: true,
+            supportsStylus: false,
+            supportsClientMic: false,
+            colorPrimaries: "display_p3",
+            colorTransfer: "pq"
+        ))
+        let capDisplayChanged = box.lock.withLock { box.sentControls }
+            .compactMap { ProtocolCodec.decodeHostControl($0) }
+            .last { if case .displayChanged = $0 { return true }; return false }
+        guard case let .displayChanged(_, _, _, _, cprim, cxfer) = capDisplayChanged else {
+            return XCTFail("Expected DisplayChanged when ClientCapabilities triggers wide-gamut mode")
+        }
+        XCTAssertEqual(cprim, "display_p3")
+        XCTAssertEqual(cxfer, "srgb")
+    }
+
+    func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
+        // 1. defaultVersion & defaultBuild synced to "0.6.2" / "11"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.2")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "11")
+
+        // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
+        XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
+        XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset/12345")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Evil/Vela/releases/download/v0.6.1/Vela.zip")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/blob/main/README.md")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/")!))
+
+        // 3. api.github.com pinned to /repos/surfire/vela/ in isAllowedMetadataURL
+        XCTAssertTrue(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/repos/Surfire/Vela/releases?per_page=10")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/repos/Evil/Vela/releases")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/users/Surfire")!))
+
+        // 4. raw.githubusercontent.com/Surfire/Vela/update-feed/ allowed in isAllowedMirrorURL & applyGitHubMirrorPrefix
+        //    + bare prefix URLs, embedded untrusted upstream URLs on mirrorHost, and 0x-hex TLDs MUST be rejected
+        let rawPrerelease = URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!
+        XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(rawPrerelease, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(rawPrerelease, mirrorHost: "gh-proxy.org", allowRawFeed: false))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://raw.githubusercontent.com/Evil/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://raw.githubusercontent.com/Surfire/Vela/main/README.md")!, mirrorHost: "gh-proxy.org"))
+        XCTAssertFalse(VelaUpdater.isPinnedRawUpdateFeedURL(URL(string: "https://raw.githubusercontent.com/Surfire/Vela/update-feed/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedCDNFeedURL(URL(string: "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMetadataURL(URL(string: "https://api.github.com/repos/Surfire/Vela/")!))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v0.6.1/Vela.zip")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/http://127.0.0.1/secret")!, mirrorHost: "ghfast.top"))
+        XCTAssertFalse(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "ghfast.top", allowRawFeed: false))
+        XCTAssertTrue(VelaUpdater.isAllowedMirrorURL(URL(string: "https://ghfast.top/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json")!, mirrorHost: "ghfast.top", allowRawFeed: true))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://mirror.0x10/"))
+        XCTAssertNil(VelaUpdater.validateMirrorPrefix("https://mirror.0xdead/"))
+        XCTAssertEqual(
+            VelaUpdater.applyGitHubMirrorPrefix("https://gh-proxy.org", to: rawPrerelease)?.absoluteString,
+            "https://gh-proxy.org/https://raw.githubusercontent.com/Surfire/Vela/update-feed/macos-prerelease.json"
+        )
+        XCTAssertNil(VelaUpdater.applyGitHubMirrorPrefix("https://gh-proxy.org", to: URL(string: "https://raw.githubusercontent.com/Evil/Vela/update-feed/macos-prerelease.json")!))
+
+        // 5. SemVer trimming, single leading v/V stripping, and §11.4.3 numeric < alphanumeric parity
+        XCTAssertEqual(VelaSemVer.parse(" v0.6.1 "), VelaSemVer.parse("0.6.1"))
+        XCTAssertEqual(VelaSemVer.parse("V0.6.1"), VelaSemVer.parse("0.6.1"))
+        XCTAssertNil(VelaSemVer.parse("vv0.6.1"))
+        XCTAssertNil(VelaSemVer.parse("0.6.1+.."))
+        let preNumeric = try XCTUnwrap(VelaSemVer.parse("0.6.1-0"))
+        let preDashOne = try XCTUnwrap(VelaSemVer.parse("0.6.1--1"))
+        XCTAssertLessThan(preNumeric, preDashOne, "SemVer §11.4.3: numeric '0' must sort below alphanumeric '-1'")
+        XCTAssertEqual(
+            VelaUpdater.compareVersions(currentVersion: " v0.6.0 ", currentBuild: "7", candidateVersion: "V0.6.1", candidateBuild: "8"),
+            true
+        )
+
+        // 6. Prerelease Tier-1 missing macOS asset in /releases JSON MUST fail over to signed Tier-2 CDN
+        let key = Curve25519.Signing.PrivateKey()
+        let pubHex = key.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let validSha = String(repeating: "ef", count: 32)
+        let prereleaseManifest = Data("""
+        {
+          "version": "9.1.0-rc.1",
+          "build": "910",
+          "url": "https://github.com/Surfire/Vela/releases/download/v9.1.0-rc.1/Vela-macos-arm64.zip",
+          "sha256": "\(validSha)",
+          "notes": "RC via CDN failover"
+        }
+        """.utf8)
+        let detachedSig = try key.signature(for: prereleaseManifest).base64EncodedString()
+        let emptyReleasesJSON = Data("""
+        [
+          {
+            "draft": false,
+            "prerelease": true,
+            "tag_name": "v9.1.0-rc.1",
+            "assets": [
+              {"name": "vela-update-android.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/download/v9.1.0-rc.1/vela-update-android.json"}
+            ]
+          }
+        ]
+        """.utf8)
+
+        let failoverUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "api.github.com" {
+                    return emptyReleasesJSON
+                }
+                if url.host == "fastly.jsdelivr.net" && url.path.hasSuffix("macos-prerelease.json.sig") {
+                    return Data(detachedSig.utf8)
+                }
+                if url.host == "fastly.jsdelivr.net" && url.path.hasSuffix("macos-prerelease.json") {
+                    return prereleaseManifest
+                }
+                throw VelaUpdateError("unexpected URL \(url.absoluteString)")
+            },
+            preferCDNRaceOverride: false
+        )
+        let res = try await failoverUpdater.checkForUpdates(channel: .prerelease)
+        XCTAssertEqual(res.release?.version, "9.1.0-rc.1")
+        XCTAssertTrue(res.release?.isEd25519Verified(by: pubHex) == true)
+    }
+
+    func testR3SanitizeFilenameViaNativeDomainAndPairingInfoDualSchema() throws {
+        // 1. ProtocolCodec.sanitizeFilename delegates to native `vela_domain_sanitize_filename`
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("report\u{202E}gpj.exe"), "reportgpj.exe")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("CON.txt"), "_CON.txt")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("nul"), "_nul")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("COM1.log"), "_COM1.log")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("lpt9"), "_lpt9")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("hello<>.pdf"), "hello.pdf")
+        XCTAssertEqual(ProtocolCodec.sanitizeFilename("hello\0world\n.pdf"), "helloworld.pdf")
+
+        let hugeCjk = String(repeating: "中", count: 120) + ".webp"
+        let sanitizedHuge = ProtocolCodec.sanitizeFilename(hugeCjk)
+        XCTAssertLessThanOrEqual(sanitizedHuge.utf8.count, 200)
+        XCTAssertTrue(sanitizedHuge.hasSuffix(".webp"))
+
+        // 2. VelaPairingInfo.parseQRJSON supports both canonical {host, ips} and legacy {v:1, name, lan, ts}
+        let validFp = String(repeating: "ab", count: 32)
+        let canonicalJSON = """
+        {"host":"MacBook-Pro.local","port":47890,"fp":"\(validFp.uppercased())","os":"macos","ips":["192.168.1.86","100.97.36.39"],"p2p":"node-id-xyz","pairing_token":"tok123"}
+        """
+        let parsedCanonical = try XCTUnwrap(VelaPairingInfo.parseQRJSON(canonicalJSON))
+        XCTAssertEqual(parsedCanonical.hostName, "MacBook-Pro.local")
+        XCTAssertEqual(parsedCanonical.lanIp, "192.168.1.86")
+        XCTAssertEqual(parsedCanonical.tailscaleIp, "100.97.36.39")
+        XCTAssertEqual(parsedCanonical.port, 47890)
+        XCTAssertEqual(parsedCanonical.fingerprint, validFp)
+        XCTAssertEqual(parsedCanonical.p2pEndpointId, "node-id-xyz")
+        XCTAssertEqual(parsedCanonical.pairingToken, "tok123")
+
+        // Empty fp allowed for unpinned, colon-separated 64-hex normalized
+        let emptyFpJSON = #"{"host":"Studio","port":47890,"fp":"","ips":["192.168.1.10"]}"#
+        let parsedEmptyFp = try XCTUnwrap(VelaPairingInfo.parseQRJSON(emptyFpJSON))
+        XCTAssertEqual(parsedEmptyFp.fingerprint, "")
+        XCTAssertEqual(parsedEmptyFp.lanIp, "192.168.1.10")
+
+        // Reject invalid fp, wrong version, port 0, and pre-trim leading/trailing/embedded whitespace or control chars
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"zzzz","ips":["192.168.1.10"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(String(repeating: "a", count: 63))","ips":["192.168.1.10"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":2,"name":"Mac","lan":"192.168.1.10","ts":"","port":47890,"fp":"\#(validFp)"}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":0,"fp":"\#(validFp)","ips":["192.168.1.10"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10 bad"]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":[" 192.168.1.10 "]}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":1,"name":"Mac","lan":"192.168.1.10\n","ts":"","port":47890,"fp":""}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"v":1,"name":"Mac","lan":"192.168.1.10","ts":" 100.64.1.2","port":47890,"fp":""}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10"],"pairing_token":"bad token"}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":["192.168.1.10"],"pairing_token":" tok123"}"#))
+        XCTAssertNil(VelaPairingInfo.parseQRJSON(#"{"host":"Mac","port":47890,"fp":"\#(validFp)","ips":[]}"#))
+
+        // Blank/whitespace-only optional ts/p2p/pairing_token treated as absent when lan is clean
+        let blankOptionalJSON = #"{"v":1,"name":"Mac","lan":"192.168.1.10","ts":"   ","port":47890,"fp":"","p2p":"   ","pairing_token":"   "}"#
+        let parsedBlankOptional = try XCTUnwrap(VelaPairingInfo.parseQRJSON(blankOptionalJSON))
+        XCTAssertEqual(parsedBlankOptional.lanIp, "192.168.1.10")
+        XCTAssertEqual(parsedBlankOptional.tailscaleIp, "")
+        XCTAssertNil(parsedBlankOptional.p2pEndpointId)
+        XCTAssertNil(parsedBlankOptional.pairingToken)
     }
 
     func testHostSessionControllerVideoBackpressureRequestsDebouncedIdrOnlyForDroppedReferenceFrames() {

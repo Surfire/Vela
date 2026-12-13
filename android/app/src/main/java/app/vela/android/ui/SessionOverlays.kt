@@ -86,6 +86,16 @@ import app.vela.android.transport.VelaFileTransferUtils
 import java.util.Locale
 
 /**
+ * Pure JVM-testable visibility gate ensuring opaque lock overlays never occlude offline, 401,
+ * or reconnect-exhausted recovery controls (`重新连接` / `返回扫码`).
+ */
+internal fun shouldDisplayConnectedLockOverlay(
+    isConnected: Boolean,
+    authRejected: Boolean,
+    reconnectExhausted: Boolean
+): Boolean = isConnected && !authRejected && !reconnectExhausted
+
+/**
  * Spatial continuity launch overlay: cross-fades blurred cached `last_preview.jpg` into the live
  * `SurfaceView` on session startup so there is never a jarring cold black spinner.
  */
@@ -97,13 +107,19 @@ fun BoxScope.SessionLaunchContinuityOverlay(
     macScreenSharingAvailable: Boolean,
     showRfbUnlockUi: Boolean
 ) {
+    val allowLockOverlay = shouldDisplayConnectedLockOverlay(
+        isConnected = uiState.isConnected,
+        authRejected = uiState.authRejected,
+        reconnectExhausted = uiState.reconnectExhausted
+    )
     val lockDecision = WindowsLockUnlockPolicy.resolve(
         hostOs = uiState.hostOs,
-        locked = isMacLocked,
+        locked = isMacLocked && allowLockOverlay,
         screenSharingAvailable = macScreenSharingAvailable
     )
+    val effectiveRfbUnlockUi = showRfbUnlockUi && allowLockOverlay
     val visible = !uiState.hasFirstFrame &&
-        !showRfbUnlockUi &&
+        !effectiveRfbUnlockUi &&
         !lockDecision.showWindowsUserModeCard &&
         !uiState.reconnectExhausted
 
@@ -183,11 +199,17 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
     onDismissAxInspect: () -> Unit,
     onStopClientMic: () -> Unit = {}
 ) {
+    val allowLockOverlay = shouldDisplayConnectedLockOverlay(
+        isConnected = uiState.isConnected,
+        authRejected = uiState.authRejected,
+        reconnectExhausted = uiState.reconnectExhausted
+    )
     val lockDecision = WindowsLockUnlockPolicy.resolve(
         hostOs = uiState.hostOs,
-        locked = isMacLocked,
+        locked = isMacLocked && allowLockOverlay,
         screenSharingAvailable = macScreenSharingAvailable
     )
+    val effectiveRfbUnlockUi = showRfbUnlockUi && allowLockOverlay
     val topInset = if (lockDecision.showWindowsUnlockBar) 64.dp else 10.dp
     val bannerText = when {
         !uiState.isConnected -> uiState.statusText
@@ -197,7 +219,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
     }
 
     SessionAmbientBadgePill(
-        visible = bannerText == null && uiState.isConnected && uiState.ambientBadgeText != null && !showRfbUnlockUi,
+        visible = bannerText == null && uiState.isConnected && uiState.ambientBadgeText != null && !effectiveRfbUnlockUi,
         text = uiState.ambientBadgeText.orEmpty(),
         topPadding = topInset
     )
@@ -298,7 +320,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
 
     // Subtle live ambient virtual-mic indicator (only visible when opt-in 0x08 mic streaming is active)
     AnimatedVisibility(
-        visible = uiState.micStreamingEnabled && uiState.isConnected && !showRfbUnlockUi,
+        visible = uiState.micStreamingEnabled && uiState.isConnected && !effectiveRfbUnlockUi,
         enter = fadeIn(tween(180)),
         exit = fadeOut(tween(220)),
         modifier = Modifier
@@ -341,7 +363,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
 
     // Opt-in Glass-to-Glass Telemetry HUD (Zero Hot-Path Tax: hidden & zero Ping traffic when off)
     SessionTelemetryHudOverlay(
-        visible = uiState.telemetryHudEnabled && uiState.isConnected && !showRfbUnlockUi,
+        visible = uiState.telemetryHudEnabled && uiState.isConnected && !effectiveRfbUnlockUi,
         uiState = uiState,
         targetRefreshHz = targetRefreshHz,
         topPadding = topInset,

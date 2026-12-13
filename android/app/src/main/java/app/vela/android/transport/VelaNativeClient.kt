@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.Surface
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 interface VelaNativeCallback {
@@ -121,29 +122,53 @@ internal interface VelaNativeBridge {
  *
  * Handle safety:
  * - Every `native*` invocation holds the shared `handleLock.readLock()` while checking `handle != 0L`.
- * - `disconnect()` sets `closing = true` (preventing Tokio JNI callback re-entry deadlocks) and
- *   acquires the exclusive `handleLock.writeLock()` to zero `handle = 0L` and tear down native state.
+ * - `disconnect()` increments `closingCount` (preventing Tokio JNI callback re-entry deadlocks),
+ *   acquires the exclusive `handleLock.writeLock()` ONLY to capture & zero `handle = 0L` and bump
+ *   `disconnectEpoch`, then releases `handleLock.writeLock()` BEFORE calling `bridge.disconnect(h)`
+ *   (which blocks in Rust `CallbackBarrier::drain()` waiting for in-flight JNI callbacks).
  */
 class VelaNativeClient internal constructor(
     private val bridge: VelaNativeBridge
 ) {
     constructor() : this(JniNativeBridge)
 
-    private val handleLock = ReentrantReadWriteLock()
-    private val closing = AtomicBoolean(false)
+    internal val handleLock = ReentrantReadWriteLock()
+    private val closingCount = AtomicInteger(0)
+    private val permanentlyClosed = AtomicBoolean(false)
 
     @Volatile
     private var handle: Long = 0L
 
     private var disconnectEpoch: Long = 0L
 
+    val isPermanentlyClosed: Boolean
+        get() = permanentlyClosed.get()
+
+    /**
+     * Lock-free signal marking this client permanently closed before asynchronous teardown runs.
+     * Any concurrent or subsequent `connectEx` aborts immediately without leaking a live handle.
+     */
+    fun markPermanentlyClosed() {
+        permanentlyClosed.set(true)
+    }
+
+    /**
+     * Permanently closes this client instance (e.g. on slot close or Activity `onDestroy`).
+     * Any concurrent or subsequent `connectEx` call aborts immediately and frees any newly
+     * dialed native handle without exposing it or emitting callbacks.
+     */
+    fun closePermanently() {
+        permanentlyClosed.set(true)
+        disconnect()
+    }
+
     private inline fun <T> withHandleReadLock(defaultValue: T, block: (Long) -> T): T {
-        if (closing.get() || handle == 0L) return defaultValue
+        if (closingCount.get() > 0 || handle == 0L) return defaultValue
         val readLock = handleLock.readLock()
         readLock.lock()
         return try {
             val h = handle
-            if (h == 0L || closing.get()) defaultValue else block(h)
+            if (h == 0L || closingCount.get() > 0) defaultValue else block(h)
         } finally {
             readLock.unlock()
         }
@@ -168,7 +193,9 @@ class VelaNativeClient internal constructor(
         customRelayUrl: String,
         callback: VelaNativeCallback
     ): Boolean {
+        if (permanentlyClosed.get()) return false
         disconnect()
+        if (permanentlyClosed.get()) return false
         val epochBeforeConnect = handleLock.readLock().let { rl ->
             rl.lock()
             try {
@@ -177,16 +204,60 @@ class VelaNativeClient internal constructor(
                 rl.unlock()
             }
         }
-        var pendingConnected: Pair<String, String>? = null
+        val callbackGateLock = Any()
+        val callbacksReady = AtomicBoolean(false)
+        val callbacksDropped = AtomicBoolean(false)
+        var bufferedConnected: Pair<String, String>? = null
+        val bufferedEvents = ArrayList<() -> Unit>()
+
+        fun dispatchOrBuffer(action: () -> Unit) {
+            if (callbacksDropped.get()) return
+            if (callbacksReady.get()) {
+                action()
+                return
+            }
+            var runImmediately = false
+            synchronized(callbackGateLock) {
+                if (callbacksDropped.get()) return
+                if (callbacksReady.get()) {
+                    runImmediately = true
+                } else {
+                    bufferedEvents.add(action)
+                }
+            }
+            if (runImmediately) {
+                action()
+            }
+        }
+
         val wrapped = object : VelaNativeCallback {
             override fun onConnected(remoteAddr: String, fingerprintHex: String) {
-                // Defer delivery until `handle` is assigned below so `sendHello()` inside
-                // `onConnected` can never race with `handle == 0L` and get silently dropped.
-                pendingConnected = remoteAddr to fingerprintHex
+                // Buffer until `handle = h` is committed so `sendHello()` inside `onConnected`
+                // never races with `handle == 0L`, and `onConnected` is delivered strictly first.
+                if (callbacksDropped.get()) return
+                if (callbacksReady.get()) {
+                    callback.onConnected(remoteAddr, fingerprintHex)
+                    return
+                }
+                var runImmediately = false
+                synchronized(callbackGateLock) {
+                    if (callbacksDropped.get()) return
+                    if (callbacksReady.get()) {
+                        runImmediately = true
+                    } else {
+                        bufferedConnected = remoteAddr to fingerprintHex
+                    }
+                }
+                if (runImmediately) {
+                    callback.onConnected(remoteAddr, fingerprintHex)
+                }
             }
-            override fun onDisconnected(reason: String) = callback.onDisconnected(reason)
-            override fun onError(error: String) = callback.onError(error)
-            override fun onControlJson(json: String) = callback.onControlJson(json)
+            override fun onDisconnected(reason: String) =
+                dispatchOrBuffer { callback.onDisconnected(reason) }
+            override fun onError(error: String) =
+                dispatchOrBuffer { callback.onError(error) }
+            override fun onControlJson(json: String) =
+                dispatchOrBuffer { callback.onControlJson(json) }
             override fun onVideoFrame(
                 gopId: Int,
                 frameId: Int,
@@ -196,7 +267,9 @@ class VelaNativeClient internal constructor(
                 codec: Int,
                 flags: Int,
                 payload: ByteArray
-            ) = callback.onVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload)
+            ) = dispatchOrBuffer {
+                callback.onVideoFrame(gopId, frameId, ptsUs, width, height, codec, flags, payload)
+            }
             override fun onStillFrame(
                 gopId: Int,
                 frameId: Int,
@@ -204,7 +277,9 @@ class VelaNativeClient internal constructor(
                 height: Int,
                 format: Int,
                 payload: ByteArray
-            ) = callback.onStillFrame(gopId, frameId, width, height, format, payload)
+            ) = dispatchOrBuffer {
+                callback.onStillFrame(gopId, frameId, width, height, format, payload)
+            }
             override fun onAudioFrame(
                 seq: Int,
                 ptsUs: Long,
@@ -212,13 +287,17 @@ class VelaNativeClient internal constructor(
                 channels: Int,
                 codec: Int,
                 payload: ByteArray
-            ) = callback.onAudioFrame(seq, ptsUs, sampleRate, channels, codec, payload)
+            ) = dispatchOrBuffer {
+                callback.onAudioFrame(seq, ptsUs, sampleRate, channels, codec, payload)
+            }
             override fun onFileReceived(
                 transferId: Long,
                 path: String,
                 sizeBytes: Long,
                 sha256Hex: String
-            ) = callback.onFileReceived(transferId, path, sizeBytes, sha256Hex)
+            ) = dispatchOrBuffer {
+                callback.onFileReceived(transferId, path, sizeBytes, sha256Hex)
+            }
             override fun onCursorUpdate(
                 visible: Boolean,
                 hotX: Int,
@@ -229,23 +308,25 @@ class VelaNativeClient internal constructor(
                 yNorm: Float,
                 shapeHash: Long,
                 pngBytes: ByteArray?
-            ) = callback.onCursorUpdate(
-                visible,
-                hotX,
-                hotY,
-                width,
-                height,
-                xNorm,
-                yNorm,
-                shapeHash,
-                pngBytes
-            )
+            ) = dispatchOrBuffer {
+                callback.onCursorUpdate(
+                    visible,
+                    hotX,
+                    hotY,
+                    width,
+                    height,
+                    xNorm,
+                    yNorm,
+                    shapeHash,
+                    pngBytes
+                )
+            }
             override fun onNdkFirstFrame(width: Int, height: Int) =
-                callback.onNdkFirstFrame(width, height)
+                dispatchOrBuffer { callback.onNdkFirstFrame(width, height) }
             override fun onNdkVideoStats(fps: Int, gopId: Int, frameId: Int, width: Int, height: Int) =
-                callback.onNdkVideoStats(fps, gopId, frameId, width, height)
+                dispatchOrBuffer { callback.onNdkVideoStats(fps, gopId, frameId, width, height) }
             override fun onNdkVideoFrameMeta(gopId: Int, frameId: Int, width: Int, height: Int) =
-                callback.onNdkVideoFrameMeta(gopId, frameId, width, height)
+                dispatchOrBuffer { callback.onNdkVideoFrameMeta(gopId, frameId, width, height) }
         }
         val endpointArray = endpoints.toTypedArray()
         val h = bridge.connect(
@@ -256,14 +337,34 @@ class VelaNativeClient internal constructor(
             customRelayUrl = customRelayUrl,
             callback = wrapped
         )
-        if (h == 0L) return false
+        if (h == 0L) {
+            val shouldDrop = handleLock.readLock().let { rl ->
+                rl.lock()
+                try {
+                    permanentlyClosed.get() || disconnectEpoch != epochBeforeConnect || closingCount.get() > 0
+                } finally {
+                    rl.unlock()
+                }
+            }
+            val eventsToFlush: List<() -> Unit> = synchronized(callbackGateLock) {
+                callbacksDropped.set(true)
+                bufferedConnected = null
+                val pending = if (shouldDrop) emptyList() else ArrayList(bufferedEvents)
+                bufferedEvents.clear()
+                pending
+            }
+            for (ev in eventsToFlush) {
+                ev()
+            }
+            return false
+        }
 
         var staleDisconnectHandle = 0L
         val writeLock = handleLock.writeLock()
         writeLock.lock()
         try {
-            if (disconnectEpoch != epochBeforeConnect || closing.get()) {
-                // `disconnect()` was invoked concurrently while `connect()` was in flight.
+            if (permanentlyClosed.get() || disconnectEpoch != epochBeforeConnect || closingCount.get() > 0) {
+                // `disconnect()` or `closePermanently()` was invoked while `connect()` was in flight.
                 staleDisconnectHandle = h
             } else {
                 val previous = handle
@@ -274,13 +375,52 @@ class VelaNativeClient internal constructor(
             writeLock.unlock()
         }
 
+        if (staleDisconnectHandle == h) {
+            synchronized(callbackGateLock) {
+                callbacksDropped.set(true)
+                bufferedConnected = null
+                bufferedEvents.clear()
+            }
+            bridge.disconnect(h)
+            return false
+        }
         if (staleDisconnectHandle != 0L) {
             bridge.disconnect(staleDisconnectHandle)
-            if (staleDisconnectHandle == h) return false
         }
 
-        pendingConnected?.let { (addr, fp) -> callback.onConnected(addr, fp) }
-        return true
+        while (true) {
+            var nextConnected: Pair<String, String>? = null
+            var batch: List<() -> Unit> = emptyList()
+            val done = synchronized(callbackGateLock) {
+                if (callbacksDropped.get()) {
+                    bufferedConnected = null
+                    bufferedEvents.clear()
+                    return false
+                }
+                val c = bufferedConnected
+                if (c != null) {
+                    bufferedConnected = null
+                    nextConnected = c
+                    false
+                } else if (bufferedEvents.isEmpty()) {
+                    callbacksReady.set(true)
+                    true
+                } else {
+                    batch = ArrayList(bufferedEvents)
+                    bufferedEvents.clear()
+                    false
+                }
+            }
+            if (done) return true
+            val conn = nextConnected
+            if (conn != null) {
+                callback.onConnected(conn.first, conn.second)
+                continue
+            }
+            for (ev in batch) {
+                ev()
+            }
+        }
     }
 
     fun sendFile(transferId: Long, filePath: String): Boolean {
@@ -409,19 +549,25 @@ class VelaNativeClient internal constructor(
     }
 
     fun disconnect() {
-        closing.set(true)
-        val writeLock = handleLock.writeLock()
-        writeLock.lock()
+        closingCount.incrementAndGet()
         try {
-            disconnectEpoch += 1L
-            val h = handle
-            handle = 0L
-            if (h != 0L) {
-                bridge.disconnect(h)
+            val hToDisconnect: Long
+            val writeLock = handleLock.writeLock()
+            writeLock.lock()
+            try {
+                disconnectEpoch += 1L
+                hToDisconnect = handle
+                handle = 0L
+            } finally {
+                writeLock.unlock()
+            }
+            if (hToDisconnect != 0L) {
+                // Invoked strictly OUTSIDE `handleLock.writeLock()` so in-flight JNI callbacks
+                // running under Rust `CallbackBarrier::run()` never ABBA-deadlock on `readLock`.
+                bridge.disconnect(hToDisconnect)
             }
         } finally {
-            closing.set(false)
-            writeLock.unlock()
+            closingCount.decrementAndGet()
         }
     }
 
@@ -658,6 +804,24 @@ class VelaNativeClient internal constructor(
                     .put("reason", reason)
             ).toString()
         )
+
+    fun sendFileProgress(
+        transferId: Long,
+        bytesDone: Long,
+        totalBytes: Long,
+        done: Boolean,
+        error: String = ""
+    ): Boolean = sendControlJson(
+        JSONObject().put(
+            "FileProgress",
+            JSONObject()
+                .put("transfer_id", transferId)
+                .put("bytes_done", bytesDone.coerceAtLeast(0L))
+                .put("total_bytes", totalBytes.coerceAtLeast(0L))
+                .put("done", done)
+                .put("error", error)
+        ).toString()
+    )
 
     fun sendClientCapabilities(
         maxRefreshHz: Int,

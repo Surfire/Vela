@@ -110,9 +110,174 @@ pub fn preferred_client_video_codec() -> VideoCodec {
     }
 }
 
+/// Enforces strict Media Foundation teardown ordering: releases all COM/D3D11/DXGI-manager
+/// interfaces strictly BEFORE `MFShutdown()` runs.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MfVideoScope<R, F: FnOnce()> {
+    resources: Option<R>,
+    shutdown: Option<F>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<R, F: FnOnce()> MfVideoScope<R, F> {
+    fn new(resources: R, shutdown: F) -> Self {
+        Self {
+            resources: Some(resources),
+            shutdown: Some(shutdown),
+        }
+    }
+
+    fn get(&self) -> Option<&R> {
+        self.resources.as_ref()
+    }
+
+    fn get_mut(&mut self) -> Option<&mut R> {
+        self.resources.as_mut()
+    }
+}
+
+impl<R, F: FnOnce()> Drop for MfVideoScope<R, F> {
+    fn drop(&mut self) {
+        drop(self.resources.take());
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown();
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct CachedSample<S, B> {
+    sample: S,
+    buffer: B,
+    capacity: u32,
+}
+
+/// O(1) persistent sample + memory-buffer cache for Media Foundation video decoding.
+///
+/// Reuses a small pool of grow-only input `(sample, buffer)` slots (checking exclusivity so an
+/// in-flight `IMFSample` retained by a pipelined/lookahead DXVA MFT on
+/// `MF_E_TRANSFORM_NEED_MORE_INPUT` is never overwritten in place) and a 2-slot ping-pong output
+/// pair for `!mft_provides_samples` decoders so `drain_outputs` never performs 3-25 MB
+/// per-iteration `VirtualAlloc` churn or clobbers the previously produced `latest` output sample.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct PersistentDecodeBuffers<S, B> {
+    inputs: Vec<CachedSample<S, B>>,
+    outputs: [Option<CachedSample<S, B>>; 2],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<S, B> PersistentDecodeBuffers<S, B> {
+    const MIN_INPUT_CAPACITY: u32 = 64 * 1024;
+    const MAX_INPUT_SLOTS: usize = 16;
+
+    fn new() -> Self {
+        Self {
+            inputs: Vec::new(),
+            outputs: [None, None],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.inputs.clear();
+        self.outputs = [None, None];
+    }
+
+    #[inline]
+    fn next_output_slot(latest_slot: Option<usize>) -> usize {
+        match latest_slot {
+            Some(0) => 1,
+            _ => 0,
+        }
+    }
+
+    fn acquire_input<E, FAvail, FAlloc>(
+        &mut self,
+        required_bytes: u32,
+        mut is_exclusive: FAvail,
+        alloc: FAlloc,
+    ) -> Result<(&S, &B), E>
+    where
+        FAvail: FnMut(&S, &B) -> bool,
+        FAlloc: FnOnce(u32) -> Result<(S, B), E>,
+    {
+        let need = required_bytes.max(1);
+
+        // 1. Prefer an exclusive cached slot whose capacity already fits (zero allocation).
+        if let Some(idx) = self
+            .inputs
+            .iter()
+            .position(|c| c.capacity >= need && is_exclusive(&c.sample, &c.buffer))
+        {
+            let cached = &self.inputs[idx];
+            return Ok((&cached.sample, &cached.buffer));
+        }
+
+        let cap = need
+            .max(Self::MIN_INPUT_CAPACITY)
+            .checked_next_power_of_two()
+            .unwrap_or(need);
+
+        // 2. Otherwise grow an exclusive undersized slot in place so steady-state pool size stays O(1).
+        if let Some(idx) = self
+            .inputs
+            .iter()
+            .position(|c| is_exclusive(&c.sample, &c.buffer))
+        {
+            let (sample, buffer) = alloc(cap)?;
+            self.inputs[idx] = CachedSample {
+                sample,
+                buffer,
+                capacity: cap,
+            };
+            let cached = &self.inputs[idx];
+            return Ok((&cached.sample, &cached.buffer));
+        }
+
+        // 3. All cached slots are currently retained in-flight by the MFT: allocate a new slot
+        //    (evicting only our cache reference if bounded cap is reached, never mutating in-flight data).
+        let (sample, buffer) = alloc(cap)?;
+        if self.inputs.len() >= Self::MAX_INPUT_SLOTS {
+            self.inputs.remove(0);
+        }
+        self.inputs.push(CachedSample {
+            sample,
+            buffer,
+            capacity: cap,
+        });
+        let cached = self.inputs.last().expect("pushed cached input sample");
+        Ok((&cached.sample, &cached.buffer))
+    }
+
+    fn acquire_output<E, F>(
+        &mut self,
+        slot: usize,
+        required_bytes: u32,
+        alloc: F,
+    ) -> Result<(&S, &B), E>
+    where
+        F: FnOnce(u32) -> Result<(S, B), E>,
+    {
+        let idx = slot & 1;
+        let need = required_bytes.max(1);
+        let reuse = self.outputs[idx]
+            .as_ref()
+            .is_some_and(|c| c.capacity >= need);
+        if !reuse {
+            let (sample, buffer) = alloc(need)?;
+            self.outputs[idx] = Some(CachedSample {
+                sample,
+                buffer,
+                capacity: need,
+            });
+        }
+        let cached = self.outputs[idx].as_ref().expect("cached output sample");
+        Ok((&cached.sample, &cached.buffer))
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{ContinuityDecision, VideoContinuityGate};
+    use super::{ContinuityDecision, MfVideoScope, PersistentDecodeBuffers, VideoContinuityGate};
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
     use std::time::Instant;
@@ -257,15 +422,51 @@ pub(crate) mod win32 {
         found
     }
 
+    struct MfVideoResources {
+        // Declared in exact drop order: cached MF samples/buffers, MFT & staging texture first,
+        // then IMFDXGIDeviceManager, then D3D11 context & device — ALL strictly dropped BEFORE
+        // `MFShutdown()`.
+        decode_buffers: PersistentDecodeBuffers<IMFSample, IMFMediaBuffer>,
+        mft: Option<IMFTransform>,
+        upload_tex: Option<ID3D11Texture2D>,
+        dxgi_manager: IMFDXGIDeviceManager,
+        context: ID3D11DeviceContext,
+        device: ID3D11Device,
+    }
+
+    struct MfStartupRollback(bool);
+    impl MfStartupRollback {
+        fn startup() -> Result<Self> {
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .context("MFStartup failed for video decoder")?;
+            Ok(Self(true))
+        }
+
+        fn disarm(&mut self) {
+            self.0 = false;
+        }
+    }
+    impl Drop for MfStartupRollback {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = MFShutdown();
+                }
+            }
+        }
+    }
+
+    fn mf_shutdown_once() {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+
     /// Stateful Media Foundation DXVA/D3D11 hardware video decoder for HEVC & H.264 Annex-B streams.
     pub struct MfVideoDecoder {
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        dxgi_manager: IMFDXGIDeviceManager,
-        mf_started: bool,
+        scope: MfVideoScope<MfVideoResources, fn()>,
         gate: VideoContinuityGate,
 
-        mft: Option<IMFTransform>,
         active_codec: Option<VideoCodec>,
         active_width: u32,
         active_height: u32,
@@ -273,19 +474,18 @@ pub(crate) mod win32 {
         surface_height: u32,
         output_is_p010: bool,
         output_stride: u32,
+        output_min_buf_size: u32,
         mft_provides_samples: bool,
         d3d11_bound: bool,
         is_hw_gpu: bool,
 
-        // Reusable CPU-upload fallback staging texture when MFT outputs system-memory NV12/P010.
-        upload_tex: Option<ID3D11Texture2D>,
         upload_desc: (u32, u32, bool),
     }
 
     impl MfVideoDecoder {
         pub fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-                .context("MFStartup failed for video decoder")?;
+            // Declared FIRST so any early `?` drops `mgr_opt`/`dxgi_manager` strictly BEFORE MFShutdown.
+            let mut mf_guard = MfStartupRollback::startup()?;
 
             let mut reset_token: u32 = 0;
             let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
@@ -296,13 +496,18 @@ pub(crate) mod win32 {
             unsafe { dxgi_manager.ResetDevice(&device, reset_token) }
                 .context("IMFDXGIDeviceManager::ResetDevice failed for video decoder")?;
 
-            Ok(Self {
-                device,
-                context,
-                dxgi_manager,
-                mf_started: true,
-                gate: VideoContinuityGate::new(),
+            let resources = MfVideoResources {
+                decode_buffers: PersistentDecodeBuffers::new(),
                 mft: None,
+                upload_tex: None,
+                dxgi_manager,
+                context,
+                device,
+            };
+            mf_guard.disarm();
+            Ok(Self {
+                scope: MfVideoScope::new(resources, mf_shutdown_once),
+                gate: VideoContinuityGate::new(),
                 active_codec: None,
                 active_width: 0,
                 active_height: 0,
@@ -310,28 +515,32 @@ pub(crate) mod win32 {
                 surface_height: 0,
                 output_is_p010: false,
                 output_stride: 0,
+                output_min_buf_size: 0,
                 mft_provides_samples: false,
                 d3d11_bound: false,
                 is_hw_gpu: false,
-                upload_tex: None,
                 upload_desc: (0, 0, false),
             })
         }
 
         pub fn hard_reset(&mut self) {
             self.gate.reset();
-            if let Some(ref mft) = self.mft {
-                unsafe {
-                    let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if let Some(res) = self.scope.get_mut() {
+                if let Some(ref mft) = res.mft {
+                    unsafe {
+                        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    }
                 }
+                res.decode_buffers.clear();
+                res.mft = None;
+                res.upload_tex = None;
             }
-            self.mft = None;
             self.active_codec = None;
             self.active_width = 0;
             self.active_height = 0;
             self.surface_width = 0;
             self.surface_height = 0;
-            self.upload_tex = None;
+            self.output_min_buf_size = 0;
             self.upload_desc = (0, 0, false);
         }
 
@@ -347,7 +556,8 @@ pub(crate) mod win32 {
 
             let want_w = u32::from(header.width).max(64);
             let want_h = u32::from(header.height).max(64);
-            let need_recreate = self.mft.is_none()
+            let has_mft = self.scope.get().is_some_and(|r| r.mft.is_some());
+            let need_recreate = !has_mft
                 || self.active_codec != Some(header.codec)
                 || (header.is_keyframe()
                     && (want_w != self.active_width || want_h != self.active_height));
@@ -384,7 +594,14 @@ pub(crate) mod win32 {
             height: u32,
             prefer_ten_bit: bool,
         ) -> Result<()> {
-            self.mft = None;
+            let mgr_raw = {
+                let res = self
+                    .scope
+                    .get_mut()
+                    .ok_or_else(|| anyhow!("MF video decoder resources already released"))?;
+                res.mft = None;
+                res.dxgi_manager.as_raw() as usize
+            };
             self.d3d11_bound = false;
             self.is_hw_gpu = false;
 
@@ -420,11 +637,10 @@ pub(crate) mod win32 {
                 }
 
                 let mut d3d11_bound = false;
-                if is_d3d_aware {
-                    let mgr_ptr = self.dxgi_manager.as_raw() as usize;
-                    if unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_ptr) }.is_ok() {
-                        d3d11_bound = true;
-                    }
+                if is_d3d_aware
+                    && unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw) }.is_ok()
+                {
+                    d3d11_bound = true;
                 }
 
                 // Configure input media type (HEVC / H264 Annex-B).
@@ -464,7 +680,9 @@ pub(crate) mod win32 {
                 let (out_w, out_h, is_p010, stride) = Self::inspect_current_output_type(&mft)
                     .unwrap_or((width, height, prefer_ten_bit, width));
 
-                self.mft = Some(mft);
+                if let Some(res) = self.scope.get_mut() {
+                    res.mft = Some(mft);
+                }
                 self.active_codec = Some(codec);
                 self.active_width = width;
                 self.active_height = height;
@@ -472,6 +690,7 @@ pub(crate) mod win32 {
                 self.surface_height = out_h.max(height);
                 self.output_is_p010 = is_p010;
                 self.output_stride = stride;
+                self.output_min_buf_size = out_info.cbSize;
                 self.mft_provides_samples = provides;
                 self.d3d11_bound = d3d11_bound;
                 self.is_hw_gpu = d3d11_bound;
@@ -532,27 +751,62 @@ pub(crate) mod win32 {
             Ok((w.max(2), h.max(2), is_p010, default_stride.max(w)))
         }
 
+        fn alloc_mf_sample_buffer(capacity: u32) -> Result<(IMFSample, IMFMediaBuffer)> {
+            let sample = unsafe { MFCreateSample() }?;
+            let buffer = unsafe { MFCreateMemoryBuffer(capacity) }?;
+            unsafe { sample.AddBuffer(&buffer)? };
+            Ok((sample, buffer))
+        }
+
+        fn com_refcount<T: Interface>(obj: &T) -> u32 {
+            unsafe {
+                let vt = obj.assume_vtable::<windows::core::IUnknown>();
+                let raw = obj.as_raw();
+                let _ = (vt.AddRef)(raw);
+                (vt.Release)(raw)
+            }
+        }
+
+        /// Returns `true` only when no external consumer (such as a pipelined DXVA MFT holding
+        /// lookahead frames across `MF_E_TRANSFORM_NEED_MORE_INPUT`) retains a COM reference to
+        /// `sample` (owned solely by our cache -> refcount 1) or `buf` (owned solely by our cache
+        /// plus `sample.AddBuffer` -> refcount 2).
+        fn is_mf_input_exclusive(sample: &IMFSample, buf: &IMFMediaBuffer) -> bool {
+            Self::com_refcount(sample) == 1 && Self::com_refcount(buf) == 2
+        }
+
         fn process_annexb_frame(
             &mut self,
             header: &VideoFrameHeader,
             payload: &[u8],
             t0: Instant,
         ) -> Result<Option<DecodedGpuFrame>> {
-            let mft = self
-                .mft
-                .as_ref()
-                .ok_or_else(|| anyhow!("MF video decoder not initialized"))?
-                .clone();
+            let payload_len = u32::try_from(payload.len())
+                .map_err(|_| anyhow!("Annex-B payload exceeds u32 length"))?;
+            let (mft, sample, buf) = {
+                let res = self
+                    .scope
+                    .get_mut()
+                    .ok_or_else(|| anyhow!("MF video decoder resources released"))?;
+                let mft = res
+                    .mft
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("MF video decoder not initialized"))?
+                    .clone();
+                let (sample, buf) = res.decode_buffers.acquire_input(
+                    payload_len,
+                    Self::is_mf_input_exclusive,
+                    Self::alloc_mf_sample_buffer,
+                )?;
+                (mft, sample.clone(), buf.clone())
+            };
 
-            let sample = unsafe { MFCreateSample() }?;
-            let buf = unsafe { MFCreateMemoryBuffer(payload.len() as u32) }?;
             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
             unsafe {
                 buf.Lock(&mut dst_ptr, None, None)?;
                 std::ptr::copy_nonoverlapping(payload.as_ptr(), dst_ptr, payload.len());
                 buf.Unlock()?;
-                buf.SetCurrentLength(payload.len() as u32)?;
-                sample.AddBuffer(&buf)?;
+                buf.SetCurrentLength(payload_len)?;
                 let pts_100ns = (header.pts_us as i64).saturating_mul(10);
                 let _ = sample.SetSampleTime(pts_100ns);
             }
@@ -601,20 +855,31 @@ pub(crate) mod win32 {
             prefer_ten_bit: bool,
         ) -> Result<Option<IMFSample>> {
             let mut latest: Option<IMFSample> = None;
+            let mut latest_slot: Option<usize> = None;
             for _ in 0..8 {
+                let probe_slot =
+                    PersistentDecodeBuffers::<IMFSample, IMFMediaBuffer>::next_output_slot(
+                        latest_slot,
+                    );
                 let mut out_sample_opt: Option<IMFSample> = if self.mft_provides_samples {
                     None
                 } else {
-                    let info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
-                    let min_size = info.cbSize.max(
+                    let min_size = self.output_min_buf_size.max(
                         self.surface_width
                             .saturating_mul(self.surface_height)
                             .saturating_mul(if self.output_is_p010 { 3 } else { 2 }),
                     );
-                    let s = unsafe { MFCreateSample() }?;
-                    let b = unsafe { MFCreateMemoryBuffer(min_size) }?;
-                    unsafe { s.AddBuffer(&b)? };
-                    Some(s)
+                    let res = self
+                        .scope
+                        .get_mut()
+                        .ok_or_else(|| anyhow!("MF video decoder resources released"))?;
+                    let (sample, buf) = res.decode_buffers.acquire_output(
+                        probe_slot,
+                        min_size,
+                        Self::alloc_mf_sample_buffer,
+                    )?;
+                    unsafe { buf.SetCurrentLength(0)? };
+                    Some(sample.clone())
                 };
 
                 let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
@@ -634,6 +899,9 @@ pub(crate) mod win32 {
                     Ok(()) => {
                         if let Some(s) = produced_sample {
                             latest = Some(s);
+                            if !self.mft_provides_samples {
+                                latest_slot = Some(probe_slot);
+                            }
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
@@ -647,6 +915,7 @@ pub(crate) mod win32 {
                         self.output_is_p010 = is_p010;
                         self.output_stride = stride;
                         let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
+                        self.output_min_buf_size = out_info.cbSize;
                         self.mft_provides_samples = (out_info.dwFlags
                             & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
@@ -688,7 +957,13 @@ pub(crate) mod win32 {
             let w = self.surface_width.max(2) & !1;
             let h = self.surface_height.max(2) & !1;
             let is_p010 = self.output_is_p010;
-            if self.upload_tex.is_none() || self.upload_desc != (w, h, is_p010) {
+            let need_upload_tex = self.scope.get().is_none_or(|r| r.upload_tex.is_none())
+                || self.upload_desc != (w, h, is_p010);
+            if need_upload_tex {
+                let res = self
+                    .scope
+                    .get_mut()
+                    .ok_or_else(|| anyhow!("MF video decoder resources released"))?;
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
@@ -710,35 +985,36 @@ pub(crate) mod win32 {
                 };
                 // Some GPUs disallow DYNAMIC + BIND_DECODER; retry with SHADER_RESOURCE-only if needed.
                 let mut tex_opt: Option<ID3D11Texture2D> = None;
-                if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err()
-                {
+                if unsafe { res.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err() {
                     let mut desc2 = desc;
                     desc2.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                    unsafe {
-                        self.device
-                            .CreateTexture2D(&desc2, None, Some(&mut tex_opt))
-                    }
-                    .context("CreateTexture2D failed for SW NV12 upload")?;
+                    unsafe { res.device.CreateTexture2D(&desc2, None, Some(&mut tex_opt)) }
+                        .context("CreateTexture2D failed for SW NV12 upload")?;
                 }
-                self.upload_tex = tex_opt;
+                res.upload_tex = tex_opt;
                 self.upload_desc = (w, h, is_p010);
             }
 
-            let tex = self
-                .upload_tex
-                .as_ref()
-                .ok_or_else(|| anyhow!("missing SW upload texture"))?
-                .clone();
+            let (tex, context) = {
+                let res = self
+                    .scope
+                    .get()
+                    .ok_or_else(|| anyhow!("MF video decoder resources released"))?;
+                let tex = res
+                    .upload_tex
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing SW upload texture"))?
+                    .clone();
+                (tex, res.context.clone())
+            };
 
             let mut src_ptr: *mut u8 = std::ptr::null_mut();
             let mut cur_len: u32 = 0;
             unsafe { buffer.Lock(&mut src_ptr, None, Some(&mut cur_len)) }?;
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            let map_res = unsafe {
-                self.context
-                    .Map(&tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-            };
+            let map_res =
+                unsafe { context.Map(&tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) };
             if map_res.is_ok() && !mapped.pData.is_null() {
                 let row_bytes = if is_p010 { w * 2 } else { w } as usize;
                 let src_stride = (self.output_stride as usize).max(row_bytes);
@@ -758,26 +1034,13 @@ pub(crate) mod win32 {
                         );
                     }
                 }
-                unsafe { self.context.Unmap(&tex, 0) };
+                unsafe { context.Unmap(&tex, 0) };
             }
             unsafe {
                 let _ = buffer.Unlock();
             }
 
             Ok((tex, 0, false))
-        }
-    }
-
-    impl Drop for MfVideoDecoder {
-        fn drop(&mut self) {
-            self.mft = None;
-            self.upload_tex = None;
-            if self.mf_started {
-                unsafe {
-                    let _ = MFShutdown();
-                }
-                self.mf_started = false;
-            }
         }
     }
 }
@@ -835,5 +1098,211 @@ mod tests {
             gate.evaluate(&hdr(1, 13, false)),
             ContinuityDecision::IgnoreStale
         );
+    }
+
+    #[test]
+    fn mf_video_scope_drops_mft_and_dxgi_manager_strictly_before_mf_shutdown() {
+        use std::sync::{Arc, Mutex};
+
+        struct TaggedDrop(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for TaggedDrop {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+
+        struct FakeVideoResources {
+            _mft: TaggedDrop,
+            _upload_tex: TaggedDrop,
+            _dxgi_manager: TaggedDrop,
+            _context: TaggedDrop,
+            _device: TaggedDrop,
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        {
+            let res = FakeVideoResources {
+                _mft: TaggedDrop("mft", Arc::clone(&events)),
+                _upload_tex: TaggedDrop("upload_tex", Arc::clone(&events)),
+                _dxgi_manager: TaggedDrop("dxgi_manager", Arc::clone(&events)),
+                _context: TaggedDrop("context", Arc::clone(&events)),
+                _device: TaggedDrop("device", Arc::clone(&events)),
+            };
+            let ev_sd = Arc::clone(&events);
+            let mut scope = MfVideoScope::new(res, move || {
+                ev_sd.lock().unwrap().push("mf_shutdown");
+            });
+            assert!(scope.get().is_some());
+            assert!(scope.get_mut().is_some());
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "mft",
+                "upload_tex",
+                "dxgi_manager",
+                "context",
+                "device",
+                "mf_shutdown",
+            ]
+        );
+    }
+
+    #[test]
+    fn persistent_decode_buffers_stay_o1_across_repeated_cycles_and_need_more_input() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct FakeSample(usize);
+        #[derive(Clone)]
+        struct FakeBuffer(Arc<Mutex<Vec<u8>>>);
+
+        let mut pool = PersistentDecodeBuffers::<FakeSample, FakeBuffer>::new();
+        let input_allocs = AtomicUsize::new(0);
+        let output_allocs = AtomicUsize::new(0);
+        let next_id = AtomicUsize::new(1);
+
+        let alloc_input = |cap: u32| -> Result<(FakeSample, FakeBuffer), ()> {
+            input_allocs.fetch_add(1, Ordering::Relaxed);
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            Ok((
+                FakeSample(id),
+                FakeBuffer(Arc::new(Mutex::new(vec![0; cap as usize]))),
+            ))
+        };
+        let alloc_output = |cap: u32| -> Result<(FakeSample, FakeBuffer), ()> {
+            output_allocs.fetch_add(1, Ordering::Relaxed);
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            Ok((
+                FakeSample(id),
+                FakeBuffer(Arc::new(Mutex::new(vec![0; cap as usize]))),
+            ))
+        };
+
+        // 4K P010 output buffer size (~24.9 MB) across 300 decode cycles, each doing:
+        //   iter 0: ProcessOutput -> Ok(()) (writes frame bytes into slot 0)
+        //   iter 1: ProcessOutput -> MF_E_TRANSFORM_NEED_MORE_INPUT (probes slot 1, zeroes it)
+        let p010_4k_bytes: u32 = 3840 * 2160 * 3;
+        for frame_idx in 0u32..300 {
+            let payload_len = if frame_idx % 60 == 0 { 48_000 } else { 12_000 };
+            let (in_s, in_b) = pool
+                .acquire_input(payload_len, |_, _| true, alloc_input)
+                .unwrap();
+            assert_eq!(in_s.0, 1);
+            assert!(in_b.0.lock().unwrap().len() >= payload_len as usize);
+
+            let latest_slot: Option<usize> = None;
+
+            // Iteration 0: produced decoded frame into slot 0.
+            let slot0 =
+                PersistentDecodeBuffers::<FakeSample, FakeBuffer>::next_output_slot(latest_slot);
+            assert_eq!(slot0, 0);
+            let (_, out_b0) = pool
+                .acquire_output(slot0, p010_4k_bytes, alloc_output)
+                .unwrap();
+            out_b0.0.lock().unwrap()[0] = (frame_idx & 0xFF) as u8;
+            let latest_buf = out_b0.clone();
+            let latest_slot = Some(slot0);
+
+            // Iteration 1: probes alternate slot 1 and gets MF_E_TRANSFORM_NEED_MORE_INPUT.
+            let slot1 =
+                PersistentDecodeBuffers::<FakeSample, FakeBuffer>::next_output_slot(latest_slot);
+            assert_eq!(slot1, 1);
+            let (_, out_b1) = pool
+                .acquire_output(slot1, p010_4k_bytes, alloc_output)
+                .unwrap();
+            out_b1.0.lock().unwrap()[0] = 0; // Resetting probe buffer must NOT clobber slot 0!
+
+            assert_eq!(
+                latest_buf.0.lock().unwrap()[0],
+                (frame_idx & 0xFF) as u8,
+                "NEED_MORE_INPUT probe must not clobber produced output sample"
+            );
+        }
+
+        // Steady-state allocations stayed strictly O(1): 1 input + 2 ping-pong outputs across 300 frames!
+        assert_eq!(input_allocs.load(Ordering::Relaxed), 1);
+        assert_eq!(output_allocs.load(Ordering::Relaxed), 2);
+
+        // Larger IDR grows input buffer once and reuses it thereafter.
+        let _ = pool
+            .acquire_input(200_000, |_, _| true, alloc_input)
+            .unwrap();
+        let _ = pool
+            .acquire_input(180_000, |_, _| true, alloc_input)
+            .unwrap();
+        assert_eq!(input_allocs.load(Ordering::Relaxed), 2);
+
+        // Hard reset releases all cached handles.
+        pool.clear();
+        let _ = pool.acquire_input(8_000, |_, _| true, alloc_input).unwrap();
+        assert_eq!(input_allocs.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn persistent_input_pool_never_overwrites_in_flight_mft_sample_and_reuses_released_slots_o1() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct RefSample(Arc<Mutex<Vec<u8>>>);
+        #[derive(Clone)]
+        struct RefBuf(Arc<Mutex<Vec<u8>>>);
+
+        let mut pool = PersistentDecodeBuffers::<RefSample, RefBuf>::new();
+        let allocs = AtomicUsize::new(0);
+        let alloc_fn = |cap: u32| -> Result<(RefSample, RefBuf), ()> {
+            allocs.fetch_add(1, Ordering::Relaxed);
+            let storage = Arc::new(Mutex::new(vec![0u8; cap as usize]));
+            Ok((RefSample(Arc::clone(&storage)), RefBuf(storage)))
+        };
+        // Exclusive iff only cache's sample + buf hold references (strong_count == 2).
+        let is_exclusive = |s: &RefSample, _b: &RefBuf| Arc::strong_count(&s.0) == 2;
+
+        // Frame 0: acquired and retained in-flight by MFT (simulating MF_E_TRANSFORM_NEED_MORE_INPUT).
+        let mft_held_frame0 = {
+            let (s0, b0) = pool.acquire_input(16_000, is_exclusive, alloc_fn).unwrap();
+            b0.0.lock().unwrap()[0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+            s0.clone()
+        };
+        assert_eq!(allocs.load(Ordering::Relaxed), 1);
+
+        // Frame 1 while Frame 0 is STILL in-flight: must allocate slot 1, leaving Frame 0 untouched!
+        let mft_held_frame1 = {
+            let (s1, b1) = pool.acquire_input(16_000, is_exclusive, alloc_fn).unwrap();
+            b1.0.lock().unwrap()[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+            s1.clone()
+        };
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            &mft_held_frame0.0.lock().unwrap()[0..4],
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+            "in-flight Frame 0 bitstream must never be overwritten by Frame 1"
+        );
+
+        // MFT finishes consuming Frame 0 & releases its COM ref; Frame 1 remains in-flight.
+        drop(mft_held_frame0);
+
+        // Frames 2..=100 while Frame 1 stays held: slot 0 is exclusive and reused O(1)!
+        for i in 2u8..=100 {
+            let (_s, b) = pool.acquire_input(16_000, is_exclusive, alloc_fn).unwrap();
+            b.0.lock().unwrap()[0] = i;
+        }
+        assert_eq!(
+            allocs.load(Ordering::Relaxed),
+            2,
+            "released input slot must be reused O(1) without further allocations"
+        );
+        assert_eq!(
+            &mft_held_frame1.0.lock().unwrap()[0..4],
+            &[0x11, 0x22, 0x33, 0x44],
+            "still-in-flight Frame 1 bitstream must remain intact"
+        );
+        drop(mft_held_frame1);
     }
 }

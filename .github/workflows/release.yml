@@ -64,10 +64,12 @@ jobs:
           cargo fmt --manifest-path core/Cargo.toml --all --check
           cargo clippy --manifest-path core/Cargo.toml --workspace --locked --all-targets -- -D warnings
           cargo test --manifest-path core/Cargo.toml --locked --workspace
-          python3 -B scripts/check-version-sync.py --tag "$TAG"
+          cmp -s core/vela-ffi/include/vela_ffi.h macos/Sources/CVelaCore/include/vela_ffi.h
+          python3 -B scripts/check-version-sync.py --strict --tag "$TAG"
+          python3 -B scripts/check-design-tokens.py
           scripts/privacy-scan.sh
           ./scripts/build-rust-macos.sh
-          (cd macos && swift test)
+          (cd macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors)
 
       - name: Prepare release notes and signing mode
         id: meta
@@ -77,14 +79,17 @@ jobs:
           HAS_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
           HAS_PASS: ${{ secrets.APPLE_CERT_PASSWORD != '' }}
           HAS_ID: ${{ secrets.VELA_SIGN_IDENTITY != '' }}
-          HAS_MANIFEST_KEY: ${{ secrets.VELA_MANIFEST_KEY_PEM != '' }}
           HAS_HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
+          DEFAULT_BUILD="$(python3 -c 'import pathlib, re; t = pathlib.Path("scripts/build-macos-app.sh").read_text(encoding="utf-8"); m = re.search(r"VELA_BUILD_NUMBER=\"\$\{VELA_BUILD_NUMBER:-(\d+)\}\"", t); assert m, "VELA_BUILD_NUMBER default not found"; print(m.group(1))')"
+          RUN_NUM="${GITHUB_RUN_NUMBER:-0}"
+          BUILD_NUM=$(( RUN_NUM > DEFAULT_BUILD ? RUN_NUM : DEFAULT_BUILD ))
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUM" >> "$GITHUB_OUTPUT"
           if [[ "$VERSION" == *-* ]]; then
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
           else
@@ -95,7 +100,7 @@ jobs:
           else
             printf 'Vela %s (macOS 15+ Apple Silicon, Windows 10/11 x64 & Android 10+ arm64)\n' "$TAG" > /tmp/vela-notes.txt
           fi
-          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -116,7 +121,6 @@ jobs:
         env:
           CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           CERT_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
-          MANIFEST_KEY_PEM: ${{ secrets.VELA_MANIFEST_KEY_PEM }}
           NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
@@ -125,8 +129,7 @@ jobs:
           KEYCHAIN="$RUNNER_TEMP_CLEAN/vela-signing.keychain-db"
           KC_PASS="$(openssl rand -hex 16)"
           printf '%s' "$CERT_B64" | base64 --decode > "$RUNNER_TEMP_CLEAN/cert.p12"
-          printf '%s\n' "$MANIFEST_KEY_PEM" > "$RUNNER_TEMP_CLEAN/manifest-key.pem"
-          chmod 600 "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem"
+          chmod 600 "$RUNNER_TEMP_CLEAN/cert.p12"
           security create-keychain -p "$KC_PASS" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
@@ -134,7 +137,6 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
           echo "VELA_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
-          echo "VELA_MANIFEST_KEY=$RUNNER_TEMP_CLEAN/manifest-key.pem" >> "$GITHUB_ENV"
           if [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ] && [ -n "$NOTARY_KEY_P8" ]; then
             printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP_CLEAN/notary.p8"
             chmod 600 "$RUNNER_TEMP_CLEAN/notary.p8"
@@ -149,6 +151,7 @@ jobs:
       - name: Package macOS release artifacts
         env:
           VELA_VERSION: ${{ steps.meta.outputs.version }}
+          VELA_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           VELA_SIGN_IDENTITY: ${{ secrets.VELA_SIGN_IDENTITY }}
         run: |
           if [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
@@ -164,7 +167,7 @@ jobs:
         run: |
           RUNNER_TEMP_CLEAN="${RUNNER_TEMP:-/tmp}"
           security delete-keychain "$RUNNER_TEMP_CLEAN/vela-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem" "$RUNNER_TEMP_CLEAN/notary.p8"
+          rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/notary.p8"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -238,8 +241,12 @@ jobs:
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
-          python3 -B scripts/check-version-sync.py --tag "$TAG"
+          python3 -B scripts/check-version-sync.py --strict --tag "$TAG"
+          DEFAULT_VC="$(python3 -c 'import pathlib, re; t = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8"); m = re.search(r"\bversionCode\s*=\s*(\d+)", t); assert m, "versionCode not found"; print(m.group(1))')"
+          RUN_NUM="${GITHUB_RUN_NUMBER:-0}"
+          VC=$(( RUN_NUM > DEFAULT_VC ? RUN_NUM : DEFAULT_VC ))
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VC" >> "$GITHUB_OUTPUT"
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/vela-notes.txt
           else
@@ -264,6 +271,7 @@ jobs:
       - name: Build Rust JNI, run unit tests, and package Android APK
         env:
           VELA_VERSION: ${{ steps.android_meta.outputs.version }}
+          VELA_VERSION_CODE: ${{ steps.android_meta.outputs.version_code }}
           VELA_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           VELA_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           VELA_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -377,14 +385,18 @@ jobs:
             throw "Expected installer not produced: $installerPath"
           }
 
-          # 3. Generate vela-update-windows.json with SHA-256
+          # 3. Generate vela-update-windows.json with SHA-256 and monotonic build number
+          $gradleText = Get-Content -Raw -Path "android/app/build.gradle.kts"
+          $defaultBuild = if ($gradleText -match '\bversionCode\s*=\s*(\d+)') { [int]$Matches[1] } else { 8 }
+          $runNum = if ($env:GITHUB_RUN_NUMBER) { [int]$env:GITHUB_RUN_NUMBER } else { 0 }
+          $buildNum = [string]([Math]::Max($defaultBuild, $runNum))
           $sha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $sizeBytes = (Get-Item $installerPath).Length
           $repo = $env:GITHUB_REPOSITORY
           $downloadUrl = "https://github.com/$repo/releases/download/$tag/$installerName"
           $manifest = [ordered]@{
             version = $version
-            build = $env:GITHUB_RUN_NUMBER
+            build = $buildNum
             url = $downloadUrl
             sha256 = $sha256
             size = $sizeBytes
@@ -414,6 +426,15 @@ jobs:
     needs: [build-macos, build-android, build-windows]
     if: ${{ always() && !cancelled() && needs.build-macos.result == 'success' && needs.build-android.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
     steps:
+      - name: Verify required Ed25519 update signing secret
+        env:
+          VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
+        run: |
+          if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
+            echo "::error::VELA_UPDATE_SIGNING_KEY_PEM is required to sign detached .sig update manifests; refusing to publish unsigned update feeds." >&2
+            exit 1
+          fi
+
       - name: Checkout repository for update-feed publisher
         uses: actions/checkout@v4
         with:
@@ -442,7 +463,12 @@ jobs:
       - name: Assemble, sign manifests (Ed25519), and verify combined release assets
         env:
           VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
+          WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
         run: |
+          if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
+            echo "::error::VELA_UPDATE_SIGNING_KEY_PEM is required to sign detached .sig update manifests." >&2
+            exit 1
+          fi
           rm -rf release-assets
           mkdir -p release-assets
           for dir in stage/macos stage/android stage/windows; do
@@ -459,21 +485,24 @@ jobs:
             done
           done
 
-          if [ -n "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
-            SIGN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
-            trap 'rm -rf "$SIGN_DIR"' EXIT
-            KEY_FILE="$SIGN_DIR/update-signing-key.pem"
-            install -m 600 /dev/null "$KEY_FILE"
-            printf '%s\n' "$VELA_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
-            python3 -B repo/scripts/publish-update-feed.py sign-assets \
-              --assets-dir release-assets \
-              --key-file "$KEY_FILE" \
-              --expected-pubkey-hex "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002"
-            rm -rf "$SIGN_DIR"
-            trap - EXIT
+          if [ "$WINDOWS_INCLUDED" = "true" ]; then
+            ACTIVE_PLATFORMS="macos,windows,android"
           else
-            echo "::notice::VELA_UPDATE_SIGNING_KEY_PEM is not set; skipping detached .sig manifest signing."
+            ACTIVE_PLATFORMS="macos,android"
           fi
+
+          SIGN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
+          trap 'rm -rf "$SIGN_DIR"' EXIT
+          KEY_FILE="$SIGN_DIR/update-signing-key.pem"
+          install -m 600 /dev/null "$KEY_FILE"
+          printf '%s\n' "$VELA_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
+          python3 -B repo/scripts/publish-update-feed.py sign-assets \
+            --assets-dir release-assets \
+            --key-file "$KEY_FILE" \
+            --platforms "$ACTIVE_PLATFORMS" \
+            --expected-pubkey-hex "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002"
+          rm -rf "$SIGN_DIR"
+          trap - EXIT
 
           (
             cd release-assets
@@ -550,15 +579,20 @@ jobs:
           fi
 
       - name: Publish signed update-feed branch and purge jsDelivr CDN
-        if: ${{ needs.build-windows.result == 'success' }}
         env:
           VELA_UPDATE_SIGNING_KEY_PEM: ${{ secrets.VELA_UPDATE_SIGNING_KEY_PEM }}
           TAG: ${{ needs.build-macos.outputs.tag }}
           VERSION: ${{ needs.build-macos.outputs.version }}
+          WINDOWS_INCLUDED: ${{ needs.build-windows.result == 'success' }}
         run: |
           if [ -z "${VELA_UPDATE_SIGNING_KEY_PEM:-}" ]; then
-            echo "::notice::VELA_UPDATE_SIGNING_KEY_PEM is not set; skipping update-feed branch publish."
-            exit 0
+            echo "::error::VELA_UPDATE_SIGNING_KEY_PEM is required to publish the signed update-feed branch." >&2
+            exit 1
+          fi
+          if [ "$WINDOWS_INCLUDED" = "true" ]; then
+            ACTIVE_PLATFORMS="macos,windows,android"
+          else
+            ACTIVE_PLATFORMS="macos,android"
           fi
           WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vela-update-sign.XXXXXXXX")"
           trap 'rm -rf "$WORK_DIR"' EXIT
@@ -580,6 +614,7 @@ jobs:
             --output-dir "$WORK_DIR/new-feed" \
             --key-file "$KEY_FILE" \
             --version "$VERSION" \
+            --platforms "$ACTIVE_PLATFORMS" \
             --expected-pubkey-hex "08c28947ff13c66ff4e6b6569df6786edb7ce1e1d435783c995aaf81607a8002" \
             "${EXISTING_ARGS[@]}"
 

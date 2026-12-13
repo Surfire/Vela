@@ -4,6 +4,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import IOKit.pwr_mgt
+import os
 import UserNotifications
 
 /// Lightweight snapshot of a layer-0 on-screen macOS window used by pure auto-follow filtering.
@@ -40,9 +41,27 @@ public final class HostSessionController: @unchecked Sendable {
     public static let autoFollowMinWindowWidth: CGFloat = WindowOrchestrator.autoFollowMinWindowWidth
     public static let autoFollowMinWindowHeight: CGFloat = WindowOrchestrator.autoFollowMinWindowHeight
     public static let unlockDisplayAwakeDurationSec: TimeInterval = 30.0
+    public static let maxFileTransferBytes: UInt64 = 512 * 1024 * 1024 // 512 MiB hard ceiling
+    public static let droppedVideoKeyframeCooldownSec: TimeInterval = 0.25
+
+    private struct EffectiveCaptureStreamConfig: Equatable {
+        let displayID: CGDirectDisplayID
+        let width: UInt16
+        let height: UInt16
+        let codec: VelaVideoCodec
+        let fps: Int
+        let colorMode: VelaVideoColorMode
+        let hideCursor: Bool
+    }
+
+    fileprivate final class CallbackBox: @unchecked Sendable {
+        weak var owner: HostSessionController?
+        init(_ owner: HostSessionController) { self.owner = owner }
+    }
 
     private let serverHandleLock = NSLock()
     private var serverHandle: OpaquePointer?
+    private var callbackBoxPtr: UnsafeMutableRawPointer?
     public let displayManager = VirtualDisplayManager()
     public let inputEngine = InputAndAXEngine()
     public let p2pBridge = VelaP2PBridge()
@@ -91,7 +110,15 @@ public final class HostSessionController: @unchecked Sendable {
     private var warmPauseTeardownItem: DispatchWorkItem?
     private var requestedVirtualSpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation) = (1920, 1080, 2, .landscape)
     private var activeStreamTarget: (displayID: CGDirectDisplayID, width: UInt16, height: UInt16, codec: VelaVideoCodec)?
+    private var activeDisplayScale: UInt8 = 2
+    private var activeDisplayOrientation: VelaOrientation = .landscape
+    private var lastStartedCaptureConfig: EffectiveCaptureStreamConfig?
     private var pendingLockedDisplaySpec: (width: UInt16, height: UInt16, scale: UInt8, orientation: VelaOrientation, codec: VelaVideoCodec)?
+    private let sendVideoDropKeyframeLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    internal var fileSha256ProviderForTest: (@Sendable (URL) throws -> String)?
+    internal var onCaptureStartInvokedForTest: (@Sendable (Int) -> Void)?
+    internal var onControlSentForTest: (@Sendable (Data) -> Void)?
+    private var captureStartInvocationCount: Int = 0
     private var cachedScreenSharingAvailable: Bool = true
     private var lastLeftDownPoint: CGPoint?
     private var pendingWindowReturnItem: DispatchWorkItem?
@@ -226,18 +253,69 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     deinit {
-        if serverHandleLock.withLock({ serverHandle != nil }) {
-            stop()
-        } else {
-            releaseUnlockDisplayAwakeAssertion()
-            autoFollowWorkItem?.cancel()
-            removeAppActivationObserver()
-            removeScreenLockObservers()
-            removeScreenParamsObserver()
+        // NEVER call `stop()` or form `[weak self]` inside `deinit` (forming a weak reference
+        // during deallocation triggers a fatal Swift runtime trap). Tear down owned handles,
+        // timers, observers, capture, display, and CallbackBox directly using owned values.
+        let idToRelease: IOPMAssertionID = unlockAssertionLock.withLock {
+            unlockDisplayAssertionTimer?.cancel()
+            unlockDisplayAssertionTimer = nil
+            let id = unlockDisplayAssertionID
+            unlockDisplayAssertionID = 0
+            return id
+        }
+        if idToRelease != 0 {
+            IOPMAssertionRelease(idToRelease)
+        }
+        autoFollowWorkItem?.cancel()
+        pendingWindowReturnItem?.cancel()
+        warmPauseTeardownItem?.cancel()
+        usbAdbWatcher.stop()
+        cursorTracker.stop()
+        clipboardSync?.stopMonitoring()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = appActivationObserver { wsCenter.removeObserver(obs) }
+        if let obs = appLaunchObserver { wsCenter.removeObserver(obs) }
+        let dnc = DistributedNotificationCenter.default()
+        if let obs = screenLockedObserver { dnc.removeObserver(obs) }
+        if let obs = screenUnlockedObserver { dnc.removeObserver(obs) }
+        if let obs = screenParamsObserver { NotificationCenter.default.removeObserver(obs) }
+
+        if let pipe = capturePipeline {
+            let stopTask = pipe.enqueueStop()
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                await stopTask.value
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.0)
+        }
+        inputEngine.returnAllPulledWindows(synchronous: true)
+        displayManager.teardownNow()
+        workspaceProfileStore.flush()
+
+        let (handleToStop, boxPtrToRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
+            let h = serverHandle
+            let p = callbackBoxPtr
+            serverHandle = nil
+            callbackBoxPtr = nil
+            return (h, p)
+        }
+        if DispatchQueue.getSpecific(key: Self.fastControlQueueKey) == nil {
+            fastControlQueue.sync {}
+        }
+        if DispatchQueue.getSpecific(key: Self.inputFastQueueKey) == nil {
+            inputFastQueue.sync {}
+        }
+        if let h = handleToStop {
+            vela_server_stop(h)
+        }
+        if let ptr = boxPtrToRelease {
+            Unmanaged<CallbackBox>.fromOpaque(ptr).release()
         }
     }
 
-    private func currentServerHandle() -> OpaquePointer? {
+    internal func currentServerHandle() -> OpaquePointer? {
         serverHandleLock.withLock { serverHandle }
     }
 
@@ -301,7 +379,13 @@ public final class HostSessionController: @unchecked Sendable {
         enableP2P: Bool = true,
         customRelayURL: String = ""
     ) -> (port: UInt16, fingerprint: String)? {
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        // Always stop any existing server handle before starting a replacement so prior handles
+        // and callback boxes can never leak.
+        if serverHandleLock.withLock({ serverHandle != nil }) {
+            stop()
+        }
+        let box = CallbackBox(self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
         let config = VelaServerStartConfig(
             bindAddr: bindAddr,
             certDir: certDir,
@@ -311,13 +395,23 @@ public final class HostSessionController: @unchecked Sendable {
         guard let handle = p2pBridge.startServerEx(
             config: config,
             callback: hostEventTrampoline,
-            userdata: selfPtr
+            userdata: boxPtr
         ) else {
+            Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
             VelaDiagnosticLog.log("host", level: "ERROR", "Host server failed to start (bindAddr=\(bindAddr), enableP2P=\(enableP2P))")
             return nil
         }
-        serverHandleLock.withLock {
+        let displaced: (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
+            let old = (self.serverHandle, self.callbackBoxPtr)
             self.serverHandle = handle
+            self.callbackBoxPtr = boxPtr
+            return old
+        }
+        if let oldHandle = displaced.0 {
+            vela_server_stop(oldHandle)
+        }
+        if let oldBoxPtr = displaced.1 {
+            Unmanaged<CallbackBox>.fromOpaque(oldBoxPtr).release()
         }
         let initialToken = Self.readPairingToken(handle: handle)
         statusLock.withLock { _pairingToken = initialToken }
@@ -389,7 +483,15 @@ public final class HostSessionController: @unchecked Sendable {
                         userInfo: [NSLocalizedDescriptionKey: "无法发送空文件"]
                     )
                 }
-                let sha256Hex = try VelaUpdater.sha256Hex(of: url)
+                guard sizeBytes <= Self.maxFileTransferBytes else {
+                    throw NSError(
+                        domain: "VelaFileTransfer",
+                        code: 4,
+                        userInfo: [NSLocalizedDescriptionKey: "文件超过 512 MiB 传输上限"]
+                    )
+                }
+                let sha256Provider = self.fileSha256ProviderForTest ?? VelaUpdater.sha256Hex(of:)
+                let sha256Hex = try sha256Provider(url)
                 let safeFilename = ProtocolCodec.sanitizeFilename(url.lastPathComponent)
 
                 self.workQueue.async { [weak self] in
@@ -526,10 +628,12 @@ public final class HostSessionController: @unchecked Sendable {
         displayManager.teardownNow()
         updateCachedDisplayBounds()
         workspaceProfileStore.flush()
-        let handleToStop: OpaquePointer? = serverHandleLock.withLock {
+        let (handleToStop, boxPtrToRelease): (OpaquePointer?, UnsafeMutableRawPointer?) = serverHandleLock.withLock {
             let h = serverHandle
+            let p = callbackBoxPtr
             serverHandle = nil
-            return h
+            callbackBoxPtr = nil
+            return (h, p)
         }
         // Drain in-flight hot-path Ping/ABR/FastInput closures AFTER clearing `serverHandle = nil`
         // so no concurrent FFI send can race `vela_server_stop(h)`.
@@ -541,6 +645,9 @@ public final class HostSessionController: @unchecked Sendable {
         }
         if let h = handleToStop {
             vela_server_stop(h)
+        }
+        if let ptr = boxPtrToRelease {
+            Unmanaged<CallbackBox>.fromOpaque(ptr).release()
         }
     }
 
@@ -637,11 +744,16 @@ public final class HostSessionController: @unchecked Sendable {
                 self.restoredSavedWorkspaceProfile = false
                 self.activeDisplayTargetId = "virtual"
                 self.activeDisplayID = CGMainDisplayID()
+                self.activeStreamTarget = nil
+                self.lastStartedCaptureConfig = nil
                 self.isVideoStreamPaused = false
                 self.cancelWarmPauseTeardown()
+                self.sendVideoDropKeyframeLock.withLock { $0 = 0 }
                 self.windowOrchestrator.resetSessionState(clearIconCache: true)
                 self.clientMicReceiver.reset()
                 self.cursorTracker.stop()
+                self.capturePipeline?.resetAbrTarget()
+                self.capturePipeline?.setWarmPaused(false)
                 self.capturePipeline?.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps
                 self.capturePipeline?.setAudioEnabled(true)
                 self.clipboardSync?.startMonitoring()
@@ -653,10 +765,12 @@ public final class HostSessionController: @unchecked Sendable {
                 self.explicitDisconnectReceived = false
                 self.isClientConnected = false
                 self.activeStreamTarget = nil
+                self.lastStartedCaptureConfig = nil
                 self.activeDisplayTargetId = "virtual"
                 self.activeDisplayID = CGMainDisplayID()
                 self.isVideoStreamPaused = false
                 self.cancelWarmPauseTeardown()
+                self.sendVideoDropKeyframeLock.withLock { $0 = 0 }
                 self.autoFollowWorkItem?.cancel()
                 self.autoFollowWorkItem = nil
                 self.currentClientDeviceKey = nil
@@ -670,13 +784,14 @@ public final class HostSessionController: @unchecked Sendable {
                 self.clipboardSync?.stopMonitoring()
                 self.inputEngine.resetPressedButtons()
                 self.onStatusChange?(nil)
+                self.capturePipeline?.resetAbrTarget()
                 _ = self.capturePipeline?.enqueueStop()
                 let shouldAutoReturn = self.autoReturnPulledWindows
                 if wasExplicit {
                     VelaDiagnosticLog.log("session", "Client cleanly disconnected: \(remote); tearing down virtual display")
                     if shouldAutoReturn {
                         print("[vela-host] Client cleanly disconnected: \(remote) (returning pulled windows & tearing down virtual display immediately)")
-                        self.inputEngine.returnAllPulledWindows()
+                        self.inputEngine.returnAllPulledWindows(synchronous: true)
                     } else {
                         print("[vela-host] Client cleanly disconnected: \(remote) (tearing down virtual display immediately)")
                     }
@@ -696,10 +811,15 @@ public final class HostSessionController: @unchecked Sendable {
                     } else {
                         print("[vela-host] Client disconnected unexpectedly: \(remote) (tearing down virtual display in 20s unless reconnected)")
                     }
-                    self.displayManager.scheduleLazyTeardown(afterSeconds: 20) { [weak self] in
-                        self?.inputEngine.returnAllPulledWindows()
-                        self?.updateCachedDisplayBounds()
-                    }
+                    self.displayManager.scheduleLazyTeardown(
+                        afterSeconds: 20,
+                        beforeTeardown: { [weak self] in
+                            self?.inputEngine.returnAllPulledWindows(synchronous: true)
+                        },
+                        afterTeardown: { [weak self] in
+                            self?.updateCachedDisplayBounds()
+                        }
+                    )
                 }
 
             case UInt32(VELA_EVENT_FILE_RECEIVED):
@@ -788,13 +908,30 @@ public final class HostSessionController: @unchecked Sendable {
                     self?.baselineKnownWindowsIfRemoteWasIdle()
                 }
             }
-            let ok = inputEngine.handlePointerButton(
+            let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+            let dispatchOutcome = inputEngine.dispatchPointerButton(
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: bounds, forceBorrow: false
+                displayBounds: bounds, forceBorrow: false,
+                onAsyncSemanticResult: { [weak self] succeeded in
+                    guard let self else { return }
+                    if succeeded {
+                        self.workQueue.async { [weak self] in
+                            self?.recordRemoteInput(scheduleAutoFollow: true)
+                        }
+                    } else if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                        xNorm: targetNorm.xNorm,
+                        yNorm: targetNorm.yNorm
+                    ) {
+                        self.sendControl(notice)
+                    }
+                }
             )
-            if !ok {
+            switch dispatchOutcome {
+            case .deferredSemanticPress:
+                lastLeftDownPoint = nil
+            case .rejectedByActiveHid:
                 if down {
-                    let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
                     if let notice = ProtocolCodec.focusRequiredNotice(
                         reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
                         xNorm: targetNorm.xNorm,
@@ -805,7 +942,7 @@ public final class HostSessionController: @unchecked Sendable {
                 } else if !down && btn == .left {
                     lastLeftDownPoint = nil
                 }
-            } else {
+            case .handled:
                 let pt = useCur
                     ? inputEngine.currentVirtualCursorPoint(in: bounds)
                     : inputEngine.mapNormalized(x, y, in: bounds)
@@ -887,6 +1024,41 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    /// Returns the wire `color_primaries` and `color_transfer` metadata matching `CapturePipeline`'s
+    /// active ScreenCaptureKit & VideoToolbox color configuration (`display_p3`/`srgb` for HEVC wide-gamut
+    /// 10-bit / 4:4:4 modes; `bt709`/`bt709` for SDR 8-bit 4:2:0 or H.264).
+    internal func resolvedColorSpaceMetadata(
+        colorMode: VelaVideoColorMode? = nil,
+        codec: VelaVideoCodec? = nil
+    ) -> (primaries: String, transfer: String) {
+        let mode = colorMode ?? resolvedVideoColorMode()
+        let activeCodec = codec ?? currentCodec
+        let isWideGamut = (activeCodec == .hevc) && (mode == .hdr10Bit420 || mode == .chroma444)
+        if isWideGamut {
+            return ("display_p3", "srgb")
+        }
+        return ("bt709", "bt709")
+    }
+
+    private func emitDisplayChanged(
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation
+    ) {
+        let color = resolvedColorSpaceMetadata()
+        if let changed = ProtocolCodec.displayChanged(
+            width: width,
+            height: height,
+            scale: scale,
+            orientation: orientation,
+            colorPrimaries: color.primaries,
+            colorTransfer: color.transfer
+        ) {
+            sendControl(changed)
+        }
+    }
+
     private func syncCursorTrackerState() {
         if isClientConnected && clientSupportsCursor && !isVideoStreamPaused && !Self.isScreenLocked() {
             cursorTracker.start(
@@ -903,7 +1075,7 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
-    private func startActiveCaptureStream(preferHotSwitch: Bool = false) {
+    private func startActiveCaptureStream(forceRestart: Bool = false, preferHotSwitch: Bool = false) {
         guard !isVideoStreamPaused, let target = activeStreamTarget else { return }
         let fps = Int(targetRefreshHz)
         let colorMode = resolvedVideoColorMode()
@@ -912,6 +1084,35 @@ public final class HostSessionController: @unchecked Sendable {
         capturePipeline?.dynamicMaxBitrateKbps = maxKbps
         _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: fps), maxBitrateKbps: maxKbps)
         syncCursorTrackerState()
+        let desiredConfig = EffectiveCaptureStreamConfig(
+            displayID: target.displayID,
+            width: target.width,
+            height: target.height,
+            codec: target.codec,
+            fps: fps,
+            colorMode: colorMode,
+            hideCursor: hideCursor
+        )
+        if !forceRestart,
+           !preferHotSwitch,
+           !isCaptureWarmPaused,
+           lastStartedCaptureConfig == desiredConfig,
+           capturePipeline?.hasActiveOrPendingCapture(
+               displayID: target.displayID,
+               width: target.width,
+               height: target.height,
+               codec: target.codec,
+               targetFps: fps,
+               colorMode: colorMode,
+               hideCursor: hideCursor
+           ) == true
+        {
+            return
+        }
+        lastStartedCaptureConfig = desiredConfig
+        captureStartInvocationCount += 1
+        onCaptureStartInvokedForTest?(captureStartInvocationCount)
+
         let startTask: Task<Bool, Error>?
         if preferHotSwitch {
             startTask = capturePipeline?.enqueueSwitchDisplay(
@@ -935,14 +1136,24 @@ public final class HostSessionController: @unchecked Sendable {
             )
         }
         guard let startTask else { return }
-        Task {
+        let startedConfig = desiredConfig
+        Task { [weak self] in
             do {
                 let started = try await startTask.value
                 if started {
                     print("[vela-host] Streaming display \(target.displayID) at \(target.width)x\(target.height) \(fps)Hz (\(target.codec.rawValue), mode=\(colorMode.rawValue), hideCursor=\(hideCursor))")
                     VelaDiagnosticLog.log("capture", "Stream active displayID=\(target.displayID) \(target.width)x\(target.height) \(fps)Hz codec=\(target.codec.rawValue) mode=\(colorMode.rawValue) hotSwitch=\(preferHotSwitch)")
+                } else {
+                    self?.workQueue.async { [weak self] in
+                        guard let self, self.lastStartedCaptureConfig == startedConfig else { return }
+                        self.lastStartedCaptureConfig = nil
+                    }
                 }
             } catch {
+                self?.workQueue.async { [weak self] in
+                    guard let self, self.lastStartedCaptureConfig == startedConfig else { return }
+                    self.lastStartedCaptureConfig = nil
+                }
                 print("[vela-host] Failed to start capture (grant Screen Recording permission): \(error)")
                 let nsErr = error as NSError
                 VelaDiagnosticLog.log("capture", level: "ERROR", "Failed to start capture displayID=\(target.displayID) domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription)")
@@ -953,7 +1164,7 @@ public final class HostSessionController: @unchecked Sendable {
                         xNorm: -1.0,
                         yNorm: -1.0
                     ) {
-                        self.sendControl(notice)
+                        self?.sendControl(notice)
                     }
                 }
             }
@@ -962,7 +1173,7 @@ public final class HostSessionController: @unchecked Sendable {
 
     private func handleControl(_ msg: IncomingControl) {
         switch msg {
-        case let .hello(clientName, w, h, scale, ori, preferCodec):
+        case let .hello(clientName, w, h, scale, ori, preferCodec, _, clientId):
             print("[vela-host] Hello from \(clientName): \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             VelaDiagnosticLog.log("session", "Hello: \(w)x\(h) @\(scale)x \(ori.rawValue) codec=\(preferCodec.rawValue)")
             let trimmedClientName = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -978,8 +1189,11 @@ public final class HostSessionController: @unchecked Sendable {
             self.autoFollowWorkItem = nil
             self.windowOrchestrator.resetSessionState(clearIconCache: true)
 
-            // Restore per-device adaptive workspace profile if previously saved for this client.
-            let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(clientName)
+            // Restore per-device adaptive workspace profile keyed by stable `clientId` (falling back
+            // cleanly to `clientName` when legacy clients omit `client_id`).
+            let trimmedClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawDeviceIdentity = trimmedClientId.isEmpty ? clientName : trimmedClientId
+            let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(rawDeviceIdentity)
             self.currentClientDeviceKey = deviceKey
             let effectiveScale: UInt8
             let preferredTarget: String
@@ -1005,6 +1219,7 @@ public final class HostSessionController: @unchecked Sendable {
             }
             self.requestedVirtualSpec = (w, h, effectiveScale, ori)
             self.isVideoStreamPaused = false
+            self.capturePipeline?.setWarmPaused(false)
             self.cancelWarmPauseTeardown()
 
             // FAST PATH: If Mac is currently locked, notify Android IMMEDIATELY (<5ms) BEFORE
@@ -1090,6 +1305,14 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
             self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, preferCodec)
+            self.activeDisplayScale = activated.scale
+            self.activeDisplayOrientation = activated.orientation
+            emitDisplayChanged(
+                width: activated.streamWidth,
+                height: activated.streamHeight,
+                scale: activated.scale,
+                orientation: activated.orientation
+            )
 
             // Start ScreenCaptureKit + VideoToolbox pipeline immediately before window icon extraction
             startActiveCaptureStream()
@@ -1103,6 +1326,14 @@ public final class HostSessionController: @unchecked Sendable {
 
         case let .setOrientation(ori, w, h, scale):
             self.requestedVirtualSpec = (w, h, scale, ori)
+            if let deviceKey = currentClientDeviceKey {
+                workspaceProfileStore.saveProfile(forClient: deviceKey, preferredScale: scale)
+            }
+            if let pending = self.pendingLockedDisplaySpec {
+                self.pendingLockedDisplaySpec = (w, h, scale, ori, pending.codec)
+                print("[vela-host] Updated pending locked display spec -> \(ori.rawValue) (\(w)x\(h) @\(scale)x)")
+                return
+            }
             guard activeDisplayTargetId == "virtual" else {
                 // Never mutate physical monitor resolution/scale or spawn CGVirtualDisplay while
                 // streaming a physical monitor.
@@ -1125,15 +1356,16 @@ public final class HostSessionController: @unchecked Sendable {
             let bounds = displayManager.currentBounds
             updateCachedDisplayBounds(bounds)
             inputEngine.refitPulledWindows(to: bounds)
-            if let changed = ProtocolCodec.displayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori) {
-                sendControl(changed)
-                VelaDiagnosticLog.log("display", "DisplayChanged displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(ori.rawValue)")
-            }
+            self.activeDisplayScale = vd.3
+            self.activeDisplayOrientation = ori
+            emitDisplayChanged(width: vd.1, height: vd.2, scale: vd.3, orientation: ori)
+            VelaDiagnosticLog.log("display", "DisplayChanged displayID=\(vd.0) \(vd.1)x\(vd.2) @\(vd.3)x \(ori.rawValue)")
             let codec = self.currentCodec
             self.activeStreamTarget = (vd.0, vd.1, vd.2, codec)
             emitHostDisplaysUpdate()
             if isCaptureWarmPaused {
                 cancelWarmPauseTeardown()
+                lastStartedCaptureConfig = nil
                 _ = capturePipeline?.enqueueStop()
             }
             startActiveCaptureStream()
@@ -1166,13 +1398,30 @@ public final class HostSessionController: @unchecked Sendable {
             if down {
                 baselineKnownWindowsIfRemoteWasIdle()
             }
-            let ok = inputEngine.handlePointerButton(
+            let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
+            let dispatchOutcome = inputEngine.dispatchPointerButton(
                 xNorm: x, yNorm: y, button: btn, down: down, useCurrentPos: useCur,
-                displayBounds: bounds, forceBorrow: false
+                displayBounds: bounds, forceBorrow: false,
+                onAsyncSemanticResult: { [weak self] succeeded in
+                    guard let self else { return }
+                    if succeeded {
+                        self.workQueue.async { [weak self] in
+                            self?.recordRemoteInput(scheduleAutoFollow: true)
+                        }
+                    } else if let notice = ProtocolCodec.focusRequiredNotice(
+                        reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
+                        xNorm: targetNorm.xNorm,
+                        yNorm: targetNorm.yNorm
+                    ) {
+                        self.sendControl(notice)
+                    }
+                }
             )
-            if !ok {
+            switch dispatchOutcome {
+            case .deferredSemanticPress:
+                lastLeftDownPoint = nil
+            case .rejectedByActiveHid:
                 if down {
-                    let targetNorm = useCur ? inputEngine.currentVirtualCursorNormalized(in: bounds) : (xNorm: x, yNorm: y)
                     if let notice = ProtocolCodec.focusRequiredNotice(
                         reason: "Mac 物理键鼠活跃中，点此临时借用焦点",
                         xNorm: targetNorm.xNorm,
@@ -1184,7 +1433,7 @@ public final class HostSessionController: @unchecked Sendable {
                     // Suppress recordRemoteInput & scheduleEditableFocusProbe on mouse-up when mouse-down was rejected.
                     lastLeftDownPoint = nil
                 }
-            } else {
+            case .handled:
                 recordRemoteInput(scheduleAutoFollow: !down)
                 if btn == .left {
                     let pt = useCur
@@ -1253,12 +1502,15 @@ public final class HostSessionController: @unchecked Sendable {
         case let .semanticTap(x, y):
             baselineKnownWindowsIfRemoteWasIdle()
             let pt = inputEngine.mapNormalized(x, y, in: snapshotDisplayBounds())
-            if !inputEngine.trySemanticPressSync(at: pt) {
-                if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
-                    sendControl(notice)
+            inputEngine.trySemanticPressAsync(at: pt) { [weak self] succeeded in
+                guard let self else { return }
+                if succeeded {
+                    self.workQueue.async { [weak self] in
+                        self?.recordRemoteInput(scheduleAutoFollow: true)
+                    }
+                } else if let notice = ProtocolCodec.focusRequiredNotice(reason: "该控件不支持纯后台语义点击，可点击借用焦点", xNorm: x, yNorm: y) {
+                    self.sendControl(notice)
                 }
-            } else {
-                recordRemoteInput(scheduleAutoFollow: true)
             }
 
         case .windowListRequest:
@@ -1368,7 +1620,8 @@ public final class HostSessionController: @unchecked Sendable {
             if let accept = ProtocolCodec.fileResponse(transferId: transferId, accepted: true, reason: "") {
                 sendControl(accept)
             }
-            print("[vela-file] Accepted FileOffer #\(transferId): \(safeName) (\(sizeBytes) bytes) -> \(downloadDir)")
+            let dirName = URL(fileURLWithPath: downloadDir).lastPathComponent
+            print("[vela-file] Accepted FileOffer #\(transferId): \(safeName) (\(sizeBytes) bytes) -> \(dirName)")
 
         case let .fileResponse(transferId, accepted, reason):
             if accepted {
@@ -1391,14 +1644,14 @@ public final class HostSessionController: @unchecked Sendable {
             }
 
         case let .fileProgress(transferId, bytesDone, totalBytes, done, error):
-            if done {
-                if !error.isEmpty {
-                    let incoming = incomingFiles.removeValue(forKey: transferId)
-                    let outgoing = outgoingFiles.removeValue(forKey: transferId)
-                    let displayName = incoming?.filename ?? outgoing?.lastPathComponent ?? "文件 #\(transferId)"
-                    print("[vela-file] File transfer #\(transferId) failed: \(displayName) error=\(error)")
-                    onFileTransferNotice?("文件传输失败：\(error)")
-                } else if let outgoing = outgoingFiles.removeValue(forKey: transferId) {
+            if !error.isEmpty {
+                let incoming = incomingFiles.removeValue(forKey: transferId)
+                let outgoing = outgoingFiles.removeValue(forKey: transferId)
+                let displayName = incoming?.filename ?? outgoing?.lastPathComponent ?? "文件 #\(transferId)"
+                print("[vela-file] File transfer #\(transferId) failed: \(displayName) error=\(error)")
+                onFileTransferNotice?("文件传输失败：\(error)")
+            } else if done {
+                if let outgoing = outgoingFiles.removeValue(forKey: transferId) {
                     let displayName = outgoing.lastPathComponent
                     print("[vela-file] Outgoing file transfer #\(transferId) completed: \(displayName) (\(bytesDone)/\(totalBytes) bytes)")
                     onFileTransferNotice?("文件已发送：\(displayName)")
@@ -1407,6 +1660,10 @@ public final class HostSessionController: @unchecked Sendable {
                     // `VELA_EVENT_FILE_RECEIVED` event to verify SHA-256 and atomically rename the `.part` file.
                     print("[vela-file] Peer reported upload complete for #\(transferId) (\(incoming.filename), \(bytesDone)/\(totalBytes) bytes); awaiting local hash verification")
                 }
+            } else if let outgoing = outgoingFiles[transferId] {
+                print("[vela-file] Outgoing file transfer #\(transferId) progress: \(outgoing.lastPathComponent) (\(bytesDone)/\(totalBytes) bytes)")
+            } else if let incoming = incomingFiles[transferId] {
+                print("[vela-file] Incoming file transfer #\(transferId) progress: \(incoming.filename) (\(bytesDone)/\(totalBytes) bytes)")
             }
 
         case let .clientCapabilities(
@@ -1416,24 +1673,28 @@ public final class HostSessionController: @unchecked Sendable {
             supportsHevc10Bit,
             supportsHevc444,
             supportsClientCursor,
-            supportsStylus
+            supportsStylus,
+            supportsClientMic,
+            colorPrimaries,
+            colorTransfer
         ):
             let prevHz = targetRefreshHz
             let prevColor = resolvedVideoColorMode()
             let prevCursor = clientSupportsCursor
 
-            let capHz = VirtualDisplayManager.normalizeRefreshHz(maxRefreshHz)
-            let capPlacement = VelaDisplayPlacement(wireValue: placementWire)
-            let newHz: UInt16
-            let newPlacement: VelaDisplayPlacement
-            if restoredSavedWorkspaceProfile {
-                // Preserve user's persisted per-device placement & refresh rate while respecting device ceiling.
-                newHz = min(targetRefreshHz, capHz)
-                newPlacement = displayPlacement
-            } else {
-                newHz = capHz
-                newPlacement = capPlacement
-            }
+            // Use saved WorkspaceProfile only as fallback when ClientCapabilities omits explicit choices;
+            // explicit ClientCapabilities updates must never be trapped by `restoredSavedWorkspaceProfile`.
+            let hasExplicitHz = maxRefreshHz > 0
+            let trimmedPlacement = placementWire.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasExplicitPlacement = !trimmedPlacement.isEmpty
+
+            let newHz: UInt16 = hasExplicitHz
+                ? VirtualDisplayManager.normalizeRefreshHz(maxRefreshHz)
+                : targetRefreshHz
+            let newPlacement: VelaDisplayPlacement = hasExplicitPlacement
+                ? VelaDisplayPlacement(wireValue: trimmedPlacement)
+                : displayPlacement
+
             targetRefreshHz = newHz
             telemetry.setTargetRefreshHz(newHz)
             displayPlacement = newPlacement
@@ -1441,16 +1702,16 @@ public final class HostSessionController: @unchecked Sendable {
             clientSupportsHevc444 = supportsHevc444
             clientSupportsCursor = supportsClientCursor
 
-            print("[vela-host] ClientCapabilities form=\(formFactor) hz=\(newHz) placement=\(newPlacement.wireValue) 10bit=\(supportsHevc10Bit) 444=\(supportsHevc444) cursor=\(supportsClientCursor) stylus=\(supportsStylus) restoredProfile=\(restoredSavedWorkspaceProfile)")
+            print("[vela-host] ClientCapabilities form=\(formFactor) hz=\(newHz) placement=\(newPlacement.wireValue) 10bit=\(supportsHevc10Bit) 444=\(supportsHevc444) cursor=\(supportsClientCursor) stylus=\(supportsStylus) mic=\(supportsClientMic) primaries=\(colorPrimaries ?? "none") transfer=\(colorTransfer ?? "none") restoredProfile=\(restoredSavedWorkspaceProfile)")
 
             _ = displayManager.setRefreshHz(newHz)
             _ = displayManager.setPlacement(newPlacement)
             updateCachedDisplayBounds()
-            if !restoredSavedWorkspaceProfile, let deviceKey = currentClientDeviceKey {
+            if let deviceKey = currentClientDeviceKey, (hasExplicitPlacement || hasExplicitHz) {
                 workspaceProfileStore.saveProfile(
                     forClient: deviceKey,
-                    displayPlacement: newPlacement,
-                    targetRefreshHz: newHz
+                    displayPlacement: hasExplicitPlacement ? newPlacement : nil,
+                    targetRefreshHz: hasExplicitHz ? newHz : nil
                 )
             }
             let maxKbps: UInt32 = (newHz > 60) ? CapturePipeline.maxHighRefreshBitrateKbps : CapturePipeline.maxBitrateKbps
@@ -1459,12 +1720,23 @@ public final class HostSessionController: @unchecked Sendable {
             syncCursorTrackerState()
 
             let newColor = resolvedVideoColorMode()
-            if activeStreamTarget != nil && (newHz != prevHz || newColor != prevColor || clientSupportsCursor != prevCursor) {
-                if isCaptureWarmPaused {
-                    cancelWarmPauseTeardown()
-                    _ = capturePipeline?.enqueueStop()
+            if let target = activeStreamTarget {
+                if newColor != prevColor {
+                    emitDisplayChanged(
+                        width: target.width,
+                        height: target.height,
+                        scale: activeDisplayScale,
+                        orientation: activeDisplayOrientation
+                    )
                 }
-                startActiveCaptureStream()
+                if newHz != prevHz || newColor != prevColor || clientSupportsCursor != prevCursor {
+                    if isCaptureWarmPaused {
+                        cancelWarmPauseTeardown()
+                        lastStartedCaptureConfig = nil
+                        _ = capturePipeline?.enqueueStop()
+                    }
+                    startActiveCaptureStream()
+                }
             }
 
         case let .displayPlacementControl(placementWire):
@@ -1478,6 +1750,7 @@ public final class HostSessionController: @unchecked Sendable {
             print("[vela-host] DisplayPlacementControl updated -> \(newPlacement.wireValue)")
 
         case let .refreshRateControl(targetHz):
+            let prevColor = resolvedVideoColorMode()
             let newHz = VirtualDisplayManager.normalizeRefreshHz(targetHz)
             let changed = (newHz != targetRefreshHz)
             targetRefreshHz = newHz
@@ -1490,12 +1763,24 @@ public final class HostSessionController: @unchecked Sendable {
             capturePipeline?.dynamicMaxBitrateKbps = maxKbps
             _ = VelaV03FFILoader.setTargetFpsCap(handle: currentServerHandle(), maxFps: UInt8(clamping: newHz), maxBitrateKbps: maxKbps)
             print("[vela-host] RefreshRateControl updated -> \(newHz)Hz")
-            if changed && activeStreamTarget != nil {
-                if isCaptureWarmPaused {
-                    cancelWarmPauseTeardown()
-                    _ = capturePipeline?.enqueueStop()
+            let newColor = resolvedVideoColorMode()
+            if let target = activeStreamTarget {
+                if newColor != prevColor {
+                    emitDisplayChanged(
+                        width: target.width,
+                        height: target.height,
+                        scale: activeDisplayScale,
+                        orientation: activeDisplayOrientation
+                    )
                 }
-                startActiveCaptureStream()
+                if changed || newColor != prevColor {
+                    if isCaptureWarmPaused {
+                        cancelWarmPauseTeardown()
+                        lastStartedCaptureConfig = nil
+                        _ = capturePipeline?.enqueueStop()
+                    }
+                    startActiveCaptureStream()
+                }
             }
 
         case let .videoQualityControl(colorModeWire):
@@ -1506,9 +1791,16 @@ public final class HostSessionController: @unchecked Sendable {
             }
             let newColor = resolvedVideoColorMode()
             print("[vela-host] VideoQualityControl updated -> requested=\(requestedColorMode.rawValue) resolved=\(newColor.rawValue)")
-            if newColor != prevColor && activeStreamTarget != nil {
+            if newColor != prevColor, let target = activeStreamTarget {
+                emitDisplayChanged(
+                    width: target.width,
+                    height: target.height,
+                    scale: activeDisplayScale,
+                    orientation: activeDisplayOrientation
+                )
                 if isCaptureWarmPaused {
                     cancelWarmPauseTeardown()
+                    lastStartedCaptureConfig = nil
                     _ = capturePipeline?.enqueueStop()
                 }
                 startActiveCaptureStream()
@@ -1534,7 +1826,7 @@ public final class HostSessionController: @unchecked Sendable {
             self.autoFollowWorkItem?.cancel()
             self.autoFollowWorkItem = nil
             self.releaseUnlockDisplayAwakeAssertion()
-            self.inputEngine.returnAllPulledWindows()
+            self.inputEngine.returnAllPulledWindows(synchronous: true)
         }
     }
 
@@ -1868,6 +2160,7 @@ public final class HostSessionController: @unchecked Sendable {
                 self.autoFollowWorkItem = nil
                 self.cursorTracker.stop()
                 self.cancelWarmPauseTeardown()
+                self.lastStartedCaptureConfig = nil
                 _ = self.capturePipeline?.enqueueStop()
                 if self.isClientConnected {
                     self.holdDisplayAwakeForUnlock()
@@ -1904,14 +2197,14 @@ public final class HostSessionController: @unchecked Sendable {
                         self.activeDisplayID = activated.displayID
                         self.updateCachedDisplayBounds(activated.bounds)
                         self.activeStreamTarget = (activated.displayID, activated.streamWidth, activated.streamHeight, spec.codec)
-                        if let changed = ProtocolCodec.displayChanged(
+                        self.activeDisplayScale = activated.scale
+                        self.activeDisplayOrientation = activated.orientation
+                        self.emitDisplayChanged(
                             width: activated.streamWidth,
                             height: activated.streamHeight,
                             scale: activated.scale,
                             orientation: activated.orientation
-                        ) {
-                            self.sendControl(changed)
-                        }
+                        )
                         self.emitHostDisplaysUpdate()
                     } else if self.activeDisplayTargetId == "virtual",
                               let check = self.displayManager.verifyAndRepairHiDPI(), check.repaired {
@@ -1924,7 +2217,7 @@ public final class HostSessionController: @unchecked Sendable {
                         self.updateCachedDisplayBounds()
                     }
                     guard self.activeStreamTarget != nil else { return }
-                    self.startActiveCaptureStream()
+                    self.startActiveCaptureStream(forceRestart: true)
                     self.seedKnownWindowsSnapshot()
                     self.sendWindowListAndMissingIcons()
 
@@ -1974,6 +2267,15 @@ public final class HostSessionController: @unchecked Sendable {
         guard let offered = incomingFiles.removeValue(forKey: transferId) else {
             try? FileManager.default.removeItem(at: sourceURL)
             print("[vela-file] Discarded unexpected incoming file #\(transferId) without matching accepted FileOffer")
+            if let errMsg = ProtocolCodec.fileProgress(
+                transferId: transferId,
+                bytesDone: sizeBytes,
+                totalBytes: sizeBytes,
+                done: true,
+                error: "unexpected_file_transfer"
+            ) {
+                sendControl(errMsg)
+            }
             return
         }
 
@@ -1981,6 +2283,15 @@ public final class HostSessionController: @unchecked Sendable {
         if !expectedSha.isEmpty && (actualSha.isEmpty || expectedSha != actualSha) {
             try? FileManager.default.removeItem(at: sourceURL)
             print("[vela-file] SHA-256 mismatch on incoming transfer #\(transferId); discarded file")
+            if let errMsg = ProtocolCodec.fileProgress(
+                transferId: transferId,
+                bytesDone: sizeBytes,
+                totalBytes: offered.sizeBytes,
+                done: true,
+                error: "SHA-256 mismatch"
+            ) {
+                sendControl(errMsg)
+            }
             onFileTransferNotice?("接收文件校验失败，已自动丢弃")
             return
         }
@@ -1994,10 +2305,10 @@ public final class HostSessionController: @unchecked Sendable {
                 try FileManager.default.moveItem(at: sourceURL, to: dest)
                 finalURL = dest
             } catch {
-                print("[vela-file] Kept received file at \(sourceURL.path) (rename failed: \(error))")
+                print("[vela-file] Kept received file \(sourceURL.lastPathComponent) (rename failed: \(error.localizedDescription))")
             }
         }
-        print("[vela-file] Received file #\(transferId): \(finalURL.lastPathComponent) (\(sizeBytes) bytes) -> \(finalURL.path)")
+        print("[vela-file] Received file #\(transferId): \(finalURL.lastPathComponent) (\(sizeBytes) bytes)")
         Self.postGentleFileReceivedNotification(filename: finalURL.lastPathComponent, directoryPath: downloadDirURL.path)
         onFileTransferNotice?("已收到文件：\(finalName)")
     }
@@ -2322,6 +2633,7 @@ public final class HostSessionController: @unchecked Sendable {
         //    so `enqueueSwitchDisplay` can hot-switch displays in-place (~40–100ms, zero audio hiccup).
         cursorTracker.stop()
         cancelWarmPauseTeardown()
+        lastStartedCaptureConfig = nil
         autoFollowWorkItem?.cancel()
         autoFollowWorkItem = nil
         inputEngine.resetPressedButtons()
@@ -2350,15 +2662,15 @@ public final class HostSessionController: @unchecked Sendable {
         }
 
         // 4. Emit DisplayChanged + HostDisplaysUpdate.
-        if let changed = ProtocolCodec.displayChanged(
+        activeDisplayScale = activated.scale
+        activeDisplayOrientation = activated.orientation
+        emitDisplayChanged(
             width: activated.streamWidth,
             height: activated.streamHeight,
             scale: activated.scale,
             orientation: activated.orientation
-        ) {
-            sendControl(changed)
-            VelaDiagnosticLog.log("display", "DisplayChanged target=\(activated.targetId) displayID=\(activated.displayID) \(activated.streamWidth)x\(activated.streamHeight) @\(activated.scale)x \(activated.orientation.rawValue)")
-        }
+        )
+        VelaDiagnosticLog.log("display", "DisplayChanged target=\(activated.targetId) displayID=\(activated.displayID) \(activated.streamWidth)x\(activated.streamHeight) @\(activated.scale)x \(activated.orientation.rawValue)")
         emitHostDisplaysUpdate()
 
         // 5. Hot-switch capture in-place unless stream is paused for warm standby.
@@ -2413,6 +2725,7 @@ public final class HostSessionController: @unchecked Sendable {
                 guard self.sessionGeneration == gen, self.isVideoStreamPaused else { return }
                 print("[vela-host] Warm-standby 30s grace expired; tearing down capture pipeline")
                 self.isCaptureWarmPaused = false
+                self.lastStartedCaptureConfig = nil
                 _ = self.capturePipeline?.enqueueStop()
             }
             warmPauseTeardownItem = item
@@ -2436,9 +2749,10 @@ public final class HostSessionController: @unchecked Sendable {
                 print("[vela-host] VideoStreamControl paused=false (warm-resume IDR, wasPaused=\(wasPaused))")
             } else {
                 isCaptureWarmPaused = false
+                lastStartedCaptureConfig = nil
                 capturePipeline?.setWarmPaused(false)
                 print("[vela-host] VideoStreamControl paused=false (cold-start capture, wasPaused=\(wasPaused))")
-                startActiveCaptureStream()
+                startActiveCaptureStream(forceRestart: true)
             }
         }
     }
@@ -2537,11 +2851,36 @@ public final class HostSessionController: @unchecked Sendable {
     }
 
     private func sendControl(_ data: Data) {
+        onControlSentForTest?(data)
         guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             _ = vela_server_send_control_json(h, base, data.count)
         }
+    }
+
+    @discardableResult
+    internal func handleSendVideoOutcome(
+        sent: Bool,
+        flags: UInt8,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        guard !sent else { return false }
+        // Disposable non-reference frames may be dropped without breaking the GOP chain.
+        guard (flags & CapturePipeline.videoFlagDisposable) == 0 else { return false }
+        let cooldownNs = UInt64(Self.droppedVideoKeyframeCooldownSec * 1_000_000_000.0)
+        let shouldRequest: Bool = sendVideoDropKeyframeLock.withLock { lastNs in
+            if lastNs > 0 && nowNs >= lastNs && (nowNs - lastNs) < cooldownNs {
+                return false
+            }
+            lastNs = nowNs
+            return true
+        }
+        if shouldRequest {
+            capturePipeline?.requestKeyframe()
+            return true
+        }
+        return false
     }
 
     /// Pure decision helper determining whether a video send backpressure status requires
@@ -2603,6 +2942,137 @@ public final class HostSessionController: @unchecked Sendable {
         }
     }
 
+    // MARK: - Testing Helpers
+
+    internal var testCapturePipeline: CapturePipeline? {
+        capturePipeline
+    }
+
+    internal func testSeedLockedSessionState(
+        clientName: String,
+        width: UInt16,
+        height: UInt16,
+        scale: UInt8,
+        orientation: VelaOrientation,
+        codec: VelaVideoCodec = .hevc
+    ) {
+        workQueue.sync {
+            let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(clientName)
+            self.currentClientDeviceKey = deviceKey
+            self.isClientConnected = true
+            self.currentCodec = codec
+            self.activeDisplayTargetId = "virtual"
+            self.requestedVirtualSpec = (width, height, scale, orientation)
+            self.pendingLockedDisplaySpec = (width, height, scale, orientation, codec)
+        }
+    }
+
+    internal func testSeedRestoredSessionState(
+        clientName: String,
+        clientId: String? = nil,
+        displayID: CGDirectDisplayID = CGMainDisplayID(),
+        width: UInt16 = 1920,
+        height: UInt16 = 1080,
+        scale: UInt8 = 2,
+        orientation: VelaOrientation = .landscape,
+        codec: VelaVideoCodec = .hevc
+    ) {
+        workQueue.sync {
+            let trimmedId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let deviceKey = WorkspaceProfileStore.normalizeDeviceKey(trimmedId.isEmpty ? clientName : trimmedId)
+            self.currentClientDeviceKey = deviceKey
+            self.isClientConnected = true
+            self.currentCodec = codec
+            self.activeDisplayTargetId = "virtual"
+            self.activeDisplayID = displayID
+            self.activeDisplayScale = scale
+            self.activeDisplayOrientation = orientation
+            if let saved = workspaceProfileStore.profile(forClient: deviceKey) {
+                self.displayPlacement = saved.resolvedPlacement
+                self.targetRefreshHz = saved.targetRefreshHz
+                self.requestedColorMode = saved.resolvedColorMode
+                self.restoredSavedWorkspaceProfile = true
+            } else {
+                self.restoredSavedWorkspaceProfile = false
+            }
+            self.activeStreamTarget = (displayID, width, height, codec)
+            self.lastStartedCaptureConfig = EffectiveCaptureStreamConfig(
+                displayID: displayID,
+                width: width,
+                height: height,
+                codec: codec,
+                fps: Int(self.targetRefreshHz),
+                colorMode: self.resolvedVideoColorMode(),
+                hideCursor: self.clientSupportsCursor
+            )
+            self.captureStartInvocationCount = 0
+        }
+    }
+
+    internal func testSeedOutgoingFile(transferId: UInt64, url: URL) {
+        workQueue.sync {
+            self.outgoingFiles[transferId] = url
+        }
+    }
+
+    internal var testOutgoingFileCount: Int {
+        workQueue.sync { self.outgoingFiles.count }
+    }
+
+    internal func testSeedIncomingFile(transferId: UInt64, filename: String, sizeBytes: UInt64, sha256Hex: String) {
+        workQueue.sync {
+            self.incomingFiles[transferId] = (filename: filename, sizeBytes: sizeBytes, sha256Hex: sha256Hex)
+        }
+    }
+
+    internal var testIncomingFileCount: Int {
+        workQueue.sync { self.incomingFiles.count }
+    }
+
+    internal func testHandleFileReceivedSync(_ data: Data) {
+        workQueue.sync {
+            self.handleFileReceivedEvent(data)
+        }
+    }
+
+    internal func testProcessControlSync(_ msg: IncomingControl) {
+        workQueue.sync {
+            self.handleControl(msg)
+        }
+    }
+
+    internal struct TestSessionSnapshot: Sendable {
+        let currentClientDeviceKey: String?
+        let targetRefreshHz: UInt16
+        let displayPlacement: VelaDisplayPlacement
+        let requestedColorMode: VelaVideoColorMode
+        let resolvedColorMode: VelaVideoColorMode
+        let captureStartCount: Int
+        let pendingLockedWidth: UInt16?
+        let pendingLockedHeight: UInt16?
+        let pendingLockedScale: UInt8?
+        let pendingLockedOrientation: VelaOrientation?
+        let pendingLockedCodec: VelaVideoCodec?
+    }
+
+    internal var testSessionSnapshot: TestSessionSnapshot {
+        workQueue.sync {
+            TestSessionSnapshot(
+                currentClientDeviceKey: self.currentClientDeviceKey,
+                targetRefreshHz: self.targetRefreshHz,
+                displayPlacement: self.displayPlacement,
+                requestedColorMode: self.requestedColorMode,
+                resolvedColorMode: self.resolvedVideoColorMode(),
+                captureStartCount: self.captureStartInvocationCount,
+                pendingLockedWidth: self.pendingLockedDisplaySpec?.width,
+                pendingLockedHeight: self.pendingLockedDisplaySpec?.height,
+                pendingLockedScale: self.pendingLockedDisplaySpec?.scale,
+                pendingLockedOrientation: self.pendingLockedDisplaySpec?.orientation,
+                pendingLockedCodec: self.pendingLockedDisplaySpec?.codec
+            )
+        }
+    }
+
     private func sendStill(gopId: UInt32, frameId: UInt32, width: UInt16, height: UInt16, format: UInt8, data: Data) {
         guard let h = currentServerHandle() else { return }
         data.withUnsafeBytes { buf in
@@ -2627,7 +3097,8 @@ private func hostEventTrampoline(
     len: Int
 ) {
     guard let userdata else { return }
-    let ctrl = Unmanaged<HostSessionController>.fromOpaque(userdata).takeUnretainedValue()
+    let box = Unmanaged<HostSessionController.CallbackBox>.fromOpaque(userdata).takeUnretainedValue()
+    guard let ctrl = box.owner else { return }
     let bytes = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
     ctrl.handleFfiEvent(kind: eventKind, data: bytes)
 }

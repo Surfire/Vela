@@ -9,6 +9,7 @@ use crate::viewer::display_planner::ViewerDisplayTarget;
 use crate::viewer::saved_hosts::SavedHost;
 use crate::viewer::video_decoder::preferred_client_video_codec;
 use bytes::Bytes;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{
     Arc, OnceLock,
@@ -339,7 +340,11 @@ where
         // Wait for explicit application-layer `HelloAck` from the remote host BEFORE emitting
         // `ClientSlotEvent::Connected` so rejected pairing tokens (`401: unauthorized`) or broken
         // handshakes NEVER flash "Connected" or persist unauthorized hosts.
+        // Buffer any non-Disconnect outbound commands queued while awaiting `HelloAck` so they
+        // are flushed in FIFO order once connected rather than silently dropped.
         let mut pre_ack_controls = Vec::new();
+        let mut pending_outbound: VecDeque<OutboundCmd> = VecDeque::new();
+        const MAX_PRE_ACK_OUTBOUND: usize = 256;
         let handshake_sleep = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(handshake_sleep);
         let hello_ack = loop {
@@ -370,17 +375,34 @@ where
                         ctrl = &mut recv_fut => break Ok(ctrl),
                         _ = &mut handshake_sleep => break Err(()),
                         cmd = rx.recv() => {
-                            if matches!(cmd, Some(OutboundCmd::Disconnect) | None) {
-                                closed_bg.store(true, Ordering::SeqCst);
-                                session.close();
-                                cb(ClientSlotEvent::Disconnected {
-                                    slot_id,
-                                    kind: DisconnectKind::UserRequested,
-                                    reason: String::new(),
-                                });
-                                return;
+                            match cmd {
+                                Some(OutboundCmd::Disconnect) | None => {
+                                    closed_bg.store(true, Ordering::SeqCst);
+                                    session.close();
+                                    cb(ClientSlotEvent::Disconnected {
+                                        slot_id,
+                                        kind: DisconnectKind::UserRequested,
+                                        reason: String::new(),
+                                    });
+                                    return;
+                                }
+                                Some(other) => {
+                                    if pending_outbound.len() >= MAX_PRE_ACK_OUTBOUND {
+                                        // Prefer evicting oldest FastInput over Control commands when full.
+                                        if let Some(pos) = pending_outbound
+                                            .iter()
+                                            .position(|c| matches!(c, OutboundCmd::FastInput(_)))
+                                        {
+                                            pending_outbound.remove(pos);
+                                        } else if matches!(other, OutboundCmd::Control(_)) {
+                                            pending_outbound.pop_front();
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                    pending_outbound.push_back(other);
+                                }
                             }
-                            // Ignore pre-HelloAck non-disconnect commands without dropping `recv_fut`.
                         }
                     }
                 }
@@ -466,6 +488,57 @@ where
             color_transfer: Some("srgb".to_string()),
         };
         let _ = session.send_control(&caps).await;
+
+        // Flush any outbound commands buffered while waiting for `HelloAck` in FIFO order.
+        while let Some(cmd) = pending_outbound.pop_front() {
+            if closed_bg.load(Ordering::SeqCst) {
+                session.close();
+                cb(ClientSlotEvent::Disconnected {
+                    slot_id,
+                    kind: DisconnectKind::UserRequested,
+                    reason: String::new(),
+                });
+                return;
+            }
+            match cmd {
+                OutboundCmd::Control(msg) => {
+                    if let Err(err) = session.send_control(&msg).await {
+                        session.close();
+                        let reason = format!("{err}");
+                        let kind =
+                            classify_disconnect_reason(&reason, closed_bg.load(Ordering::Relaxed));
+                        cb(ClientSlotEvent::Disconnected {
+                            slot_id,
+                            kind,
+                            reason,
+                        });
+                        return;
+                    }
+                }
+                OutboundCmd::FastInput(pkt) => {
+                    if session.send_fast_input(pkt).await.is_err() {
+                        session.close();
+                        cb(ClientSlotEvent::Disconnected {
+                            slot_id,
+                            kind: DisconnectKind::NetworkLost,
+                            reason: "输入通道已关闭".to_string(),
+                        });
+                        return;
+                    }
+                }
+                OutboundCmd::Disconnect => {
+                    closed_bg.store(true, Ordering::SeqCst);
+                    let _ = session.send_control(&ControlMessage::Disconnect).await;
+                    session.close();
+                    cb(ClientSlotEvent::Disconnected {
+                        slot_id,
+                        kind: DisconnectKind::UserRequested,
+                        reason: String::new(),
+                    });
+                    return;
+                }
+            }
+        }
 
         let (disconnect_kind, disconnect_reason) =
             run_session_pumps(session, slot_id.clone(), &mut rx, closed_bg, cancel_bg, &cb).await;
@@ -821,6 +894,254 @@ mod tests {
         srv_task.abort();
         server.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn buffers_pre_hello_ack_outbound_commands_and_flushes_after_connected() {
+        use vela_protocol::Orientation;
+        use vela_transport::VelaServer;
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<Vec<ControlMessage>>();
+        let srv = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            if let Some(sess) = srv.accept().await
+                && let Ok(ControlMessage::Hello { prefer_codec, .. }) = sess.recv_control().await
+            {
+                // Hold HelloAck for 200ms while client queues outbound commands.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = sess
+                    .send_control(&ControlMessage::HelloAck {
+                        protocol_version: PROTOCOL_VERSION,
+                        host_name: "BufferHost".to_string(),
+                        display_width: 1920,
+                        display_height: 1080,
+                        scale: 1,
+                        orientation: Orientation::Landscape,
+                        active_codec: prefer_codec,
+                    })
+                    .await;
+                let mut seen = Vec::new();
+                for _ in 0..4 {
+                    match tokio::time::timeout(Duration::from_secs(3), sess.recv_control()).await {
+                        Ok(Ok(msg)) => {
+                            let stop = matches!(msg, ControlMessage::AudioControl { .. });
+                            seen.push(msg);
+                            if stop {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = received_tx.send(seen);
+                sess.close();
+            }
+        });
+
+        let host = SavedHost {
+            id: "pre-ack-slot".into(),
+            name: "BufferHost".into(),
+            host_os: "windows".into(),
+            lan_ip: "127.0.0.1".into(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        };
+        let target = ViewerDisplayTarget {
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            orientation: Orientation::Landscape,
+        };
+        let handle = spawn_viewer_slot(
+            &tokio::runtime::Handle::current(),
+            "pre-ack-slot".into(),
+            host,
+            target,
+            60,
+            None,
+            |_| {},
+        );
+        // Queue outbound commands immediately while the handshake is still awaiting HelloAck.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(handle.send_control(ControlMessage::RequestKeyframe));
+        assert!(handle.send_control(ControlMessage::AudioControl { enabled: false }));
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), received_rx)
+            .await
+            .expect("server should receive flushed pre-HelloAck commands")
+            .unwrap();
+        assert!(
+            seen.iter()
+                .any(|m| matches!(m, ControlMessage::ClientCapabilities { .. })),
+            "expected ClientCapabilities first, got {seen:?}"
+        );
+        let kf_idx = seen
+            .iter()
+            .position(|m| matches!(m, ControlMessage::RequestKeyframe))
+            .expect("RequestKeyframe queued pre-HelloAck must be flushed, not dropped");
+        let audio_idx = seen
+            .iter()
+            .position(|m| matches!(m, ControlMessage::AudioControl { enabled: false }))
+            .expect("AudioControl queued pre-HelloAck must be flushed, not dropped");
+        assert!(kf_idx < audio_idx, "FIFO order must be preserved");
+
+        handle.disconnect();
+        srv_task.abort();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn stalled_media_consumer_never_blocks_tokio_runtime_or_disconnect() {
+        use crate::viewer::window::{MediaPushOutcome, ViewerMediaQueue};
+        use std::sync::atomic::AtomicUsize;
+        use vela_protocol::{Orientation, VIDEO_FLAG_KEYFRAME, VideoCodec};
+        use vela_transport::VelaServer;
+
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let (sent_done_tx, sent_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            if let Some(sess) = srv.accept().await
+                && let Ok(ControlMessage::Hello { prefer_codec, .. }) = sess.recv_control().await
+            {
+                let _ = sess
+                    .send_control(&ControlMessage::HelloAck {
+                        protocol_version: PROTOCOL_VERSION,
+                        host_name: "BurstHost".to_string(),
+                        display_width: 1280,
+                        display_height: 720,
+                        scale: 1,
+                        orientation: Orientation::Landscape,
+                        active_codec: prefer_codec,
+                    })
+                    .await;
+                // Stream 48 non-disposable video frames while client consumer never drains the 32-slot queue!
+                for idx in 0..48u32 {
+                    let hdr = VideoFrameHeader {
+                        gop_id: 1,
+                        frame_id: idx,
+                        pts_us: u64::from(idx) * 16_666,
+                        width: 1280,
+                        height: 720,
+                        codec: VideoCodec::H264,
+                        flags: if idx == 0 { VIDEO_FLAG_KEYFRAME } else { 0 },
+                    };
+                    if sess
+                        .send_video_frame(hdr, Bytes::from_static(b"\x00\x00\x00\x01\x41frame"))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = sent_done_tx.send(());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                sess.close();
+            }
+        });
+
+        let media_queue = ViewerMediaQueue::new();
+        let queue_cb = media_queue.clone();
+        let frames_seen = Arc::new(AtomicUsize::new(0));
+        let frames_cb = Arc::clone(&frames_seen);
+        let kf_drops = Arc::new(AtomicUsize::new(0));
+        let kf_cb = Arc::clone(&kf_drops);
+        let (disc_tx, disc_rx) = tokio::sync::oneshot::channel::<DisconnectKind>();
+        let disc_tx = Arc::new(Mutex::new(Some(disc_tx)));
+
+        let host = SavedHost {
+            id: "stall-slot".into(),
+            name: "BurstHost".into(),
+            host_os: "windows".into(),
+            lan_ip: "127.0.0.1".into(),
+            tailscale_ip: String::new(),
+            port: addr.port(),
+            fingerprint: fp,
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: false,
+            preferred_display_target: Some("primary".into()),
+            last_connected_at: 0,
+        };
+        let target = ViewerDisplayTarget {
+            width: 1280,
+            height: 720,
+            scale: 1,
+            orientation: Orientation::Landscape,
+        };
+        let handle = spawn_viewer_slot(
+            &tokio::runtime::Handle::current(),
+            "stall-slot".into(),
+            host,
+            target,
+            60,
+            None,
+            move |ev| match ev {
+                ClientSlotEvent::VideoFrame {
+                    header, payload, ..
+                } => {
+                    frames_cb.fetch_add(1, Ordering::Relaxed);
+                    if queue_cb.push_video(header, payload)
+                        == MediaPushOutcome::DroppedNeedsKeyframe
+                    {
+                        kf_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ClientSlotEvent::Disconnected { kind, .. } => {
+                    if let Some(tx) = disc_tx.lock().unwrap().take() {
+                        let _ = tx.send(kind);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        // Wait until all 48 frames have been transmitted while consumer is completely stalled.
+        tokio::time::timeout(Duration::from_secs(5), sent_done_rx)
+            .await
+            .expect("server sent 48 frames")
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while frames_seen.load(Ordering::Relaxed) < 40 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            frames_seen.load(Ordering::Relaxed) >= 40,
+            "media_task must process 40+ frames without blocking on stalled consumer (got {})",
+            frames_seen.load(Ordering::Relaxed)
+        );
+        assert!(
+            kf_drops.load(Ordering::Relaxed) > 0,
+            "expected non-blocking backpressure to signal keyframe recovery on full 32-slot queue"
+        );
+
+        // Disconnect MUST complete promptly even though media consumer never drained a single frame!
+        handle.disconnect();
+        let kind = tokio::time::timeout(Duration::from_secs(2), disc_rx)
+            .await
+            .expect("disconnect must not hang behind stalled media consumer")
+            .unwrap();
+        assert_eq!(kind, DisconnectKind::UserRequested);
+
+        srv_task.abort();
+        server.close();
     }
 
     #[tokio::test]
