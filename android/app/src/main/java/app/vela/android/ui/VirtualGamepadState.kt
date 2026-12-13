@@ -169,6 +169,7 @@ class VirtualGamepadStateEngine(
 
     // Independent per-pointer button & trigger tables
     private val pointerButtons = LinkedHashMap<Long, Int>()
+    private val activeDpadPointers = HashSet<Long>()
     private val leftTriggerPointers = LinkedHashMap<Long, Int>()
     private val rightTriggerPointers = LinkedHashMap<Long, Int>()
 
@@ -188,6 +189,7 @@ class VirtualGamepadStateEngine(
             rightStick.pointerId?.let { ids.add(it) }
             swipePointerId?.let { ids.add(it) }
             ids.addAll(pointerButtons.keys)
+            ids.addAll(activeDpadPointers)
             ids.addAll(leftTriggerPointers.keys)
             ids.addAll(rightTriggerPointers.keys)
             return ids.size
@@ -593,16 +595,25 @@ class VirtualGamepadStateEngine(
         dx: Float,
         dy: Float,
         deadzonePx: Float
-    ): VirtualGamepadFrame? = onButtonMaskUpdate(pointerId, computeDpadMask(dx, dy, deadzonePx))
+    ): VirtualGamepadFrame? {
+        activeDpadPointers.add(pointerId)
+        return onButtonMaskUpdate(pointerId, computeDpadMask(dx, dy, deadzonePx))
+    }
 
     fun onDpadMove(
         pointerId: Long,
         dx: Float,
         dy: Float,
         deadzonePx: Float
-    ): VirtualGamepadFrame? = onButtonMaskUpdate(pointerId, computeDpadMask(dx, dy, deadzonePx))
+    ): VirtualGamepadFrame? {
+        if (pointerId !in activeDpadPointers) return null
+        return onButtonMaskUpdate(pointerId, computeDpadMask(dx, dy, deadzonePx))
+    }
 
-    fun onDpadUp(pointerId: Long): VirtualGamepadFrame? = onButtonUp(pointerId)
+    fun onDpadUp(pointerId: Long): VirtualGamepadFrame? {
+        activeDpadPointers.remove(pointerId)
+        return onButtonUp(pointerId)
+    }
 
     fun onTriggerDown(
         pointerId: Long,
@@ -673,6 +684,7 @@ class VirtualGamepadStateEngine(
         if (swipePointerId == pointerId) {
             if (onSwipeLookUp(pointerId, nowMs) != null) hadChange = true
         }
+        activeDpadPointers.remove(pointerId)
         if (pointerButtons.containsKey(pointerId)) {
             if (onButtonUp(pointerId) != null) hadChange = true
         }
@@ -720,6 +732,7 @@ class VirtualGamepadStateEngine(
         clearStickTracker(rightStick, preserveTapHistory = false)
         clearSwipeState()
         pointerButtons.clear()
+        activeDpadPointers.clear()
         leftTriggerPointers.clear()
         rightTriggerPointers.clear()
         throttleLocked = false

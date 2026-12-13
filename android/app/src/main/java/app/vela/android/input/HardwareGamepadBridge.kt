@@ -252,8 +252,11 @@ class HardwareGamepadBridge(
     /**
      * Resets all connected slots to neutral and emits `reliableEdge = true` for any slot whose
      * last emitted state was non-neutral (e.g., on Activity pause / focus loss).
+     *
+     * Pass [notifyCallback] = `false` when the caller dispatches neutral snapshots directly on a
+     * specific client (e.g. during host switch or disconnect while UI input gating is armed).
      */
-    fun resetAllSlots(): List<GamepadEmittedState> {
+    fun resetAllSlots(notifyCallback: Boolean = true): List<GamepadEmittedState> {
         val emittedList = synchronized(lock) {
             val list = ArrayList<GamepadEmittedState>(GAMEPAD_MAX_SLOTS)
             for (i in 0 until GAMEPAD_MAX_SLOTS) {
@@ -268,8 +271,10 @@ class HardwareGamepadBridge(
             }
             list
         }
-        for (item in emittedList) {
-            onSnapshot?.invoke(item)
+        if (notifyCallback) {
+            for (item in emittedList) {
+                onSnapshot?.invoke(item)
+            }
         }
         return emittedList
     }

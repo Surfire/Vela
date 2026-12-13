@@ -333,4 +333,85 @@ class VirtualGamepadStateTest {
         assertEquals(255, afterCancel1.lt)
         assertEquals(1, engine.activePointerCount)
     }
+
+    @Test
+    fun `applyVirtualGamepadResetToken clears RT LOCK and active touches synchronously in visualState`() {
+        val engine = VirtualGamepadStateEngine()
+        engine.toggleThrottleLock()
+        engine.onLeftStickDown(1L, 100f, 100f, 100f, 100f, 100f, nowMs = 100L)
+        engine.onLeftStickMove(1L, 200f, 0f, 100f, nowMs = 116L)
+        engine.onButtonDown(2L, VirtualGamepadButtons.SOUTH)
+        engine.onSwipeLookDown(3L, 400f, 200f, nowMs = 100L)
+        engine.onSwipeLookMove(3L, 440f, 180f, nowMs = 116L)
+
+        var visualState = engine.visualState()
+        assertTrue(visualState.throttleLocked)
+        assertEquals(255, visualState.rt)
+        assertTrue(visualState.leftStickActive)
+        assertTrue(visualState.swipeLookActive)
+        assertEquals(VirtualGamepadButtons.SOUTH, visualState.pressedButtons)
+
+        val emittedFrames = mutableListOf<VirtualGamepadFrame>()
+
+        // Token 0 is initial no-op
+        applyVirtualGamepadResetToken(
+            resetToken = 0,
+            engine = engine,
+            onVisualStateUpdated = { visualState = it },
+            onFrame = { emittedFrames.add(it) }
+        )
+        assertTrue(visualState.throttleLocked)
+        assertTrue(emittedFrames.isEmpty())
+
+        // Monotonic resetToken > 0 clears RT LOCK, sticks, buttons, and visualState synchronously
+        // even if caller's onFrame drops packets while disconnected
+        applyVirtualGamepadResetToken(
+            resetToken = 1,
+            engine = engine,
+            onVisualStateUpdated = { visualState = it },
+            onFrame = { emittedFrames.add(it) }
+        )
+        assertFalse(engine.isThrottleLocked)
+        assertEquals(0, engine.activePointerCount)
+        assertFalse(visualState.throttleLocked)
+        assertEquals(0, visualState.rt)
+        assertEquals(0, visualState.lt)
+        assertEquals(0, visualState.pressedButtons)
+        assertFalse(visualState.leftStickActive)
+        assertFalse(visualState.rightStickActive)
+        assertFalse(visualState.swipeLookActive)
+        assertEquals(1, emittedFrames.size)
+        assertTrue(emittedFrames[0].isNeutral())
+        assertTrue(emittedFrames[0].reliableEdge)
+
+        // Subsequent resetToken when already clean keeps visualState neutral without redundant wire frames
+        applyVirtualGamepadResetToken(
+            resetToken = 2,
+            engine = engine,
+            onVisualStateUpdated = { visualState = it },
+            onFrame = { emittedFrames.add(it) }
+        )
+        assertFalse(visualState.throttleLocked)
+        assertEquals(1, emittedFrames.size)
+    }
+
+    @Test
+    fun `stale dpad pointer move after resetAll does not re-engage buttons until fresh press`() {
+        val engine = VirtualGamepadStateEngine()
+        val down = engine.onDpadDown(pointerId = 5L, dx = 0f, dy = -40f, deadzonePx = 10f)
+        assertEquals(VirtualGamepadButtons.DPAD_UP, down!!.buttons)
+
+        val reset = engine.resetAll()
+        assertNotNull(reset)
+        assertTrue(reset!!.isNeutral())
+        assertEquals(0, engine.activePointerCount)
+
+        // Residual move from pre-reset finger must be ignored
+        assertNull(engine.onDpadMove(pointerId = 5L, dx = 40f, dy = 0f, deadzonePx = 10f))
+        assertTrue(engine.currentFrame.isNeutral())
+
+        // Fresh press works again cleanly
+        val fresh = engine.onDpadDown(pointerId = 5L, dx = 40f, dy = 0f, deadzonePx = 10f)
+        assertEquals(VirtualGamepadButtons.DPAD_RIGHT, fresh!!.buttons)
+    }
 }

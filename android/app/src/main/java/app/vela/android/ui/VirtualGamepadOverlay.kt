@@ -68,6 +68,26 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
+ * Applies a monotonic external [resetToken] signal to [engine], synchronously updating
+ * [onVisualStateUpdated] so `RT LOCK`, sticks, and active pointers always clear in the UI
+ * even when already disconnected, and forwarding the reliable neutral frame via [onFrame]
+ * whenever active inputs were cleared.
+ */
+internal fun applyVirtualGamepadResetToken(
+    resetToken: Int,
+    engine: VirtualGamepadStateEngine,
+    onVisualStateUpdated: (VirtualGamepadVisualState) -> Unit,
+    onFrame: (VirtualGamepadFrame) -> Unit
+) {
+    if (resetToken <= 0) return
+    val neutral = engine.resetAll()
+    onVisualStateUpdated(engine.visualState())
+    if (neutral != null) {
+        onFrame(neutral)
+    }
+}
+
+/**
  * Mobile-first OLED Liquid Glass Virtual Gamepad Overlay.
  *
  * Uses raw `awaitPointerEventScope` multi-touch tracking (zero Compose `clickable` delay)
@@ -85,7 +105,8 @@ fun VirtualGamepadOverlay(
     onToggleEditMode: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onCloseOverlay: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    resetToken: Int = 0
 ) {
     val density = LocalDensity.current
     val composeView = LocalView.current
@@ -123,6 +144,15 @@ fun VirtualGamepadOverlay(
         if (editMode) {
             dispatchFrame(engine.resetAll())
         }
+    }
+
+    LaunchedEffect(resetToken) {
+        applyVirtualGamepadResetToken(
+            resetToken = resetToken,
+            engine = engine,
+            onVisualStateUpdated = { visualState = it },
+            onFrame = { latestOnFrame(it) }
+        )
     }
 
     LaunchedEffect(editMode, cleanConfig.rightZoneMode, visualState.swipeLookActive) {

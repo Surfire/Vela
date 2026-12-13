@@ -914,6 +914,132 @@ internal fun resolveVirtualGamepadTargetKind(mode: GamepadEmulationMode): Gamepa
         GamepadEmulationMode.XBOX_360 -> GamepadTargetKind.XBOX_360
     }
 
+internal data class HardwareSlotAnnouncementResult(
+    val collidedWithVirtual: Boolean,
+    val nextVirtualGamepadSlot: Int?,
+    val virtualGamepadPausedFull: Boolean,
+    val resetVirtualGamepad: Boolean
+)
+
+/**
+ * Pure JVM-testable coordinator for announcing a newly added/discovered hardware gamepad on
+ * [hardwareSlot]. If [activeVirtualGamepadSlot] occupied [hardwareSlot], stops rumble, sends a
+ * reliable neutral frame on [hardwareSlot], requests a virtual-pad UI/engine reset, migrates the
+ * virtual pad to the next free slot, and unconditionally announces the hardware `GamepadConnect`
+ * on the reclaimed [hardwareSlot] (even though that slot was previously in [announcedHostGamepadSlots]).
+ */
+internal fun announceHardwareGamepadSlotWithVirtualMigration(
+    hardwareSlot: Int,
+    hardwareDescriptor: GamepadDeviceDescriptor,
+    occupiedHardwareSlots: Set<Int>,
+    virtualGamepadVisible: Boolean,
+    activeVirtualGamepadSlot: Int?,
+    emulationMode: GamepadEmulationMode,
+    isConnected: Boolean,
+    announcedHostGamepadSlots: MutableSet<Int>,
+    stopSlotRumble: (Int) -> Unit,
+    sendNeutralState: (GamepadSnapshot) -> Unit,
+    sendGamepadConnect: (slot: Int, kind: GamepadTargetKind, name: String) -> Unit,
+    forceAnnounceHardware: Boolean = false
+): HardwareSlotAnnouncementResult {
+    val collidedWithVirtual = activeVirtualGamepadSlot == hardwareSlot
+    var nextVirtualSlot = activeVirtualGamepadSlot
+    var virtualPausedFull = false
+    var shouldResetVirtual = false
+
+    if (collidedWithVirtual) {
+        stopSlotRumble(hardwareSlot)
+        if (isConnected) {
+            sendNeutralState(GamepadSnapshot.neutral(hardwareSlot))
+        }
+        shouldResetVirtual = true
+        if (virtualGamepadVisible) {
+            val migratedSlot = resolveVirtualGamepadSlot(occupiedHardwareSlots)
+            nextVirtualSlot = migratedSlot
+            if (migratedSlot != null) {
+                if (isConnected) {
+                    sendGamepadConnect(
+                        migratedSlot,
+                        resolveVirtualGamepadTargetKind(emulationMode),
+                        VIRTUAL_GAMEPAD_WIRE_NAME
+                    )
+                    announcedHostGamepadSlots.add(migratedSlot)
+                }
+            } else {
+                virtualPausedFull = true
+            }
+        } else {
+            nextVirtualSlot = null
+        }
+    }
+
+    if (isConnected && (forceAnnounceHardware || collidedWithVirtual || hardwareSlot !in announcedHostGamepadSlots)) {
+        sendGamepadConnect(
+            hardwareSlot,
+            hardwareDescriptor.defaultTargetKind(emulationMode),
+            hardwareDescriptor.name
+        )
+        announcedHostGamepadSlots.add(hardwareSlot)
+    }
+
+    return HardwareSlotAnnouncementResult(
+        collidedWithVirtual = collidedWithVirtual,
+        nextVirtualGamepadSlot = nextVirtualSlot,
+        virtualGamepadPausedFull = virtualPausedFull,
+        resetVirtualGamepad = shouldResetVirtual
+    )
+}
+
+/**
+ * Pure JVM-testable helper for disconnecting all announced host gamepads (e.g. host switch,
+ * pause/stop, or disconnect). Resets [hardwareGamepadBridge] without going through gated UI
+ * snapshot callbacks and ALWAYS sends a reliable neutral snapshot directly via [sendNeutralState]
+ * for every slot in [announcedHostGamepadSlots] BEFORE [sendGamepadDisconnect].
+ */
+internal fun disconnectAnnouncedGamepadsDirect(
+    hardwareGamepadBridge: HardwareGamepadBridge?,
+    announcedHostGamepadSlots: MutableSet<Int>,
+    sendDisconnectControl: Boolean,
+    sendNeutralState: (GamepadSnapshot) -> Unit,
+    sendGamepadDisconnect: (Int) -> Unit
+) {
+    hardwareGamepadBridge?.resetAllSlots(notifyCallback = false)
+    val slotsToDisconnect = announcedHostGamepadSlots.toList()
+    announcedHostGamepadSlots.clear()
+    if (!sendDisconnectControl) return
+    for (slot in slotsToDisconnect) {
+        sendNeutralState(GamepadSnapshot.neutral(slot))
+        sendGamepadDisconnect(slot)
+    }
+}
+
+/**
+ * Pure JVM-testable helper for flushing active hardware and virtual gamepads to neutral before
+ * lifecycle, focus-loss, or host-switch transitions, deliberately bypassing any
+ * `isSwitchTransitionBlockingInput()` input gate.
+ */
+internal fun flushActiveGamepadsToNeutralDirect(
+    hardwareGamepadBridge: HardwareGamepadBridge?,
+    isConnected: Boolean,
+    activeVirtualGamepadSlot: Int?,
+    announcedHostGamepadSlots: Set<Int>,
+    sendNeutralState: (GamepadSnapshot) -> Unit
+): List<Int> {
+    val resetHardwareSnapshots = hardwareGamepadBridge?.resetAllSlots(notifyCallback = false).orEmpty()
+    if (!isConnected) return emptyList()
+    val neutralSlots = LinkedHashSet<Int>(resetHardwareSnapshots.size + 1)
+    for (emitted in resetHardwareSnapshots) {
+        neutralSlots.add(emitted.snapshot.slot)
+    }
+    if (activeVirtualGamepadSlot != null && activeVirtualGamepadSlot in announcedHostGamepadSlots) {
+        neutralSlots.add(activeVirtualGamepadSlot)
+    }
+    for (slot in neutralSlots) {
+        sendNeutralState(GamepadSnapshot.neutral(slot))
+    }
+    return neutralSlots.toList()
+}
+
 class SessionActivity : FragmentActivity() {
     companion object {
         const val EXTRA_EPHEMERAL_LAN_HINTS = "ephemeral_lan_hints"
@@ -1048,6 +1174,7 @@ class SessionActivity : FragmentActivity() {
     private var gamepadRumbleEngine: GamepadRumbleEngine? = null
     @Volatile
     private var activeVirtualGamepadSlot: Int? = null
+    private var virtualGamepadResetToken by mutableIntStateOf(0)
     private val announcedHostGamepadSlots = LinkedHashSet<Int>()
     private val gamepadInputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
@@ -2045,6 +2172,36 @@ class SessionActivity : FragmentActivity() {
         dispatchGamepadSnapshot(snapshot, frame.reliableEdge)
     }
 
+    private fun requestVirtualGamepadReset() {
+        if (sessionStore.current.virtualGamepadVisible || activeVirtualGamepadSlot != null) {
+            virtualGamepadResetToken += 1
+        }
+    }
+
+    private fun applyHardwareAnnouncementResult(result: HardwareSlotAnnouncementResult) {
+        if (result.resetVirtualGamepad) {
+            requestVirtualGamepadReset()
+        }
+        if (result.collidedWithVirtual) {
+            activeVirtualGamepadSlot = result.nextVirtualGamepadSlot
+            sessionStore.setVirtualGamepadSlot(result.nextVirtualGamepadSlot)
+        }
+        if (result.virtualGamepadPausedFull) {
+            showToast("4 个实体手柄槽位已满，虚拟手柄已暂停", 2000L)
+        }
+    }
+
+    private fun ensureHardwareGamepadPreRegistered(deviceId: Int, device: InputDevice?): Int? {
+        val bridge = hardwareGamepadBridge ?: return null
+        val knownSlot = bridge.activeSlotForDevice(deviceId)
+        if (knownSlot != null) return knownSlot
+        if (HardwareGamepadBridge.isGamepadDevice(device)) {
+            handleHardwareGamepadAdded(deviceId, device)
+            return bridge.activeSlotForDevice(deviceId)
+        }
+        return null
+    }
+
     private fun syncHardwareGamepads(sendProtocolUpdates: Boolean) {
         val bridge = hardwareGamepadBridge ?: return
         val previousSlots = currentHardwareSlotMap()
@@ -2063,6 +2220,15 @@ class SessionActivity : FragmentActivity() {
             }
         }
 
+        val collidedVpadSlot = activeVirtualGamepadSlot?.takeIf { it in currentSlots }
+        if (collidedVpadSlot != null) {
+            gamepadRumbleEngine?.apply(GamepadRumbleCommand(collidedVpadSlot, 0, 0, 0))
+            if (sendProtocolUpdates && collidedVpadSlot in announcedHostGamepadSlots) {
+                client.sendFastGamepadState(GamepadSnapshot.neutral(collidedVpadSlot), reliableEdge = true)
+            }
+            requestVirtualGamepadReset()
+        }
+
         reconcileVirtualGamepadSlotLocked(
             occupiedHardwareSlots = currentSlots.keys,
             sendProtocolUpdates = sendProtocolUpdates
@@ -2071,7 +2237,10 @@ class SessionActivity : FragmentActivity() {
         if (sendProtocolUpdates) {
             val mode = sessionStore.current.gamepadEmulationMode
             for ((slot, desc) in currentSlots) {
-                if (slot !in announcedHostGamepadSlots || previousSlots[slot] != desc) {
+                if (slot !in announcedHostGamepadSlots ||
+                    previousSlots[slot] != desc ||
+                    slot == collidedVpadSlot
+                ) {
                     client.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
                     announcedHostGamepadSlots.add(slot)
                 }
@@ -2079,30 +2248,49 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private fun handleHardwareGamepadAdded(deviceId: Int) {
+    private fun handleHardwareGamepadAdded(deviceId: Int, device: InputDevice? = null) {
         val bridge = hardwareGamepadBridge ?: return
-        val slot = bridge.onInputDeviceAdded(deviceId) ?: return
+        val previouslyKnownSlot = bridge.activeSlotForDevice(deviceId)
+        val previousDescriptor = previouslyKnownSlot?.let { bridge.descriptorForSlot(it) }
+        val slot = bridge.onInputDeviceAdded(
+            deviceId = deviceId,
+            deviceLookup = { id -> device ?: InputDevice.getDevice(id) }
+        ) ?: return
         val desc = bridge.descriptorForSlot(slot) ?: return
+        val connected = sessionStore.current.isConnected
+        if (previouslyKnownSlot == slot && previousDescriptor == desc) {
+            if (connected && slot !in announcedHostGamepadSlots) {
+                val mode = sessionStore.current.gamepadEmulationMode
+                client.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
+                announcedHostGamepadSlots.add(slot)
+            }
+            return
+        }
         val occupied = currentHardwareSlotMap()
         sessionStore.setConnectedHardwareGamepads(
             occupied.entries.map { (s, d) -> ConnectedGamepadUiItem(s, d) }
         )
-        val connected = sessionStore.current.isConnected
-        if (activeVirtualGamepadSlot == slot) {
-            gamepadRumbleEngine?.apply(GamepadRumbleCommand(slot, 0, 0, 0))
-            if (connected) {
-                client.sendFastGamepadState(GamepadSnapshot.neutral(slot), reliableEdge = true)
-            }
-            reconcileVirtualGamepadSlotLocked(
-                occupiedHardwareSlots = occupied.keys,
-                sendProtocolUpdates = connected
-            )
-        }
-        if (connected) {
-            val mode = sessionStore.current.gamepadEmulationMode
-            client.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
-            announcedHostGamepadSlots.add(slot)
-        }
+        val result = announceHardwareGamepadSlotWithVirtualMigration(
+            hardwareSlot = slot,
+            hardwareDescriptor = desc,
+            occupiedHardwareSlots = occupied.keys,
+            virtualGamepadVisible = sessionStore.current.virtualGamepadVisible,
+            activeVirtualGamepadSlot = activeVirtualGamepadSlot,
+            emulationMode = sessionStore.current.gamepadEmulationMode,
+            isConnected = connected,
+            announcedHostGamepadSlots = announcedHostGamepadSlots,
+            stopSlotRumble = { targetSlot ->
+                gamepadRumbleEngine?.apply(GamepadRumbleCommand(targetSlot, 0, 0, 0))
+            },
+            sendNeutralState = { neutral ->
+                client.sendFastGamepadState(neutral, reliableEdge = true)
+            },
+            sendGamepadConnect = { targetSlot, kind, name ->
+                client.sendGamepadConnect(targetSlot, kind, name)
+            },
+            forceAnnounceHardware = true
+        )
+        applyHardwareAnnouncementResult(result)
         showToast("已连接手柄：${desc.name}", 1800L)
     }
 
@@ -2144,20 +2332,26 @@ class SessionActivity : FragmentActivity() {
             occupied.entries.map { (s, d) -> ConnectedGamepadUiItem(s, d) }
         )
         val connected = sessionStore.current.isConnected
-        if (activeVirtualGamepadSlot == newSlot) {
-            reconcileVirtualGamepadSlotLocked(
-                occupiedHardwareSlots = occupied.keys,
-                sendProtocolUpdates = connected
-            )
-        }
-        if (connected && newSlot !in announcedHostGamepadSlots) {
-            client.sendGamepadConnect(
-                newSlot,
-                desc.defaultTargetKind(sessionStore.current.gamepadEmulationMode),
-                desc.name
-            )
-            announcedHostGamepadSlots.add(newSlot)
-        }
+        val result = announceHardwareGamepadSlotWithVirtualMigration(
+            hardwareSlot = newSlot,
+            hardwareDescriptor = desc,
+            occupiedHardwareSlots = occupied.keys,
+            virtualGamepadVisible = sessionStore.current.virtualGamepadVisible,
+            activeVirtualGamepadSlot = activeVirtualGamepadSlot,
+            emulationMode = sessionStore.current.gamepadEmulationMode,
+            isConnected = connected,
+            announcedHostGamepadSlots = announcedHostGamepadSlots,
+            stopSlotRumble = { targetSlot ->
+                gamepadRumbleEngine?.apply(GamepadRumbleCommand(targetSlot, 0, 0, 0))
+            },
+            sendNeutralState = { neutral ->
+                client.sendFastGamepadState(neutral, reliableEdge = true)
+            },
+            sendGamepadConnect = { targetSlot, kind, name ->
+                client.sendGamepadConnect(targetSlot, kind, name)
+            }
+        )
+        applyHardwareAnnouncementResult(result)
     }
 
     private fun reconcileVirtualGamepadSlotLocked(
@@ -2203,7 +2397,11 @@ class SessionActivity : FragmentActivity() {
             announcedHostGamepadSlots.add(slot)
         }
         if (sessionStore.current.virtualGamepadVisible) {
+            val previousVpadSlot = activeVirtualGamepadSlot
             val vpadSlot = resolveVirtualGamepadSlot(currentSlots.keys)
+            if (previousVpadSlot != null && previousVpadSlot != vpadSlot) {
+                requestVirtualGamepadReset()
+            }
             activeVirtualGamepadSlot = vpadSlot
             sessionStore.setVirtualGamepadSlot(vpadSlot)
             if (vpadSlot != null) {
@@ -2222,21 +2420,18 @@ class SessionActivity : FragmentActivity() {
         sendDisconnectControl: Boolean = true
     ) {
         gamepadRumbleEngine?.stopAll()
-        if (sendDisconnectControl) {
-            val resetSnapshots = hardwareGamepadBridge?.resetAllSlots().orEmpty()
-            val alreadyNeutralSlots = resetSnapshots.mapTo(HashSet()) { it.snapshot.slot }
-            val slotsToDisconnect = announcedHostGamepadSlots.toList()
-            announcedHostGamepadSlots.clear()
-            for (slot in slotsToDisconnect) {
-                if (slot !in alreadyNeutralSlots) {
-                    targetClient.sendFastGamepadState(GamepadSnapshot.neutral(slot), reliableEdge = true)
-                }
+        requestVirtualGamepadReset()
+        disconnectAnnouncedGamepadsDirect(
+            hardwareGamepadBridge = hardwareGamepadBridge,
+            announcedHostGamepadSlots = announcedHostGamepadSlots,
+            sendDisconnectControl = sendDisconnectControl,
+            sendNeutralState = { neutral ->
+                targetClient.sendFastGamepadState(neutral, reliableEdge = true)
+            },
+            sendGamepadDisconnect = { slot ->
                 targetClient.sendGamepadDisconnect(slot)
             }
-        } else {
-            hardwareGamepadBridge?.resetAllSlots()
-            announcedHostGamepadSlots.clear()
-        }
+        )
     }
 
     private fun setVirtualGamepadVisible(enabled: Boolean) {
@@ -2550,7 +2745,16 @@ class SessionActivity : FragmentActivity() {
     private fun flushActiveHostInputBeforeTransition(targetClient: VelaNativeClient = client) {
         gestureEngine?.cancelActiveGestures()
         modifierAnchorActive = false
-        hardwareGamepadBridge?.resetAllSlots()
+        requestVirtualGamepadReset()
+        flushActiveGamepadsToNeutralDirect(
+            hardwareGamepadBridge = hardwareGamepadBridge,
+            isConnected = sessionStore.current.isConnected,
+            activeVirtualGamepadSlot = activeVirtualGamepadSlot,
+            announcedHostGamepadSlots = announcedHostGamepadSlots,
+            sendNeutralState = { neutral ->
+                targetClient.sendFastGamepadState(neutral, reliableEdge = true)
+            }
+        )
         heldHardwareInput.flushAll(
             cursorXNorm = trackedCursorXNorm,
             cursorYNorm = trackedCursorYNorm,
@@ -5042,10 +5246,12 @@ class SessionActivity : FragmentActivity() {
                 onOpenSettings = {
                     sessionStore.setVirtualGamepadEditMode(false)
                     hardwareGamepadBridge?.resetAllSlots()
+                    requestVirtualGamepadReset()
                     sessionStore.setShowGamepadSettingsSheet(true)
                 },
                 onCloseOverlay = { setVirtualGamepadVisible(false) },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                resetToken = virtualGamepadResetToken
             )
         }
 
@@ -6559,7 +6765,7 @@ class SessionActivity : FragmentActivity() {
         ) {
             val bridge = hardwareGamepadBridge
             if (bridge != null) {
-                val knownSlot = bridge.activeSlotForDevice(event.deviceId)
+                val knownSlot = ensureHardwareGamepadPreRegistered(event.deviceId, event.device)
                 if (bridge.onKeyEvent(event)) {
                     ensureDiscoveredHardwareGamepadAnnounced(event.deviceId, knownSlot)
                     return true
@@ -6641,7 +6847,7 @@ class SessionActivity : FragmentActivity() {
         if (HardwareGamepadBridge.isGamepadSource(eventSources) && isRemoteHardwareInputActive()) {
             val bridge = hardwareGamepadBridge
             if (bridge != null) {
-                val knownSlot = bridge.activeSlotForDevice(event.deviceId)
+                val knownSlot = ensureHardwareGamepadPreRegistered(event.deviceId, event.device)
                 if (bridge.onGenericMotionEvent(event)) {
                     ensureDiscoveredHardwareGamepadAnnounced(event.deviceId, knownSlot)
                     return true

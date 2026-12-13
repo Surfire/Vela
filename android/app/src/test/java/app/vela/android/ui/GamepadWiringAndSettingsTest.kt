@@ -1,15 +1,23 @@
 package app.vela.android.ui
 
+import android.view.KeyEvent
+import app.vela.android.VIRTUAL_GAMEPAD_WIRE_NAME
+import app.vela.android.announceHardwareGamepadSlotWithVirtualMigration
+import app.vela.android.disconnectAnnouncedGamepadsDirect
+import app.vela.android.flushActiveGamepadsToNeutralDirect
+import app.vela.android.input.GamepadButtons
 import app.vela.android.input.GamepadDeviceDescriptor
 import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.GamepadHardwareProfile
 import app.vela.android.input.GamepadTargetKind
+import app.vela.android.input.HardwareGamepadBridge
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.resolveVirtualGamepadSlot
 import app.vela.android.resolveVirtualGamepadTargetKind
 import app.vela.android.session.ConnectedGamepadUiItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -132,5 +140,246 @@ class GamepadWiringAndSettingsTest {
             formatGamepadMoreSheetSummary(listOf(xbox), virtualGamepadVisible = true, GamepadEmulationMode.DUALSHOCK_4)
                 .contains("+ 虚拟手柄")
         )
+    }
+
+    @Test
+    fun hardwareCollisionWithVirtualSlotStopsRumbleFlushesNeutralMigratesVirtualAndReannouncesHardware() {
+        val dualSense = GamepadDeviceDescriptor.from(
+            deviceId = 42,
+            name = "DualSense Wireless Controller",
+            vendorId = GamepadDeviceDescriptor.VENDOR_SONY,
+            productId = GamepadDeviceDescriptor.PID_DUALSENSE,
+            hasVibrator = true
+        )
+        // Virtual gamepad already occupies and was announced on slot 0 as Xbox 360
+        val announced = linkedSetOf(0)
+        val events = mutableListOf<String>()
+
+        val result = announceHardwareGamepadSlotWithVirtualMigration(
+            hardwareSlot = 0,
+            hardwareDescriptor = dualSense,
+            occupiedHardwareSlots = setOf(0),
+            virtualGamepadVisible = true,
+            activeVirtualGamepadSlot = 0,
+            emulationMode = GamepadEmulationMode.AUTO,
+            isConnected = true,
+            announcedHostGamepadSlots = announced,
+            stopSlotRumble = { slot -> events.add("stopRumble($slot)") },
+            sendNeutralState = { snap ->
+                assertTrue(snap.isNeutral())
+                events.add("neutral(${snap.slot})")
+            },
+            sendGamepadConnect = { slot, kind, name ->
+                events.add("connect($slot,$kind,$name)")
+            }
+        )
+
+        assertTrue(result.collidedWithVirtual)
+        assertEquals(1, result.nextVirtualGamepadSlot)
+        assertFalse(result.virtualGamepadPausedFull)
+        assertTrue(result.resetVirtualGamepad)
+        assertEquals(setOf(0, 1), announced)
+        assertEquals(
+            listOf(
+                "stopRumble(0)",
+                "neutral(0)",
+                "connect(1,${GamepadTargetKind.XBOX_360},$VIRTUAL_GAMEPAD_WIRE_NAME)",
+                "connect(0,${GamepadTargetKind.DUALSHOCK_4},DualSense Wireless Controller)"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun hardwareCollisionWhenAllFourSlotsFullPausesVirtualPadAndStillAnnouncesFourthController() {
+        val fourthXbox = GamepadDeviceDescriptor.from(
+            deviceId = 99,
+            name = "Xbox Wireless Controller",
+            vendorId = GamepadDeviceDescriptor.VENDOR_MICROSOFT,
+            productId = 0x0B13,
+            hasVibrator = true
+        )
+        val announced = linkedSetOf(0, 1, 2, 3)
+        val events = mutableListOf<String>()
+
+        val result = announceHardwareGamepadSlotWithVirtualMigration(
+            hardwareSlot = 3,
+            hardwareDescriptor = fourthXbox,
+            occupiedHardwareSlots = setOf(0, 1, 2, 3),
+            virtualGamepadVisible = true,
+            activeVirtualGamepadSlot = 3,
+            emulationMode = GamepadEmulationMode.AUTO,
+            isConnected = true,
+            announcedHostGamepadSlots = announced,
+            stopSlotRumble = { slot -> events.add("stopRumble($slot)") },
+            sendNeutralState = { snap -> events.add("neutral(${snap.slot})") },
+            sendGamepadConnect = { slot, kind, name -> events.add("connect($slot,$kind,$name)") }
+        )
+
+        assertTrue(result.collidedWithVirtual)
+        assertNull(result.nextVirtualGamepadSlot)
+        assertTrue(result.virtualGamepadPausedFull)
+        assertTrue(result.resetVirtualGamepad)
+        assertEquals(
+            listOf(
+                "stopRumble(3)",
+                "neutral(3)",
+                "connect(3,${GamepadTargetKind.XBOX_360},Xbox Wireless Controller)"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun firstDiscoveryPreRegistrationEmitsGamepadConnectBeforeFirstGamepadState() {
+        val dualSense = GamepadDeviceDescriptor.from(
+            deviceId = 77,
+            name = "DualSense Wireless Controller",
+            vendorId = GamepadDeviceDescriptor.VENDOR_SONY,
+            productId = GamepadDeviceDescriptor.PID_DUALSENSE,
+            hasVibrator = true
+        )
+        val wireLog = mutableListOf<String>()
+        val announced = linkedSetOf(0)
+        val bridge = HardwareGamepadBridge(
+            clockMs = { 1000L },
+            onSnapshot = { emitted ->
+                wireLog.add("state(${emitted.snapshot.slot},buttons=${emitted.snapshot.buttons},reliable=${emitted.reliableEdge})")
+            }
+        )
+
+        // Pre-register before processing the first key event (matching dispatchKeyEvent/onGenericMotionEvent fix)
+        val slot = bridge.onDeviceAdded(dualSense)
+        assertEquals(0, slot)
+        announceHardwareGamepadSlotWithVirtualMigration(
+            hardwareSlot = slot!!,
+            hardwareDescriptor = dualSense,
+            occupiedHardwareSlots = setOf(slot),
+            virtualGamepadVisible = true,
+            activeVirtualGamepadSlot = 0,
+            emulationMode = GamepadEmulationMode.AUTO,
+            isConnected = true,
+            announcedHostGamepadSlots = announced,
+            stopSlotRumble = { s -> wireLog.add("stopRumble($s)") },
+            sendNeutralState = { snap -> wireLog.add("neutral(${snap.slot})") },
+            sendGamepadConnect = { s, kind, name -> wireLog.add("connect($s,$kind,$name)") },
+            forceAnnounceHardware = true
+        )
+
+        val keyResult = bridge.handleKeyEvent(
+            deviceId = 77,
+            keyCode = KeyEvent.KEYCODE_BUTTON_A,
+            isDown = true,
+            nowMs = 1000L
+        )
+        assertTrue(keyResult.consumed)
+        assertNotNull(keyResult.emitted)
+
+        val connectIdx = wireLog.indexOf("connect(0,${GamepadTargetKind.DUALSHOCK_4},DualSense Wireless Controller)")
+        val stateIdx = wireLog.indexOf("state(0,buttons=${GamepadButtons.SOUTH},reliable=true)")
+        assertTrue("GamepadConnect must be sent before first GamepadState: $wireLog", connectIdx in 0 until stateIdx)
+    }
+
+    @Test
+    fun disconnectAndNeutralFlushEmitNeutralFramesEvenWhenSwitchTransitionBlocksInput() {
+        var switchTransitionBlockingInput = false
+        val wireLog = mutableListOf<String>()
+        val bridge = HardwareGamepadBridge(
+            clockMs = { 2000L },
+            onSnapshot = { emitted ->
+                // Mirrors SessionActivity.dispatchGamepadSnapshot gate
+                if (!switchTransitionBlockingInput) {
+                    wireLog.add("gatedState(${emitted.snapshot.slot},neutral=${emitted.snapshot.isNeutral()})")
+                }
+            }
+        )
+        val xbox = GamepadDeviceDescriptor.from(
+            deviceId = 55,
+            name = "Xbox Wireless Controller",
+            vendorId = GamepadDeviceDescriptor.VENDOR_MICROSOFT,
+            productId = 0x0B13,
+            hasVibrator = true
+        )
+        assertEquals(0, bridge.onDeviceAdded(xbox))
+
+        // Hold SOUTH on hardware slot 0 while virtual pad is active on slot 1
+        assertTrue(bridge.handleKeyEvent(55, KeyEvent.KEYCODE_BUTTON_A, isDown = true, nowMs = 2000L).consumed)
+        assertFalse(bridge.currentSnapshot(0).isNeutral())
+        wireLog.clear()
+
+        // Arm host-switch transition input blocking (just like switchToExistingHost -> armSwitchTransitionPreview)
+        switchTransitionBlockingInput = true
+        val announcedForSwitch = linkedSetOf(0, 1)
+
+        disconnectAnnouncedGamepadsDirect(
+            hardwareGamepadBridge = bridge,
+            announcedHostGamepadSlots = announcedForSwitch,
+            sendDisconnectControl = true,
+            sendNeutralState = { snap ->
+                assertTrue(snap.isNeutral())
+                wireLog.add("directNeutral(${snap.slot})")
+            },
+            sendGamepadDisconnect = { slot ->
+                wireLog.add("disconnect($slot)")
+            }
+        )
+
+        assertTrue(announcedForSwitch.isEmpty())
+        assertTrue(bridge.currentSnapshot(0).isNeutral())
+        assertEquals(
+            listOf(
+                "directNeutral(0)",
+                "disconnect(0)",
+                "directNeutral(1)",
+                "disconnect(1)"
+            ),
+            wireLog
+        )
+
+        // Subsequent flushActiveGamepadsToNeutralDirect after disconnect sends no stray post-disconnect state
+        wireLog.clear()
+        val postDisconnectFlushed = flushActiveGamepadsToNeutralDirect(
+            hardwareGamepadBridge = bridge,
+            isConnected = true,
+            activeVirtualGamepadSlot = 1,
+            announcedHostGamepadSlots = announcedForSwitch,
+            sendNeutralState = { snap -> wireLog.add("directNeutral(${snap.slot})") }
+        )
+        assertTrue(postDisconnectFlushed.isEmpty())
+        assertTrue(wireLog.isEmpty())
+
+        // Now test focus-loss / transition flush while still connected AND switchTransitionBlockingInput = true
+        assertTrue(bridge.handleKeyEvent(55, KeyEvent.KEYCODE_BUTTON_B, isDown = true, nowMs = 2050L).consumed)
+        assertFalse(bridge.currentSnapshot(0).isNeutral())
+        wireLog.clear()
+
+        val activeAnnounced = setOf(0, 1)
+        val flushedSlots = flushActiveGamepadsToNeutralDirect(
+            hardwareGamepadBridge = bridge,
+            isConnected = true,
+            activeVirtualGamepadSlot = 1,
+            announcedHostGamepadSlots = activeAnnounced,
+            sendNeutralState = { snap ->
+                assertTrue(snap.isNeutral())
+                wireLog.add("directNeutral(${snap.slot})")
+            }
+        )
+        assertEquals(listOf(0, 1), flushedSlots)
+        assertEquals(listOf("directNeutral(0)", "directNeutral(1)"), wireLog)
+        assertTrue(bridge.currentSnapshot(0).isNeutral())
+
+        // Verify when switchTransitionBlockingInput = false (e.g. onPause), neutral is NOT double-sent
+        switchTransitionBlockingInput = false
+        assertTrue(bridge.handleKeyEvent(55, KeyEvent.KEYCODE_BUTTON_X, isDown = true, nowMs = 2100L).consumed)
+        wireLog.clear()
+        val announcedForPause = linkedSetOf(0)
+        disconnectAnnouncedGamepadsDirect(
+            hardwareGamepadBridge = bridge,
+            announcedHostGamepadSlots = announcedForPause,
+            sendDisconnectControl = true,
+            sendNeutralState = { snap -> wireLog.add("directNeutral(${snap.slot})") },
+            sendGamepadDisconnect = { slot -> wireLog.add("disconnect($slot)") }
+        )
+        assertEquals(listOf("directNeutral(0)", "disconnect(0)"), wireLog)
     }
 }
