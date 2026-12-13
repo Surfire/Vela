@@ -2,7 +2,7 @@
 # Package a clean macOS release bundle, DMG, archive, SHA256SUMS, and update feed.
 set -eu
 if [ "$#" -ne 2 ]; then
-    echo "Usage: VELA_SIGN_IDENTITY=... VELA_MANIFEST_KEY=... $0 OUTPUT_DIRECTORY RELEASE_NOTES.txt" >&2
+    echo "Usage: VELA_SIGN_IDENTITY=... $0 OUTPUT_DIRECTORY RELEASE_NOTES.txt" >&2
     echo "   or: VELA_ALLOW_UNSIGNED=1 $0 OUTPUT_DIRECTORY RELEASE_NOTES.txt" >&2
     exit 2
 fi
@@ -12,17 +12,12 @@ if [ "$ALLOW_UNSIGNED" = "1" ]; then
     unset VELA_SIGN_IDENTITY VELA_SIGN_KEYCHAIN VELA_NOTARY_PROFILE
 else
     : "${VELA_SIGN_IDENTITY:?Set VELA_SIGN_IDENTITY (or VELA_ALLOW_UNSIGNED=1 for community ad-hoc build)}"
-    : "${VELA_MANIFEST_KEY:?Set VELA_MANIFEST_KEY to the PEM private key of the app signing identity}"
 fi
 
 mkdir -p "$1"
 out=$(cd "$1" && pwd -P)
 absolute_path() { /usr/bin/python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve(strict=True))' "$1"; }
 notes=$(absolute_path "$2")
-key=
-if [ "$ALLOW_UNSIGNED" != "1" ]; then
-    key=$(absolute_path "$VELA_MANIFEST_KEY")
-fi
 
 cd "$(dirname "$0")/.."
 [ "$(uname -m)" = arm64 ] || { echo "Package releases on Apple Silicon." >&2; exit 1; }
@@ -112,14 +107,6 @@ print(f'{archive.name} SHA-256: {manifest["sha256"]}')
 PY
 
 assets="Vela-macos-arm64.dmg Vela-macos-arm64.zip vela-update-macos.json"
-if [ "$ALLOW_UNSIGNED" != "1" ]; then
-    # OpenSSL rejects keys that do not match the leaf certificate of the actual signed bundle.
-    /usr/bin/codesign -d --extract-certificates="$work/cert-" "$app"
-    /usr/bin/openssl x509 -inform DER -in "$work/cert-0" -out "$work/leaf.pem"
-    /usr/bin/openssl cms -sign -binary -nodetach -md sha256 -outform DER \
-        -signer "$work/leaf.pem" -inkey "$key" -in "$work/vela-update-macos.json" -out "$work/vela-update-macos.json.cms"
-    assets="$assets vela-update-macos.json.cms"
-fi
 
 # Generate and verify SHA256SUMS.txt over bare filenames so `shasum -a 256 -c` verifies cleanly anywhere.
 (cd "$work" && /usr/bin/shasum -a 256 $assets > SHA256SUMS.txt && /usr/bin/shasum -a 256 -c SHA256SUMS.txt)
