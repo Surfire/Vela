@@ -5,6 +5,27 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.1] - 2026-12-14
+
+> **类 Mac 极致触控板与 3 套可切换手势引擎 · 移动端会话底栏与键盘防误弹升级 · Android 后台保活与锁屏首次解锁根治（预发布候选版）**——零线协议破坏，直接兼容现有 macOS 与 Windows 主机。
+
+### Added & Upgraded
+
+- **类 Mac 触控板与手势引擎 2.0（Android Client）**：
+  - 新增 **3 套一键可切换手势预设**（配合全新「触控板与手势」设置页与动态交互式手势速查卡，会话「更多」与首页设置均可切换）：
+    - 🍎 **Mac 原生多指**：完整 1/2/3 指复刻 MacBook（三指左右切桌面、上滑调度中心/`Win+Tab`、下滑 Exposé/`Win+D`、三指轻点中键，或开启互斥的「三指拖移」），内置 **国产 ROM 三指劫持检测器**（连续系统 `ACTION_CANCEL` 主动弹窗引导一键切换）。
+    - 🛡️ **双手修饰锚点（零 ROM 冲突）**：两指同落（`<200ms`）照常滚轮/缩放/右键；任意位置单指按住 ~220ms 轻震「哒」并亮起极简瞬态锚点光环后，拖动自己即可精准拖移（带续拖），保持不动 + 另一指即可触发切桌面 / 调度中心 / 显示桌面 / 鼠标中键（支持互换第二指归属，全程 `<=2` 指 100% 免疫国产 ROM 截屏/分屏拦截）。
+    - 📱 **单手极简 + 胶囊快扫**：关闭画布三指，在悬浮胶囊/底栏轻扫直达切桌面与调度中心。
+  - 统一升级苹果质感底座：开放**指针灵敏度 / 滚轮速度 / 自然滚动 / 滚轮惯性**独立调节，新增 **250ms 抬手续拖（Drag Lock）**、**双指横扫前进/后退**（macOS `⌘[`/`⌘]`、Windows `Alt+←`/`→`）、Taptic 风格分级触感反馈与 API 29+ `systemGestureExclusionRects` 边缘侧滑防误退。
+- **移动端会话底栏与键盘交互优化（Android Client）**：
+  - 窄屏竖屏（`<380dp`）底栏**永远优先保留「切窗口（Windows）」按钮**，横向宽度紧张时自动将「切屏幕」移入「更多」面板与上滑快捷切屏区。
+  - 底栏键盘按钮新增**长按锁定禁止自动弹出**（短震 + 琥珀色锁形角标）：锁定后忽略远端 `TextInputFocus` 误触发自动弹起，短按仍可随时手动打开/收起键盘，并与首页「自动弹出键盘」共享单一状态源。
+- **Android 后台保活加固与锁屏首次解锁 100% 可靠修复（Android Client）**：
+  - Android 13–16 首次建连合规申请运行时 `POST_NOTIFICATIONS`、`VelaSessionService` 启用 `FOREGROUND_SERVICE_IMMEDIATE` 即刻展示前台保活通知，并在首页与会话「更多」面板提供「后台保活状态」自检与电池无限制一键跳转。
+  - 新增 `BackgroundResumeProbeTracker`（回前台 1.8s QUIC 快速探活瞬时重连）、`RfbSocketLivenessTracker`（切后台后无论 RFB 处于暂停态或锁屏直播态均标记可疑，首次指纹/手动解锁串行断开死句柄并直接建立全新 RFB 连接自动输密 + 5s watchdog 透明兜底）及 `BiometricAutoUnlockCoordinator`（等待异步 Vault、窗口焦点与通道就绪后再拉起指纹弹窗），根治后台切回后首次锁屏解锁必失败的问题。
+
+---
+
 ## [0.6.2] - 2026-12-13
 
 > **全栈安全与实时性能深度升级 · Windows 双屏虚拟副屏与无损竖屏旋转 · Android 16 平板适配 · macOS 原生鼠标滚轮修复（正式版）**——汇总 `0.6.2-rc.1` 至 `0.6.2-rc.6` 全部迭代、三轮全方位多维度审查与社区贡献（PR #9、PR #12），并经真机实测验证。
