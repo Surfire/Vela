@@ -469,7 +469,7 @@ mod wic_jpeg {
             unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.context("IStream::Stat failed")?;
             let total_size =
                 usize::try_from(stat.cbSize).context("WIC JPEG stream size overflow")?;
-            if total_size < 5 || total_size > 16 * 1024 * 1024 {
+            if !(5..=16 * 1024 * 1024).contains(&total_size) {
                 bail!("unexpected WIC JPEG payload size: {total_size}");
             }
             unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.context("IStream::Seek failed")?;

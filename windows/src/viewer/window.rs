@@ -499,9 +499,9 @@ impl HeldRemoteInputState {
     fn drain_release_events(&mut self) -> (Vec<InputEvent>, bool) {
         let mut events = Vec::new();
         let (x_norm, y_norm) = self.last_pointer_norm;
-        for idx in 0..3 {
-            if self.buttons[idx] {
-                self.buttons[idx] = false;
+        for (idx, held) in self.buttons.iter_mut().enumerate() {
+            if *held {
+                *held = false;
                 events.push(InputEvent::PointerButton {
                     x_norm,
                     y_norm,
