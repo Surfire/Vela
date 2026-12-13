@@ -224,7 +224,8 @@ data class HostSwitchResult<S : Any>(
     val previousHostId: String?,
     val activeHostId: String,
     val activeSlot: HostSessionSlot<S>,
-    val attachedNdkSurface: Boolean
+    val attachedNdkSurface: Boolean,
+    val resumedFromPausedStandby: Boolean = false
 )
 
 /**
@@ -396,6 +397,7 @@ class MultiHostSessionHub<S : Any>(
             slot.reconnectExhausted = false
             slot.authRejected = false
             slot.helloAcked = false
+            slot.remoteLocked = false
             slot.supportsV06Controls = false
             slot.videoPausedByStandby = false
             slot.negotiatedColorPrimaries = null
@@ -719,8 +721,14 @@ class MultiHostSessionHub<S : Any>(
             }
             targetSupportsV06 = target.supportsV06Controls
             targetWasPaused = target.videoPausedByStandby
-            if (targetConnected && targetSupportsV06 && targetWasPaused) {
-                target.videoPausedByStandby = false
+            if (targetConnected && targetWasPaused) {
+                // Paused standby slots (especially past 30s grace) may cold-restart capture/encoder
+                // and take >1200ms to emit their first IDR; clear hasFirstFrame so launch continuity
+                // covers SurfaceView seamlessly until a real decoded frame lands.
+                target.hasFirstFrame = false
+                if (targetSupportsV06) {
+                    target.videoPausedByStandby = false
+                }
             }
             targetAudioSupported = target.hostAudioSupported
             targetAudioEnabled = target.audioEnabled
@@ -757,7 +765,8 @@ class MultiHostSessionHub<S : Any>(
             previousHostId = previousId,
             activeHostId = targetHostId,
             activeSlot = target,
-            attachedNdkSurface = attached
+            attachedNdkSurface = attached,
+            resumedFromPausedStandby = targetConnected && targetWasPaused
         )
     }
 
@@ -805,6 +814,7 @@ class MultiHostSessionHub<S : Any>(
             slot = slots[hostId] ?: return null
             slot.helloAcked = false
             slot.hasFirstFrame = false
+            slot.remoteLocked = false
             slot.supportsV06Controls = false
             slot.connectedAddr = ""
             slot.negotiatedColorPrimaries = null

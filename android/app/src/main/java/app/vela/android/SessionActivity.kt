@@ -126,6 +126,7 @@ import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionStateStore
+import app.vela.android.session.SessionUiState
 import app.vela.android.session.VirtualDisplayOrientationSpec
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
@@ -152,8 +153,10 @@ import app.vela.android.ui.VelaLockUnlockOverlay
 import app.vela.android.ui.VelaShortcutEditorSheetContent
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaImmersiveFullscreen
+import app.vela.android.ui.shouldDisplayConnectedLockOverlay
 import app.vela.android.video.FrameSurfacePresenter
 import app.vela.android.video.ImeViewportSyncState
+import app.vela.android.video.PreviewSnapshotTarget
 import app.vela.android.video.RemoteCursorOverlayView
 import app.vela.android.video.VideoColorSpaceSpec
 import app.vela.android.video.VideoDecodeRouteState
@@ -169,7 +172,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -308,6 +314,533 @@ internal fun shouldShowRfbUnlockUiForSlot(
     ).useMacRfb
 }
 
+/**
+ * Pure JVM-testable generation-fenced transition preview tracker ensuring switch transition
+ * previews dismiss strictly on a real decoded frame from the incoming `(hostId, connectGeneration)`
+ * (never comparing against stale outgoing host GOP/frame snapshots).
+ */
+internal class SwitchTransitionTracker {
+    @Volatile
+    var isActive: Boolean = false
+        private set
+    @Volatile
+    private var isHostSwitch: Boolean = false
+    @Volatile
+    private var targetHostId: String = ""
+    @Volatile
+    private var targetGeneration: Int = 0
+    @Volatile
+    private var armedAtMs: Long = 0L
+    @Volatile
+    private var startGopId: Int = -1
+    @Volatile
+    private var startFrameId: Int = -1
+    @Volatile
+    private var startW: Int = 0
+    @Volatile
+    private var startH: Int = 0
+
+    @Synchronized
+    fun armHostSwitch(targetHostId: String, targetGeneration: Int, armedAtMs: Long) {
+        this.isActive = true
+        this.isHostSwitch = true
+        this.targetHostId = targetHostId
+        this.targetGeneration = targetGeneration
+        this.armedAtMs = armedAtMs
+        this.startGopId = -1
+        this.startFrameId = -1
+        this.startW = 0
+        this.startH = 0
+    }
+
+    @Synchronized
+    fun armDisplaySwitch(
+        hostId: String,
+        generation: Int,
+        startGopId: Int,
+        startFrameId: Int,
+        startW: Int,
+        startH: Int,
+        armedAtMs: Long
+    ) {
+        this.isActive = true
+        this.isHostSwitch = false
+        this.targetHostId = hostId
+        this.targetGeneration = generation
+        this.armedAtMs = armedAtMs
+        this.startGopId = startGopId
+        this.startFrameId = startFrameId
+        this.startW = startW
+        this.startH = startH
+    }
+
+    @Synchronized
+    fun updateTargetGeneration(hostId: String, generation: Int) {
+        if (isActive && targetHostId == hostId) {
+            targetGeneration = generation
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        isActive = false
+        targetHostId = ""
+        targetGeneration = 0
+    }
+
+    @Synchronized
+    fun onDecodedFrame(
+        hostId: String,
+        generation: Int,
+        gopId: Int,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        isKeyframe: Boolean,
+        isFirstFrame: Boolean,
+        nowMs: Long
+    ): Boolean {
+        if (!isActive) return false
+        if (hostId != targetHostId || generation != targetGeneration) return false
+        val shouldClear = if (isHostSwitch) {
+            true
+        } else {
+            val elapsedMs = (nowMs - armedAtMs).coerceAtLeast(0L)
+            val gopOrSizeChanged = (gopId != startGopId && gopId > 0) ||
+                (width > 0 && height > 0 && (width != startW || height != startH))
+            val progressedFrame = frameId != startFrameId && elapsedMs >= 80L
+            isFirstFrame || isKeyframe || gopOrSizeChanged || progressedFrame
+        }
+        if (shouldClear) {
+            clear()
+        }
+        return shouldClear
+    }
+}
+
+/**
+ * Pure JVM-testable gate restricting automatic `HostDisplaysUpdate` thumbnail warmups to active
+ * connected v0.6 slots that lack cached previews, preventing standby / `SetOrientation` bursts.
+ */
+internal fun shouldAutoWarmupDisplayThumbnails(
+    isActiveSlot: Boolean,
+    isConnected: Boolean,
+    supportsV06: Boolean,
+    hostId: String,
+    displayIds: List<String>,
+    existingPreviewKeys: Set<String>
+): Boolean {
+    if (!isActiveSlot || !isConnected || !supportsV06 || hostId.isBlank() || displayIds.isEmpty()) {
+        return false
+    }
+    if ("host:$hostId" !in existingPreviewKeys) return true
+    return displayIds.any { id -> id.isNotBlank() && "display:$hostId:$id" !in existingPreviewKeys }
+}
+
+/**
+ * Pure JVM-testable held hardware keyboard & mouse button tracker guaranteeing synthetic key-up
+ * and button-up events are flushed strictly to the outgoing host BEFORE slot switches, focus loss,
+ * or Activity stop.
+ */
+internal class HeldHardwareInputTracker {
+    private val heldKeys = LinkedHashSet<Int>()
+    private val heldMouseButtons = LinkedHashMap<String, Boolean>()
+
+    @Synchronized
+    fun onKeyEvent(macKeycode: Int, down: Boolean) {
+        if (down) {
+            heldKeys.add(macKeycode)
+        } else {
+            heldKeys.remove(macKeycode)
+        }
+    }
+
+    @Synchronized
+    fun onMouseButtonEvent(button: String, down: Boolean, useCurrentPos: Boolean) {
+        if (button.isBlank()) return
+        if (down) {
+            heldMouseButtons[button] = useCurrentPos
+        } else {
+            heldMouseButtons.remove(button)
+        }
+    }
+
+    @Synchronized
+    fun flushAll(
+        cursorXNorm: Float,
+        cursorYNorm: Float,
+        sendKeyUp: (macKeycode: Int) -> Unit,
+        sendMouseUp: (xNorm: Float, yNorm: Float, button: String, useCurrentPos: Boolean) -> Unit
+    ) {
+        if (heldKeys.isEmpty() && heldMouseButtons.isEmpty()) return
+        val nonModifiers = ArrayList<Int>(heldKeys.size)
+        val modifiers = ArrayList<Int>(4)
+        for (code in heldKeys) {
+            if (code in MODIFIER_MAC_KEYCODES) modifiers.add(code) else nonModifiers.add(code)
+        }
+        val buttons = ArrayList<Pair<String, Boolean>>(heldMouseButtons.size)
+        for ((btn, useCur) in heldMouseButtons) {
+            buttons.add(btn to useCur)
+        }
+        heldKeys.clear()
+        heldMouseButtons.clear()
+
+        for (code in nonModifiers) {
+            sendKeyUp(code)
+        }
+        for (code in modifiers) {
+            sendKeyUp(code)
+        }
+        for ((btn, useCur) in buttons) {
+            sendMouseUp(cursorXNorm, cursorYNorm, btn, useCur)
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        heldKeys.clear()
+        heldMouseButtons.clear()
+    }
+
+    @Synchronized
+    fun hasHeldInputs(): Boolean = heldKeys.isNotEmpty() || heldMouseButtons.isNotEmpty()
+
+    companion object {
+        private val MODIFIER_MAC_KEYCODES = setOf(54, 55, 56, 57, 58, 59, 60, 61, 62, 63)
+    }
+}
+
+/**
+ * Pure JVM-testable generation fence binding each `VelaMicCapture` instance to its originating
+ * `(hostId, client)` so delayed `onStateChanged(true)` callbacks after stop/host switch can NEVER
+ * flip UI state or emit `AudioMicControl(true)` to a newly switched host, while `read < 0` errors
+ * still reliably emit `AudioMicControl(false)` to the originating client.
+ */
+internal class MicSessionCallbackFence<C> {
+    data class BoundToken<C>(
+        val generation: Long,
+        val hostId: String,
+        val client: C
+    )
+
+    private val generationCounter = AtomicLong(0L)
+    @Volatile
+    private var activeToken: BoundToken<C>? = null
+
+    @Synchronized
+    fun begin(hostId: String, client: C): BoundToken<C> {
+        val token = BoundToken(
+            generation = generationCounter.incrementAndGet(),
+            hostId = hostId,
+            client = client
+        )
+        activeToken = token
+        return token
+    }
+
+    @Synchronized
+    fun invalidate(): BoundToken<C>? {
+        generationCounter.incrementAndGet()
+        val prev = activeToken
+        activeToken = null
+        return prev
+    }
+
+    fun isCurrent(token: BoundToken<C>): Boolean =
+        generationCounter.get() == token.generation && activeToken === token
+
+    fun handleStateChanged(
+        token: BoundToken<C>,
+        active: Boolean,
+        errorMessage: String?,
+        isHostActive: (String) -> Boolean,
+        isHostConnected: (String) -> Boolean,
+        onUpdateUiMicEnabled: (Boolean) -> Unit,
+        onSendMicControl: (C, Boolean) -> Unit,
+        onShowActiveBadge: () -> Unit,
+        onShowErrorToast: (String) -> Unit
+    ) {
+        val current = isCurrent(token)
+        if (active) {
+            if (!current || !isHostActive(token.hostId) || !isHostConnected(token.hostId)) {
+                return
+            }
+            onUpdateUiMicEnabled(true)
+            onSendMicControl(token.client, true)
+            onShowActiveBadge()
+            return
+        }
+        if (current) {
+            onUpdateUiMicEnabled(false)
+        }
+        if (!errorMessage.isNullOrBlank()) {
+            if (isHostConnected(token.hostId)) {
+                onSendMicControl(token.client, false)
+            }
+            if (isHostActive(token.hostId)) {
+                onShowErrorToast(errorMessage)
+            }
+        }
+    }
+}
+
+internal data class HostTransferKey(
+    val hostId: String,
+    val transferId: Long
+)
+
+internal data class PendingOutgoingFile(
+    val hostId: String,
+    val transferId: Long,
+    val filename: String,
+    val tempFile: File,
+    val sizeBytes: Long
+)
+
+internal class FileSizeLimitExceededException(val maxBytes: Long) :
+    IllegalStateException("文件超过 ${maxBytes / (1024L * 1024L)} MB 限制")
+
+/**
+ * Streams bytes from [input] into [output] while computing SHA-256 and strictly aborting if the
+ * stream exceeds [maxBytes] (default 512 MiB) BEFORE writing excess bytes to flash storage.
+ */
+internal fun copyAndHashWithCap(
+    input: InputStream,
+    output: OutputStream,
+    maxBytes: Long = SessionActivity.MAX_INCOMING_FILE_BYTES
+): Pair<Long, String> {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val n = input.read(buffer)
+        if (n <= 0) break
+        if (total + n > maxBytes) {
+            throw FileSizeLimitExceededException(maxBytes)
+        }
+        digest.update(buffer, 0, n)
+        output.write(buffer, 0, n)
+        total += n
+    }
+    output.flush()
+    val hashBytes = digest.digest()
+    val hexChars = "0123456789abcdef"
+    val hex = StringBuilder(hashBytes.size * 2)
+    for (b in hashBytes) {
+        val v = b.toInt() and 0xFF
+        hex.append(hexChars[v ushr 4])
+        hex.append(hexChars[v and 0x0F])
+    }
+    return total to hex.toString()
+}
+
+internal fun formatReceivedFileToast(
+    displayName: String,
+    sizeBytes: Long,
+    exportedToPublicDownloads: Boolean,
+    fallbackPath: String
+): String {
+    val sizeLabel = if (sizeBytes > 0L) {
+        " (${VelaFileTransferUtils.formatByteSize(sizeBytes)})"
+    } else {
+        ""
+    }
+    return if (exportedToPublicDownloads) {
+        "已接收：$displayName$sizeLabel · Downloads/Vela"
+    } else {
+        "已接收：$displayName$sizeLabel · 已保存至 $fallbackPath"
+    }
+}
+
+internal sealed class FileProgressOutcome {
+    data class Failed(val error: String) : FileProgressOutcome()
+    data class Completed(val outgoing: PendingOutgoingFile?) : FileProgressOutcome()
+    data class InProgress(val banner: String) : FileProgressOutcome()
+    data object NoOp : FileProgressOutcome()
+}
+
+/**
+ * Pure JVM-testable multi-host file transfer state registry keyed strictly by `(hostId, transferId)`.
+ * Ensures standby-host `FileOffer`/`FileResponse`/`FileProgress` and disconnects never leak
+ * cacheDir temp files or misattribute banners/offers across hosts, and treats intermediate
+ * `FileProgress(done = false)` strictly as banner progress updates.
+ */
+internal class MultiHostFileTransferRegistry {
+    private val pendingOutgoing = ConcurrentHashMap<HostTransferKey, PendingOutgoingFile>()
+    private val acceptedIncoming = ConcurrentHashMap<HostTransferKey, PendingIncomingFileOffer>()
+    private val pendingIncomingOfferByHost = ConcurrentHashMap<String, PendingIncomingFileOffer>()
+    private val bannerByHost = ConcurrentHashMap<String, String>()
+
+    fun registerOutgoing(entry: PendingOutgoingFile) {
+        pendingOutgoing[HostTransferKey(entry.hostId, entry.transferId)] = entry
+    }
+
+    fun getOutgoing(hostId: String, transferId: Long): PendingOutgoingFile? =
+        pendingOutgoing[HostTransferKey(hostId, transferId)]
+
+    fun removeOutgoingAndDeleteTemp(hostId: String, transferId: Long): PendingOutgoingFile? {
+        val removed = pendingOutgoing.remove(HostTransferKey(hostId, transferId))
+        removed?.tempFile?.delete()
+        return removed
+    }
+
+    fun putAcceptedIncoming(hostId: String, offer: PendingIncomingFileOffer) {
+        acceptedIncoming[HostTransferKey(hostId, offer.transferId)] = offer
+    }
+
+    fun removeAcceptedIncoming(hostId: String, transferId: Long): PendingIncomingFileOffer? =
+        acceptedIncoming.remove(HostTransferKey(hostId, transferId))
+
+    fun setPendingIncomingOffer(hostId: String, offer: PendingIncomingFileOffer?): PendingIncomingFileOffer? {
+        return if (offer == null) {
+            pendingIncomingOfferByHost.remove(hostId)
+        } else {
+            pendingIncomingOfferByHost.put(hostId, offer)
+        }
+    }
+
+    fun getPendingIncomingOffer(hostId: String): PendingIncomingFileOffer? =
+        pendingIncomingOfferByHost[hostId]
+
+    fun clearPendingIncomingOffer(hostId: String, transferId: Long? = null) {
+        val current = pendingIncomingOfferByHost[hostId] ?: return
+        if (transferId == null || current.transferId == transferId) {
+            pendingIncomingOfferByHost.remove(hostId, current)
+        }
+    }
+
+    fun setBanner(hostId: String, banner: String?) {
+        if (banner == null) {
+            bannerByHost.remove(hostId)
+        } else {
+            bannerByHost[hostId] = banner
+        }
+    }
+
+    fun getBanner(hostId: String): String? = bannerByHost[hostId]
+
+    fun onFileResponseRejected(hostId: String, transferId: Long): PendingOutgoingFile? {
+        val removed = removeOutgoingAndDeleteTemp(hostId, transferId)
+        if (removed != null) {
+            bannerByHost.remove(hostId)
+        }
+        return removed
+    }
+
+    fun onFileProgress(
+        hostId: String,
+        transferId: Long,
+        bytesDone: Long,
+        totalBytes: Long,
+        done: Boolean,
+        error: String
+    ): FileProgressOutcome {
+        val key = HostTransferKey(hostId, transferId)
+        if (error.isNotBlank()) {
+            pendingOutgoing.remove(key)?.tempFile?.delete()
+            acceptedIncoming.remove(key)
+            bannerByHost.remove(hostId)
+            return FileProgressOutcome.Failed(error)
+        }
+        if (done) {
+            val removed = pendingOutgoing.remove(key)
+            removed?.tempFile?.delete()
+            bannerByHost.remove(hostId)
+            return FileProgressOutcome.Completed(removed)
+        }
+        if (totalBytes > 0L) {
+            val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
+            val label = pendingOutgoing[key]?.filename
+                ?: acceptedIncoming[key]?.filename
+                ?: "文件"
+            val banner = "传输中 $label · $pct%"
+            bannerByHost[hostId] = banner
+            return FileProgressOutcome.InProgress(banner)
+        }
+        return FileProgressOutcome.NoOp
+    }
+
+    fun cleanupHost(hostId: String) {
+        val outIter = pendingOutgoing.entries.iterator()
+        while (outIter.hasNext()) {
+            val entry = outIter.next()
+            if (entry.key.hostId == hostId) {
+                entry.value.tempFile.delete()
+                outIter.remove()
+            }
+        }
+        val inIter = acceptedIncoming.entries.iterator()
+        while (inIter.hasNext()) {
+            val entry = inIter.next()
+            if (entry.key.hostId == hostId) {
+                inIter.remove()
+            }
+        }
+        pendingIncomingOfferByHost.remove(hostId)
+        bannerByHost.remove(hostId)
+    }
+
+    fun cleanupAll() {
+        for (pending in pendingOutgoing.values) {
+            pending.tempFile.delete()
+        }
+        pendingOutgoing.clear()
+        acceptedIncoming.clear()
+        pendingIncomingOfferByHost.clear()
+        bannerByHost.clear()
+    }
+}
+
+/**
+ * Pure JVM-testable helper preserving `orientationLocked` across auto-reconnects / `Hello`.
+ */
+internal fun resolveConnectDisplaySpec(
+    deviceSpec: TargetDisplaySpec,
+    orientationLocked: Boolean,
+    lockedIsPortrait: Boolean,
+    lastSyncedVirtualSpec: VirtualDisplayOrientationSpec?
+): TargetDisplaySpec {
+    if (!orientationLocked) return deviceSpec
+    if (lastSyncedVirtualSpec != null &&
+        lastSyncedVirtualSpec.isPortrait == lockedIsPortrait &&
+        lastSyncedVirtualSpec.pixelWidth > 0 &&
+        lastSyncedVirtualSpec.pixelHeight > 0
+    ) {
+        return deviceSpec.copy(
+            pixelWidth = lastSyncedVirtualSpec.pixelWidth,
+            pixelHeight = lastSyncedVirtualSpec.pixelHeight,
+            scale = lastSyncedVirtualSpec.scale,
+            isPortrait = lockedIsPortrait
+        )
+    }
+    if (deviceSpec.isPortrait != lockedIsPortrait) {
+        return deviceSpec.copy(
+            pixelWidth = deviceSpec.pixelHeight,
+            pixelHeight = deviceSpec.pixelWidth,
+            isPortrait = lockedIsPortrait
+        )
+    }
+    return deviceSpec
+}
+
+/**
+ * Pure JVM-testable post-`HelloAck` preference synchronizer explicitly sending `colorMode`
+ * (including `"auto"`), `targetRefreshHz`, and `displayPlacement` so offline preference changes
+ * always take effect over any host-saved `WorkspaceProfile`.
+ */
+internal fun syncPreferencesAfterHelloAck(
+    colorMode: String,
+    targetRefreshHz: Int,
+    displayPlacement: String,
+    sendVideoQuality: (String) -> Boolean,
+    sendRefreshRate: (Int) -> Boolean,
+    sendDisplayPlacement: (String) -> Boolean
+) {
+    sendVideoQuality(colorMode)
+    sendRefreshRate(targetRefreshHz)
+    sendDisplayPlacement(displayPlacement)
+}
+
 class SessionActivity : FragmentActivity() {
     companion object {
         const val EXTRA_EPHEMERAL_LAN_HINTS = "ephemeral_lan_hints"
@@ -337,6 +870,7 @@ class SessionActivity : FragmentActivity() {
         get() = sessionHub.activeSlot?.nativeClient ?: detachedNoopClient
     private val rfbClient = VelaRfbClient()
     private val slotReconnectRunnables = HashMap<String, Runnable>()
+    private val displayThumbnailWarmupRunnables = HashMap<String, Runnable>()
     private var standbyKeepaliveJob: Job? = null
     private var collapsedHandlePortraitAnchor by mutableStateOf(DockHandleAnchor())
     private var collapsedHandleLandscapeAnchor by mutableStateOf(DockHandleAnchor())
@@ -417,6 +951,8 @@ class SessionActivity : FragmentActivity() {
     private var presenter: FrameSurfacePresenter? = null
     private var audioPlayer: VelaAudioPlayer? = null
     private var micCapture: VelaMicCapture? = null
+    private val micCallbackFence = MicSessionCallbackFence<VelaNativeClient>()
+    private val heldHardwareInput = HeldHardwareInputTracker()
     private var pendingMicPermissionStart: Boolean = false
     private var clipboardBridge: VelaClipboardBridge? = null
     private var gestureEngine: TouchpadGestureEngine? = null
@@ -471,18 +1007,7 @@ class SessionActivity : FragmentActivity() {
     private var previewThumbnails by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
     private var switchTransitionPreview by mutableStateOf<ImageBitmap?>(null)
     private var switchTransitionTimeoutRunnable: Runnable? = null
-    @Volatile
-    private var switchTransitionActive: Boolean = false
-    @Volatile
-    private var switchTransitionArmedAtMs: Long = 0L
-    @Volatile
-    private var switchTransitionStartGopId: Int = -1
-    @Volatile
-    private var switchTransitionStartFrameId: Int = -1
-    @Volatile
-    private var switchTransitionStartW: Int = 0
-    @Volatile
-    private var switchTransitionStartH: Int = 0
+    private val switchTransitionTracker = SwitchTransitionTracker()
     private var quickPreviewCopyThread: HandlerThread? = null
     private var quickPreviewCopyHandler: Handler? = null
     private val quickPreviewCopyInFlight = AtomicBoolean(false)
@@ -570,14 +1095,7 @@ class SessionActivity : FragmentActivity() {
     private val videoRootLocation = IntArray(2)
     private var customShortcuts by mutableStateOf<List<VelaShortcut>>(VelaShortcutCodec.defaultShortcuts())
 
-    private data class PendingOutgoingFile(
-        val transferId: Long,
-        val filename: String,
-        val tempFile: File,
-        val sizeBytes: Long
-    )
-    private val pendingOutgoingFiles = ConcurrentHashMap<Long, PendingOutgoingFile>()
-    private val acceptedIncomingFiles = ConcurrentHashMap<Long, PendingIncomingFileOffer>()
+    private val fileTransferRegistry = MultiHostFileTransferRegistry()
     private val nextTransferId = AtomicLong((System.currentTimeMillis() and 0x7FFF_FFFFL).coerceAtLeast(1L))
 
     // Cross-OS Lock-Screen remote unlock state (macOS Apple RFB + Windows live Winlogon SAS/Biometric)
@@ -586,6 +1104,7 @@ class SessionActivity : FragmentActivity() {
     private var macScreenSharingAvailable by mutableStateOf(true)
     private var rfbSuggestedUsername by mutableStateOf("")
     private var showRfbUnlockUi by mutableStateOf(false)
+    private var manualRfbUnlockRequested by mutableStateOf(false)
     private var showWindowsPasswordDialog by mutableStateOf(false)
     private var windowsUnlockError by mutableStateOf("")
     private var rfbConnecting by mutableStateOf(false)
@@ -813,6 +1332,7 @@ class SessionActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        flushActiveHostInputBeforeTransition()
         stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         releaseMousePointerCapture()
         releaseLowLatencyWifiLock()
@@ -898,6 +1418,10 @@ class SessionActivity : FragmentActivity() {
             mainHandler.removeCallbacks(runnable)
         }
         slotReconnectRunnables.clear()
+        for (runnable in displayThumbnailWarmupRunnables.values) {
+            mainHandler.removeCallbacks(runnable)
+        }
+        displayThumbnailWarmupRunnables.clear()
         for (slot in sessionHub.allSlots()) {
             slot.intentionalDisconnect = true
             slot.reconnectBackoff.cancel()
@@ -923,6 +1447,8 @@ class SessionActivity : FragmentActivity() {
         val generation = ++slot.connectGeneration
         if (sessionHub.isActive(hostId)) {
             connectGeneration = generation
+            audioPlayer?.resetStream()
+            switchTransitionTracker.updateTargetGeneration(hostId, generation)
         }
         slot.status = if (isAutoReconnect) HostSlotStatus.RECONNECTING else HostSlotStatus.CONNECTING
         val savedForSession = VelaHostStore.load(this).hosts.firstOrNull { it.id == hostId }
@@ -1198,11 +1724,38 @@ class SessionActivity : FragmentActivity() {
             negotiatedColorPrimaries = slot.negotiatedColorPrimaries,
             negotiatedColorTransfer = slot.negotiatedColorTransfer,
             remoteAudioEnabled = slot.audioEnabled,
-            rttMs = slot.rttMs
+            rttMs = slot.rttMs,
+            pendingIncomingFileOffer = fileTransferRegistry.getPendingIncomingOffer(slot.hostId),
+            fileTransferBanner = fileTransferRegistry.getBanner(slot.hostId)
         )
     }
 
+    private fun clearLockStateForActiveHost() {
+        isMacLocked = false
+        remoteLockedFlag.set(false)
+        showRfbUnlockUi = false
+        manualRfbUnlockRequested = false
+        showWindowsPasswordDialog = false
+        windowsUnlockError = ""
+        biometricAttemptedThisLock = false
+        cancelActiveBiometricPrompt()
+        clearPendingUnlockRetry()
+        if (rfbConnected || rfbConnecting) {
+            stopRfbUnlock(hideUi = true)
+        }
+    }
+
     private fun reconcileLockScreenUiForSlot(slot: HostSessionSlot<Surface>) {
+        val allowLockOverlay = shouldDisplayConnectedLockOverlay(
+            isConnected = slot.isConnected,
+            authRejected = slot.authRejected,
+            reconnectExhausted = slot.reconnectExhausted
+        )
+        if (!allowLockOverlay) {
+            slot.remoteLocked = false
+            clearLockStateForActiveHost()
+            return
+        }
         isMacLocked = slot.remoteLocked
         remoteLockedFlag.set(slot.remoteLocked)
         macScreenSharingAvailable = slot.screenSharingAvailable
@@ -1216,11 +1769,31 @@ class SessionActivity : FragmentActivity() {
             sessionStore.resetFirstFrame()
         } else {
             showRfbUnlockUi = false
+            manualRfbUnlockRequested = false
         }
     }
 
-    private fun prepareOutgoingActiveHostForSwitch() {
+    private fun flushActiveHostInputBeforeTransition(targetClient: VelaNativeClient = client) {
+        gestureEngine?.cancelActiveGestures()
+        heldHardwareInput.flushAll(
+            cursorXNorm = trackedCursorXNorm,
+            cursorYNorm = trackedCursorYNorm,
+            sendKeyUp = { code -> targetClient.sendKey(code, 0, false) },
+            sendMouseUp = { x, y, btn, useCur -> targetClient.sendPointerButton(x, y, btn, false, useCur) }
+        )
+        lastUncapturedMouseButtons = 0
         inputDispatcher?.flushNow()
+    }
+
+    private fun prepareOutgoingActiveHostForSwitch() {
+        flushActiveHostInputBeforeTransition()
+        audioPlayer?.resetStream()
+        focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        focusNoticeDismissRunnable = null
+        runCatching { speechRecognizer?.cancel() }
+        sessionStore.setListeningVoice(false)
+        sessionStore.setVoiceCapsuleText(null)
+        sessionStore.setFocusNotice(null)
         stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         stopTelemetryPingLoop()
         stopNdkTelemetryPolling()
@@ -1228,6 +1801,7 @@ class SessionActivity : FragmentActivity() {
         if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
             stopRfbUnlock(hideUi = true)
         }
+        manualRfbUnlockRequested = false
         showWindowsPasswordDialog = false
         windowsUnlockError = ""
         clearPendingUnlockRetry()
@@ -1263,7 +1837,9 @@ class SessionActivity : FragmentActivity() {
         val targetDisplayKey = targetSlot?.activeDisplayId?.takeIf { it.isNotBlank() }?.let {
             "display:$targetHostId:$it"
         }
-        armSwitchTransitionPreview(
+        armHostSwitchTransitionPreview(
+            targetHostId = targetHostId,
+            targetGeneration = targetSlot?.connectGeneration ?: 0,
             primaryKey = targetDisplayKey ?: "host:$targetHostId",
             fallbackKey = "host:$targetHostId"
         )
@@ -1285,6 +1861,14 @@ class SessionActivity : FragmentActivity() {
         projectSlotToSessionStore(incoming)
         reconcileLockScreenUiForSlot(incoming)
         audioPlayer?.setMuted(!incoming.audioEnabled)
+        if (!incoming.hasFirstFrame) {
+            val cachedPreview = targetDisplayKey?.let { previewThumbnails[it] }
+                ?: previewThumbnails["host:${incoming.hostId}"]
+            launchPreviewBitmap = cachedPreview
+            if (cachedPreview == null) {
+                loadLaunchPreviewSnapshotAsync(incoming.hostId)
+            }
+        }
         if (incoming.isConnected) {
             if (VelaAppPrefs.isClipboardSyncEnabled(this)) {
                 clipboardBridge?.start()
@@ -1305,8 +1889,6 @@ class SessionActivity : FragmentActivity() {
             incoming.nativeClient?.requestWindows()
         } else {
             clipboardBridge?.stop()
-            launchPreviewBitmap = null
-            loadLaunchPreviewSnapshotAsync(incoming.hostId)
         }
         refreshHostSummaries()
         updateForegroundServiceNotification()
@@ -1324,7 +1906,11 @@ class SessionActivity : FragmentActivity() {
             return
         }
         captureActiveSurfacePreviewAsync(sessionHub.activeHostId, sessionHub.activeSlot?.activeDisplayId.orEmpty())
-        armSwitchTransitionPreview(primaryKey = "host:${savedHost.id}")
+        armHostSwitchTransitionPreview(
+            targetHostId = savedHost.id,
+            targetGeneration = 0,
+            primaryKey = "host:${savedHost.id}"
+        )
         prepareOutgoingActiveHostForSwitch()
         clipboardBridge?.stop()
         val newSlot = sessionHub.openOrGetSlot(
@@ -1366,6 +1952,8 @@ class SessionActivity : FragmentActivity() {
     private fun disconnectSingleHost(hostId: String) {
         val closingSlot = sessionHub.getSlot(hostId) ?: return
         slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+        displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+        fileTransferRegistry.cleanupHost(hostId)
         closingSlot.reconnectBackoff.cancel()
         val wasActive = sessionHub.isActive(hostId)
         val liveSurface = if (wasActive) videoDecodeRoute.activeSurface?.takeIf { it.isValid } else null
@@ -1462,7 +2050,11 @@ class SessionActivity : FragmentActivity() {
         if (!active.supportsV06Controls) return
         if (targetId == active.activeDisplayId) return
         captureActiveSurfacePreviewAsync(active.hostId, active.activeDisplayId)
-        armSwitchTransitionPreview(primaryKey = "display:${active.hostId}:$targetId")
+        armDisplaySwitchTransitionPreview(
+            hostId = active.hostId,
+            generation = active.connectGeneration,
+            primaryKey = "display:${active.hostId}:$targetId"
+        )
         val desiredVirtual = currentVirtualOrientationSpec()
         val locked = sessionStore.current.orientationLocked
         if (sessionHub.requestDisplayTarget(
@@ -1503,6 +2095,7 @@ class SessionActivity : FragmentActivity() {
         if (hasFocus) {
             applyVelaImmersiveFullscreen()
         } else {
+            flushActiveHostInputBeforeTransition()
             releaseMousePointerCapture()
         }
     }
@@ -1647,23 +2240,57 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private fun armSwitchTransitionPreview(primaryKey: String, fallbackKey: String? = null) {
+    private fun armHostSwitchTransitionPreview(
+        targetHostId: String,
+        targetGeneration: Int,
+        primaryKey: String,
+        fallbackKey: String? = null
+    ) {
         switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         switchTransitionTimeoutRunnable = null
         val preview = previewThumbnails[primaryKey] ?: fallbackKey?.let { previewThumbnails[it] }
         if (preview == null) {
-            switchTransitionActive = false
+            switchTransitionTracker.clear()
             switchTransitionPreview = null
             return
         }
-        switchTransitionArmedAtMs = SystemClock.uptimeMillis()
-        switchTransitionStartGopId = lastNdkGopId
-        switchTransitionStartFrameId = lastNdkFrameId
-        switchTransitionStartW = remoteVideoWidth
-        switchTransitionStartH = remoteVideoHeight
+        switchTransitionTracker.armHostSwitch(
+            targetHostId = targetHostId,
+            targetGeneration = targetGeneration,
+            armedAtMs = SystemClock.uptimeMillis()
+        )
         switchTransitionPreview = preview
-        switchTransitionActive = true
+        scheduleSwitchTransitionTimeout()
+    }
 
+    private fun armDisplaySwitchTransitionPreview(
+        hostId: String,
+        generation: Int,
+        primaryKey: String,
+        fallbackKey: String? = null
+    ) {
+        switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchTransitionTimeoutRunnable = null
+        val preview = previewThumbnails[primaryKey] ?: fallbackKey?.let { previewThumbnails[it] }
+        if (preview == null) {
+            switchTransitionTracker.clear()
+            switchTransitionPreview = null
+            return
+        }
+        switchTransitionTracker.armDisplaySwitch(
+            hostId = hostId,
+            generation = generation,
+            startGopId = lastNdkGopId,
+            startFrameId = lastNdkFrameId,
+            startW = remoteVideoWidth,
+            startH = remoteVideoHeight,
+            armedAtMs = SystemClock.uptimeMillis()
+        )
+        switchTransitionPreview = preview
+        scheduleSwitchTransitionTimeout()
+    }
+
+    private fun scheduleSwitchTransitionTimeout() {
         val timeout = Runnable {
             clearSwitchTransitionPreview()
         }
@@ -1672,7 +2299,7 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun clearSwitchTransitionPreview() {
-        switchTransitionActive = false
+        switchTransitionTracker.clear()
         switchTransitionTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         switchTransitionTimeoutRunnable = null
         if (switchTransitionPreview != null) {
@@ -1681,19 +2308,28 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun maybeClearSwitchTransitionOnFrame(
+        hostId: String,
+        generation: Int,
         gopId: Int,
         frameId: Int,
         width: Int,
         height: Int,
-        isKeyframe: Boolean = false
+        isKeyframe: Boolean = false,
+        isFirstFrame: Boolean = false
     ) {
-        if (!switchTransitionActive) return
-        val elapsedMs = SystemClock.uptimeMillis() - switchTransitionArmedAtMs
-        val gopOrSizeChanged = (gopId != switchTransitionStartGopId && gopId > 0) ||
-            (width > 0 && height > 0 && (width != switchTransitionStartW || height != switchTransitionStartH))
-        val progressedFrame = frameId != switchTransitionStartFrameId && elapsedMs >= 80L
-        if (isKeyframe || gopOrSizeChanged || progressedFrame) {
-            switchTransitionActive = false
+        if (!switchTransitionTracker.isActive) return
+        val shouldClear = switchTransitionTracker.onDecodedFrame(
+            hostId = hostId,
+            generation = generation,
+            gopId = gopId,
+            frameId = frameId,
+            width = width,
+            height = height,
+            isKeyframe = isKeyframe,
+            isFirstFrame = isFirstFrame,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        if (shouldClear) {
             mainHandler.post { clearSwitchTransitionPreview() }
         }
     }
@@ -2182,10 +2818,20 @@ class SessionActivity : FragmentActivity() {
         lastNdkDecodedFrames = 0L
         lastNdkGopId = 0
         lastNdkFrameId = 0
+        val pollSlot = sessionHub.activeSlot ?: return
+        val pollHostId = pollSlot.hostId
+        val pollGen = pollSlot.connectGeneration
+        val pollClient = pollSlot.nativeClient ?: return
         ndkTelemetryPollJob = lifecycleScope.launch(Dispatchers.Default) {
             var pathRefreshTick = 0
-            while (isActive && videoDecodeRoute.ndkActive && sessionStore.current.isConnected && !intentionalDisconnect) {
-                val stats = client.pollNdkTelemetry()
+            while (isActive &&
+                videoDecodeRoute.ndkActive &&
+                sessionHub.isActive(pollHostId) &&
+                SlotGenerationGate.isCurrent(sessionHub.getSlot(pollHostId), pollGen) &&
+                sessionStore.current.isConnected &&
+                !intentionalDisconnect
+            ) {
+                val stats = pollClient.pollNdkTelemetry()
                 if (stats != null && stats.size >= 4) {
                     ndkTelemetryActive.set(true)
                     val totalDecoded = stats[0]
@@ -2195,7 +2841,14 @@ class SessionActivity : FragmentActivity() {
                     val w = if (stats.size >= 5) stats[4].toInt() else remoteVideoWidth
                     val h = if (stats.size >= 6) stats[5].toInt() else remoteVideoHeight
                     if ((firstRendered || totalDecoded > 0L) && !sessionStore.current.hasFirstFrame) {
-                        withContext(Dispatchers.Main) { sessionStore.onFirstFrameRendered() }
+                        withContext(Dispatchers.Main) {
+                            if (sessionHub.isActive(pollHostId) &&
+                                SlotGenerationGate.isCurrent(sessionHub.getSlot(pollHostId), pollGen)
+                            ) {
+                                sessionHub.getSlot(pollHostId)?.hasFirstFrame = true
+                                sessionStore.onFirstFrameRendered()
+                            }
+                        }
                     }
                     val deltaFrames = (totalDecoded - lastNdkDecodedFrames).coerceAtLeast(0L).toInt()
                     if (deltaFrames > 0 || gopId != lastNdkGopId || frameId != lastNdkFrameId) {
@@ -2203,7 +2856,15 @@ class SessionActivity : FragmentActivity() {
                         lastNdkGopId = gopId
                         lastNdkFrameId = frameId
                         if (deltaFrames > 0 || firstRendered) {
-                            maybeClearSwitchTransitionOnFrame(gopId = gopId, frameId = frameId, width = w, height = h)
+                            maybeClearSwitchTransitionOnFrame(
+                                hostId = pollHostId,
+                                generation = pollGen,
+                                gopId = gopId,
+                                frameId = frameId,
+                                width = w,
+                                height = h,
+                                isFirstFrame = firstRendered
+                            )
                         }
                         presenter?.onExternalVideoFrameMeta(
                             gopId = gopId,
@@ -2215,8 +2876,8 @@ class SessionActivity : FragmentActivity() {
                     }
                     pathRefreshTick += 1
                     if (pathRefreshTick % 8 == 0) {
-                        val livePath = client.getCurrentPathLabel()
-                        if (!livePath.isNullOrBlank()) {
+                        val livePath = pollClient.getCurrentPathLabel()
+                        if (!livePath.isNullOrBlank() && sessionHub.isActive(pollHostId)) {
                             sessionStore.onPathLabelRefreshed(livePath)
                         }
                     }
@@ -2304,32 +2965,48 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun startClientMicCaptureInternal() {
-        if (!sessionStore.current.isConnected || intentionalDisconnect || isDestroyed || isFinishing) {
+        val activeSlot = sessionHub.activeSlot
+        val boundClient = activeSlot?.nativeClient
+        if (activeSlot == null ||
+            boundClient == null ||
+            !activeSlot.isConnected ||
+            !sessionStore.current.isConnected ||
+            intentionalDisconnect ||
+            isDestroyed ||
+            isFinishing
+        ) {
             sessionStore.setMicStreamingEnabled(false)
             return
         }
         stopClientMicCapture(notifyHost = false)
+        val boundHostId = activeSlot.hostId
+        val token = micCallbackFence.begin(boundHostId, boundClient)
         val capture = VelaMicCapture(
             onEncodedPacket = { seq, ptsUs, sampleRate, channels, opusPayload ->
-                if (!sessionStore.current.isConnected || intentionalDisconnect) {
+                if (!micCallbackFence.isCurrent(token) ||
+                    intentionalDisconnect ||
+                    !sessionHub.isActive(boundHostId) ||
+                    sessionHub.getSlot(boundHostId)?.isConnected != true
+                ) {
                     false
                 } else {
-                    client.sendClientAudio(seq, ptsUs, sampleRate, channels, opusPayload)
+                    boundClient.sendClientAudio(seq, ptsUs, sampleRate, channels, opusPayload)
                 }
             },
             onStateChanged = { active, errorMessage ->
                 mainHandler.post {
                     if (isDestroyed || isFinishing) return@post
-                    sessionStore.setMicStreamingEnabled(active)
-                    if (active) {
-                        client.sendAudioMicControl(true)
-                        showAmbientBadge("手机麦克风传输中", 2000L)
-                    } else if (!errorMessage.isNullOrBlank()) {
-                        if (sessionStore.current.isConnected) {
-                            client.sendAudioMicControl(false)
-                        }
-                        showToast(errorMessage, 2400L)
-                    }
+                    micCallbackFence.handleStateChanged(
+                        token = token,
+                        active = active,
+                        errorMessage = errorMessage,
+                        isHostActive = { hostId -> sessionHub.isActive(hostId) },
+                        isHostConnected = { hostId -> sessionHub.getSlot(hostId)?.isConnected == true },
+                        onUpdateUiMicEnabled = { enabled -> sessionStore.setMicStreamingEnabled(enabled) },
+                        onSendMicControl = { targetClient, enabled -> targetClient.sendAudioMicControl(enabled) },
+                        onShowActiveBadge = { showAmbientBadge("手机麦克风传输中", 2000L) },
+                        onShowErrorToast = { msg -> showToast(msg, 2400L) }
+                    )
                 }
             }
         )
@@ -2338,12 +3015,15 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun stopClientMicCapture(notifyHost: Boolean) {
-        val hadMic = micCapture != null || sessionStore.current.micStreamingEnabled
-        micCapture?.stop()
+        val previousToken = micCallbackFence.invalidate()
+        val hadMic = previousToken != null || micCapture != null || sessionStore.current.micStreamingEnabled
+        val captureToStop = micCapture
         micCapture = null
         sessionStore.setMicStreamingEnabled(false)
+        captureToStop?.stop()
         if (notifyHost && hadMic) {
-            client.sendAudioMicControl(false)
+            val targetClient = previousToken?.client ?: client
+            targetClient.sendAudioMicControl(false)
         }
     }
 
@@ -2703,11 +3383,22 @@ class SessionActivity : FragmentActivity() {
         }
     }
 
-    private fun savePreviewThumbnailAsync(src: Bitmap) {
+    private fun savePreviewThumbnailAsync(
+        src: Bitmap,
+        expectedHostId: String,
+        expectedDisplayId: String
+    ) {
         try {
-            val activeSlot = sessionHub.activeSlot
-            val hostId = activeSlot?.hostId ?: connectHostId
-            val displayId = activeSlot?.activeDisplayId.orEmpty()
+            val hostId = expectedHostId.trim()
+            if (hostId.isEmpty()) return
+            val currentActive = sessionHub.activeSlot
+            if (currentActive == null ||
+                currentActive.hostId != hostId ||
+                currentActive.activeDisplayId != expectedDisplayId
+            ) {
+                return
+            }
+            val displayId = expectedDisplayId
             val maxSide = 540
             val scale = minOf(1f, maxSide.toFloat() / maxOf(src.width, src.height).coerceAtLeast(1))
             val outW = (src.width * scale).toInt().coerceAtLeast(1)
@@ -2724,11 +3415,24 @@ class SessionActivity : FragmentActivity() {
                 null
             }
             if (scaled !== src) scaled.recycle()
+            val stillMatching = sessionHub.activeSlot?.let {
+                it.hostId == hostId && it.activeDisplayId == displayId
+            } == true
+            if (!stillMatching) {
+                tmp.delete()
+                inMemCopy?.recycle()
+                return
+            }
             tmp.renameTo(dst)
-            if (inMemCopy != null && hostId.isNotBlank() && !isDestroyed && !isFinishing) {
+            if (inMemCopy != null && !isDestroyed && !isFinishing) {
                 val img = inMemCopy.asImageBitmap()
                 mainHandler.post {
-                    if (!isDestroyed && !isFinishing) {
+                    val activeNow = sessionHub.activeSlot
+                    if (!isDestroyed && !isFinishing &&
+                        activeNow != null &&
+                        activeNow.hostId == hostId &&
+                        activeNow.activeDisplayId == displayId
+                    ) {
                         val updated = LinkedHashMap<String, ImageBitmap>(previewThumbnails.size + 2)
                         updated.putAll(previewThumbnails)
                         updated["host:$hostId"] = img
@@ -2862,6 +3566,7 @@ class SessionActivity : FragmentActivity() {
             },
             onOpenManualRfbUnlock = {
                 rfbError = ""
+                manualRfbUnlockRequested = true
                 showRfbUnlockUi = true
             },
             onConfirmFocusBorrow = { nx, ny ->
@@ -3180,18 +3885,23 @@ class SessionActivity : FragmentActivity() {
             )
         }
 
-        SessionLockAndUnlockOverlay(hostOs = uiState.hostOs)
+        SessionLockAndUnlockOverlay(uiState = uiState)
     }
 
     @Composable
-    private fun BoxScope.SessionLockAndUnlockOverlay(hostOs: String) {
+    private fun BoxScope.SessionLockAndUnlockOverlay(uiState: SessionUiState) {
+        val allowConnectedLockOverlay = shouldDisplayConnectedLockOverlay(
+            isConnected = uiState.isConnected,
+            authRejected = uiState.authRejected,
+            reconnectExhausted = uiState.reconnectExhausted
+        )
         val lockDecision = WindowsLockUnlockPolicy.resolve(
-            hostOs = hostOs,
-            locked = isMacLocked,
+            hostOs = uiState.hostOs,
+            locked = isMacLocked && allowConnectedLockOverlay,
             screenSharingAvailable = macScreenSharingAvailable
         )
         // macOS Lock-Screen Remote Unlock Overlay (Apple RFB 3.8/3.889 Security Type 30)
-            if (showRfbUnlockUi) {
+            if (showRfbUnlockUi && (allowConnectedLockOverlay || manualRfbUnlockRequested)) {
                 VelaLockUnlockOverlay(
                     hostName = connectHostName,
                     isMacLocked = isMacLocked,
@@ -3709,9 +4419,14 @@ class SessionActivity : FragmentActivity() {
             },
             onRequestKeyframe = { client.requestKeyframe() },
             onVideoSizeChanged = { w, h -> updateRemoteVideoSize(w, h) },
-            onPreviewBitmapReady = { bmp -> savePreviewThumbnailAsync(bmp) },
             surfaceView = surfaceView,
-            initialTargetRefreshHz = effectiveTargetRefreshHz().toFloat()
+            initialTargetRefreshHz = effectiveTargetRefreshHz().toFloat(),
+            previewTargetProvider = {
+                sessionHub.activeSlot?.let { PreviewSnapshotTarget(it.hostId, it.activeDisplayId) }
+            },
+            onScopedPreviewSnapshot = { hostId, displayId, bmp ->
+                savePreviewThumbnailAsync(bmp, hostId, displayId)
+            }
         )
         this.presenter = p
 
@@ -3879,6 +4594,7 @@ class SessionActivity : FragmentActivity() {
                     else -> "Left"
                 }
                 lastUncapturedMouseButtons = btnState
+                heldHardwareInput.onMouseButtonEvent(btn, down = true, useCurrentPos = false)
                 client.sendPointerButton(nx, ny, btn, true, false)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -3896,6 +4612,7 @@ class SessionActivity : FragmentActivity() {
                     else -> "Left"
                 }
                 lastUncapturedMouseButtons = 0
+                heldHardwareInput.onMouseButtonEvent(btn, down = false, useCurrentPos = false)
                 client.sendPointerButton(nx, ny, btn, false, false)
             }
         }
@@ -3931,6 +4648,7 @@ class SessionActivity : FragmentActivity() {
                     actionButton = ev.actionButton
                 ) ?: return true
                 inputDispatcher?.flushNow()
+                heldHardwareInput.onMouseButtonEvent(action.button, down = action.down, useCurrentPos = true)
                 client.sendPointerButton(0.5f, 0.5f, action.button, action.down, true)
                 return true
             }
@@ -4014,7 +4732,9 @@ class SessionActivity : FragmentActivity() {
                             return true
                         }
                         inputDispatcher?.flushNow()
-                        client.sendKey(mapped.macKeycode, mapped.modifiers, action == KeyEvent.ACTION_DOWN)
+                        val isDown = action == KeyEvent.ACTION_DOWN
+                        heldHardwareInput.onKeyEvent(mapped.macKeycode, down = isDown)
+                        client.sendKey(mapped.macKeycode, mapped.modifiers, isDown)
                         return true
                     }
                 }
@@ -4103,6 +4823,7 @@ class SessionActivity : FragmentActivity() {
                                         updateImeViewportShift(animate = true)
                                     }
                                 }
+                                heldHardwareInput.onMouseButtonEvent(button, down = down, useCurrentPos = false)
                                 client.sendPointerButton(nx, ny, button, down, false)
                                 return true
                             }
@@ -4185,7 +4906,13 @@ class SessionActivity : FragmentActivity() {
             slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
 
             val (cw, ch) = currentContainerSize()
-            val spec = currentTargetDisplaySpec()
+            val snap = sessionStore.current
+            val spec = resolveConnectDisplaySpec(
+                deviceSpec = currentTargetDisplaySpec(),
+                orientationLocked = snap.orientationLocked,
+                lockedIsPortrait = snap.isPortrait,
+                lastSyncedVirtualSpec = slot.lastSyncedVirtualSpec
+            )
             if (isActive) {
                 helloAckedForCurrentConn = false
                 lastSentContainerW = cw
@@ -4353,10 +5080,18 @@ class SessionActivity : FragmentActivity() {
                 "连接已断开"
             }
             sessionHub.onSlotDisconnected(hostId, authRejected = isAuthRejected, statusText = authMsg)
+            displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+            fileTransferRegistry.cleanupHost(hostId)
 
             if (isActive) {
                 helloAckedForCurrentConn = false
-                acceptedIncomingFiles.clear()
+                clearLockStateForActiveHost()
+                heldHardwareInput.clear()
+                gestureEngine?.cancelActiveGestures()
+                audioPlayer?.resetStream()
+                focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+                focusNoticeDismissRunnable = null
+                runCatching { speechRecognizer?.cancel() }
                 stopClientMicCapture(notifyHost = false)
                 stopTelemetryPingLoop()
                 if (videoDecodeRoute.onDisconnected()) {
@@ -4400,6 +5135,10 @@ class SessionActivity : FragmentActivity() {
             }
             val isActive = sessionHub.isActive(hostId)
             slot.lastError = error
+            slot.hasFirstFrame = false
+            slot.remoteLocked = false
+            displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+            fileTransferRegistry.cleanupHost(hostId)
             if (slot.status != HostSlotStatus.RECONNECTING) {
                 slot.status = HostSlotStatus.DISCONNECTED
                 slot.statusText = "连接错误: $error"
@@ -4409,9 +5148,22 @@ class SessionActivity : FragmentActivity() {
                 slot.surfaceAttached = false
             }
             if (isActive) {
+                clearLockStateForActiveHost()
+                heldHardwareInput.clear()
+                gestureEngine?.cancelActiveGestures()
+                audioPlayer?.resetStream()
+                focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+                focusNoticeDismissRunnable = null
+                runCatching { speechRecognizer?.cancel() }
                 stopClientMicCapture(notifyHost = false)
                 stopTelemetryPingLoop()
                 sessionStore.onConnectionError(error)
+                if (launchPreviewBitmap == null) {
+                    launchPreviewBitmap = previewThumbnails["host:$hostId"]
+                    if (launchPreviewBitmap == null) {
+                        loadLaunchPreviewSnapshotAsync(hostId)
+                    }
+                }
                 videoDecodeRoute.onDisconnected()
                 videoCursorOverlay?.clearShapes()
                 clipboardBridge?.stop()
@@ -4445,10 +5197,17 @@ class SessionActivity : FragmentActivity() {
                             slot.remoteVideoHeight = h
                         }
                         sendCurrentClientCapabilities(slotClient)
-                        val colorMode = sessionStore.current.videoColorMode
-                        if (colorMode != VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE) {
-                            slotClient.sendVideoQuality(colorMode)
-                        }
+                        val snap = sessionStore.current
+                        val colorMode = snap.videoColorMode
+                        val targetRefreshHz = effectiveTargetRefreshHz()
+                        syncPreferencesAfterHelloAck(
+                            colorMode = colorMode,
+                            targetRefreshHz = targetRefreshHz,
+                            displayPlacement = snap.displayPlacement,
+                            sendVideoQuality = { mode -> slotClient.sendVideoQuality(mode) },
+                            sendRefreshRate = { hz -> slotClient.sendRefreshRate(hz) },
+                            sendDisplayPlacement = { placement -> slotClient.sendDisplayPlacement(placement) }
+                        )
                         if (isActive) {
                             helloAckedForCurrentConn = true
                             hasConnectedOnce = true
@@ -4536,18 +5295,46 @@ class SessionActivity : FragmentActivity() {
                             )
                         }
                         refreshHostSummaries()
-                        // Softly warm up screen preview thumbnails 1.2s after HostDisplaysUpdate (throttled in hub)
-                        mainHandler.postDelayed({
-                            if (!intentionalDisconnect && !isDestroyed && !isFinishing) {
-                                lifecycleScope.launch(Dispatchers.IO) {
-                                    sessionHub.requestDisplayThumbnailsForSlot(
+                        // Restrict automatic HostDisplaysUpdate thumbnail warmup strictly to active
+                        // connected slots lacking fresh previews (coalesced per host).
+                        val displayIds = slot.displays.map { it.id }
+                        if (shouldAutoWarmupDisplayThumbnails(
+                                isActiveSlot = isActive,
+                                isConnected = slot.isConnected,
+                                supportsV06 = slot.supportsV06Controls,
+                                hostId = hostId,
+                                displayIds = displayIds,
+                                existingPreviewKeys = previewThumbnails.keys
+                            )
+                        ) {
+                            displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
+                            val warmup = Runnable {
+                                displayThumbnailWarmupRunnables.remove(hostId)
+                                val latestSlot = sessionHub.getSlot(hostId) ?: return@Runnable
+                                if (!intentionalDisconnect &&
+                                    !isDestroyed &&
+                                    !isFinishing &&
+                                    shouldAutoWarmupDisplayThumbnails(
+                                        isActiveSlot = sessionHub.isActive(hostId),
+                                        isConnected = latestSlot.isConnected,
+                                        supportsV06 = latestSlot.supportsV06Controls,
                                         hostId = hostId,
-                                        maxWidth = 960,
-                                        maxHeight = 960
+                                        displayIds = latestSlot.displays.map { it.id },
+                                        existingPreviewKeys = previewThumbnails.keys
                                     )
+                                ) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        sessionHub.requestDisplayThumbnailsForSlot(
+                                            hostId = hostId,
+                                            maxWidth = 960,
+                                            maxHeight = 960
+                                        )
+                                    }
                                 }
                             }
-                        }, DISPLAY_THUMBNAIL_WARMUP_DELAY_MS)
+                            displayThumbnailWarmupRunnables[hostId] = warmup
+                            mainHandler.postDelayed(warmup, DISPLAY_THUMBNAIL_WARMUP_DELAY_MS)
+                        }
                     }
                     root.has("DisplayThumbnailsResponse") -> {
                         val o = root.getJSONObject("DisplayThumbnailsResponse")
@@ -4625,13 +5412,13 @@ class SessionActivity : FragmentActivity() {
                         )
                     }
                     root.has("FileOffer") -> {
-                        if (!isActive) return@post
                         val o = root.getJSONObject("FileOffer")
                         val transferId = o.optLong("transfer_id", 0L)
                         val safeName = VelaFileTransferUtils.sanitizeFilename(o.optString("filename"))
                         val sizeBytes = o.optLong("size_bytes", 0L)
                         val sha256Hex = o.optString("sha256_hex", "").trim().lowercase()
                         if (transferId > 0L) {
+                            val offer = PendingIncomingFileOffer(transferId, safeName, sizeBytes, sha256Hex)
                             if (sizeBytes < 0L || sizeBytes > MAX_INCOMING_FILE_BYTES) {
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     slotClient.sendFileResponse(
@@ -4640,42 +5427,57 @@ class SessionActivity : FragmentActivity() {
                                         reason = "文件超过 512 MB 限制"
                                     )
                                 }
-                                showToast("已拒绝超大文件：$safeName（上限 512 MB）", 2600L)
-                            } else if (sessionStore.current.sessionAutoAcceptFiles || VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)) {
-                                acceptIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes, sha256Hex))
-                            } else {
-                                sessionStore.current.pendingIncomingFileOffer?.let { previous ->
-                                    rejectIncomingFileOffer(previous, "被新文件请求替代", silent = true)
+                                if (isActive) {
+                                    showToast("已拒绝超大文件：$safeName（上限 512 MB）", 2600L)
                                 }
-                                sessionStore.onIncomingFileOffer(PendingIncomingFileOffer(transferId, safeName, sizeBytes, sha256Hex))
+                            } else if (sessionStore.current.sessionAutoAcceptFiles || VelaAppPrefs.isAutoAcceptFilesEnabled(this@SessionActivity)) {
+                                acceptIncomingFileOffer(offer, hostId = hostId, targetClient = slotClient)
+                            } else {
+                                val replaced = fileTransferRegistry.setPendingIncomingOffer(hostId, offer)
+                                if (replaced != null && replaced.transferId != transferId) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        slotClient.sendFileResponse(replaced.transferId, accepted = false, reason = "被新文件请求替代")
+                                    }
+                                }
+                                if (isActive) {
+                                    sessionStore.onIncomingFileOffer(offer)
+                                } else {
+                                    showToast("收到来自 ${slot.spec.hostName} 的文件请求：$safeName", 2400L)
+                                }
                             }
                         }
                     }
                     root.has("FileResponse") -> {
-                        if (!isActive) return@post
                         val o = root.getJSONObject("FileResponse")
                         val transferId = o.optLong("transfer_id", 0L)
                         val accepted = o.optBoolean("accepted", false)
                         val reason = o.optString("reason")
-                        val pending = pendingOutgoingFiles[transferId]
+                        val pending = fileTransferRegistry.getOutgoing(hostId, transferId)
                         if (pending != null) {
                             if (accepted) {
-                                sessionStore.setFileTransferBanner("正在发送 ${pending.filename}…")
+                                val banner = "正在发送 ${pending.filename}…"
+                                fileTransferRegistry.setBanner(hostId, banner)
+                                if (isActive) {
+                                    sessionStore.setFileTransferBanner(banner)
+                                }
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     val started = slotClient.sendFile(transferId, pending.tempFile.absolutePath)
                                     if (!started) {
-                                        pendingOutgoingFiles.remove(transferId)
-                                        pending.tempFile.delete()
+                                        fileTransferRegistry.removeOutgoingAndDeleteTemp(hostId, transferId)
+                                        fileTransferRegistry.setBanner(hostId, null)
                                         withContext(Dispatchers.Main) {
-                                            sessionStore.setFileTransferBanner(null)
+                                            if (sessionHub.isActive(hostId)) {
+                                                sessionStore.setFileTransferBanner(null)
+                                            }
                                             showToast("发送失败：当前传输内核未就绪", 2400L)
                                         }
                                     }
                                 }
                             } else {
-                                pendingOutgoingFiles.remove(transferId)
-                                pending.tempFile.delete()
-                                sessionStore.setFileTransferBanner(null)
+                                fileTransferRegistry.onFileResponseRejected(hostId, transferId)
+                                if (isActive) {
+                                    sessionStore.setFileTransferBanner(null)
+                                }
                                 showToast(
                                     if (reason.isNotBlank()) "电脑拒绝接收：$reason" else "电脑已拒绝接收 ${pending.filename}",
                                     2400L
@@ -4684,30 +5486,42 @@ class SessionActivity : FragmentActivity() {
                         }
                     }
                     root.has("FileProgress") -> {
-                        if (!isActive) return@post
                         val o = root.getJSONObject("FileProgress")
                         val transferId = o.optLong("transfer_id", 0L)
                         val bytesDone = o.optLong("bytes_done", 0L)
                         val totalBytes = o.optLong("total_bytes", 0L)
                         val done = o.optBoolean("done", false)
                         val error = o.optString("error")
-                        val pending = pendingOutgoingFiles[transferId]
-                        if (error.isNotBlank()) {
-                            pendingOutgoingFiles.remove(transferId)?.tempFile?.delete()
-                            acceptedIncomingFiles.remove(transferId)
-                            sessionStore.setFileTransferBanner(null)
-                            showToast("文件传输失败：$error", 2800L)
-                        } else if (done) {
-                            val removed = pendingOutgoingFiles.remove(transferId)
-                            removed?.tempFile?.delete()
-                            sessionStore.setFileTransferBanner(null)
-                            if (removed != null) {
-                                showToast("已发送：${removed.filename}", 2200L)
+                        when (val outcome = fileTransferRegistry.onFileProgress(
+                            hostId = hostId,
+                            transferId = transferId,
+                            bytesDone = bytesDone,
+                            totalBytes = totalBytes,
+                            done = done,
+                            error = error
+                        )) {
+                            is FileProgressOutcome.Failed -> {
+                                if (isActive) {
+                                    sessionStore.setFileTransferBanner(null)
+                                }
+                                showToast("文件传输失败：${outcome.error}", 2800L)
                             }
-                        } else if (totalBytes > 0L) {
-                            val pct = ((bytesDone * 100L) / totalBytes).coerceIn(0L, 100L)
-                            val label = pending?.filename ?: "文件"
-                            sessionStore.setFileTransferBanner("传输中 $label · $pct%")
+                            is FileProgressOutcome.Completed -> {
+                                if (isActive) {
+                                    sessionStore.setFileTransferBanner(null)
+                                }
+                                if (outcome.outgoing != null) {
+                                    showToast("已发送：${outcome.outgoing.filename}", 2200L)
+                                }
+                            }
+                            is FileProgressOutcome.InProgress -> {
+                                // Cross-cutting WS1 contract: intermediate done=false updates are strictly
+                                // banner progress updates (never remove pendingOutgoing or toast completion).
+                                if (isActive) {
+                                    sessionStore.setFileTransferBanner(outcome.banner)
+                                }
+                            }
+                            FileProgressOutcome.NoOp -> Unit
                         }
                     }
                     root.has("DisplayChanged") -> {
@@ -5863,6 +6677,7 @@ class SessionActivity : FragmentActivity() {
         rfbError = ""
         if (hideUi) {
             showRfbUnlockUi = false
+            manualRfbUnlockRequested = false
         }
         val rfb = rfbClient
         sessionTeardownExecutor.execute {
@@ -5873,6 +6688,15 @@ class SessionActivity : FragmentActivity() {
     private fun onSlotNdkFirstFrame(hostId: String, generation: Int, width: Int, height: Int) {
         if (intentionalDisconnect || !sessionHub.isActive(hostId) || !SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) return
         ndkTelemetryActive.set(true)
+        maybeClearSwitchTransitionOnFrame(
+            hostId = hostId,
+            generation = generation,
+            gopId = 0,
+            frameId = 0,
+            width = width,
+            height = height,
+            isFirstFrame = true
+        )
         mainHandler.post {
             if (intentionalDisconnect || isDestroyed || isFinishing || !sessionHub.isActive(hostId) || !SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) return@post
             val slot = sessionHub.getSlot(hostId)
@@ -5891,7 +6715,14 @@ class SessionActivity : FragmentActivity() {
         if (intentionalDisconnect || !sessionHub.isActive(hostId) || !SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) return
         ndkTelemetryActive.set(true)
         if (fps > 0) {
-            maybeClearSwitchTransitionOnFrame(gopId = gopId, frameId = frameId, width = width, height = height)
+            maybeClearSwitchTransitionOnFrame(
+                hostId = hostId,
+                generation = generation,
+                gopId = gopId,
+                frameId = frameId,
+                width = width,
+                height = height
+            )
         }
         if (!sessionStore.current.hasFirstFrame && fps > 0) {
             mainHandler.post {
@@ -5907,7 +6738,14 @@ class SessionActivity : FragmentActivity() {
     private fun onSlotNdkVideoFrameMeta(hostId: String, generation: Int, gopId: Int, frameId: Int, width: Int, height: Int) {
         if (intentionalDisconnect || !sessionHub.isActive(hostId) || !SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) return
         ndkTelemetryActive.set(true)
-        maybeClearSwitchTransitionOnFrame(gopId = gopId, frameId = frameId, width = width, height = height)
+        maybeClearSwitchTransitionOnFrame(
+            hostId = hostId,
+            generation = generation,
+            gopId = gopId,
+            frameId = frameId,
+            width = width,
+            height = height
+        )
         if (!sessionStore.current.hasFirstFrame) {
             mainHandler.post {
                 if (sessionHub.isActive(hostId) && SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) {
@@ -5933,6 +6771,8 @@ class SessionActivity : FragmentActivity() {
     ) {
         if (intentionalDisconnect || !sessionHub.isActive(hostId) || !SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) return
         maybeClearSwitchTransitionOnFrame(
+            hostId = hostId,
+            generation = generation,
             gopId = gopId,
             frameId = frameId,
             width = width,
@@ -6052,109 +6892,181 @@ class SessionActivity : FragmentActivity() {
         return File(base, "Vela").apply { mkdirs() }
     }
 
-    private fun resolveDisplayName(uri: Uri): String {
+    private fun resolvePickedFileMeta(uri: Uri): Pair<String, Long> {
+        var displayName: String? = null
+        var reportedSize = -1L
         try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val raw = cursor.getString(idx)
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        val raw = cursor.getString(nameIdx)
                         if (!raw.isNullOrBlank()) {
-                            return VelaFileTransferUtils.sanitizeFilename(raw)
+                            displayName = VelaFileTransferUtils.sanitizeFilename(raw)
                         }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        reportedSize = cursor.getLong(sizeIdx)
                     }
                 }
             }
         } catch (_: Throwable) {
         }
-        return VelaFileTransferUtils.sanitizeFilename(uri.lastPathSegment.orEmpty())
+        val safeName = displayName ?: VelaFileTransferUtils.sanitizeFilename(uri.lastPathSegment.orEmpty())
+        return safeName to reportedSize
     }
 
     private fun handlePickedOutgoingFile(uri: Uri) {
-        if (!sessionStore.current.isConnected) {
+        val activeSlot = sessionHub.activeSlot
+        val targetClient = activeSlot?.nativeClient
+        if (activeSlot == null || targetClient == null || !activeSlot.isConnected || !sessionStore.current.isConnected) {
             showToast("尚未连接到电脑", 1600L)
             return
         }
-        val filename = resolveDisplayName(uri)
+        val targetHostId = activeSlot.hostId
+        val (filename, reportedSize) = resolvePickedFileMeta(uri)
+        if (reportedSize > MAX_INCOMING_FILE_BYTES) {
+            showToast("文件超过 512 MB 限制，无法发送", 2600L)
+            return
+        }
         val transferId = nextTransferId.incrementAndGet()
-        sessionStore.setFileTransferBanner("正在准备 $filename…")
+        val preparingBanner = "正在准备 $filename…"
+        fileTransferRegistry.setBanner(targetHostId, preparingBanner)
+        sessionStore.setFileTransferBanner(preparingBanner)
         lifecycleScope.launch(Dispatchers.IO) {
             val outDir = File(cacheDir, "outgoing").apply { mkdirs() }
-            val tempFile = File(outDir, "${transferId}_$filename")
+            val tempFile = File(outDir, "${targetHostId}_${transferId}_$filename")
             try {
                 val (sizeBytes, sha256Hex) = contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(tempFile).use { output ->
-                        VelaFileTransferUtils.copyAndHash(input, output)
+                        copyAndHashWithCap(input, output, MAX_INCOMING_FILE_BYTES)
                     }
                 } ?: throw IllegalStateException("无法读取所选文件")
 
                 if (sizeBytes <= 0L) {
                     tempFile.delete()
+                    fileTransferRegistry.setBanner(targetHostId, null)
                     withContext(Dispatchers.Main) {
-                        sessionStore.setFileTransferBanner(null)
+                        if (sessionHub.isActive(targetHostId)) {
+                            sessionStore.setFileTransferBanner(null)
+                        }
                         showToast("文件为空，未发送", 2000L)
                     }
                     return@launch
                 }
 
-                pendingOutgoingFiles[transferId] = PendingOutgoingFile(
-                    transferId = transferId,
-                    filename = filename,
-                    tempFile = tempFile,
-                    sizeBytes = sizeBytes
+                if (sessionHub.getSlot(targetHostId)?.isConnected != true) {
+                    tempFile.delete()
+                    fileTransferRegistry.setBanner(targetHostId, null)
+                    withContext(Dispatchers.Main) {
+                        if (sessionHub.isActive(targetHostId)) {
+                            sessionStore.setFileTransferBanner(null)
+                        }
+                        showToast("连接已断开，未发送文件", 2000L)
+                    }
+                    return@launch
+                }
+
+                fileTransferRegistry.registerOutgoing(
+                    PendingOutgoingFile(
+                        hostId = targetHostId,
+                        transferId = transferId,
+                        filename = filename,
+                        tempFile = tempFile,
+                        sizeBytes = sizeBytes
+                    )
                 )
-                val offered = client.sendFileOffer(transferId, filename, sizeBytes, sha256Hex)
+                val offered = targetClient.sendFileOffer(transferId, filename, sizeBytes, sha256Hex)
                 withContext(Dispatchers.Main) {
                     if (offered) {
-                        sessionStore.setFileTransferBanner(
-                            "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
-                        )
+                        val waitingBanner = "等待电脑接收 $filename (${VelaFileTransferUtils.formatByteSize(sizeBytes)})…"
+                        fileTransferRegistry.setBanner(targetHostId, waitingBanner)
+                        if (sessionHub.isActive(targetHostId)) {
+                            sessionStore.setFileTransferBanner(waitingBanner)
+                        }
                     } else {
-                        pendingOutgoingFiles.remove(transferId)
-                        tempFile.delete()
-                        sessionStore.setFileTransferBanner(null)
+                        fileTransferRegistry.removeOutgoingAndDeleteTemp(targetHostId, transferId)
+                        fileTransferRegistry.setBanner(targetHostId, null)
+                        if (sessionHub.isActive(targetHostId)) {
+                            sessionStore.setFileTransferBanner(null)
+                        }
                         showToast("发送文件请求失败", 2000L)
                     }
                 }
+            } catch (limitErr: FileSizeLimitExceededException) {
+                tempFile.delete()
+                fileTransferRegistry.setBanner(targetHostId, null)
+                withContext(Dispatchers.Main) {
+                    if (sessionHub.isActive(targetHostId)) {
+                        sessionStore.setFileTransferBanner(null)
+                    }
+                    showToast(limitErr.message ?: "文件超过 512 MB 限制，无法发送", 2600L)
+                }
             } catch (t: Throwable) {
                 tempFile.delete()
+                fileTransferRegistry.setBanner(targetHostId, null)
                 withContext(Dispatchers.Main) {
-                    sessionStore.setFileTransferBanner(null)
+                    if (sessionHub.isActive(targetHostId)) {
+                        sessionStore.setFileTransferBanner(null)
+                    }
                     showToast("读取文件失败：${t.message.orEmpty()}", 2400L)
                 }
             }
         }
     }
 
-    private fun acceptIncomingFileOffer(offer: PendingIncomingFileOffer) {
-        sessionStore.clearIncomingFileOffer(offer.transferId)
-        acceptedIncomingFiles[offer.transferId] = offer
+    private fun acceptIncomingFileOffer(
+        offer: PendingIncomingFileOffer,
+        hostId: String = sessionHub.activeHostId ?: connectHostId,
+        targetClient: VelaNativeClient = sessionHub.getSlot(hostId)?.nativeClient ?: client
+    ) {
+        fileTransferRegistry.clearPendingIncomingOffer(hostId, offer.transferId)
+        if (sessionHub.isActive(hostId)) {
+            sessionStore.clearIncomingFileOffer(offer.transferId)
+        }
+        fileTransferRegistry.putAcceptedIncoming(hostId, offer)
         lifecycleScope.launch(Dispatchers.IO) {
-            client.setDownloadDir(resolveDownloadDir().absolutePath)
-            client.authorizeFileTransfer(
+            targetClient.setDownloadDir(resolveDownloadDir().absolutePath)
+            targetClient.authorizeFileTransfer(
                 transferId = offer.transferId,
                 maxSizeBytes = offer.sizeBytes.coerceIn(0L, MAX_INCOMING_FILE_BYTES)
             )
-            client.sendFileResponse(offer.transferId, accepted = true, reason = "")
+            targetClient.sendFileResponse(offer.transferId, accepted = true, reason = "")
         }
         val sizeLabel = if (offer.sizeBytes > 0L) {
             " (${VelaFileTransferUtils.formatByteSize(offer.sizeBytes)})"
         } else {
             ""
         }
-        sessionStore.setFileTransferBanner("正在接收 ${offer.filename}$sizeLabel…")
-        showToast("开始接收文件：${offer.filename}", 1800L)
+        val banner = "正在接收 ${offer.filename}$sizeLabel…"
+        fileTransferRegistry.setBanner(hostId, banner)
+        if (sessionHub.isActive(hostId)) {
+            sessionStore.setFileTransferBanner(banner)
+            showToast("开始接收文件：${offer.filename}", 1800L)
+        }
     }
 
     private fun rejectIncomingFileOffer(
         offer: PendingIncomingFileOffer,
         reason: String,
-        silent: Boolean = false
+        silent: Boolean = false,
+        hostId: String = sessionHub.activeHostId ?: connectHostId,
+        targetClient: VelaNativeClient = sessionHub.getSlot(hostId)?.nativeClient ?: client
     ) {
-        sessionStore.clearIncomingFileOffer(offer.transferId)
-        acceptedIncomingFiles.remove(offer.transferId)
+        fileTransferRegistry.clearPendingIncomingOffer(hostId, offer.transferId)
+        fileTransferRegistry.removeAcceptedIncoming(hostId, offer.transferId)
+        if (sessionHub.isActive(hostId)) {
+            sessionStore.clearIncomingFileOffer(offer.transferId)
+        }
         lifecycleScope.launch(Dispatchers.IO) {
-            client.sendFileResponse(offer.transferId, accepted = false, reason = reason)
+            targetClient.sendFileResponse(offer.transferId, accepted = false, reason = reason)
         }
         if (!silent) {
             showToast("已拒绝接收 ${offer.filename}", 1600L)
@@ -6218,9 +7130,10 @@ class SessionActivity : FragmentActivity() {
             return
         }
         val file = File(path)
-        val offer = acceptedIncomingFiles.remove(transferId)
+        val offer = fileTransferRegistry.removeAcceptedIncoming(hostId, transferId)
         if (offer == null) {
             runCatching { file.delete() }
+            fileTransferRegistry.setBanner(hostId, null)
             if (sessionHub.isActive(hostId)) {
                 mainHandler.post { sessionStore.setFileTransferBanner(null) }
             }
@@ -6229,8 +7142,11 @@ class SessionActivity : FragmentActivity() {
         }
         if (!VelaFileTransferUtils.verifyIncomingFileSha256(offer.sha256Hex, sha256Hex)) {
             runCatching { file.delete() }
+            fileTransferRegistry.setBanner(hostId, null)
             mainHandler.post {
-                sessionStore.setFileTransferBanner(null)
+                if (sessionHub.isActive(hostId)) {
+                    sessionStore.setFileTransferBanner(null)
+                }
                 showToast("接收文件校验失败，已自动丢弃", 3000L)
             }
             android.util.Log.w("Vela", "SHA-256 mismatch on incoming file #$transferId; discarded")
@@ -6238,15 +7154,21 @@ class SessionActivity : FragmentActivity() {
         }
         val displayName = VelaFileTransferUtils.sanitizeFilename(offer.filename)
         lifecycleScope.launch(Dispatchers.IO) {
-            exportToPublicDownloads(file, displayName)
+            val exported = exportToPublicDownloads(file, displayName)
+            fileTransferRegistry.setBanner(hostId, null)
             withContext(Dispatchers.Main) {
-                sessionStore.setFileTransferBanner(null)
-                val sizeLabel = if (sizeBytes > 0L) {
-                    " (${VelaFileTransferUtils.formatByteSize(sizeBytes)})"
-                } else {
-                    ""
+                if (sessionHub.isActive(hostId)) {
+                    sessionStore.setFileTransferBanner(null)
                 }
-                showToast("已接收：$displayName$sizeLabel · Downloads/Vela", 3200L)
+                showToast(
+                    formatReceivedFileToast(
+                        displayName = displayName,
+                        sizeBytes = sizeBytes,
+                        exportedToPublicDownloads = exported,
+                        fallbackPath = file.absolutePath
+                    ),
+                    3200L
+                )
             }
         }
     }
@@ -6286,11 +7208,8 @@ class SessionActivity : FragmentActivity() {
         clipboardBridge = null
         audioPlayer?.release()
         audioPlayer = null
-        for (pending in pendingOutgoingFiles.values) {
-            pending.tempFile.delete()
-        }
-        pendingOutgoingFiles.clear()
-        acceptedIncomingFiles.clear()
+        fileTransferRegistry.cleanupAll()
+        heldHardwareInput.clear()
         if (disconnectReceiverRegistered) {
             disconnectReceiverRegistered = false
             try {

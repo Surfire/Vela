@@ -188,4 +188,59 @@ class TouchpadGestureClassifierTest {
         guard.reset()
         assertFalse(guard.shouldRejectFinger(3010L))
     }
+
+    @Test
+    fun stopMomentumEmitsScrollEndedAndCancelActiveGesturesOrReleaseReleasesActiveDrag() {
+        val scrollPhases = mutableListOf<String>()
+        val buttonEvents = mutableListOf<Triple<String, Boolean, Boolean>>()
+        var frameRemoved = false
+
+        val fakeScheduler = object : TouchpadGestureScheduler {
+            override fun postDelayed(runnable: Runnable, delayMs: Long) {}
+            override fun removeCallbacks(runnable: Runnable) {}
+            override fun postMomentumFrame(callback: (Long) -> Unit) {}
+            override fun removeMomentumFrame() { frameRemoved = true }
+        }
+
+        val engine = TouchpadGestureEngine(
+            isDirectMode = { false },
+            getViewportRect = { app.vela.android.video.VideoViewportRect(0, 0, 1000, 1000) },
+            onMoveDelta = { _, _ -> },
+            onMoveAbsolute = { _, _ -> },
+            onButton = { _, _, button, down, useCur -> buttonEvents.add(Triple(button, down, useCur)) },
+            onScroll = { _, _, _, _, phase -> scrollPhases.add(phase) },
+            scheduler = fakeScheduler
+        )
+
+        // 1. Interrupting active momentum via stopMomentum() MUST emit scroll "Ended"
+        engine.armMomentumForTest(nx = 0.5f, ny = 0.5f, vx = 0f, vy = 25f)
+        engine.stopMomentum()
+        assertTrue("Momentum callback must be removed", frameRemoved)
+        assertEquals(listOf("Ended"), scrollPhases)
+
+        // Calling stopMomentum() again when inactive must NOT emit duplicate "Ended"
+        engine.stopMomentum()
+        assertEquals(listOf("Ended"), scrollPhases)
+
+        // 2. cancelActiveGestures() during active drag + active scroll releases Left button and ends scroll
+        scrollPhases.clear()
+        buttonEvents.clear()
+        engine.armActiveDragForTest(nx = 0.4f, ny = 0.4f, useCurrentPos = true)
+        engine.armActiveScrollForTest(nx = 0.4f, ny = 0.4f)
+        engine.cancelActiveGestures()
+        assertEquals(
+            listOf(Triple("Left", true, true), Triple("Left", false, true)),
+            buttonEvents
+        )
+        assertEquals(listOf("Began", "Ended"), scrollPhases)
+
+        // 3. release() also releases any active drag cleanly
+        buttonEvents.clear()
+        engine.armActiveDragForTest(nx = 0.2f, ny = 0.3f, useCurrentPos = false)
+        engine.release()
+        assertEquals(
+            listOf(Triple("Left", true, false), Triple("Left", false, false)),
+            buttonEvents
+        )
+    }
 }

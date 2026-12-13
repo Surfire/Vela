@@ -6,8 +6,12 @@ import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Process
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure JVM-testable PCM16 chunker + sequence/PTS generator for 20ms 48kHz mono mic frames
@@ -68,63 +72,34 @@ internal class VelaMicFrameFramer(
 }
 
 /**
- * Opt-in low-latency bidirectional virtual microphone capture (`UniStreamKind::ClientAudioFrame = 0x08`).
- *
- * Zero Hot-Path Tax:
- * - Default OFF; allocates zero `AudioRecord` or `MediaCodec` resources until [start] is invoked.
- * - Captures 48kHz mono PCM16 via `VOICE_COMMUNICATION` (fallback `MIC`), encodes RFC 6716 Opus
- *   frames via Android platform `MediaCodec("audio/opus")`, and streams packets to [onEncodedPacket].
- * - Guaranteed idempotent teardown via [stop].
+ * Internal audio capture & Opus encode seam so pure JVM concurrency tests can verify
+ * non-blocking `stop()`, `read < 0` dead-mic error reporting, generation-fenced callbacks,
+ * and sustained send-backpressure teardown without Android HAL dependencies.
  */
-class VelaMicCapture(
-    private val onEncodedPacket: (seq: Int, ptsUs: Long, sampleRate: Int, channels: Int, opusPayload: ByteArray) -> Boolean,
-    private val onStateChanged: (active: Boolean, errorMessage: String?) -> Unit = { _, _ -> }
-) {
-    private val running = AtomicBoolean(false)
-    private val lock = Any()
-    private var captureThread: Thread? = null
+internal interface MicAudioInput {
+    fun startRecording()
+    fun read(buffer: ByteArray, offset: Int, size: Int): Int
+    fun stop()
+    fun release()
+}
 
-    val isRunning: Boolean
-        get() = running.get()
+internal interface MicOpusEncoder {
+    fun encodeAndDrain(
+        pcmFrame: ByteArray,
+        ptsUs: Long,
+        onEncoded: (encodedPtsUs: Long, opusPayload: ByteArray) -> Unit
+    )
+    fun release()
+}
 
-    /**
-     * Starts capturing & Opus-encoding microphone audio on a dedicated urgent-audio thread.
-     * Caller MUST have verified `Manifest.permission.RECORD_AUDIO` before invoking.
-     */
-    fun start(): Boolean {
-        if (!running.compareAndSet(false, true)) return true
-        val thread = Thread({ runCaptureLoop() }, "vela-mic-capture").apply {
-            isDaemon = true
-        }
-        synchronized(lock) {
-            captureThread = thread
-        }
-        thread.start()
-        return true
-    }
+internal interface MicCaptureBackend {
+    fun createAudioInput(sampleRate: Int): MicAudioInput?
+    fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder?
+}
 
-    fun stop() {
-        val wasRunning = running.getAndSet(false)
-        val thread = synchronized(lock) {
-            val t = captureThread
-            captureThread = null
-            t
-        }
-        thread?.interrupt()
-        if (thread != null && Thread.currentThread() !== thread) {
-            try {
-                thread.join(350L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
-        if (wasRunning) {
-            onStateChanged(false, null)
-        }
-    }
-
+internal object AndroidMicCaptureBackend : MicCaptureBackend {
     @SuppressLint("MissingPermission")
-    private fun createAudioRecord(sampleRate: Int): AudioRecord? {
+    override fun createAudioInput(sampleRate: Int): MicAudioInput? {
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -148,7 +123,42 @@ class VelaMicCapture(
                     bufBytes
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                    return rec
+                    val aec = try {
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            AcousticEchoCanceler.create(rec.audioSessionId)?.apply {
+                                enabled = true
+                            }
+                        } else {
+                            null
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    return object : MicAudioInput {
+                        override fun startRecording() = rec.startRecording()
+                        override fun read(buffer: ByteArray, offset: Int, size: Int): Int =
+                            rec.read(buffer, offset, size)
+                        override fun stop() {
+                            try {
+                                rec.stop()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        override fun release() {
+                            try {
+                                aec?.release()
+                            } catch (_: Throwable) {
+                            }
+                            try {
+                                rec.stop()
+                            } catch (_: Throwable) {
+                            }
+                            try {
+                                rec.release()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
                 }
                 rec.release()
             } catch (_: Throwable) {
@@ -157,7 +167,7 @@ class VelaMicCapture(
         return null
     }
 
-    private fun createOpusEncoder(sampleRate: Int, channels: Int): MediaCodec? {
+    override fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder? {
         var codec: MediaCodec? = null
         return try {
             val format = MediaFormat.createAudioFormat(
@@ -172,14 +182,167 @@ class VelaMicCapture(
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
-            codec
+            val activeCodec = codec
+            val bufferInfo = MediaCodec.BufferInfo()
+            object : MicOpusEncoder {
+                override fun encodeAndDrain(
+                    pcmFrame: ByteArray,
+                    ptsUs: Long,
+                    onEncoded: (encodedPtsUs: Long, opusPayload: ByteArray) -> Unit
+                ) {
+                    val inIndex = activeCodec.dequeueInputBuffer(CODEC_INPUT_TIMEOUT_US)
+                    if (inIndex >= 0) {
+                        val inBuf = activeCodec.getInputBuffer(inIndex)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val toCopy = pcmFrame.size.coerceAtMost(inBuf.capacity())
+                            inBuf.put(pcmFrame, 0, toCopy)
+                            activeCodec.queueInputBuffer(inIndex, 0, toCopy, ptsUs, 0)
+                        }
+                    }
+
+                    var outTimeout = CODEC_OUTPUT_TIMEOUT_US
+                    while (true) {
+                        val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, outTimeout)
+                        outTimeout = 0L
+                        when {
+                            outIndex >= 0 -> {
+                                val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                val size = bufferInfo.size
+                                if (!isConfig && size in 1..VelaMicFrameFramer.MAX_ENCODED_PACKET_BYTES) {
+                                    val outBuf = activeCodec.getOutputBuffer(outIndex)
+                                    if (outBuf != null) {
+                                        outBuf.position(bufferInfo.offset)
+                                        outBuf.limit(bufferInfo.offset + size)
+                                        val payload = ByteArray(size)
+                                        outBuf.get(payload)
+                                        onEncoded(bufferInfo.presentationTimeUs.coerceAtLeast(0L), payload)
+                                    }
+                                }
+                                activeCodec.releaseOutputBuffer(outIndex, false)
+                            }
+                            outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                // Continue draining encoded Opus packets.
+                            }
+                            else -> break
+                        }
+                    }
+                }
+
+                override fun release() {
+                    try {
+                        activeCodec.stop()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        activeCodec.release()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
         } catch (_: Throwable) {
             runCatching { codec?.release() }
             null
         }
     }
 
-    private fun runCaptureLoop() {
+    private const val CODEC_INPUT_TIMEOUT_US: Long = 5_000L
+    private const val CODEC_OUTPUT_TIMEOUT_US: Long = 2_000L
+}
+
+/**
+ * Opt-in low-latency bidirectional virtual microphone capture (`UniStreamKind::ClientAudioFrame = 0x08`).
+ *
+ * Zero Hot-Path Tax:
+ * - Default OFF; allocates zero `AudioRecord`, `AcousticEchoCanceler`, or `MediaCodec` resources until [start].
+ * - Captures 48kHz mono PCM16 via `VOICE_COMMUNICATION` (fallback `MIC`) with `AcousticEchoCanceler`
+ *   attached on `recorder.audioSessionId` when available (keeping playback `USAGE_MEDIA` untouched).
+ * - Non-blocking [stop] unblocks `AudioRecord.read()` off the UI thread (zero 350ms UI `join`).
+ * - Monotonic capture-instance generation prevents stale `onStateChanged(true)` after stop/host switch.
+ */
+class VelaMicCapture internal constructor(
+    private val onEncodedPacket: (seq: Int, ptsUs: Long, sampleRate: Int, channels: Int, opusPayload: ByteArray) -> Boolean,
+    private val onStateChanged: (active: Boolean, errorMessage: String?) -> Unit = { _, _ -> },
+    private val backend: MicCaptureBackend = AndroidMicCaptureBackend,
+    private val stopExecutor: Executor = defaultStopExecutor,
+    private val maxConsecutiveSendFailures: Int = DEFAULT_MAX_CONSECUTIVE_SEND_FAILURES
+) {
+    constructor(
+        onEncodedPacket: (seq: Int, ptsUs: Long, sampleRate: Int, channels: Int, opusPayload: ByteArray) -> Boolean,
+        onStateChanged: (active: Boolean, errorMessage: String?) -> Unit = { _, _ -> }
+    ) : this(
+        onEncodedPacket = onEncodedPacket,
+        onStateChanged = onStateChanged,
+        backend = AndroidMicCaptureBackend,
+        stopExecutor = defaultStopExecutor,
+        maxConsecutiveSendFailures = DEFAULT_MAX_CONSECUTIVE_SEND_FAILURES
+    )
+
+    private val running = AtomicBoolean(false)
+    private val captureGeneration = AtomicLong(0L)
+    private val lock = Any()
+    private var captureThread: Thread? = null
+    @Volatile
+    private var activeRecorder: MicAudioInput? = null
+    @Volatile
+    private var activeTerminalEmitted: AtomicBoolean? = null
+
+    val isRunning: Boolean
+        get() = running.get()
+
+    /**
+     * Starts capturing & Opus-encoding microphone audio on a dedicated urgent-audio thread.
+     * Caller MUST have verified `Manifest.permission.RECORD_AUDIO` before invoking.
+     */
+    fun start(): Boolean {
+        if (!running.compareAndSet(false, true)) return true
+        val gen = captureGeneration.incrementAndGet()
+        val terminalEmitted = AtomicBoolean(false)
+        val thread = Thread({ runCaptureLoop(gen, terminalEmitted) }, "vela-mic-capture").apply {
+            isDaemon = true
+        }
+        synchronized(lock) {
+            captureThread = thread
+            activeTerminalEmitted = terminalEmitted
+        }
+        thread.start()
+        return true
+    }
+
+    /**
+     * Non-blocking idempotent teardown safe to invoke directly on the Android UI thread:
+     * invalidates the capture generation immediately and unblocks `AudioRecord.read()` off-thread
+     * without calling `thread.join(...)` on the caller thread.
+     */
+    fun stop() {
+        val wasRunning = running.getAndSet(false)
+        captureGeneration.incrementAndGet()
+        val thread: Thread?
+        val recorder: MicAudioInput?
+        val terminalEmitted: AtomicBoolean?
+        synchronized(lock) {
+            thread = captureThread
+            captureThread = null
+            recorder = activeRecorder
+            activeRecorder = null
+            terminalEmitted = activeTerminalEmitted
+            activeTerminalEmitted = null
+        }
+        thread?.interrupt()
+        if (recorder != null) {
+            stopExecutor.execute {
+                try {
+                    recorder.stop()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (wasRunning && (terminalEmitted == null || terminalEmitted.compareAndSet(false, true))) {
+            onStateChanged(false, null)
+        }
+    }
+
+    private fun runCaptureLoop(myGeneration: Long, terminalEmitted: AtomicBoolean) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         } catch (_: Throwable) {
@@ -188,120 +351,108 @@ class VelaMicCapture(
         val sampleRate = VelaMicFrameFramer.DEFAULT_SAMPLE_RATE
         val channels = VelaMicFrameFramer.DEFAULT_CHANNELS
         val framer = VelaMicFrameFramer(sampleRate = sampleRate, channels = channels)
-        var recorder: AudioRecord? = null
-        var encoder: MediaCodec? = null
+        var recorder: MicAudioInput? = null
+        var encoder: MicOpusEncoder? = null
         var errorMsg: String? = null
+        var consecutiveSendFailures = 0
 
         try {
-            recorder = createAudioRecord(sampleRate)
+            if (!isGenerationActive(myGeneration)) return
+            recorder = backend.createAudioInput(sampleRate)
             if (recorder == null) {
                 errorMsg = "无法初始化麦克风录音"
                 return
             }
-            encoder = createOpusEncoder(sampleRate, channels)
+            synchronized(lock) {
+                if (!isGenerationActive(myGeneration)) {
+                    return
+                }
+                activeRecorder = recorder
+            }
+            encoder = backend.createOpusEncoder(sampleRate, channels)
             if (encoder == null) {
                 errorMsg = "当前设备不支持 Opus 音频编码"
                 return
             }
 
+            if (!isGenerationActive(myGeneration)) return
             recorder.startRecording()
+            if (!isGenerationActive(myGeneration)) return
             onStateChanged(true, null)
 
             val readBuf = ByteArray(framer.bytesPerFrame)
-            val bufferInfo = MediaCodec.BufferInfo()
-            while (running.get() && !Thread.currentThread().isInterrupted) {
+            while (isGenerationActive(myGeneration) && !Thread.currentThread().isInterrupted) {
                 val read = recorder.read(readBuf, 0, readBuf.size)
                 if (read <= 0) {
-                    if (read < 0) break
+                    if (read < 0) {
+                        if (isGenerationActive(myGeneration)) {
+                            errorMsg = "麦克风设备已断开或不可用"
+                        }
+                        break
+                    }
                     continue
                 }
                 framer.feedPcm(readBuf, read) { frameBytes, ptsUs ->
-                    if (!running.get()) return@feedPcm
-                    encodeAndDrain(encoder, framer, frameBytes, ptsUs, sampleRate, channels, bufferInfo)
+                    if (!isGenerationActive(myGeneration)) return@feedPcm
+                    encoder.encodeAndDrain(frameBytes, ptsUs) { encodedPtsUs, payload ->
+                        if (!isGenerationActive(myGeneration)) return@encodeAndDrain
+                        val seq = framer.nextEncodedSeq()
+                        val sent = onEncodedPacket(seq, encodedPtsUs, sampleRate, channels, payload)
+                        if (sent) {
+                            consecutiveSendFailures = 0
+                        } else {
+                            consecutiveSendFailures += 1
+                            if (consecutiveSendFailures >= maxConsecutiveSendFailures.coerceAtLeast(1)) {
+                                if (isGenerationActive(myGeneration)) {
+                                    errorMsg = "麦克风传输受阻，已自动停止"
+                                }
+                                running.set(false)
+                            }
+                        }
+                    }
                 }
             }
         } catch (_: Throwable) {
-            if (running.get()) {
+            if (isGenerationActive(myGeneration)) {
                 errorMsg = "麦克风采集已中断"
             }
         } finally {
-            running.set(false)
+            if (captureGeneration.get() == myGeneration) {
+                running.set(false)
+            }
             synchronized(lock) {
                 if (captureThread === Thread.currentThread()) {
                     captureThread = null
                 }
-            }
-            try {
-                recorder?.stop()
-            } catch (_: Throwable) {
+                if (activeRecorder === recorder) {
+                    activeRecorder = null
+                }
+                if (activeTerminalEmitted === terminalEmitted) {
+                    activeTerminalEmitted = null
+                }
             }
             try {
                 recorder?.release()
             } catch (_: Throwable) {
             }
             try {
-                encoder?.stop()
-            } catch (_: Throwable) {
-            }
-            try {
                 encoder?.release()
             } catch (_: Throwable) {
             }
-            onStateChanged(false, errorMsg)
-        }
-    }
-
-    private fun encodeAndDrain(
-        encoder: MediaCodec,
-        framer: VelaMicFrameFramer,
-        frameBytes: ByteArray,
-        ptsUs: Long,
-        sampleRate: Int,
-        channels: Int,
-        bufferInfo: MediaCodec.BufferInfo
-    ) {
-        val inIndex = encoder.dequeueInputBuffer(CODEC_INPUT_TIMEOUT_US)
-        if (inIndex >= 0) {
-            val inBuf = encoder.getInputBuffer(inIndex)
-            if (inBuf != null) {
-                inBuf.clear()
-                val toCopy = frameBytes.size.coerceAtMost(inBuf.capacity())
-                inBuf.put(frameBytes, 0, toCopy)
-                encoder.queueInputBuffer(inIndex, 0, toCopy, ptsUs, 0)
-            }
-        }
-
-        var outTimeout = CODEC_OUTPUT_TIMEOUT_US
-        while (running.get()) {
-            val outIndex = encoder.dequeueOutputBuffer(bufferInfo, outTimeout)
-            outTimeout = 0L
-            when {
-                outIndex >= 0 -> {
-                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                    val size = bufferInfo.size
-                    if (!isConfig && size in 1..VelaMicFrameFramer.MAX_ENCODED_PACKET_BYTES) {
-                        val outBuf = encoder.getOutputBuffer(outIndex)
-                        if (outBuf != null) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + size)
-                            val payload = ByteArray(size)
-                            outBuf.get(payload)
-                            val seq = framer.nextEncodedSeq()
-                            onEncodedPacket(seq, bufferInfo.presentationTimeUs.coerceAtLeast(0L), sampleRate, channels, payload)
-                        }
-                    }
-                    encoder.releaseOutputBuffer(outIndex, false)
-                }
-                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    // Continue draining encoded Opus packets.
-                }
-                else -> break
+            if (terminalEmitted.compareAndSet(false, true)) {
+                onStateChanged(false, errorMsg)
             }
         }
     }
+
+    private fun isGenerationActive(myGeneration: Long): Boolean =
+        running.get() && captureGeneration.get() == myGeneration
 
     companion object {
-        private const val CODEC_INPUT_TIMEOUT_US: Long = 5_000L
-        private const val CODEC_OUTPUT_TIMEOUT_US: Long = 2_000L
+        internal const val DEFAULT_MAX_CONSECUTIVE_SEND_FAILURES: Int = 25
+
+        private val defaultStopExecutor: Executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vela-mic-stop").apply { isDaemon = true }
+        }
     }
 }

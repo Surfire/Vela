@@ -696,6 +696,38 @@ class MultiHostSessionHubTest {
         assertFalse(app.vela.android.shouldShowRfbUnlockUiForSlot("windows", remoteLocked = true, screenSharingAvailable = true))
     }
 
+    @Test
+    fun disconnectWhileLockedClearsRemoteLockedAndPausedStandbyResumeResetsHasFirstFrame() {
+        val (hub, _) = createHub()
+        val surface = "surface-main"
+
+        val mac = hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)!!
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "virtual"))
+        mac.hasFirstFrame = true
+        mac.remoteLocked = true
+
+        val win = hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = false)!!
+        hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
+        win.hasFirstFrame = true
+        assertTrue("Standby v0.6 slot must be video-paused", win.videoPausedByStandby)
+
+        // Switching to paused standby Windows slot MUST reset target.hasFirstFrame so continuity overlay
+        // covers >1200ms cold capture/IDR startup without flashing a black SurfaceView!
+        val switchRes = hub.switchToHost("win-1", currentSurface = surface)!!
+        assertTrue(switchRes.switched)
+        assertTrue(switchRes.resumedFromPausedStandby)
+        assertFalse("Resumed paused standby slot must reset hasFirstFrame", win.hasFirstFrame)
+
+        // Disconnecting / 401 while locked MUST clear remoteLocked on the slot
+        win.remoteLocked = true
+        hub.onSlotDisconnected("win-1", authRejected = true, statusText = "401 unauthorized")
+        assertFalse("onSlotDisconnected must clear remoteLocked", win.remoteLocked)
+        assertTrue(win.authRejected)
+        assertTrue(win.reconnectExhausted)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
         override fun getAll(): MutableMap<String, *> = HashMap(data)

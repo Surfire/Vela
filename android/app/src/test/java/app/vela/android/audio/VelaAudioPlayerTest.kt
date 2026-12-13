@@ -2,10 +2,19 @@ package app.vela.android.audio
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class VelaAudioPlayerTest {
 
@@ -406,5 +415,409 @@ class VelaAudioPlayerTest {
         assertEquals(listOf(1920, 1920), emittedSizes)
         assertEquals(listOf(0L, 20_000L), emittedPts)
         assertEquals(listOf(0, 1), seqs)
+    }
+
+    @Test
+    fun releaseUnblocksBlockingAudioPcmSinkWithoutHwLockDeadlock() {
+        val enteredWrite = CountDownLatch(1)
+        val unblockedByPauseAndFlush = CountDownLatch(1)
+        val pauseAndFlushCalled = AtomicBoolean(false)
+
+        val blockingSink = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean {
+                enteredWrite.countDown()
+                // Simulate native AudioTrack.write(..., WRITE_BLOCKING) which ignores Thread.interrupt()
+                // and ONLY unblocks when pauseAndFlush() runs!
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    try {
+                        if (unblockedByPauseAndFlush.await(200, TimeUnit.MILLISECONDS)) break
+                    } catch (_: InterruptedException) {
+                        // Native JNI AudioTrack.write does not unblock on Java Thread.interrupt().
+                    }
+                }
+                return false
+            }
+            override fun pauseAndFlush() {
+                pauseAndFlushCalled.set(true)
+                unblockedByPauseAndFlush.countDown()
+            }
+            override fun release() {}
+        }
+
+        val fakeNowMs = AtomicLong(0L)
+        val player = VelaAudioPlayer(
+            initialMuted = false,
+            pcmSink = blockingSink,
+            clockMs = { fakeNowMs.get() }
+        )
+
+        // Feed 3 x 20ms PCM16 packets (60ms >= 40ms prime target) so worker enters blocking writePcm
+        val pcm20ms = ByteArray(48_000 * 2 * 2 / 50) { 0x10 }
+        player.enqueueFrame(seq = 1, ptsUs = 20_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = pcm20ms)
+        fakeNowMs.addAndGet(20L)
+        player.enqueueFrame(seq = 2, ptsUs = 40_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = pcm20ms)
+        fakeNowMs.addAndGet(25L)
+        player.enqueueFrame(seq = 3, ptsUs = 60_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = pcm20ms)
+
+        assertTrue("Worker should enter blocking writePcm()", enteredWrite.await(2, TimeUnit.SECONDS))
+
+        // Calling release() from "UI thread" MUST call pauseAndFlush() BEFORE hwLock and return promptly!
+        val releaseFinished = CountDownLatch(1)
+        val uiThread = Thread {
+            player.release()
+            releaseFinished.countDown()
+        }
+        uiThread.start()
+        assertTrue(
+            "VelaAudioPlayer.release() must not deadlock on hwLock when writePcm() is blocking",
+            releaseFinished.await(1_000L, TimeUnit.MILLISECONDS)
+        )
+        assertTrue("pauseAndFlush() must have been called to unblock writePcm()", pauseAndFlushCalled.get())
+    }
+
+    @Test
+    fun jitterBufferResetsOnBackwardPtsDiscontinuityBelowSeq96() {
+        val jb = AudioJitterBuffer()
+        fun pkt(seq: Int, ptsMs: Long): AudioPacket = AudioPacket(
+            seq = seq,
+            ptsUs = ptsMs * 1_000L,
+            sampleRate = 48_000,
+            channels = 2,
+            codec = VelaAudioPlayer.CODEC_OPUS,
+            payload = byteArrayOf(seq.toByte()),
+            durationMs = 20
+        )
+
+        // Play Host A / WASAPI stream up to seq 40 (well below maxPackets * 4 == 96)
+        var t = 0L
+        for (s in 1..40) {
+            jb.offer(pkt(s, s * 20L), nowMs = t)
+            t += 20L
+        }
+        while (true) {
+            val step = jb.pollNext(t)
+            if (step !is AudioPlayoutStep.Play) break
+        }
+
+        // Stream restarts at seq 1, pts 20ms (seqDiff = 40 <= 96, backward pts = 780ms > 80ms)
+        jb.offer(pkt(1, 20L), nowMs = t + 20L)
+        jb.offer(pkt(2, 40L), nowMs = t + 40L)
+        jb.offer(pkt(3, 60L), nowMs = t + 60L)
+
+        val step1 = jb.pollNext(t + 60L)
+        assertTrue("Backward ptsUs restart below seq 96 must reset jitter buffer immediately, got $step1", step1 is AudioPlayoutStep.Play)
+        assertEquals(1, (step1 as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(2, (jb.pollNext(t + 61L) as AudioPlayoutStep.Play).packet.seq)
+        assertEquals(3, (jb.pollNext(t + 62L) as AudioPlayoutStep.Play).packet.seq)
+    }
+
+    @Test
+    fun resetStreamPurgesHostAFramesAndPlaysHostBImmediatelyFromFrameZero() {
+        val playedMarkers = CopyOnWriteArrayList<Int>()
+        val hostBPlayed = CountDownLatch(2)
+        val pauseFlushes = AtomicInteger(0)
+
+        val sink = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean {
+                // Tag byte in sample 10 (after fade-in ramp) identifies Host A (0x11) vs Host B (0x55)
+                if (size >= 40) {
+                    val marker = pcmBytes[size - 1].toInt() and 0xFF
+                    playedMarkers.add(marker)
+                    if (marker == 0x55) {
+                        hostBPlayed.countDown()
+                    }
+                }
+                return true
+            }
+            override fun pauseAndFlush() { pauseFlushes.incrementAndGet() }
+            override fun release() {}
+        }
+
+        val nowMs = AtomicLong(0L)
+        val player = VelaAudioPlayer(initialMuted = false, pcmSink = sink, clockMs = { nowMs.get() })
+        try {
+            val hostAPcm = ByteArray(48_000 * 2 * 2 / 50) { 0x11 }
+            val hostBPcm = ByteArray(48_000 * 2 * 2 / 50) { 0x55 }
+
+            // Queue Host A frames (seq = 80..81, below prime threshold) then switch hosts via resetStream()
+            player.enqueueFrame(seq = 80, ptsUs = 1_600_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = hostAPcm)
+            player.resetStream()
+            assertTrue("resetStream() must invoke pauseAndFlush()", pauseFlushes.get() >= 1)
+
+            // Queue Host B frames starting at seq = 0, pts = 0
+            nowMs.set(100L)
+            player.enqueueFrame(seq = 0, ptsUs = 0L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = hostBPcm)
+            nowMs.set(120L)
+            player.enqueueFrame(seq = 1, ptsUs = 20_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = hostBPcm)
+            nowMs.set(150L)
+            player.enqueueFrame(seq = 2, ptsUs = 40_000L, sampleRate = 48_000, channels = 2, codec = VelaAudioPlayer.CODEC_PCM16, payload = hostBPcm)
+
+            assertTrue("Host B frames must play immediately after resetStream()", hostBPlayed.await(2, TimeUnit.SECONDS))
+            assertFalse("Zero Host A residual frames may bleed after resetStream()", playedMarkers.contains(0x11))
+            assertTrue(playedMarkers.contains(0x55))
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun aaudioPcmSinkRetriesRouteReopenAcrossTransientDisconnectsBeforeLatchingFallback() {
+        val nowMs = AtomicLong(0L)
+        var openAttempts = 0
+        val fakeNative = object : NativeAudioBridge {
+            override fun open(sampleRate: Int, channels: Int): Long {
+                openAttempts += 1
+                // Attempt 1: initial open (handle 10). Attempts 2 & 3: route switching (fail). Attempt 4: recovered (handle 40)!
+                return when (openAttempts) {
+                    1 -> 10L
+                    2, 3 -> 0L
+                    else -> 40L
+                }
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int {
+                return if (handle == 10L) -1 else count
+            }
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun close(handle: Long) {}
+        }
+
+        var fallbackWrites = 0
+        var fallbackReleased = 0
+        val fakeFallback = object : AudioPcmSink {
+            override fun configure(sampleRate: Int, channels: Int): Boolean = true
+            override fun ensurePlaying(): Boolean = true
+            override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean { fallbackWrites++; return true }
+            override fun pauseAndFlush() {}
+            override fun release() { fallbackReleased++ }
+        }
+
+        val sink = AaudioPcmSink(
+            bridge = fakeNative,
+            fallbackSink = fakeFallback,
+            clockMs = { nowMs.get() },
+            maxRouteRetryAttempts = 4,
+            routeRetryIntervalMs = 150L,
+            routeRetryWindowMs = 1_000L
+        )
+        assertTrue(sink.configure(48_000, 2))
+        assertTrue(sink.isUsingNativeAaudio)
+
+        val pcm = ByteArray(16)
+        // t=0: handle 10 disconnects (-1), immediate reopen attempt #2 fails -> bridges via AudioTrack (not permanently latched!)
+        assertTrue(sink.writePcm(pcm, pcm.size))
+        assertFalse(sink.isUsingNativeAaudio)
+        assertFalse("Fallback must NOT permanently latch after first transient disconnect", sink.isFallbackLatched)
+        assertEquals(1, fallbackWrites)
+
+        // t=150: retry attempt #3 still fails during Bluetooth route stabilization -> stays bridged, not latched yet
+        nowMs.set(150L)
+        assertTrue(sink.writePcm(pcm, pcm.size))
+        assertFalse(sink.isUsingNativeAaudio)
+        assertFalse(sink.isFallbackLatched)
+        assertEquals(2, fallbackWrites)
+
+        // t=300: route stabilized -> retry attempt #4 succeeds -> re-promoted back to native AAudio!
+        nowMs.set(300L)
+        assertTrue(sink.writePcm(pcm, pcm.size))
+        assertTrue("Sink must re-promote back to native AAudio once route stabilizes", sink.isUsingNativeAaudio)
+        assertFalse(sink.isFallbackLatched)
+        assertTrue(fallbackReleased >= 1)
+
+        // Verify permanent latch when all retries fail across the bounded window
+        val brokenNative = object : NativeAudioBridge {
+            var opens = 0
+            override fun open(sampleRate: Int, channels: Int): Long {
+                opens += 1
+                return if (opens == 1) 99L else 0L
+            }
+            override fun writePcm16(handle: Long, pcm: ShortArray, count: Int): Int = -1
+            override fun setMuted(handle: Long, muted: Boolean) {}
+            override fun close(handle: Long) {}
+        }
+        val sinkLatch = AaudioPcmSink(
+            bridge = brokenNative,
+            fallbackSink = fakeFallback,
+            clockMs = { nowMs.get() },
+            maxRouteRetryAttempts = 3,
+            routeRetryIntervalMs = 100L,
+            routeRetryWindowMs = 500L
+        )
+        nowMs.set(1000L)
+        assertTrue(sinkLatch.configure(48_000, 2))
+        sinkLatch.writePcm(pcm, pcm.size) // attempt 1
+        nowMs.set(1100L)
+        sinkLatch.writePcm(pcm, pcm.size) // attempt 2
+        nowMs.set(1200L)
+        sinkLatch.writePcm(pcm, pcm.size) // attempt 3 -> latches fallback permanently
+        assertTrue("Fallback must latch permanently after bounded retries exhaust", sinkLatch.isFallbackLatched)
+        val opensAtLatch = brokenNative.opens
+        nowMs.set(2000L)
+        sinkLatch.writePcm(pcm, pcm.size)
+        assertEquals("Latched fallback must not probe AAudio again", opensAtLatch, brokenNative.opens)
+    }
+
+    @Test
+    fun micCaptureStopUnblocksBlockingReadOffCallerThreadAndReportsReadErrorAndBackpressure() {
+        // 1. Non-blocking stop(): read() blocks until recorder.stop() is called on stopExecutor
+        val enteredRead = CountDownLatch(1)
+        val readUnblocked = CountDownLatch(1)
+        val states = CopyOnWriteArrayList<Pair<Boolean, String?>>()
+        val stopExec = Executors.newSingleThreadExecutor()
+        try {
+            val blockingBackend = object : MicCaptureBackend {
+                override fun createAudioInput(sampleRate: Int): MicAudioInput = object : MicAudioInput {
+                    override fun startRecording() {}
+                    override fun read(buffer: ByteArray, offset: Int, size: Int): Int {
+                        enteredRead.countDown()
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (System.nanoTime() < deadline) {
+                            try {
+                                if (readUnblocked.await(200, TimeUnit.MILLISECONDS)) break
+                            } catch (_: InterruptedException) {
+                                // Native AudioRecord.read does not unblock on Java Thread.interrupt().
+                            }
+                        }
+                        return -3
+                    }
+                    override fun stop() { readUnblocked.countDown() }
+                    override fun release() { readUnblocked.countDown() }
+                }
+                override fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder = object : MicOpusEncoder {
+                    override fun encodeAndDrain(pcmFrame: ByteArray, ptsUs: Long, onEncoded: (Long, ByteArray) -> Unit) {}
+                    override fun release() {}
+                }
+            }
+            val mic = VelaMicCapture(
+                onEncodedPacket = { _, _, _, _, _ -> true },
+                onStateChanged = { active, err -> states.add(active to err) },
+                backend = blockingBackend,
+                stopExecutor = stopExec
+            )
+            assertTrue(mic.start())
+            assertTrue(enteredRead.await(2, TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            mic.stop()
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("VelaMicCapture.stop() must return promptly without 350ms UI join (took ${elapsedMs}ms)", elapsedMs < 200L)
+            assertTrue(readUnblocked.await(2, TimeUnit.SECONDS))
+            // Give capture thread a moment to finish finally and assert no duplicate false callbacks
+            Thread.sleep(50L)
+            assertEquals("Terminal onStateChanged(false, ...) must fire exactly once", 1, states.count { !it.first })
+
+            // 2. read < 0 (ERROR_DEAD_OBJECT = -6) MUST set non-blank errorMessage so AudioMicControl(false) is emitted!
+            val errorReceived = CountDownLatch(1)
+            var deadMicError: String? = null
+            val deadMicBackend = object : MicCaptureBackend {
+                override fun createAudioInput(sampleRate: Int): MicAudioInput = object : MicAudioInput {
+                    override fun startRecording() {}
+                    override fun read(buffer: ByteArray, offset: Int, size: Int): Int = -6
+                    override fun stop() {}
+                    override fun release() {}
+                }
+                override fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder = object : MicOpusEncoder {
+                    override fun encodeAndDrain(pcmFrame: ByteArray, ptsUs: Long, onEncoded: (Long, ByteArray) -> Unit) {}
+                    override fun release() {}
+                }
+            }
+            val deadMic = VelaMicCapture(
+                onEncodedPacket = { _, _, _, _, _ -> true },
+                onStateChanged = { active, err ->
+                    if (!active && !err.isNullOrBlank()) {
+                        deadMicError = err
+                        errorReceived.countDown()
+                    }
+                },
+                backend = deadMicBackend,
+                stopExecutor = stopExec
+            )
+            deadMic.start()
+            assertTrue("read < 0 must emit onStateChanged(false, nonBlankError)", errorReceived.await(2, TimeUnit.SECONDS))
+            assertNotNull(deadMicError)
+
+            // 3. Sustained onEncodedPacket == false backpressure stops capture cleanly with error
+            val backpressureStopped = CountDownLatch(1)
+            var backpressureError: String? = null
+            val bpBackend = object : MicCaptureBackend {
+                override fun createAudioInput(sampleRate: Int): MicAudioInput = object : MicAudioInput {
+                    override fun startRecording() {}
+                    override fun read(buffer: ByteArray, offset: Int, size: Int): Int {
+                        buffer.fill(1, offset, offset + size)
+                        return size
+                    }
+                    override fun stop() {}
+                    override fun release() {}
+                }
+                override fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder = object : MicOpusEncoder {
+                    override fun encodeAndDrain(pcmFrame: ByteArray, ptsUs: Long, onEncoded: (Long, ByteArray) -> Unit) {
+                        onEncoded(ptsUs, byteArrayOf(0x01, 0x02, 0x03))
+                    }
+                    override fun release() {}
+                }
+            }
+            val bpMic = VelaMicCapture(
+                onEncodedPacket = { _, _, _, _, _ -> false },
+                onStateChanged = { active, err ->
+                    if (!active && !err.isNullOrBlank()) {
+                        backpressureError = err
+                        backpressureStopped.countDown()
+                    }
+                },
+                backend = bpBackend,
+                stopExecutor = stopExec,
+                maxConsecutiveSendFailures = 3
+            )
+            bpMic.start()
+            assertTrue("Sustained send backpressure must terminate mic with error", backpressureStopped.await(2, TimeUnit.SECONDS))
+            assertNotNull(backpressureError)
+
+            // 4. Racing stop() before startRecording() completes MUST drop stale onStateChanged(true)
+            val enteredCreate = CountDownLatch(1)
+            val releaseCreate = CountDownLatch(1)
+            val raceActiveEmitted = AtomicBoolean(false)
+            val raceDone = CountDownLatch(1)
+            val racingBackend = object : MicCaptureBackend {
+                override fun createAudioInput(sampleRate: Int): MicAudioInput {
+                    enteredCreate.countDown()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                    while (System.nanoTime() < deadline) {
+                        try {
+                            if (releaseCreate.await(100, TimeUnit.MILLISECONDS)) break
+                        } catch (_: InterruptedException) {
+                            // Native AudioRecord.<init> does not abort on Java Thread.interrupt().
+                        }
+                    }
+                    return object : MicAudioInput {
+                        override fun startRecording() {}
+                        override fun read(buffer: ByteArray, offset: Int, size: Int): Int = -3
+                        override fun stop() {}
+                        override fun release() { raceDone.countDown() }
+                    }
+                }
+                override fun createOpusEncoder(sampleRate: Int, channels: Int): MicOpusEncoder = object : MicOpusEncoder {
+                    override fun encodeAndDrain(pcmFrame: ByteArray, ptsUs: Long, onEncoded: (Long, ByteArray) -> Unit) {}
+                    override fun release() {}
+                }
+            }
+            val raceMic = VelaMicCapture(
+                onEncodedPacket = { _, _, _, _, _ -> true },
+                onStateChanged = { active, _ -> if (active) raceActiveEmitted.set(true) },
+                backend = racingBackend,
+                stopExecutor = stopExec
+            )
+            raceMic.start()
+            assertTrue(enteredCreate.await(2, TimeUnit.SECONDS))
+            raceMic.stop()
+            releaseCreate.countDown()
+            assertTrue(raceDone.await(2, TimeUnit.SECONDS))
+            assertFalse("Stale onStateChanged(true) after stop() must be dropped", raceActiveEmitted.get())
+        } finally {
+            stopExec.shutdownNow()
+        }
     }
 }

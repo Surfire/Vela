@@ -45,6 +45,12 @@ object VelaClipboardCodec {
         return text.toByteArray(Charsets.UTF_8).size <= MAX_TEXT_BYTES
     }
 
+    fun utf8BytesIfWithinTextLimit(text: String): ByteArray? {
+        if (text.isEmpty()) return null
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        return if (bytes.size <= MAX_TEXT_BYTES) bytes else null
+    }
+
     /**
      * Reads at most [maxBytes] from [input] in bounded 8 KiB chunks.
      * Returns `null` immediately without unbounded heap allocation if the stream exceeds [maxBytes].
@@ -79,44 +85,100 @@ object VelaClipboardCodec {
 }
 
 /**
- * Thread-safe SHA-256 loop-prevention tracker preventing local <-> remote clipboard ping-pong.
+ * Thread-safe bounded 32-entry SHA-256 ring set preventing local <-> remote clipboard ping-pong
+ * even across overlapping text + image updates or non-PNG/JPEG re-encoding.
  */
-class ClipboardDedupTracker {
-    private var lastRemoteAppliedHash: String? = null
-    private var lastLocalPushedHash: String? = null
+class ClipboardDedupTracker(
+    private val capacity: Int = DEFAULT_RING_CAPACITY
+) {
+    private val maxEntries: Int = capacity.coerceAtLeast(1)
+    private val ringOrder = ArrayDeque<String>(maxEntries)
+    private val ringSet = HashSet<String>(maxEntries * 2)
+
+    private fun recordLocked(hash: String) {
+        if (hash.isEmpty()) return
+        if (hash in ringSet) return
+        while (ringOrder.size >= maxEntries) {
+            val evicted = ringOrder.removeFirst()
+            ringSet.remove(evicted)
+        }
+        ringOrder.addLast(hash)
+        ringSet.add(hash)
+    }
 
     @Synchronized
     fun recordRemoteApplied(hash: String) {
-        if (hash.isNotEmpty()) {
-            lastRemoteAppliedHash = hash
-        }
+        recordLocked(hash)
+    }
+
+    @Synchronized
+    fun recordLocalPushed(hash: String) {
+        recordLocked(hash)
     }
 
     @Synchronized
     fun shouldPushLocal(hash: String): Boolean {
-        if (hash.isEmpty()) return false
-        if (hash == lastRemoteAppliedHash || hash == lastLocalPushedHash) {
+        if (hash.isEmpty() || hash in ringSet) {
             return false
         }
-        lastLocalPushedHash = hash
+        recordLocked(hash)
         return true
     }
 
     @Synchronized
     fun shouldApplyRemote(hash: String): Boolean {
-        if (hash.isEmpty()) return false
-        if (hash == lastRemoteAppliedHash || hash == lastLocalPushedHash) {
+        if (hash.isEmpty() || hash in ringSet) {
             return false
         }
-        lastRemoteAppliedHash = hash
+        recordLocked(hash)
         return true
     }
 
     @Synchronized
+    fun contains(hash: String): Boolean = hash.isNotEmpty() && hash in ringSet
+
+    @Synchronized
+    fun size(): Int = ringSet.size
+
+    @Synchronized
     fun reset() {
-        lastRemoteAppliedHash = null
-        lastLocalPushedHash = null
+        ringOrder.clear()
+        ringSet.clear()
     }
+
+    companion object {
+        const val DEFAULT_RING_CAPACITY: Int = 32
+    }
+}
+
+/**
+ * Pure JVM-testable helper checking raw local image bytes against [ClipboardDedupTracker]
+ * BEFORE MIME inspection or bitmap re-encoding so remotely applied non-PNG/JPEG images (such as
+ * `image/webp`) are suppressed immediately and never re-encoded & echoed back.
+ */
+internal fun checkLocalRawImageForPush(rawBytes: ByteArray, dedup: ClipboardDedupTracker): String? {
+    if (rawBytes.isEmpty()) return null
+    val rawHash = VelaClipboardCodec.sha256Hex(rawBytes)
+    return if (dedup.shouldPushLocal(rawHash)) rawHash else null
+}
+
+/**
+ * Pure JVM-testable helper recording both wire `contentHash` and decoded raw bytes hash when
+ * applying a remote clipboard image so local listener callbacks see the exact on-disk byte hash.
+ */
+internal fun acceptRemoteImageForApply(
+    rawBytes: ByteArray,
+    contentHash: String,
+    dedup: ClipboardDedupTracker
+): String? {
+    if (!VelaClipboardCodec.isWithinImageLimit(rawBytes.size)) return null
+    val rawBytesHash = VelaClipboardCodec.sha256Hex(rawBytes)
+    val effectiveHash = contentHash.trim().lowercase().ifEmpty { rawBytesHash }
+    if (!dedup.shouldApplyRemote(effectiveHash)) return null
+    if (rawBytesHash != effectiveHash) {
+        dedup.recordRemoteApplied(rawBytesHash)
+    }
+    return effectiveHash
 }
 
 /**
@@ -203,11 +265,7 @@ class VelaClipboardBridge(
         ioExecutor.execute {
             try {
                 val bytes = Base64.decode(dataBase64, Base64.DEFAULT)
-                if (!VelaClipboardCodec.isWithinImageLimit(bytes.size)) return@execute
-                val effectiveHash = contentHash.trim().lowercase().ifEmpty {
-                    VelaClipboardCodec.sha256Hex(bytes)
-                }
-                if (!dedup.shouldApplyRemote(effectiveHash)) return@execute
+                val effectiveHash = acceptRemoteImageForApply(bytes, contentHash, dedup) ?: return@execute
 
                 val clipDir = File(appContext.cacheDir, CLIPBOARD_CACHE_DIR).apply { mkdirs() }
                 clipDir.listFiles()?.forEach { old ->
@@ -252,9 +310,15 @@ class VelaClipboardBridge(
                     }
                 }
             }
-            val text = item.coerceToText(appContext)?.toString().orEmpty()
-            if (text.isNotEmpty() && VelaClipboardCodec.isWithinTextLimit(text)) {
-                dedup.recordRemoteApplied(VelaClipboardCodec.sha256Hex(text))
+            ioExecutor.execute {
+                try {
+                    val text = item.coerceToText(appContext)?.toString().orEmpty()
+                    val utf8 = VelaClipboardCodec.utf8BytesIfWithinTextLimit(text)
+                    if (utf8 != null) {
+                        dedup.recordRemoteApplied(VelaClipboardCodec.sha256Hex(utf8))
+                    }
+                } catch (_: Throwable) {
+                }
             }
         } catch (_: Throwable) {
         }
@@ -277,15 +341,22 @@ class VelaClipboardBridge(
             return
         }
 
-        val text = try {
-            item.coerceToText(appContext)?.toString().orEmpty()
-        } catch (_: Throwable) {
-            ""
+        // Offload up to 512 KiB text coercion, UTF-8 byte sizing, and SHA-256 off the Android main thread.
+        ioExecutor.execute {
+            try {
+                if (!started || !isEnabled()) return@execute
+                val text = try {
+                    item.coerceToText(appContext)?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val utf8 = VelaClipboardCodec.utf8BytesIfWithinTextLimit(text) ?: return@execute
+                val hash = VelaClipboardCodec.sha256Hex(utf8)
+                if (!dedup.shouldPushLocal(hash)) return@execute
+                onPushText(text)
+            } catch (_: Throwable) {
+            }
         }
-        if (!VelaClipboardCodec.isWithinTextLimit(text)) return
-        val hash = VelaClipboardCodec.sha256Hex(text)
-        if (!dedup.shouldPushLocal(hash)) return
-        onPushText(text)
     }
 
     private fun isImageUri(clip: ClipData, uri: Uri): Boolean {
@@ -316,12 +387,10 @@ class VelaClipboardBridge(
                 }
 
                 if (boundedRaw != null) {
-                    if (boundedRaw.isEmpty()) return@execute
-                    val rawHash = VelaClipboardCodec.sha256Hex(boundedRaw)
+                    val rawHash = checkLocalRawImageForPush(boundedRaw, dedup) ?: return@execute
                     val mime = appContext.contentResolver.getType(uri).orEmpty().lowercase()
                     if (mime == "image/png" || mime == "image/jpeg" || mime == "image/jpg") {
                         val normalizedMime = if (mime == "image/png") "image/png" else "image/jpeg"
-                        if (!dedup.shouldPushLocal(rawHash)) return@execute
                         val b64 = Base64.encodeToString(boundedRaw, Base64.NO_WRAP)
                         onPushImage(normalizedMime, b64, rawHash)
                         return@execute

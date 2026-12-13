@@ -229,4 +229,116 @@ class SessionStateStoreTest {
         store.onManualReconnectStarted()
         assertFalse(store.current.authRejected)
     }
+
+    @Test
+    fun connectionErrorDisconnectAuthRejectionAndHostSwitchClearCrossHostLeaks() {
+        val store = SessionStateStore()
+        store.onConnected("192.168.1.42:47890", "已连接")
+        store.onFirstFrameRendered()
+        val offerA = PendingIncomingFileOffer(transferId = 77L, filename = "host_a.zip", sizeBytes = 4096L)
+        store.onIncomingFileOffer(offerA)
+        store.setVoiceCapsuleText("echo hello from host A")
+        store.setListeningVoice(true)
+        store.setFocusNotice(FocusBorrowNotice("Mac 正在使用中", 0.5f, 0.5f))
+        store.setFileTransferBanner("传输中 host_a.zip · 50%")
+
+        // Connection error MUST reset hasFirstFrame and clear FileOffer / voice capsule / focus notice
+        store.onConnectionError("QUIC timeout")
+        assertFalse("onConnectionError must reset hasFirstFrame", store.current.hasFirstFrame)
+        assertFalse(store.current.isConnected)
+        assertNull(store.current.pendingIncomingFileOffer)
+        assertNull(store.current.voiceCapsuleText)
+        assertFalse(store.current.isListeningVoice)
+        assertNull(store.current.focusNotice)
+        assertNull(store.current.fileTransferBanner)
+
+        // Re-populate leaks then test disconnect
+        store.onConnected("192.168.1.42:47890", "已连接")
+        store.onFirstFrameRendered()
+        store.onIncomingFileOffer(offerA)
+        store.setVoiceCapsuleText("pending voice")
+        store.setFocusNotice(FocusBorrowNotice("Mac HID active", 0.3f, 0.4f))
+        store.onDisconnected()
+        assertNull(store.current.pendingIncomingFileOffer)
+        assertNull(store.current.voiceCapsuleText)
+        assertNull(store.current.focusNotice)
+
+        // Re-populate leaks on Host A, then project Host B snapshot -> zero leaks cross to Host B!
+        store.onConnected("192.168.1.42:47890", "已连接")
+        store.onIncomingFileOffer(offerA)
+        store.setVoiceCapsuleText("dictation for Host A")
+        store.setListeningVoice(true)
+        store.setFocusNotice(FocusBorrowNotice("Mac HID active", 0.2f, 0.2f))
+        store.setFileTransferBanner("正在发送 host_a.zip…")
+
+        store.projectActiveHostSnapshot(
+            hostId = "host-b",
+            hostName = "Windows PC",
+            hostOs = "windows",
+            statusText = "已连接",
+            lastError = "",
+            connectedAddr = "192.168.1.50:47890",
+            isConnected = true,
+            hasFirstFrame = false,
+            isReconnecting = false,
+            reconnectExhausted = false,
+            authRejected = false,
+            hostAudioSupported = true,
+            hostP2pEndpointId = "",
+            hostFileTransferSupported = true,
+            hostDisplays = emptyList(),
+            activeDisplayId = "virtual",
+            hostSupportsDisplaySwitch = true,
+            hostVirtualDisplaySupported = true,
+            activeAppBundleId = "",
+            activeAppName = "",
+            activeAppIsTerminal = false,
+            negotiatedColorPrimaries = null,
+            negotiatedColorTransfer = null,
+            remoteAudioEnabled = true,
+            rttMs = 12f
+        )
+        assertEquals("host-b", store.current.activeHostId)
+        assertNull("Host A FileOffer must never leak into Host B", store.current.pendingIncomingFileOffer)
+        assertNull("Host A voiceCapsuleText must never leak into Host B", store.current.voiceCapsuleText)
+        assertFalse(store.current.isListeningVoice)
+        assertNull("Host A focusNotice must never leak into Host B", store.current.focusNotice)
+        assertNull("Host A fileTransferBanner must never leak into Host B", store.current.fileTransferBanner)
+    }
+
+    @Test
+    fun lockOverlayVisibilityGateExposesReconnectAndQrReturnControlsOnOfflineOr401() {
+        assertTrue(
+            "Connected healthy session may show lock overlay",
+            app.vela.android.ui.shouldDisplayConnectedLockOverlay(
+                isConnected = true,
+                authRejected = false,
+                reconnectExhausted = false
+            )
+        )
+        assertFalse(
+            "Disconnected session must hide opaque lock overlay so reconnect controls stay visible",
+            app.vela.android.ui.shouldDisplayConnectedLockOverlay(
+                isConnected = false,
+                authRejected = false,
+                reconnectExhausted = false
+            )
+        )
+        assertFalse(
+            "401 auth rejection must hide opaque lock overlay so 返回扫码 stays visible",
+            app.vela.android.ui.shouldDisplayConnectedLockOverlay(
+                isConnected = false,
+                authRejected = true,
+                reconnectExhausted = true
+            )
+        )
+        assertFalse(
+            "Reconnect exhausted must hide opaque lock overlay",
+            app.vela.android.ui.shouldDisplayConnectedLockOverlay(
+                isConnected = true,
+                authRejected = false,
+                reconnectExhausted = true
+            )
+        )
+    }
 }

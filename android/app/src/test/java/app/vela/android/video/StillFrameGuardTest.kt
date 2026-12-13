@@ -213,4 +213,83 @@ class StillFrameGuardTest {
         org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = false, isRemoteLocked = false))
         org.junit.Assert.assertTrue(shouldAcceptStillOverlay(ndkActive = false, isRemoteLocked = true))
     }
+
+    @Test
+    fun clearStillOverlayAdvancesGenerationAndRejectsRacingSubmitStillFrame() {
+        val guard = StillFrameGuard()
+        val pool = StillBitmapPoolTracker<String>(capacity = 3)
+        guard.onVideoFrame(gopId = 3, frameId = 10, width = 1920, height = 1080)
+
+        // Still task passes snapshotIfAccepted BEFORE unlock calls clearStillOverlay()
+        val genSnapshot = guard.snapshotIfAccepted(gopId = 3, frameId = 10, width = 1920, height = 1080)
+        org.junit.Assert.assertNotNull(genSnapshot)
+
+        // Unlock calls clearStillOverlay() -> advances guard generation + clears pool
+        val genAfterClear = guard.onOverlayCleared()
+        pool.clearAll()
+        org.junit.Assert.assertNotEquals(genSnapshot, genAfterClear)
+
+        // Racing still finishes decoding and commits a fresh pendingSeq post-clearAll,
+        // but generation check MUST reject it so stale lock still never displays over live desktop!
+        val slot = pool.selectSlotForDecode { true }
+        val pendingSeq = pool.commitDecodedPending(slot.slotIndex, "stale_lock_bitmap")
+        assertFalse(
+            "In-flight still snapshot must be rejected after clearStillOverlay()",
+            guard.shouldAcceptStillFrame(
+                gopId = 3,
+                frameId = 10,
+                width = 1920,
+                height = 1080,
+                expectedGeneration = genSnapshot!!
+            )
+        )
+        pool.clearPendingIf(pendingSeq, "stale_lock_bitmap")
+        assertFalse("Cleared pending still must not promote to displayed", pool.tryMarkDisplayed(pendingSeq, "stale_lock_bitmap"))
+    }
+
+    @Test
+    fun kotlinContinuityGateRejectsUnconfirmedFrameGaps2To4AndAcceptsConfirmedDisposables() {
+        val gate = KotlinVideoContinuityGate()
+        val flagKeyframe = VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME
+
+        // Non-keyframe before first IDR is dropped
+        org.junit.Assert.assertEquals(VideoContinuityDecision.DROP_WAIT_KEYFRAME, gate.evaluate(gopId = 1, frameId = 1, flags = 0))
+
+        // Keyframe establishes GOP 1, frame 1
+        org.junit.Assert.assertEquals(VideoContinuityDecision.ACCEPT, gate.evaluate(gopId = 1, frameId = 1, flags = flagKeyframe))
+        // Contiguous frameGap == 1u accepted
+        org.junit.Assert.assertEquals(VideoContinuityDecision.ACCEPT, gate.evaluate(gopId = 1, frameId = 2, flags = 0))
+
+        // Unconfirmed frameGap == 2u (frame 3 missing without recorded disposable drop) MUST request IDR!
+        org.junit.Assert.assertEquals(VideoContinuityDecision.REQUEST_KEYFRAME, gate.evaluate(gopId = 1, frameId = 4, flags = 0))
+        assertTrue(gate.isWaitingForKeyframe)
+        // Subsequent P-frame while awaiting IDR is dropped
+        org.junit.Assert.assertEquals(VideoContinuityDecision.DROP_WAIT_KEYFRAME, gate.evaluate(gopId = 1, frameId = 5, flags = 0))
+
+        // Fresh IDR on GOP 2 recovers cleanly
+        org.junit.Assert.assertEquals(VideoContinuityDecision.ACCEPT, gate.evaluate(gopId = 2, frameId = 10, flags = flagKeyframe))
+        // Unconfirmed frameGap == 3u and 4u also reject and request IDR
+        org.junit.Assert.assertEquals(VideoContinuityDecision.REQUEST_KEYFRAME, gate.evaluate(gopId = 2, frameId = 13, flags = 0))
+
+        // Fresh IDR on GOP 3; locally skipped disposable frames 21 & 22 are confirmed -> frame 23 accepted!
+        org.junit.Assert.assertEquals(VideoContinuityDecision.ACCEPT, gate.evaluate(gopId = 3, frameId = 20, flags = flagKeyframe))
+        gate.recordSkippedDisposable(gopId = 3, frameId = 21)
+        gate.recordSkippedDisposable(gopId = 3, frameId = 22)
+        org.junit.Assert.assertEquals(VideoContinuityDecision.ACCEPT, gate.evaluate(gopId = 3, frameId = 23, flags = 0))
+    }
+
+    @Test
+    fun previewSnapshotScopeGuardRejectsCompletionAfterHostOrDisplaySwitch() {
+        val origin = PreviewSnapshotTarget(hostId = "host-a", displayId = "virtual")
+        assertTrue(PreviewSnapshotScopeGuard.matches(origin, PreviewSnapshotTarget("host-a", "virtual")))
+        assertFalse(
+            "Host switch mid-PixelCopy must reject saving snapshot into incoming host preview",
+            PreviewSnapshotScopeGuard.matches(origin, PreviewSnapshotTarget("host-b", "virtual"))
+        )
+        assertFalse(
+            "Display switch mid-PixelCopy must reject saving snapshot into new display preview",
+            PreviewSnapshotScopeGuard.matches(origin, PreviewSnapshotTarget("host-a", "primary"))
+        )
+        assertFalse(PreviewSnapshotScopeGuard.matches(origin, null))
+    }
 }

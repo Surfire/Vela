@@ -81,18 +81,33 @@ object VelaNativeAudio {
  */
 internal class AaudioPcmSink(
     private val bridge: NativeAudioBridge = VelaNativeAudio.jniBridge,
-    private val fallbackSink: AudioPcmSink = AudioTrackPcmSink()
+    private val fallbackSink: AudioPcmSink = AudioTrackPcmSink(),
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val maxRouteRetryAttempts: Int = DEFAULT_ROUTE_RETRY_ATTEMPTS,
+    private val routeRetryIntervalMs: Long = DEFAULT_ROUTE_RETRY_INTERVAL_MS,
+    private val routeRetryWindowMs: Long = DEFAULT_ROUTE_RETRY_WINDOW_MS
 ) : AudioPcmSink {
 
+    @Volatile
     private var nativeHandle: Long = 0L
+    @Volatile
     private var nativeMuted: Boolean = false
+    @Volatile
     private var usingFallback: Boolean = false
+    @Volatile
+    private var fallbackLatched: Boolean = false
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
     private var shortScratch: ShortArray = ShortArray(0)
+    private var routeRetryAttempts: Int = 0
+    private var nextRouteRetryAtMs: Long = 0L
+    private var routeRetryDeadlineMs: Long = 0L
 
     internal val isUsingNativeAaudio: Boolean
         get() = nativeHandle != 0L && !usingFallback
+
+    internal val isFallbackLatched: Boolean
+        get() = usingFallback && fallbackLatched
 
     override fun configure(sampleRate: Int, channels: Int): Boolean {
         val sameFormat = configuredRate == sampleRate && configuredChannels == channels
@@ -106,6 +121,8 @@ internal class AaudioPcmSink(
             nativeHandle = handle
             nativeMuted = false
             usingFallback = false
+            fallbackLatched = false
+            resetRouteRetryState()
             configuredRate = sampleRate
             configuredChannels = channels
             logSinkState("configured native AAudio rate=$sampleRate ch=$channels handle=$handle")
@@ -114,6 +131,8 @@ internal class AaudioPcmSink(
 
         if (fallbackSink.configure(sampleRate, channels)) {
             usingFallback = true
+            fallbackLatched = true
+            resetRouteRetryState()
             configuredRate = sampleRate
             configuredChannels = channels
             logSinkState("native AAudio unavailable; using AudioTrack fallback rate=$sampleRate ch=$channels")
@@ -123,9 +142,10 @@ internal class AaudioPcmSink(
     }
 
     override fun ensurePlaying(): Boolean {
-        if (nativeHandle != 0L && !usingFallback) {
+        val handle = nativeHandle
+        if (handle != 0L && !usingFallback) {
             if (nativeMuted) {
-                bridge.setMuted(nativeHandle, false)
+                bridge.setMuted(handle, false)
                 nativeMuted = false
             }
             return true
@@ -135,43 +155,43 @@ internal class AaudioPcmSink(
 
     override fun writePcm(pcmBytes: ByteArray, size: Int): Boolean {
         if (size <= 0) return true
+        val ch = configuredChannels.coerceIn(1, 2)
+        val frameBytes = ch * 2
+        val alignedBytes = (size.coerceAtMost(pcmBytes.size) / frameBytes) * frameBytes
+        val sampleCount = alignedBytes / 2
+        if (sampleCount <= 0) return true
+
         val handle = nativeHandle
         if (handle != 0L && !usingFallback) {
-            val ch = configuredChannels.coerceIn(1, 2)
-            val frameBytes = ch * 2
-            val alignedBytes = (size.coerceAtMost(pcmBytes.size) / frameBytes) * frameBytes
-            val sampleCount = alignedBytes / 2
-            if (sampleCount <= 0) return true
-
-            if (shortScratch.size < sampleCount) {
-                shortScratch = ShortArray(sampleCount)
-            }
-            bytesLeToShorts(pcmBytes, alignedBytes, shortScratch)
-
+            prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
             val written = bridge.writePcm16(handle, shortScratch, sampleCount)
             if (written >= 0) {
+                resetRouteRetryState()
                 return true
             }
             // AAudio stream disconnected (e.g. Bluetooth / USB headset route change):
-            // close dead native handle and attempt one reopen on the new audio route before
-            // falling back to AudioTrack so low-latency native output survives route switches.
+            // close dead native handle and attempt immediate reopen first; if the OS route is
+            // still stabilizing, bridge audio seamlessly on AudioTrack while retrying native
+            // AAudio reopen across a bounded stabilization window before permanently latching fallback.
             logSinkState("native AAudio write returned $written; attempting route reopen")
             closeNativeOnly()
-            if (configuredRate > 0 && configuredChannels > 0) {
-                val reopened = bridge.open(configuredRate, configuredChannels)
-                if (reopened != 0L) {
-                    nativeHandle = reopened
-                    nativeMuted = false
-                    val retryWritten = bridge.writePcm16(reopened, shortScratch, sampleCount)
-                    if (retryWritten >= 0) {
-                        logSinkState("reopened native AAudio after disconnect rate=$configuredRate ch=$configuredChannels handle=$reopened")
-                        return true
-                    }
-                    logSinkState("reopened native AAudio write returned $retryWritten; falling back to AudioTrack")
-                    closeNativeOnly()
-                }
+            if (tryReopenNativeAndWrite(sampleCount)) {
+                resetRouteRetryState()
+                return true
             }
-            logSinkState("falling back to AudioTrack after AAudio disconnect")
+
+            val nowMs = clockMs()
+            routeRetryAttempts = 1
+            nextRouteRetryAtMs = nowMs + routeRetryIntervalMs
+            routeRetryDeadlineMs = nowMs + routeRetryWindowMs
+            fallbackLatched = routeRetryAttempts >= maxRouteRetryAttempts.coerceAtLeast(1)
+            logSinkState(
+                if (fallbackLatched) {
+                    "falling back permanently to AudioTrack after AAudio disconnect"
+                } else {
+                    "bridging audio via AudioTrack while retrying AAudio route reopen (attempt 1/$maxRouteRetryAttempts)"
+                }
+            )
             if (configuredRate > 0 && configuredChannels > 0 &&
                 fallbackSink.configure(configuredRate, configuredChannels) &&
                 fallbackSink.ensurePlaying()
@@ -182,7 +202,62 @@ internal class AaudioPcmSink(
             return false
         }
 
-        return if (usingFallback) fallbackSink.writePcm(pcmBytes, size) else false
+        if (usingFallback) {
+            if (!fallbackLatched && configuredRate > 0 && configuredChannels > 0) {
+                val nowMs = clockMs()
+                if (nowMs >= nextRouteRetryAtMs) {
+                    prepareShortScratch(pcmBytes, alignedBytes, sampleCount)
+                    if (tryReopenNativeAndWrite(sampleCount)) {
+                        fallbackSink.pauseAndFlush()
+                        fallbackSink.release()
+                        usingFallback = false
+                        fallbackLatched = false
+                        resetRouteRetryState()
+                        logSinkState("re-promoted back to native AAudio after route stabilization")
+                        return true
+                    }
+                    routeRetryAttempts += 1
+                    if (routeRetryAttempts >= maxRouteRetryAttempts.coerceAtLeast(1) || nowMs >= routeRetryDeadlineMs) {
+                        fallbackLatched = true
+                        logSinkState("AAudio route retry window exhausted ($routeRetryAttempts attempts); latching AudioTrack fallback")
+                    } else {
+                        nextRouteRetryAtMs = nowMs + routeRetryIntervalMs
+                    }
+                }
+            }
+            return fallbackSink.writePcm(pcmBytes, alignedBytes)
+        }
+
+        return false
+    }
+
+    private fun prepareShortScratch(pcmBytes: ByteArray, alignedBytes: Int, sampleCount: Int) {
+        if (shortScratch.size < sampleCount) {
+            shortScratch = ShortArray(sampleCount)
+        }
+        bytesLeToShorts(pcmBytes, alignedBytes, shortScratch)
+    }
+
+    private fun tryReopenNativeAndWrite(sampleCount: Int): Boolean {
+        if (configuredRate <= 0 || configuredChannels <= 0) return false
+        val reopened = bridge.open(configuredRate, configuredChannels)
+        if (reopened == 0L) return false
+        nativeHandle = reopened
+        nativeMuted = false
+        val retryWritten = bridge.writePcm16(reopened, shortScratch, sampleCount)
+        if (retryWritten >= 0) {
+            logSinkState("reopened native AAudio after disconnect rate=$configuredRate ch=$configuredChannels handle=$reopened")
+            return true
+        }
+        logSinkState("reopened native AAudio write returned $retryWritten")
+        closeNativeOnly()
+        return false
+    }
+
+    private fun resetRouteRetryState() {
+        routeRetryAttempts = 0
+        nextRouteRetryAtMs = 0L
+        routeRetryDeadlineMs = 0L
     }
 
     override fun pauseAndFlush() {
@@ -201,6 +276,8 @@ internal class AaudioPcmSink(
         fallbackSink.release()
         nativeMuted = false
         usingFallback = false
+        fallbackLatched = false
+        resetRouteRetryState()
         configuredRate = 0
         configuredChannels = 0
     }
@@ -223,6 +300,10 @@ internal class AaudioPcmSink(
     }
 
     companion object {
+        internal const val DEFAULT_ROUTE_RETRY_ATTEMPTS: Int = 5
+        internal const val DEFAULT_ROUTE_RETRY_INTERVAL_MS: Long = 150L
+        internal const val DEFAULT_ROUTE_RETRY_WINDOW_MS: Long = 1_200L
+
         internal fun bytesLeToShorts(src: ByteArray, byteCount: Int, dst: ShortArray) {
             val samples = byteCount / 2
             for (i in 0 until samples) {

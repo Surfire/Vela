@@ -265,6 +265,12 @@ internal class StillFrameGuard {
     }
 
     @Synchronized
+    fun onOverlayCleared(): Long {
+        videoGeneration += 1L
+        return videoGeneration
+    }
+
+    @Synchronized
     fun shouldAcceptStillFrame(
         gopId: Int,
         frameId: Int,
@@ -304,6 +310,128 @@ internal data class PendingVideoFrame(
 internal enum class EnqueueResult {
     ENQUEUED,
     OVERFLOW_NEEDS_KEYFRAME
+}
+
+internal enum class VideoContinuityDecision {
+    ACCEPT,
+    DROP_WAIT_KEYFRAME,
+    REQUEST_KEYFRAME
+}
+
+/**
+ * Pure JVM-testable IPPP continuity gate for the Kotlin MediaCodec fallback path:
+ * enforces strict `frameGap == 1u` unless every skipped intermediate frame ID in the active GOP
+ * was explicitly recorded as a locally skipped disposable non-reference frame.
+ */
+internal class KotlinVideoContinuityGate {
+    private var waitingForKeyframe: Boolean = true
+    private var hasAcceptedFrame: Boolean = false
+    private var lastAcceptedGopId: Int = 0
+    private var lastAcceptedFrameId: Int = 0
+    private var skippedDisposablesGopId: Int = 0
+    private val skippedDisposableFrames = HashSet<UInt>()
+
+    val isWaitingForKeyframe: Boolean
+        get() = waitingForKeyframe
+
+    fun reset() {
+        waitingForKeyframe = true
+        hasAcceptedFrame = false
+        lastAcceptedGopId = 0
+        lastAcceptedFrameId = 0
+        skippedDisposablesGopId = 0
+        skippedDisposableFrames.clear()
+    }
+
+    fun recordSkippedDisposable(gopId: Int, frameId: Int) {
+        if (!hasAcceptedFrame || gopId != lastAcceptedGopId) return
+        if (skippedDisposablesGopId != gopId) {
+            skippedDisposableFrames.clear()
+            skippedDisposablesGopId = gopId
+        }
+        if (skippedDisposableFrames.size >= 16) {
+            skippedDisposableFrames.clear()
+        }
+        skippedDisposableFrames.add(frameId.toUInt())
+    }
+
+    fun evaluate(gopId: Int, frameId: Int, flags: Int): VideoContinuityDecision {
+        val isKeyframe = (flags and VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME) != 0
+        if (isKeyframe) {
+            waitingForKeyframe = false
+            hasAcceptedFrame = true
+            lastAcceptedGopId = gopId
+            lastAcceptedFrameId = frameId
+            skippedDisposablesGopId = gopId
+            skippedDisposableFrames.clear()
+            return VideoContinuityDecision.ACCEPT
+        }
+        if (waitingForKeyframe) {
+            return VideoContinuityDecision.DROP_WAIT_KEYFRAME
+        }
+        if (!hasAcceptedFrame || gopId != lastAcceptedGopId) {
+            waitingForKeyframe = true
+            hasAcceptedFrame = false
+            skippedDisposableFrames.clear()
+            return VideoContinuityDecision.REQUEST_KEYFRAME
+        }
+
+        val currentId = frameId.toUInt()
+        val prevId = lastAcceptedFrameId.toUInt()
+        val frameGap = currentId - prevId
+        if (frameGap == 1u) {
+            lastAcceptedFrameId = frameId
+            pruneSkippedUpTo(currentId)
+            return VideoContinuityDecision.ACCEPT
+        }
+
+        if (frameGap in 2u..4u && skippedDisposablesGopId == gopId) {
+            var allConfirmedDisposable = true
+            var cursor = prevId + 1u
+            while (cursor != currentId) {
+                if (cursor !in skippedDisposableFrames) {
+                    allConfirmedDisposable = false
+                    break
+                }
+                cursor += 1u
+            }
+            if (allConfirmedDisposable) {
+                lastAcceptedFrameId = frameId
+                pruneSkippedUpTo(currentId)
+                return VideoContinuityDecision.ACCEPT
+            }
+        }
+
+        waitingForKeyframe = true
+        hasAcceptedFrame = false
+        skippedDisposableFrames.clear()
+        return VideoContinuityDecision.REQUEST_KEYFRAME
+    }
+
+    private fun pruneSkippedUpTo(currentId: UInt) {
+        if (skippedDisposableFrames.isEmpty()) return
+        val iter = skippedDisposableFrames.iterator()
+        while (iter.hasNext()) {
+            val id = iter.next()
+            if ((currentId - id) < 0x8000_0000u) {
+                iter.remove()
+            }
+        }
+    }
+}
+
+data class PreviewSnapshotTarget(
+    val hostId: String,
+    val displayId: String
+)
+
+internal object PreviewSnapshotScopeGuard {
+    fun matches(origin: PreviewSnapshotTarget?, current: PreviewSnapshotTarget?): Boolean {
+        if (origin == null || current == null) return false
+        return origin.hostId.isNotBlank() &&
+            origin.hostId == current.hostId &&
+            origin.displayId == current.displayId
+    }
 }
 
 /**
@@ -569,7 +697,9 @@ class FrameSurfacePresenter(
     private val onPreviewBitmapReady: ((Bitmap) -> Unit)? = null,
     private val surfaceView: SurfaceView? = null,
     private val onPreviewSnapshot: ((Bitmap) -> Unit)? = onPreviewBitmapReady,
-    initialTargetRefreshHz: Float = 60f
+    initialTargetRefreshHz: Float = 60f,
+    private val previewTargetProvider: (() -> PreviewSnapshotTarget?)? = null,
+    private val onScopedPreviewSnapshot: ((hostId: String, displayId: String, bitmap: Bitmap) -> Unit)? = null
 ) {
     companion object {
         private const val PREVIEW_SNAPSHOT_INTERVAL_MS = 15_000L
@@ -603,10 +733,7 @@ class FrameSurfacePresenter(
     private var codec: MediaCodec? = null
     private var codecSessionId: Long = 0L
     private var configuredKey: VideoCodecConfigKey? = null
-    private var waitingForKeyframe = true
-    private var hasAcceptedFrame = false
-    private var lastAcceptedGopId = 0
-    private var lastAcceptedFrameId = 0
+    private val continuityGate = KotlinVideoContinuityGate()
     private val videoSizeLock = Any()
     private var lastReportedVideoWidth = 0
     private var lastReportedVideoHeight = 0
@@ -659,12 +786,12 @@ class FrameSurfacePresenter(
                 if (codec != null) {
                     releaseCodecLocked()
                 }
-                waitingForKeyframe = true
+                continuityGate.reset()
                 if (requestKeyframe) {
                     onRequestKeyframe()
                 }
             } else if (codec == null) {
-                waitingForKeyframe = true
+                continuityGate.reset()
                 if (requestKeyframe) {
                     onRequestKeyframe()
                 }
@@ -789,11 +916,12 @@ class FrameSurfacePresenter(
             if (!s.isValid) return@post
 
             val isKeyframe = (flags and VideoCodecConfigKey.VIDEO_FLAG_KEYFRAME) != 0
+            val isDisposable = (flags and VideoCodecConfigKey.VIDEO_FLAG_DISPOSABLE) != 0
             val desiredKey = VideoCodecConfigKey.fromFrame(width, height, codecId, flags, negotiatedColorSpace)
             if (codec == null || configuredKey != desiredKey) {
                 if (!isKeyframe) {
-                    if (!waitingForKeyframe) {
-                        waitingForKeyframe = true
+                    if (!continuityGate.isWaitingForKeyframe) {
+                        continuityGate.reset()
                         onRequestKeyframe()
                     }
                     return@post
@@ -801,25 +929,22 @@ class FrameSurfacePresenter(
                 if (!reconfigureCodecLocked(s, desiredKey)) {
                     return@post
                 }
-                waitingForKeyframe = false
             }
 
-            if (waitingForKeyframe && !isKeyframe) return@post
+            if (isDisposable && !isKeyframe && pendingFrames.size >= 8) {
+                continuityGate.recordSkippedDisposable(gopId, frameId)
+                return@post
+            }
 
-            // IPPP continuity guard: tolerate small forward gaps (1..4) caused by skipped
-            // disposable non-reference frames, while requesting a clean IDR on GOP changes,
-            // out-of-order frames, or larger unhealed gaps.
-            if (!isKeyframe && hasAcceptedFrame) {
-                val frameGap = frameId.toUInt() - lastAcceptedFrameId.toUInt()
-                if (gopId != lastAcceptedGopId || frameGap == 0u || frameGap > 4u) {
+            when (continuityGate.evaluate(gopId, frameId, flags)) {
+                VideoContinuityDecision.DROP_WAIT_KEYFRAME -> return@post
+                VideoContinuityDecision.REQUEST_KEYFRAME -> {
                     pendingFrames.clear()
-                    waitingForKeyframe = true
-                    hasAcceptedFrame = false
                     onRequestKeyframe()
                     return@post
                 }
+                VideoContinuityDecision.ACCEPT -> Unit
             }
-            waitingForKeyframe = false
 
             val enqueueResult = pendingFrames.enqueue(
                 PendingVideoFrame(
@@ -829,15 +954,10 @@ class FrameSurfacePresenter(
                 )
             )
             if (enqueueResult == EnqueueResult.OVERFLOW_NEEDS_KEYFRAME) {
-                waitingForKeyframe = true
-                hasAcceptedFrame = false
+                continuityGate.reset()
                 onRequestKeyframe()
                 return@post
             }
-
-            hasAcceptedFrame = true
-            lastAcceptedGopId = gopId
-            lastAcceptedFrameId = frameId
 
             val activeKey = configuredKey ?: desiredKey
             val gen = stillGuard.onVideoFrame(gopId, frameId, activeKey.width, activeKey.height)
@@ -858,6 +978,7 @@ class FrameSurfacePresenter(
     }
 
     fun clearStillOverlay() {
+        currentVideoGeneration.set(stillGuard.onOverlayCleared())
         stillOverlayVisible.set(false)
         stillBitmapPool.clearAll()
         mainHandler.post {
@@ -876,6 +997,7 @@ class FrameSurfacePresenter(
         payload: ByteArray
     ) {
         if (released.get()) return
+        val originTarget = previewTargetProvider?.invoke()
         try {
             stillExecutor.execute {
                 if (released.get()) return@execute
@@ -889,15 +1011,23 @@ class FrameSurfacePresenter(
                     return@execute
                 }
 
+                val scopedCallback = onScopedPreviewSnapshot
                 val previewCallback = onPreviewSnapshot ?: onPreviewBitmapReady
                 val nowMs = System.currentTimeMillis()
                 val prevSavedMs = lastPreviewSavedMs.get()
-                if (previewCallback != null &&
+                val scopeMatches = previewTargetProvider == null ||
+                    PreviewSnapshotScopeGuard.matches(originTarget, previewTargetProvider.invoke())
+                if (scopeMatches &&
+                    (scopedCallback != null || previewCallback != null) &&
                     nowMs - prevSavedMs >= PREVIEW_SNAPSHOT_INTERVAL_MS &&
                     lastPreviewSavedMs.compareAndSet(prevSavedMs, nowMs)
                 ) {
                     try {
-                        previewCallback.invoke(bmp)
+                        if (scopedCallback != null && originTarget != null) {
+                            scopedCallback.invoke(originTarget.hostId, originTarget.displayId, bmp)
+                        } else {
+                            previewCallback?.invoke(bmp)
+                        }
                     } catch (_: Throwable) {
                     }
                 }
@@ -985,7 +1115,7 @@ class FrameSurfacePresenter(
                 }
             } catch (_: Throwable) {
                 releaseCodecLocked()
-                waitingForKeyframe = true
+                continuityGate.reset()
                 onRequestKeyframe()
                 return
             }
@@ -1014,10 +1144,14 @@ class FrameSurfacePresenter(
     private fun maybeRequestSurfacePreviewSnapshot(videoWidth: Int, videoHeight: Int, nowMs: Long) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         if (released.get()) return
-        val callback = onPreviewSnapshot ?: onPreviewBitmapReady ?: return
+        val scopedCallback = onScopedPreviewSnapshot
+        val callback = onPreviewSnapshot ?: onPreviewBitmapReady
+        if (scopedCallback == null && callback == null) return
         val sv = surfaceView ?: return
         val prevSavedMs = lastPreviewSavedMs.get()
         if (nowMs - prevSavedMs < PREVIEW_SNAPSHOT_INTERVAL_MS) return
+        val originTarget = previewTargetProvider?.invoke()
+        if (previewTargetProvider != null && originTarget == null) return
         if (!previewCopyInFlight.compareAndSet(false, true)) return
 
         val (outW, outH) = computePreviewSnapshotSize(videoWidth, videoHeight, PREVIEW_SNAPSHOT_MAX_WIDTH)
@@ -1041,9 +1175,15 @@ class FrameSurfacePresenter(
                 targetBitmap,
                 { copyResult ->
                     try {
-                        if (copyResult == PixelCopy.SUCCESS && !released.get()) {
+                        val scopeMatches = previewTargetProvider == null ||
+                            PreviewSnapshotScopeGuard.matches(originTarget, previewTargetProvider.invoke())
+                        if (copyResult == PixelCopy.SUCCESS && !released.get() && scopeMatches) {
                             lastPreviewSavedMs.set(System.currentTimeMillis())
-                            callback.invoke(targetBitmap)
+                            if (scopedCallback != null && originTarget != null) {
+                                scopedCallback.invoke(originTarget.hostId, originTarget.displayId, targetBitmap)
+                            } else {
+                                callback?.invoke(targetBitmap)
+                            }
                         }
                     } catch (_: Throwable) {
                     } finally {
@@ -1135,7 +1275,7 @@ class FrameSurfacePresenter(
                                     recordDecodedFrames(1, cfg?.width ?: 0, cfg?.height ?: 0, false)
                                 } catch (_: Throwable) {
                                     releaseCodecLocked()
-                                    waitingForKeyframe = true
+                                    continuityGate.reset()
                                     onRequestKeyframe()
                                 }
                             }
@@ -1143,7 +1283,7 @@ class FrameSurfacePresenter(
                             override fun onError(activeCodec: MediaCodec, e: MediaCodec.CodecException) {
                                 if (sessionId != codecSessionId || codec !== activeCodec || released.get()) return
                                 releaseCodecLocked()
-                                waitingForKeyframe = true
+                                continuityGate.reset()
                                 onRequestKeyframe()
                             }
 
@@ -1190,7 +1330,7 @@ class FrameSurfacePresenter(
         codecSessionId += 1L
         pendingFrames.clear()
         availableInputIndices.clear()
-        hasAcceptedFrame = false
+        continuityGate.reset()
         try {
             codec?.stop()
         } catch (_: Throwable) {
