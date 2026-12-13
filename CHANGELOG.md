@@ -5,6 +5,23 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2-rc.6] - 2026-12-13
+
+> **双物理屏 Windows 虚拟屏坐标冲突根治 + Android 16 大屏平板旋转兼容 + 诚实切屏与静态画面健康度修复（预发布候选版）**——基于双物理屏 Windows 11 + 三星 Tab S9 Ultra（Android 16 / API 36）真实诊断日志与录屏回放，一次性根治 6 项真机问题。
+
+### Fixed & Upgraded
+
+- **Windows 双物理屏虚拟屏放置、被动尺寸同步与幽灵快照清理（Windows Host）**：
+  - 修复双/多物理显示器环境下 `compute_virtual_placement_origin` 仅以主屏边界计算虚拟副屏坐标，导致虚拟副屏落在第二块物理屏 `(2560, 0)` 重叠引发 GDI 重挂 `DISP_CHANGE_BADMODE (-2)`、竖屏旋转窗口滞留黑屏与副屏缩略图变黑的问题；改为先计算全部物理显示器联合边界盒 `compute_physical_desktop_bounds` 再按 `Right`/`Left`/`Corner` 放置与重挂。
+  - 在 `video_pump` 采集推流边界追踪 `last_sent_dims` 与原子缩放/色彩元数据，当 Windows 外部显示设置被动旋转或改变分辨率引起捕获尺寸变化时，自动向客户端补发 `ControlMessage::DisplayChanged` 同步画布比例与方向。
+  - 在启动期孤立虚拟屏快照恢复流程中新增 fail-closed `EnumDisplayDevicesW` 存在性校验：安全清理因 MTT 虚拟屏驱动重启后设备名递增而永久消失的旧 `\\.\DISPLAYxx` 幽灵快照，同时严格保留仍存在但未挂载的设备与排除设备快照。
+- **Android 切屏诚实状态、Android 16 大屏旋转兼容与静态画面健康度修复（Android Client）**：
+  - 引入 `PendingDisplaySwitchTracker`：点击切换显示目标时先展示「正在切换」，仅在主机通过 `HostDisplaysUpdate` 确认生效后才提示成功；若虚拟副屏未能启用并回退物理屏，立即清理切屏过渡态并明确提示检查电脑端虚拟屏驱动。同步修复 `MultiHostSessionHub` 在 `Hello` 阶段回退物理屏后立即自动重发 `DisplayTargetControl("virtual")` 引发的切屏风暴。
+  - 在 `AndroidManifest.xml` 为 `SessionActivity` 声明 Android 16（API 36）大屏方向兼容属性 `android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY="true"`，并新增 `OrientationChangeVerifier`（`onConfigurationChanged` 即时确认 + 400ms 超时回检）：若系统或磁吸键盘模式仍拦截方向切换，自动回滚按钮状态并提示直接旋转平板机身，消除“假成功提示”。
+  - 在 `SessionStreamHealthClassifier` 新增 `computeStaticIdleSignal` 并在遥测 HUD 与「更多」面板同步接入真实心跳（3s 轻量保活 `Pong <= 8s`）与远端输入静默（`>= 1.5s`）信号，消除 Excel/桌面完全静止时误报红色「`0fps 停滞恢复中`」横幅，同时在操作中或心跳超时断流时照常告警。
+
+---
+
 ## [0.6.2-rc.5] - 2026-12-13
 
 > **Windows 竖屏旋转/虚拟屏自动重连/切屏防卡死 + macOS Chrome/Electron 原生鼠标滚轮修复（预发布候选版）**——合并社区 PR #9、PR #12 并落地底层 CoreGraphics 滚轮阶段状态机精修（解决 #8、#10），同时针对 Windows Host + Android 大屏平板真机反馈根治竖屏黑屏侧向任务栏、断开后重连需手动重启虚拟屏/偶发连不上以及切屏误断虚拟屏卡死问题。
