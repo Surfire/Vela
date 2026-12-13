@@ -501,6 +501,11 @@ impl FastInputStylusGate {
             self.pen_in_range = false;
             return false;
         }
+        if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState)) {
+            // Virtual gamepads do not steal mouse/keyboard focus and must never drop button-up
+            // or neutral stick resets while local HID is active.
+            return true;
+        }
         if matches!(pkt.op_kind(), Ok(FastInputOp::Stylus)) {
             let pkt_contact = (pkt.flags & STYLUS_FLAG_CONTACT) != 0;
             let pkt_range = pkt_contact || (pkt.flags & STYLUS_FLAG_HOVER) != 0;
@@ -536,8 +541,9 @@ pub(crate) fn spawn_fast_input_task(
     tokio::spawn(async move {
         let mut stylus_gate = FastInputStylusGate::new();
         while let Ok(pkt) = session.recv_fast_input().await {
+            let is_gamepad = matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState));
             let locked = is_locked_flag.load(Ordering::Relaxed);
-            let decision = if locked {
+            let decision = if locked || is_gamepad {
                 FocusDecision::Allow
             } else {
                 platform.check_focus_click(false)
@@ -1011,5 +1017,25 @@ mod tests {
         );
 
         server.close();
+    }
+
+    #[test]
+    fn fast_input_gate_allows_gamepad_during_require_borrow_and_blocks_while_locked() {
+        let mut gate = FastInputStylusGate::new();
+        let gp_pkt = vela_protocol::GamepadState {
+            slot: 0,
+            buttons: vela_protocol::GAMEPAD_BTN_SOUTH,
+            lx: 0.5,
+            ly: -0.5,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0,
+            rt: 255,
+        }
+        .to_fast_packet(true);
+
+        assert!(gate.should_forward(&gp_pkt, false, FocusDecision::Allow));
+        assert!(gate.should_forward(&gp_pkt, false, FocusDecision::RequireBorrow));
+        assert!(!gate.should_forward(&gp_pkt, true, FocusDecision::Allow));
     }
 }

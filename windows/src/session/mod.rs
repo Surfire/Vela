@@ -47,6 +47,9 @@ use crate::display::{
     build_host_display_list_with_virtual_hint, display_id_for_device, parse_display_target,
     resolve_display_target, sanitize_display_target,
 };
+use crate::gamepad::{
+    ActiveGamepadSummary, GamepadRumbleEvent, GamepadStatusSnapshot, VIGEMBUS_MISSING_MESSAGE,
+};
 use crate::lock_screen::LockStateSnapshot;
 use crate::windows_mgr::interaction::{ActiveAppInfo, EditableFocusResult, FocusDecision};
 use crate::windows_mgr::{
@@ -65,8 +68,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use vela_protocol::{
     AppIconEntry, AudioFrameHeader, ControlMessage, CursorUpdateHeader, DisplayThumbnailEntry,
-    FastInputPacket, InputEvent, Orientation, PROTOCOL_VERSION, VideoCodec, WindowInfo,
-    WindowThumbnailEntry,
+    FastInputPacket, GamepadKind, InputEvent, Orientation, PROTOCOL_VERSION, VideoCodec,
+    WindowInfo, WindowThumbnailEntry,
 };
 use vela_transport::abr::{ABR_HARD_MAX_KBPS, AbrAction, TransportStatsSample};
 use vela_transport::{AbrController, VelaServer, VelaSession};
@@ -156,6 +159,7 @@ pub struct SessionStatusSnapshot {
     pub rtt_ms: u32,
     pub bitrate_kbps: u32,
     pub audio_streaming: bool,
+    pub active_gamepads: Vec<ActiveGamepadSummary>,
 }
 
 /// Parameters negotiated from `Hello` / `ClientCapabilities` / `SetOrientation` / `VideoQualityControl`
@@ -381,6 +385,39 @@ pub trait HostPlatform: Send + Sync + 'static {
     // --- Wave 3 Bidirectional Virtual Microphone (0x08) ---
     fn client_mic_receiver(&self) -> Option<Arc<ClientMicReceiver>> {
         None
+    }
+
+    // --- v0.7 Virtual Gamepad & Rumble (ViGEmBus) ---
+    fn gamepad_driver_ready(&self) -> bool {
+        false
+    }
+    fn connect_gamepad(
+        &self,
+        slot: u8,
+        kind: GamepadKind,
+        _name: &str,
+        _rumble_tx: mpsc::Sender<GamepadRumbleEvent>,
+    ) -> GamepadStatusSnapshot {
+        GamepadStatusSnapshot {
+            slot,
+            connected: false,
+            driver_ready: self.gamepad_driver_ready(),
+            kind,
+            message: VIGEMBUS_MISSING_MESSAGE.to_string(),
+        }
+    }
+    fn disconnect_gamepad(&self, slot: u8) -> GamepadStatusSnapshot {
+        GamepadStatusSnapshot {
+            slot,
+            connected: false,
+            driver_ready: self.gamepad_driver_ready(),
+            kind: GamepadKind::default(),
+            message: String::new(),
+        }
+    }
+    fn disconnect_all_gamepads(&self) {}
+    fn active_gamepads(&self) -> Vec<ActiveGamepadSummary> {
+        Vec::new()
     }
 }
 
@@ -1290,8 +1327,25 @@ async fn handle_session_with_options(
         rtt_ms: 0,
         bitrate_kbps: initial_bitrate_kbps,
         audio_streaming: false,
+        active_gamepads: Vec::new(),
     };
     let _ = status_tx.send(status.clone());
+
+    let (gamepad_rumble_tx, mut gamepad_rumble_rx) = mpsc::channel::<GamepadRumbleEvent>(64);
+    let gamepad_rumble_task = {
+        let sess_gp = Arc::clone(&session);
+        tokio::spawn(async move {
+            while let Some(ev) = gamepad_rumble_rx.recv().await {
+                if sess_gp
+                    .send_control(&ev.to_control_message())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
 
     let fast_input_task = spawn_fast_input_task(
         Arc::clone(&session),
@@ -2598,6 +2652,40 @@ async fn handle_session_with_options(
                 ControlMessage::AudioMicControl { mic_enabled } => {
                     client_mic.set_enabled(mic_enabled);
                 }
+                ControlMessage::GamepadConnect { slot, kind, name } => {
+                    let plat_gp = Arc::clone(&platform);
+                    let rumble_tx = gamepad_rumble_tx.clone();
+                    let gp_status = tokio::task::spawn_blocking(move || {
+                        plat_gp.connect_gamepad(slot, kind, &name, rumble_tx)
+                    })
+                    .await
+                    .unwrap_or_else(|_| GamepadStatusSnapshot {
+                        slot,
+                        connected: false,
+                        driver_ready: platform.gamepad_driver_ready(),
+                        kind,
+                        message: "虚拟手柄初始化任务异常中断".to_string(),
+                    });
+                    status.active_gamepads = platform.active_gamepads();
+                    let _ = status_tx.send(status.clone());
+                    session.send_control(&gp_status.to_control_message()).await?;
+                }
+                ControlMessage::GamepadDisconnect { slot } => {
+                    let plat_gp = Arc::clone(&platform);
+                    let gp_status =
+                        tokio::task::spawn_blocking(move || plat_gp.disconnect_gamepad(slot))
+                            .await
+                            .unwrap_or_else(|_| GamepadStatusSnapshot {
+                                slot,
+                                connected: false,
+                                driver_ready: platform.gamepad_driver_ready(),
+                                kind: GamepadKind::default(),
+                                message: String::new(),
+                            });
+                    status.active_gamepads = platform.active_gamepads();
+                    let _ = status_tx.send(status.clone());
+                    session.send_control(&gp_status.to_control_message()).await?;
+                }
                 ControlMessage::RequestKeyframe => {
                     if let Some(ctrl) = video_handles.control() {
                         ctrl.request_keyframe();
@@ -3300,6 +3388,7 @@ async fn handle_session_with_options(
     window_thumb_flight.abort();
     abr_task.abort();
     fast_input_task.abort();
+    gamepad_rumble_task.abort();
     file_accept_task.abort();
     client_mic_task.abort();
     client_mic.on_session_ended();
@@ -3355,6 +3444,9 @@ async fn handle_session_with_options(
     let plat_cleanup = Arc::clone(&platform);
     let was_superseded = superseded_by_next.load(Ordering::Acquire);
     let _ = tokio::task::spawn_blocking(move || {
+        // Detach all virtual gamepads immediately on session exit (including supersede reconnects)
+        // so zero ghost Xbox/DS4 controllers or stuck inputs linger in Windows.
+        plat_cleanup.disconnect_all_gamepads();
         // Evacuate stranded windows off the virtual display asynchronously while VDD bounds are
         // still active, then restore/detach VDD topology strictly BEFORE returning pulled windows
         // so a hung external window can never block display restore past SCM's 3s shutdown budget.
@@ -3390,12 +3482,13 @@ mod tests {
     use super::*;
     use crate::display::MonitorDescriptor;
     use crate::display::vdd::{ActiveVirtualDisplay, VddDriverKind};
+    use crate::gamepad::{GamepadBackend, GamepadManager, SimulatedGamepadBackend};
     use crate::updater::sha256_hex_bytes;
     use input_worker::MAC_KEYCODE_RETURN;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use vela_protocol::{
-        AudioCodec, FastInputOp, MouseButton, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME,
-        VideoFrameHeader,
+        AudioCodec, FastInputOp, GAMEPAD_BTN_SOUTH, GAMEPAD_BTN_TOUCHPAD, GamepadState,
+        MouseButton, StillFormat, StillFrameHeader, VIDEO_FLAG_KEYFRAME, VideoFrameHeader,
     };
     use vela_transport::{ReceivedMedia, connect_race};
 
@@ -3461,11 +3554,21 @@ mod tests {
         bound_target_device: Mutex<Option<String>>,
         bound_target_is_virtual: AtomicBool,
         call_trace: Mutex<Vec<String>>,
+        gamepad_backend: Arc<SimulatedGamepadBackend>,
+        gamepad_manager: GamepadManager,
     }
 
     impl MockPlatform {
         fn new() -> Self {
+            Self::with_gamepad_driver(true)
+        }
+
+        fn with_gamepad_driver(driver_installed: bool) -> Self {
             let (host_clip_tx, _) = broadcast::channel(16);
+            let gamepad_backend = Arc::new(SimulatedGamepadBackend::new(driver_installed));
+            let gamepad_manager = GamepadManager::with_backend(
+                Arc::clone(&gamepad_backend) as Arc<dyn GamepadBackend>
+            );
             Self {
                 inputs: Mutex::new(Vec::new()),
                 unlock_texts: Mutex::new(Vec::new()),
@@ -3544,6 +3647,8 @@ mod tests {
                 bound_target_device: Mutex::new(None),
                 bound_target_is_virtual: AtomicBool::new(false),
                 call_trace: Mutex::new(Vec::new()),
+                gamepad_backend,
+                gamepad_manager,
             }
         }
     }
@@ -3633,6 +3738,11 @@ mod tests {
         }
         fn inject_fast_input(&self, pkt: &FastInputPacket) {
             self.fast_inputs.lock().unwrap().push(*pkt);
+            if matches!(pkt.op_kind(), Ok(FastInputOp::GamepadState))
+                && let Ok(state) = GamepadState::from_fast_packet(pkt)
+            {
+                self.gamepad_manager.update_state(&state);
+            }
         }
         fn switch_space(&self, direction: i8) {
             self.spaces.lock().unwrap().push(direction);
@@ -4051,6 +4161,28 @@ mod tests {
         }
         fn client_mic_receiver(&self) -> Option<Arc<ClientMicReceiver>> {
             self.client_mic.clone()
+        }
+        fn gamepad_driver_ready(&self) -> bool {
+            self.gamepad_manager.is_driver_installed()
+        }
+        fn connect_gamepad(
+            &self,
+            slot: u8,
+            kind: GamepadKind,
+            name: &str,
+            rumble_tx: mpsc::Sender<GamepadRumbleEvent>,
+        ) -> GamepadStatusSnapshot {
+            self.gamepad_manager
+                .connect_slot(slot, kind, name.to_string(), rumble_tx)
+        }
+        fn disconnect_gamepad(&self, slot: u8) -> GamepadStatusSnapshot {
+            self.gamepad_manager.disconnect_slot(slot)
+        }
+        fn disconnect_all_gamepads(&self) {
+            self.gamepad_manager.disconnect_all();
+        }
+        fn active_gamepads(&self) -> Vec<ActiveGamepadSummary> {
+            self.gamepad_manager.active_gamepads()
         }
     }
 
@@ -6555,15 +6687,16 @@ mod tests {
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let golden: GoldenFile = serde_json::from_str(&raw).expect("valid golden JSON");
-        assert_eq!(golden.schema_version, "0.6.0");
+        assert_eq!(golden.schema_version, "0.7.0");
         assert!(
-            golden.vectors.len() >= 54,
-            "expected >=54 golden vectors covering 43 ControlMessage discriminants + 8 InputEvents, got {}",
+            golden.vectors.len() >= 58,
+            "expected >=58 golden vectors covering 47 ControlMessage discriminants + 8 InputEvents, got {}",
             golden.vectors.len()
         );
 
         let mut dedup = ClipboardDedup::default();
         let mic = ClientMicReceiver::new();
+        let mut seen_discriminants = HashSet::<u8>::new();
         let mut saw_mic = false;
         let mut saw_file_offer = false;
         let mut saw_host_displays = false;
@@ -6571,6 +6704,10 @@ mod tests {
         let mut saw_video_stream_control = false;
         let mut saw_display_thumbnails_req = false;
         let mut saw_display_thumbnails_resp = false;
+        let mut saw_gamepad_connect = false;
+        let mut saw_gamepad_disconnect = false;
+        let mut saw_gamepad_status = false;
+        let mut saw_gamepad_rumble = false;
 
         for v in &golden.vectors {
             let msg: ControlMessage = serde_json::from_str(&v.canonical_json)
@@ -6598,6 +6735,7 @@ mod tests {
                 "vector '{}' postcard discriminant drift",
                 v.name
             );
+            seen_discriminants.insert(v.expected_discriminant);
             let decoded = vela_protocol::decode_control(&wire[4..]).expect("postcard decode");
             assert_eq!(decoded, msg);
 
@@ -6668,8 +6806,35 @@ mod tests {
                     assert_eq!(thumbnails[0].display_id, "primary");
                     assert_eq!((thumbnails[0].width, thumbnails[0].height), (384, 216));
                 }
+                ControlMessage::GamepadConnect { slot, kind, .. } => {
+                    saw_gamepad_connect = true;
+                    assert!(slot < vela_protocol::GAMEPAD_MAX_SLOTS);
+                    assert!(matches!(
+                        kind,
+                        GamepadKind::Xbox360 | GamepadKind::DualShock4
+                    ));
+                }
+                ControlMessage::GamepadDisconnect { slot } => {
+                    saw_gamepad_disconnect = true;
+                    assert!(slot < vela_protocol::GAMEPAD_MAX_SLOTS);
+                }
+                ControlMessage::GamepadStatus { slot, .. } => {
+                    saw_gamepad_status = true;
+                    assert!(slot < vela_protocol::GAMEPAD_MAX_SLOTS);
+                }
+                ControlMessage::GamepadRumble { slot, .. } => {
+                    saw_gamepad_rumble = true;
+                    assert!(slot < vela_protocol::GAMEPAD_MAX_SLOTS);
+                }
                 _ => {}
             }
+        }
+        assert_eq!(seen_discriminants.len(), 47);
+        for d in 0u8..=46 {
+            assert!(
+                seen_discriminants.contains(&d),
+                "missing golden discriminant {d}"
+            );
         }
         assert!(
             saw_mic
@@ -6679,6 +6844,10 @@ mod tests {
                 && saw_video_stream_control
                 && saw_display_thumbnails_req
                 && saw_display_thumbnails_resp
+                && saw_gamepad_connect
+                && saw_gamepad_disconnect
+                && saw_gamepad_status
+                && saw_gamepad_rumble
         );
     }
 
@@ -7663,6 +7832,224 @@ mod tests {
 
         drop(v_tx);
         *platform.retained_video_tx.lock().unwrap() = None;
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn gamepad_connect_fast_input_rumble_and_disconnect_all_teardown() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::with_gamepad_driver(true));
+        let (status_tx, status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let srv_bg = Arc::clone(&server);
+        let plat_bg = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv_bg.accept().await.unwrap());
+            let _ = handle_session(sess, plat_bg, status_tx).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        // 1. Connect slot 0 (Xbox360) and slot 1 (DualShock4)
+        client
+            .send_control(&ControlMessage::GamepadConnect {
+                slot: 0,
+                kind: GamepadKind::Xbox360,
+                name: "Xbox Wireless".into(),
+            })
+            .await
+            .unwrap();
+        let status0 = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("slot 0 status timeout")
+            .unwrap();
+        assert_eq!(
+            status0,
+            ControlMessage::GamepadStatus {
+                slot: 0,
+                connected: true,
+                driver_ready: true,
+                kind: GamepadKind::Xbox360,
+                message: "ViGEmBus ready".into(),
+            }
+        );
+
+        client
+            .send_control(&ControlMessage::GamepadConnect {
+                slot: 1,
+                kind: GamepadKind::DualShock4,
+                name: "DualSense".into(),
+            })
+            .await
+            .unwrap();
+        let status1 = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("slot 1 status timeout")
+            .unwrap();
+        assert_eq!(
+            status1,
+            ControlMessage::GamepadStatus {
+                slot: 1,
+                connected: true,
+                driver_ready: true,
+                kind: GamepadKind::DualShock4,
+                message: "ViGEmBus ready".into(),
+            }
+        );
+        assert_eq!(status_rx.borrow().active_gamepads.len(), 2);
+
+        // 2. Send binary FastInputOp::GamepadState packet and verify delivery to GamepadManager
+        let state = GamepadState {
+            slot: 1,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_TOUCHPAD,
+            lx: -0.5,
+            ly: 1.0,
+            rx: 0.25,
+            ry: -0.75,
+            lt: 120,
+            rt: 255,
+        };
+        client
+            .send_fast_input(state.to_fast_packet(true))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while platform.gamepad_backend.applied_states().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let applied = platform.gamepad_backend.applied_states();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0], state);
+        assert!(platform.remote_input_count.load(Ordering::SeqCst) >= 1);
+
+        // 3. Inject synthetic rumble (non-zero + immediate zero stop) -> verify wire delivery
+        let t0 = Instant::now();
+        assert!(
+            platform
+                .gamepad_backend
+                .inject_rumble(0, 210, 95, t0)
+                .is_some()
+        );
+        let rumble_on = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("rumble on timeout")
+            .unwrap();
+        assert_eq!(
+            rumble_on,
+            ControlMessage::GamepadRumble {
+                slot: 0,
+                large_motor: 210,
+                small_motor: 95,
+                duration_ms: 300,
+            }
+        );
+        // Zero stop 2ms later must pass through immediately!
+        assert!(
+            platform
+                .gamepad_backend
+                .inject_rumble(0, 0, 0, t0 + Duration::from_millis(2))
+                .is_some()
+        );
+        let rumble_off = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("rumble off timeout")
+            .unwrap();
+        assert_eq!(
+            rumble_off,
+            ControlMessage::GamepadRumble {
+                slot: 0,
+                large_motor: 0,
+                small_motor: 0,
+                duration_ms: 0,
+            }
+        );
+
+        // 4. Explicit GamepadDisconnect for slot 0 detaches only slot 0
+        client
+            .send_control(&ControlMessage::GamepadDisconnect { slot: 0 })
+            .await
+            .unwrap();
+        let disc0 = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("slot 0 disconnect status timeout")
+            .unwrap();
+        assert_eq!(
+            disc0,
+            ControlMessage::GamepadStatus {
+                slot: 0,
+                connected: false,
+                driver_ready: true,
+                kind: GamepadKind::Xbox360,
+                message: String::new(),
+            }
+        );
+        assert_eq!(
+            platform.gamepad_backend.connected_slots(),
+            vec![(1, GamepadKind::DualShock4)]
+        );
+
+        // 5. Abrupt session disconnect while slot 1 is still connected MUST call disconnect_all()
+        client.close();
+        srv_task.await.unwrap();
+        assert!(platform.gamepad_backend.connected_slots().is_empty());
+        assert!(platform.gamepad_backend.disconnect_all_calls() >= 1);
+        assert_eq!(
+            platform.gamepad_backend.zeroed_disconnects(),
+            vec![(0, GamepadKind::Xbox360), (1, GamepadKind::DualShock4)]
+        );
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn gamepad_connect_returns_honest_missing_driver_status_without_panic() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::with_gamepad_driver(false));
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let srv_bg = Arc::clone(&server);
+        let plat_bg = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(srv_bg.accept().await.unwrap());
+            let _ = handle_session(sess, plat_bg, status_tx).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::GamepadConnect {
+                slot: 0,
+                kind: GamepadKind::Xbox360,
+                name: "Pad".into(),
+            })
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+            .await
+            .expect("missing driver status timeout")
+            .unwrap();
+        assert_eq!(
+            status,
+            ControlMessage::GamepadStatus {
+                slot: 0,
+                connected: false,
+                driver_ready: false,
+                kind: GamepadKind::Xbox360,
+                message: VIGEMBUS_MISSING_MESSAGE.into(),
+            }
+        );
+
         client
             .send_control(&ControlMessage::Disconnect)
             .await
