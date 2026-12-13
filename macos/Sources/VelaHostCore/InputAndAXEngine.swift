@@ -771,6 +771,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Checks if the given bundle ID belongs to Chrome/Chromium/Electron apps
+    /// that ignore synthetic CGEvent scroll wheel events.
+    private static func isChromeLikeBundleId(_ bundleId: String) -> Bool {
+        let lower = bundleId.lowercased()
+        return lower.contains("chrome") || lower.contains("chromium") || lower.contains("electron")
+    }
+
     public func handleScroll(
         xNorm: Double,
         yNorm: Double,
@@ -780,6 +787,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         displayBounds: CGRect
     ) {
         guard !isMacPhysicalHidActive() else { return }
+
+        // Check if frontmost app is Chrome/Chromium/Electron which ignores synthetic scroll events
+        let (_, frontmostBundleId) = currentFrontmostApp()
+        let isChromeLike = Self.isChromeLikeBundleId(frontmostBundleId)
+
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         let phaseSpec: (scrollPhase: Int64, momentumPhase: Int64, nowMomentum: Bool) = stateLock.withLock {
             let spec = Self.scrollPhaseFields(for: phase, wasMomentum: isScrollInMomentum)
@@ -792,10 +804,28 @@ public final class InputAndAXEngine: @unchecked Sendable {
            let move = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             move.post(tap: .cgSessionEventTap)
         }
-        // Use wheelCount: 1 for vertical-only scrolling to support standard mice
-        // wheelCount: 2 is for trackpads with both horizontal and vertical scrolling
-        let wheelCount = abs(dx) < 0.5 ? 1 : 2
-        if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: wheelCount, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
+
+        // Chrome/Chromium/Electron apps ignore synthetic CGEvent scroll events.
+        // Use PageUp/PageDown key injection as a fallback for discrete scrolling.
+        if isChromeLike {
+            // Only handle discrete scroll events (not momentum) to avoid key spam
+            guard phase == .changed || phase == .began else { return }
+
+            // Calculate number of page keys to send based on scroll delta magnitude
+            let pageCount = max(1, min(Int(abs(dy) / 100), 5)) // Clamp between 1-5 page keys
+            let keyCode: CGKeyCode = dy > 0 ? 116 : 121 // PageUp : PageDown (inverted for natural scrolling)
+
+            for _ in 0..<pageCount {
+                let keyDown = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keyCode, keyDown: true)
+                let keyUp = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keyCode, keyDown: false)
+                keyDown?.post(tap: .cgSessionEventTap)
+                keyUp?.post(tap: .cgSessionEventTap)
+            }
+            return
+        }
+
+        // Standard CGEvent scroll for native apps (Safari, Finder, etc.)
+        if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
             scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: phaseSpec.scrollPhase)
             scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: phaseSpec.momentumPhase)
