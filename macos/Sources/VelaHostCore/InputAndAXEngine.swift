@@ -87,19 +87,30 @@ public final class InputAndAXEngine: @unchecked Sendable {
         .flagsChanged,
     ]
 
+    /// Record of a constructed synthetic CoreGraphics event (used for deterministic unit testing
+    /// without injecting stray keys/clicks into the developer's live macOS desktop).
+    internal enum PostedSyntheticEvent: Equatable, Sendable {
+        case key(keycode: UInt16, down: Bool, flagsRaw: UInt64)
+        case mouse(typeRaw: UInt32, buttonRaw: UInt32, x: Double, y: Double)
+    }
+
+    /// Standard macOS virtual keycodes for modifier keys (Command, Shift, Caps Lock, Option, Control, Fn).
+    public static let modifierKeycodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+
     private let axQueue = DispatchQueue(label: "app.vela.ax.serial", qos: .userInitiated)
     private let stateLock = NSLock()
     /// Isolated private CGEventSource posted to `.cgSessionEventTap` so Vela's own synthetic
     /// mouse/keyboard events never reset kernel `.hidSystemState` physical idle telemetry.
     private let syntheticEventSource = CGEventSource(stateID: .privateState)
     private let hidIdleProvider: @Sendable () -> TimeInterval
+    internal var syntheticEventInterceptorForTest: (@Sendable (PostedSyntheticEvent) -> Void)?
 
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
     /// Per-window generation tokens cancelling overlapping pull/restore delayed timers cleanly.
     public let windowGenerations = WindowOperationGenerationTracker()
     private var virtualCursorPos: CGPoint = .zero
-    private var pressedMouseButton: VelaMouseButton?
+    private var heldMouseButtons: Set<VelaMouseButton> = []
     private var rejectedMouseButtons: Set<VelaMouseButton> = []
     private var semanticHandledButtons: Set<VelaMouseButton> = []
     private var pressedKeycodes: Set<UInt16> = []
@@ -146,8 +157,39 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "com.electron.",
     ]
 
+    /// Bundle ID prefixes for IDEs / Electron apps that commonly host integrated terminals
+    /// where raw multiline `\n` CGEventUnicode strokes would prematurely execute shell commands.
+    private static let integratedTerminalIdeBundlePrefixes: [String] = [
+        "com.microsoft.VSCode",
+        "com.todesktop",
+        "com.exafunction.windsurf",
+        "com.codeium.windsurf",
+        "com.google.antigravity",
+        "com.jetbrains",
+        "com.google.android.studio",
+        "com.apple.dt.Xcode",
+        "dev.zed.Zed",
+        "com.vscodium",
+        "com.electron.",
+    ]
+
     public static func isTerminalBundleId(_ bundleId: String) -> Bool {
         terminalBundleIds.contains(bundleId)
+    }
+
+    public static func isIntegratedTerminalIdeBundleId(_ bundleId: String) -> Bool {
+        guard !bundleId.isEmpty else { return false }
+        if integratedTerminalIdeBundlePrefixes.contains(where: { bundleId.hasPrefix($0) }) {
+            return true
+        }
+        let lower = bundleId.lowercased()
+        return lower.contains("vscode")
+            || lower.contains("cursor")
+            || lower.contains("windsurf")
+            || lower.contains("antigravity")
+            || lower.contains("jetbrains")
+            || lower.contains("xcode")
+            || lower.contains("electron")
     }
 
     public static func shouldSkipAXTextInsert(bundleId: String) -> Bool {
@@ -250,10 +292,39 @@ public final class InputAndAXEngine: @unchecked Sendable {
     public func mapNormalized(_ xNorm: Double, _ yNorm: Double, in bounds: CGRect) -> CGPoint {
         let cx = max(0.0, min(1.0, xNorm))
         let cy = max(0.0, min(1.0, yNorm))
+        let maxX = max(bounds.minX, bounds.maxX - 1.0)
+        let maxY = max(bounds.minY, bounds.maxY - 1.0)
+        let rawX = bounds.origin.x + cx * bounds.width
+        let rawY = bounds.origin.y + cy * bounds.height
         return CGPoint(
-            x: bounds.origin.x + cx * bounds.width,
-            y: bounds.origin.y + cy * bounds.height
+            x: max(bounds.minX, min(maxX, rawX)),
+            y: max(bounds.minY, min(maxY, rawY))
         )
+    }
+
+    private func postSyntheticKeyEvent(_ ev: CGEvent) {
+        if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
+            let code = UInt16(clamping: ev.getIntegerValueField(.keyboardEventKeycode))
+            interceptor(.key(keycode: code, down: ev.type == .keyDown, flagsRaw: ev.flags.rawValue))
+            return
+        }
+        ev.post(tap: .cgSessionEventTap)
+    }
+
+    private func postSyntheticMouseEvent(_ ev: CGEvent, button: CGMouseButton) {
+        if let interceptor = stateLock.withLock({ syntheticEventInterceptorForTest }) {
+            let loc = ev.location
+            interceptor(.mouse(typeRaw: ev.type.rawValue, buttonRaw: button.rawValue, x: Double(loc.x), y: Double(loc.y)))
+            return
+        }
+        ev.post(tap: .cgSessionEventTap)
+    }
+
+    private func primaryHeldMouseButtonLocked() -> VelaMouseButton? {
+        if heldMouseButtons.contains(.left) { return .left }
+        if heldMouseButtons.contains(.right) { return .right }
+        if heldMouseButtons.contains(.middle) { return .middle }
+        return nil
     }
 
     /// Maps currently held mouse button state to the proper macOS CGEventType so window
@@ -269,13 +340,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     public func resetPressedButtons() {
         stateLock.lock()
-        let prev = pressedMouseButton
+        let prevButtons = heldMouseButtons
+        let prevKeycodes = pressedKeycodes
         let wasStylusDown = isStylusDown
         let wasStylusBarrel = isStylusBarrelDown
         let wasInProximity = isStylusInProximity
         let wasEraser = isStylusEraser
         let pt = virtualCursorPos
-        pressedMouseButton = nil
+        heldMouseButtons.removeAll()
         rejectedMouseButtons.removeAll()
         semanticHandledButtons.removeAll()
         pressedKeycodes.removeAll()
@@ -290,7 +362,20 @@ public final class InputAndAXEngine: @unchecked Sendable {
         isScrollInMomentum = false
         stateLock.unlock()
 
-        if let prev {
+        // Release held keyboard keys with empty flags: non-modifiers strictly before modifiers.
+        if !prevKeycodes.isEmpty {
+            let nonModifiers = prevKeycodes.filter { !Self.modifierKeycodes.contains($0) }.sorted()
+            let modifiers = prevKeycodes.filter { Self.modifierKeycodes.contains($0) }.sorted()
+            for code in nonModifiers + modifiers {
+                if let ev = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: CGKeyCode(code), keyDown: false) {
+                    ev.flags = []
+                    postSyntheticKeyEvent(ev)
+                }
+            }
+        }
+
+        // Release every concurrently held mouse button cleanly.
+        for prev in [VelaMouseButton.left, .right, .middle] where prevButtons.contains(prev) {
             let (upType, btn): (CGEventType, CGMouseButton) = {
                 switch prev {
                 case .left: return (.leftMouseUp, .left)
@@ -299,7 +384,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
             }()
             if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
-                ev.post(tap: .cgSessionEventTap)
+                postSyntheticMouseEvent(ev, button: btn)
             }
         }
         if wasStylusDown || wasStylusBarrel {
@@ -308,7 +393,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: upBtn) {
                 ev.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
                 ev.setDoubleValueField(.tabletEventPointPressure, value: 0.0)
-                ev.post(tap: .cgSessionEventTap)
+                postSyntheticMouseEvent(ev, button: upBtn)
             }
         }
         if wasInProximity {
@@ -320,14 +405,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         stateLock.lock()
         virtualCursorPos = pt
-        let pressed = pressedMouseButton
+        let pressed = primaryHeldMouseButtonLocked()
         stateLock.unlock()
 
         // Do not move hardware cursor while Mac user is actively using physical mouse/keyboard.
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
-            ev.post(tap: .cgSessionEventTap)
+            postSyntheticMouseEvent(ev, button: evBtn)
         }
     }
 
@@ -340,13 +425,13 @@ public final class InputAndAXEngine: @unchecked Sendable {
         pt.x = max(displayBounds.minX, min(displayBounds.maxX - 1, pt.x + dx))
         pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
         virtualCursorPos = pt
-        let pressed = pressedMouseButton
+        let pressed = primaryHeldMouseButtonLocked()
         stateLock.unlock()
 
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
-            ev.post(tap: .cgSessionEventTap)
+            postSyntheticMouseEvent(ev, button: evBtn)
         }
     }
 
@@ -446,7 +531,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 }
                 return .rejectedByActiveHid
             }
-            let wasHeld: Bool = stateLock.withLock { pressedMouseButton == button }
+            let wasHeld: Bool = stateLock.withLock { heldMouseButtons.contains(button) }
             if !wasHeld {
                 return .rejectedByActiveHid
             }
@@ -495,7 +580,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 needsWarp = true
             }
             if needsWarp, let moveEv = CGEvent(mouseEventSource: syntheticEventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                moveEv.post(tap: .cgSessionEventTap)
+                postSyntheticMouseEvent(moveEv, button: .left)
             }
         }
 
@@ -522,14 +607,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: mType, mouseCursorPosition: pt, mouseButton: mBtn) {
             ev.setIntegerValueField(.mouseEventClickState, value: clickState)
-            ev.post(tap: .cgSessionEventTap)
+            postSyntheticMouseEvent(ev, button: mBtn)
         }
 
         stateLock.lock()
         if down {
-            pressedMouseButton = button
-        } else if pressedMouseButton == button {
-            pressedMouseButton = nil
+            heldMouseButtons.insert(button)
+        } else {
+            heldMouseButtons.remove(button)
         }
         stateLock.unlock()
 
@@ -846,7 +931,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if (modifiers & 0x04) != 0 { flags.insert(.maskAlternate) }
         if (modifiers & 0x08) != 0 { flags.insert(.maskCommand) }
         ev.flags = flags
-        ev.post(tap: .cgSessionEventTap)
+        postSyntheticKeyEvent(ev)
         return true
     }
 
@@ -954,9 +1039,11 @@ public final class InputAndAXEngine: @unchecked Sendable {
         bracketedPasteIfMultiline: Bool,
         canUseAX: Bool
     ) -> TextInjectionRoute {
-        let isTerminal = isTerminalBundleId(bundleId)
-        let isMultiline = text.contains("\n") || text.contains("\r")
-        if isTerminal && bracketedPasteIfMultiline && isMultiline {
+        let isTerminalOrIde = isTerminalBundleId(bundleId) || isIntegratedTerminalIdeBundleId(bundleId)
+        // Inspect Unicode scalars so Windows CRLF (`\r\n`, a single Swift Character grapheme cluster)
+        // is reliably recognized as multiline alongside standalone `\n` and `\r`.
+        let isMultiline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+        if isTerminalOrIde && bracketedPasteIfMultiline && isMultiline {
             let cleaned = text
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")

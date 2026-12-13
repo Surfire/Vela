@@ -1337,4 +1337,510 @@ final class VelaDesktopClientTests: XCTestCase {
         XCTAssertEqual(emittedStats.first?.width, UInt16(width))
         XCTAssertEqual(emittedStats.first?.height, UInt16(height))
     }
+
+    // MARK: - Round 2 Desktop Viewer Upgrades Regression Tests (AUD-02/07, V-INP-2, f7, VELA-R2-007)
+
+    func testR2ViewerAudioPlayerRouteRecoveryGenerationFenceResetStreamAndNonBlockingStop() {
+        final class FakeAudioBackend: VelaAudioPlaybackBackend, @unchecked Sendable {
+            let notificationToken = NSObject()
+            let format: AVAudioFormat
+            let lock = NSLock()
+            var _isRunning = false
+            var _isPlaying = false
+            var _volume: Float
+            var flushCount = 0
+            var stopCount = 0
+            var scheduledCompletions: [@Sendable () -> Void] = []
+
+            init(format: AVAudioFormat, volume: Float) {
+                self.format = format
+                self._volume = volume
+            }
+
+            var notificationObject: AnyObject { notificationToken }
+            var isRunning: Bool {
+                get { lock.withLock { _isRunning } }
+                set { lock.withLock { _isRunning = newValue } }
+            }
+            var isPlaying: Bool { lock.withLock { _isPlaying } }
+            var volume: Float {
+                get { lock.withLock { _volume } }
+                set { lock.withLock { _volume = newValue } }
+            }
+
+            func start() throws {
+                lock.withLock {
+                    _isRunning = true
+                    _isPlaying = true
+                }
+            }
+
+            func play() {
+                lock.withLock { _isPlaying = true }
+            }
+
+            func flushPlayer() {
+                lock.withLock {
+                    flushCount += 1
+                    _isPlaying = false
+                }
+            }
+
+            func stopAll() {
+                lock.withLock {
+                    stopCount += 1
+                    _isPlaying = false
+                    _isRunning = false
+                }
+            }
+
+            func scheduleBuffer(_ buffer: AVAudioPCMBuffer, onPlayedBack: @escaping @Sendable () -> Void) {
+                lock.withLock {
+                    scheduledCompletions.append(onPlayedBack)
+                }
+            }
+        }
+
+        final class BackendRegistry: @unchecked Sendable {
+            let lock = NSLock()
+            var created: [FakeAudioBackend] = []
+        }
+
+        let center = NotificationCenter()
+        let registry = BackendRegistry()
+        let player = VelaViewerAudioPlayer(notificationCenter: center) { format, volume in
+            let b = FakeAudioBackend(format: format, volume: volume)
+            registry.lock.withLock { registry.created.append(b) }
+            return b
+        }
+
+        let pcmPayload = AudioCaptureEncoder.encodePCM16LittleEndian([0.25, -0.25, 0.5, -0.5])
+        func makePcmFrame(seq: UInt32) -> VelaDecodedAudioFrame {
+            VelaDecodedAudioFrame(
+                seq: seq,
+                ptsUs: UInt64(seq) * 20_000,
+                sampleRate: 48_000,
+                channels: 2,
+                codec: VelaAudioCodec.pcm16.rawValue,
+                payload: pcmPayload
+            )
+        }
+
+        player.start()
+        // 1. Saturate queuedBufferCount to maxQueuedBuffers (7)
+        for i in 1...8 {
+            player.enqueue(makePcmFrame(seq: UInt32(i)))
+        }
+        player.drainQueueForTesting()
+
+        let firstBackend = registry.lock.withLock { registry.created.first }
+        XCTAssertNotNil(firstBackend)
+        XCTAssertEqual(registry.lock.withLock { registry.created.count }, 1)
+        XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, VelaViewerAudioPlayer.maxQueuedBuffers)
+        XCTAssertEqual(firstBackend?.lock.withLock { firstBackend?.scheduledCompletions.count }, 7)
+
+        // 2. Post .AVAudioEngineConfigurationChange while queuedBufferCount == 7 -> next enqueue MUST recover & rebuild!
+        if let firstBackend {
+            center.post(name: .AVAudioEngineConfigurationChange, object: firstBackend.notificationObject)
+        }
+        player.enqueue(makePcmFrame(seq: 9))
+        player.drainQueueForTesting()
+
+        let snapAfterRouteChange = player.debugSnapshotForTesting
+        XCTAssertEqual(snapAfterRouteChange.engineBuildCount, 2, "Route change must rebuild engine even when queuedBufferCount was at maxQueuedBuffers")
+        XCTAssertEqual(snapAfterRouteChange.queuedBufferCount, 1, "Fresh engine must accept new audio frame cleanly")
+
+        // 3. Stale .dataPlayedBack callbacks from torn-down firstBackend MUST NOT corrupt new engine's counter!
+        let staleCompletions = firstBackend?.lock.withLock { firstBackend?.scheduledCompletions } ?? []
+        XCTAssertEqual(staleCompletions.count, 7)
+        for cb in staleCompletions {
+            cb()
+        }
+        player.drainQueueForTesting()
+        XCTAssertEqual(
+            player.debugSnapshotForTesting.queuedBufferCount,
+            1,
+            "Stale .dataPlayedBack from old engine generation must not decrement new queuedBufferCount"
+        )
+
+        // Real completion on secondBackend DOES decrement counter cleanly to 0
+        let secondBackend = registry.lock.withLock { registry.created.last }
+        let liveCompletions = secondBackend?.lock.withLock { secondBackend?.scheduledCompletions } ?? []
+        XCTAssertEqual(liveCompletions.count, 1)
+        liveCompletions.first?()
+        player.drainQueueForTesting()
+        XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, 0)
+
+        // 4. Silent engine stop (isRunning == false without notification) while saturated at 7 also recovers BEFORE drop gate
+        for i in 10...16 {
+            player.enqueue(makePcmFrame(seq: UInt32(i)))
+        }
+        player.drainQueueForTesting()
+        XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, 7)
+        secondBackend?.isRunning = false
+
+        player.enqueue(makePcmFrame(seq: 17))
+        player.drainQueueForTesting()
+        XCTAssertEqual(player.debugSnapshotForTesting.engineBuildCount, 3)
+        XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, 1)
+
+        // 5. resetStream() flushes queued Host A audio & resets Opus converter cleanly on host switch
+        final class OpusPacketCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var packets: [(codec: UInt8, payload: Data)] = []
+        }
+        let opusCol = OpusPacketCollector()
+        let opusEnc = AudioCaptureEncoder(preferOpus: true) { _, _, _, _, codec, data in
+            opusCol.lock.withLock { opusCol.packets.append((codec, data)) }
+        }
+        let tone = (0..<(AudioCaptureEncoder.framesPerPacket * 2)).map { idx in
+            sinf(Float(idx / 2) * 2.0 * .pi * 440.0 / 48_000.0) * 0.3
+        }
+        opusEnc.processInterleavedFloat32(samples: tone, ptsUs: 0)
+        opusEnc.processInterleavedFloat32(samples: tone, ptsUs: 20_000)
+        if let pkt = opusCol.lock.withLock({ opusCol.packets.last }) {
+            player.enqueue(VelaDecodedAudioFrame(seq: 80, ptsUs: 1_600_000, sampleRate: 48_000, channels: 2, codec: pkt.codec, payload: pkt.payload))
+            player.drainQueueForTesting()
+        }
+        let thirdBackend = registry.lock.withLock { registry.created.last }
+        let preResetOpusResets = player.debugSnapshotForTesting.opusConverterResetCount
+        let preResetCallbacks = thirdBackend?.lock.withLock { thirdBackend?.scheduledCompletions } ?? []
+
+        player.resetStream()
+        player.drainQueueForTesting()
+        let afterResetSnap = player.debugSnapshotForTesting
+        XCTAssertEqual(afterResetSnap.queuedBufferCount, 0)
+        XCTAssertEqual(thirdBackend?.lock.withLock { thirdBackend?.flushCount }, 1)
+        if opusCol.lock.withLock({ opusCol.packets.last?.codec == VelaAudioCodec.opus.rawValue }) {
+            XCTAssertGreaterThan(afterResetSnap.opusConverterResetCount, preResetOpusResets)
+        }
+
+        // Host B audio plays cleanly immediately after resetStream(), unaffected by stale Host A callbacks
+        player.enqueue(makePcmFrame(seq: 1))
+        for cb in preResetCallbacks { cb() }
+        player.drainQueueForTesting()
+        XCTAssertEqual(player.debugSnapshotForTesting.queuedBufferCount, 1)
+
+        // 6. stop() is strictly non-blocking even while the audio queue is busy (no MainActor queue.sync deadlock)
+        let queueEntered = DispatchSemaphore(value: 0)
+        let unblockQueue = DispatchSemaphore(value: 0)
+        player.enqueueBarrierOnAudioQueueForTesting {
+            queueEntered.signal()
+            _ = unblockQueue.wait(timeout: .now() + 2.0)
+        }
+        XCTAssertEqual(queueEntered.wait(timeout: .now() + 1.0), .success)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        player.stop()
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        unblockQueue.signal()
+        player.drainQueueForTesting()
+        XCTAssertLessThan(elapsedMs, 50.0, "VelaViewerAudioPlayer.stop() must not block caller on queue.sync (took \(elapsedMs)ms)")
+        XCTAssertFalse(player.debugSnapshotForTesting.hasActiveBackend)
+    }
+
+    func testR2ViewerOutgoingSlotInputFlushAdaptiveResizeAndOptimisticDisplayId() {
+        let pool = VelaViewerSessionPool()
+        let held = VelaViewerHeldInputTracker()
+        let coordinator = VelaViewerInputLifecycleCoordinator(pool: pool, heldInputs: held)
+
+        let hostA = VelaSavedHost(id: "host-a", name: "Host A", hostOs: "macos", lanIp: "192.168.1.10", displayMode: .auto, preferredDisplayTarget: "virtual")
+        let hostB = VelaSavedHost(id: "host-b", name: "Host B", hostOs: "windows", lanIp: "192.168.1.20", displayMode: .auto, preferredDisplayTarget: "primary")
+
+        // Open Host A (virtual display, adaptive .auto) and Host B (primary physical display)
+        _ = pool.openSlot(for: hostA)
+        pool.updateSlot("host-a") { $0.isConnecting = false; $0.isConnected = true }
+        let sampleDisplays = [
+            VelaHostDisplayInfo(id: "virtual", name: "虚拟副屏", width: 3840, height: 2160, scale: 2, isPrimary: false, isVirtual: true),
+            VelaHostDisplayInfo(id: "primary", name: "Primary", width: 2560, height: 1440, scale: 1, isPrimary: true, isVirtual: false),
+        ]
+        _ = pool.handleHostDisplaysUpdate(slotId: "host-a", displays: sampleDisplays, activeDisplayId: "virtual", virtualSupported: true)
+        XCTAssertEqual(pool.slot(for: "host-a")?.activeDisplayId, "virtual")
+
+        // Open Host B & verify handleHostDisplaysUpdate optimistically updates activeDisplayId on auto-switch!
+        _ = pool.openSlot(for: hostB)
+        pool.updateSlot("host-b") { $0.isConnecting = false; $0.isConnected = true }
+        let autoCmds = pool.handleHostDisplaysUpdate(slotId: "host-b", displays: sampleDisplays, activeDisplayId: "virtual", virtualSupported: true)
+        XCTAssertEqual(autoCmds, [VelaViewerSlotCommand(slotId: "host-b", kind: .displayTarget("primary"))])
+        XCTAssertEqual(
+            pool.slot(for: "host-b")?.activeDisplayId,
+            "primary",
+            "handleHostDisplaysUpdate must optimistically update activeDisplayId when emitting auto DisplayTarget"
+        )
+
+        // Switch back to Host A first
+        let backToA = coordinator.switchToSlot("host-a") { _, _ in }
+        XCTAssertTrue(backToA.result.switched)
+        XCTAssertTrue(backToA.shouldAdaptiveResize, "Switching to connected standby virtual-display host in .auto mode must trigger adaptive resize")
+
+        // 1. Hold Ctrl (59), Command (55), Key A (0), and Left Mouse Down on Host A, then switchToSlot(Host B)
+        var emitted: [(slotId: String, activeDuringEmit: String?, release: VelaViewerReleasedInput)] = []
+        _ = held.recordModifierChanged(keycode: 59, isDown: true)
+        _ = held.recordModifierChanged(keycode: 55, isDown: true)
+        held.recordKeyDown(keycode: 0, commandHeld: true)
+        held.recordMouseDown(button: .left, xNorm: 0.4, yNorm: 0.6)
+
+        let switchToB = coordinator.switchToSlot("host-b") { slotId, release in
+            emitted.append((slotId, pool.activeSlotId, release))
+        }
+        XCTAssertTrue(switchToB.result.switched)
+        XCTAssertFalse(switchToB.shouldAdaptiveResize, "Physical primary display host must NOT trigger virtual adaptive resize")
+        XCTAssertEqual(pool.activeSlotId, "host-b")
+
+        // Every release MUST have targeted Host A strictly BEFORE pool activeSlotId mutated!
+        XCTAssertEqual(emitted.count, 4)
+        XCTAssertTrue(emitted.allSatisfy { $0.slotId == "host-a" && $0.activeDuringEmit == "host-a" })
+        XCTAssertEqual(
+            emitted.map(\.release.kind),
+            [
+                .mouseUp(xNorm: 0.4, yNorm: 0.6, button: .left),
+                .keyUp(keycode: 0, modifiers: 0),
+                .keyUp(keycode: 55, modifiers: 0),
+                .keyUp(keycode: 59, modifiers: 0),
+            ]
+        )
+
+        // Physical key-ups / modifier-ups / mouse-ups arriving on Host B after switch MUST be suppressed (zero orphan ups!)
+        XCTAssertFalse(held.recordKeyUp(keycode: 0))
+        XCTAssertFalse(held.recordModifierChanged(keycode: 55, isDown: false).shouldEmitModifier)
+        XCTAssertFalse(held.recordModifierChanged(keycode: 59, isDown: false).shouldEmitModifier)
+        XCTAssertFalse(held.recordMouseUp(button: .left, xNorm: 0.4, yNorm: 0.6))
+
+        // 2. cycleSlot(forward: true) flushes Host B held inputs exclusively to Host B before switching to Host A
+        emitted.removeAll()
+        _ = held.recordModifierChanged(keycode: 59, isDown: true)
+        held.recordMouseDown(button: .right, xNorm: 0.2, yNorm: 0.8)
+        let cycled = coordinator.cycleSlot(forward: true) { slotId, release in
+            emitted.append((slotId, pool.activeSlotId, release))
+        }
+        XCTAssertTrue(cycled.result.switched)
+        XCTAssertEqual(cycled.incomingSlotId, "host-a")
+        XCTAssertTrue(cycled.shouldAdaptiveResize)
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertTrue(emitted.allSatisfy { $0.slotId == "host-b" && $0.activeDuringEmit == "host-b" })
+
+        // 3. Focus loss (resignFirstResponder / windowDidResignKey / didResignActive) flushes active Host A
+        emitted.removeAll()
+        _ = held.recordModifierChanged(keycode: 56, isDown: true)
+        held.recordKeyDown(keycode: 12, commandHeld: false)
+        coordinator.flushActiveSlotForFocusLoss { slotId, release in
+            emitted.append((slotId, pool.activeSlotId, release))
+        }
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertTrue(emitted.allSatisfy { $0.slotId == "host-a" })
+        XCTAssertFalse(held.hasHeldInputs)
+
+        // 4. Disconnect active slot flushes held inputs to outgoing Host A strictly BEFORE removal
+        emitted.removeAll()
+        held.recordMouseDown(button: .left, xNorm: 0.5, yNorm: 0.5)
+        coordinator.prepareDisconnectSlot("host-a") { slotId, release in
+            emitted.append((slotId, pool.activeSlotId, release))
+        }
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(emitted.first?.slotId, "host-a")
+        XCTAssertEqual(emitted.first?.activeDuringEmit, "host-a")
+        _ = pool.removeSlot("host-a")
+        XCTAssertEqual(pool.activeSlotId, "host-b")
+
+        // 5. Disconnect all flushes remaining active Host B before teardown
+        emitted.removeAll()
+        held.recordKeyDown(keycode: 49, commandHeld: false)
+        coordinator.prepareDisconnectAll { slotId, release in
+            emitted.append((slotId, pool.activeSlotId, release))
+        }
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(emitted.first?.slotId, "host-b")
+        XCTAssertFalse(held.hasHeldInputs)
+    }
+
+    @MainActor
+    func testR2VideoPipelineStillMainActorAnchorRaceAndNoRedundantNilChurn() async throws {
+        // Encode 4 real HEVC frames (GOP 1 IDR + P, GOP 2 IDR + P) via VideoToolbox
+        let width: Int32 = 320
+        let height: Int32 = 180
+        final class EncodedCollector: @unchecked Sendable {
+            var frames: [(isKey: Bool, annexB: Data)] = []
+        }
+        let collector = EncodedCollector()
+
+        var compSessionOpt: VTCompressionSession?
+        let createSt = VTCompressionSessionCreate(
+            allocator: nil,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &compSessionOpt
+        )
+        try XCTSkipIf(createSt != noErr || compSessionOpt == nil, "HEVC VTCompressionSession unavailable")
+        let compSession = compSessionOpt!
+        defer { VTCompressionSessionInvalidate(compSession) }
+
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(compSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTCompressionSessionPrepareToEncodeFrames(compSession)
+
+        for i in 0..<4 {
+            var pbOpt: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            XCTAssertEqual(CVPixelBufferCreate(nil, Int(width), Int(height), kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt), kCVReturnSuccess)
+            let pb = try XCTUnwrap(pbOpt)
+            let pts = CMTime(value: CMTimeValue(i) * 16_666, timescale: 1_000_000)
+            let props: CFDictionary? = (i == 0 || i == 2) ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
+            let st = VTCompressionSessionEncodeFrame(
+                compSession,
+                imageBuffer: pb,
+                presentationTimeStamp: pts,
+                duration: .invalid,
+                frameProperties: props,
+                infoFlagsOut: nil
+            ) { status, _, sb in
+                guard status == noErr, let sb else { return }
+                let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+                let isKey = !((atts?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
+                var annexB = Data()
+                let sc: [UInt8] = [0, 0, 0, 1]
+                if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
+                    var cnt = 0
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &cnt, nalUnitHeaderLengthOut: nil)
+                    for idx in 0..<cnt {
+                        var ptr: UnsafePointer<UInt8>?
+                        var sz = 0
+                        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let ptr {
+                            annexB.append(contentsOf: sc)
+                            annexB.append(ptr, count: sz)
+                        }
+                    }
+                }
+                if let bb = CMSampleBufferGetDataBuffer(sb) {
+                    var totalLen = 0
+                    var dataPtr: UnsafeMutablePointer<CChar>?
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr, let dataPtr {
+                        var off = 0
+                        while off + 4 <= totalLen {
+                            let nalLen = Int((UInt32(UInt8(bitPattern: dataPtr[off])) << 24)
+                                | (UInt32(UInt8(bitPattern: dataPtr[off + 1])) << 16)
+                                | (UInt32(UInt8(bitPattern: dataPtr[off + 2])) << 8)
+                                | UInt32(UInt8(bitPattern: dataPtr[off + 3])))
+                            off += 4
+                            if nalLen > 0 && off + nalLen <= totalLen {
+                                annexB.append(contentsOf: sc)
+                                annexB.append(UnsafeRawPointer(dataPtr.advanced(by: off)).assumingMemoryBound(to: UInt8.self), count: nalLen)
+                            }
+                            off += nalLen
+                        }
+                    }
+                }
+                collector.frames.append((isKey: isKey, annexB: annexB))
+            }
+            XCTAssertEqual(st, noErr)
+        }
+        VTCompressionSessionCompleteFrames(compSession, untilPresentationTimeStamp: .invalid)
+        XCTAssertEqual(collector.frames.count, 4)
+
+        // Build valid 4x4 PNG for StillFrame tests
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let cgImg = try XCTUnwrap(ctx.makeImage())
+        let pngData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(pngData as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let layer = AVSampleBufferDisplayLayer()
+        let pipeline = VelaViewerVideoPipeline(hdrDisplayLayer: layer)
+
+        var nonNilStillCount = 0
+        var nilStillCount = 0
+        pipeline.onStillImageReady = { img in
+            if img != nil {
+                nonNilStillCount += 1
+            } else {
+                nilStillCount += 1
+            }
+        }
+
+        // 1. Live motion frames while overlay is already nil MUST NOT invoke onStillImageReady(nil) (zero 120Hz churn!)
+        for idx in 0..<2 {
+            let f = collector.frames[idx]
+            pipeline.enqueueVideoFrame(
+                VelaDecodedVideoFrame(
+                    gopId: 1,
+                    frameId: UInt32(idx + 1),
+                    ptsUs: UInt64(idx) * 16_666,
+                    width: UInt16(width),
+                    height: UInt16(height),
+                    codec: .hevc,
+                    flags: f.isKey ? 0x01 : 0x00,
+                    annexB: f.annexB
+                )
+            )
+        }
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(nilStillCount, 0, "onStillImageReady(nil) must be skipped when still overlay is already nil")
+
+        // 2. Race: stillQueue finishes decoding still (1, 2) and passes stillQueue check, then video anchor
+        //    advances to (1, 3) BEFORE MainActor block runs -> MainActor MUST reject the stale still!
+        pipeline.setStillPreMainDispatchHookForTesting { [weak pipeline] in
+            pipeline?.advanceVideoAnchorForTesting(gopId: 1, frameId: 3)
+        }
+        pipeline.enqueueStillFrame(
+            VelaDecodedStillFrame(gopId: 1, frameId: 2, width: 4, height: 4, format: 2, payload: pngData as Data)
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(nonNilStillCount, 0, "Stale stillQueue MainActor block must be rejected after latestVideoAnchor advances")
+        pipeline.setStillPreMainDispatchHookForTesting(nil)
+
+        // 3. Matching still (1, 3) IS presented, then next video frame (2, 1) clears it ONCE,
+        //    and following frame (2, 2) does NOT call onStillImageReady(nil) again!
+        pipeline.enqueueStillFrame(
+            VelaDecodedStillFrame(gopId: 1, frameId: 3, width: 4, height: 4, format: 2, payload: pngData as Data)
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(nonNilStillCount, 1)
+        XCTAssertEqual(nilStillCount, 0)
+
+        pipeline.enqueueVideoFrame(
+            VelaDecodedVideoFrame(
+                gopId: 2,
+                frameId: 1,
+                ptsUs: 50_000,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: 0x01,
+                annexB: collector.frames[2].annexB
+            )
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(nilStillCount, 1, "First live frame after an active still must clear overlay once")
+
+        pipeline.enqueueVideoFrame(
+            VelaDecodedVideoFrame(
+                gopId: 2,
+                frameId: 2,
+                ptsUs: 66_666,
+                width: UInt16(width),
+                height: UInt16(height),
+                codec: .hevc,
+                flags: 0x00,
+                annexB: collector.frames[3].annexB
+            )
+        )
+        pipeline.drainBackgroundQueuesForTesting()
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(nilStillCount, 1, "Subsequent live frames must NOT redundantly dispatch onStillImageReady(nil)")
+    }
 }

@@ -2,38 +2,139 @@ import AudioToolbox
 import AVFoundation
 import Foundation
 
+/// Internal abstraction over `AVAudioEngine` + `AVAudioPlayerNode` so unit tests can
+/// deterministically exercise route-change recovery, saturated-queue gating, stale
+/// `.dataPlayedBack` generation fencing, and `resetStream()` without requiring live speakers.
+internal protocol VelaAudioPlaybackBackend: AnyObject {
+    var notificationObject: AnyObject { get }
+    var format: AVAudioFormat { get }
+    var isRunning: Bool { get }
+    var isPlaying: Bool { get }
+    var volume: Float { get set }
+    func start() throws
+    func play()
+    func flushPlayer()
+    func stopAll()
+    func scheduleBuffer(_ buffer: AVAudioPCMBuffer, onPlayedBack: @escaping @Sendable () -> Void)
+}
+
+private final class LiveAVAudioPlaybackBackend: VelaAudioPlaybackBackend {
+    private let engine: AVAudioEngine
+    private let playerNode: AVAudioPlayerNode
+    let format: AVAudioFormat
+
+    init(format: AVAudioFormat, volume: Float) {
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        node.volume = volume
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        self.engine = engine
+        self.playerNode = node
+        self.format = format
+    }
+
+    var notificationObject: AnyObject { engine }
+    var isRunning: Bool { engine.isRunning }
+    var isPlaying: Bool { playerNode.isPlaying }
+
+    var volume: Float {
+        get { playerNode.volume }
+        set { playerNode.volume = newValue }
+    }
+
+    func start() throws {
+        try engine.start()
+        playerNode.play()
+    }
+
+    func play() {
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
+    func flushPlayer() {
+        playerNode.stop()
+        playerNode.reset()
+    }
+
+    func stopAll() {
+        playerNode.stop()
+        engine.stop()
+    }
+
+    func scheduleBuffer(_ buffer: AVAudioPCMBuffer, onPlayedBack: @escaping @Sendable () -> Void) {
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            onPlayedBack()
+        }
+    }
+}
+
 /// Low-latency macOS remote audio decoder & playback engine for `VELA_CLIENT_EVENT_AUDIO_FRAME`.
 ///
 /// Decodes both `VelaAudioCodec.opus` (via Apple's native `AudioToolbox` `AudioConverter`) and
 /// `VelaAudioCodec.pcm16` into 48kHz stereo/mono Float32 PCM and schedules onto an `AVAudioEngine`
-/// `AVAudioPlayerNode` with strict bounded-latency queue capping (<= 140ms) so audio never drifts
-/// behind live video.
+/// `AVAudioPlayerNode` with strict bounded-latency queue capping (<= 140ms), automatic
+/// `.AVAudioEngineConfigurationChange` route recovery, monotonic generation fencing, and
+/// non-blocking MainActor stop/host-switch stream resets.
 public final class VelaViewerAudioPlayer: @unchecked Sendable {
     private static let statusNoMoreDataNow: OSStatus = 0x5645_4C41 // 'VELA'
-    private static let maxQueuedBuffers: Int = 7 // 7 * 20ms = 140ms hard ceiling
+    internal static let maxQueuedBuffers: Int = 7 // 7 * 20ms = 140ms hard ceiling
     private static let maxOpusOutputFrames: Int = 5760 // 120ms at 48kHz upper bound
+
+    internal typealias BackendFactory = @Sendable (AVAudioFormat, Float) -> any VelaAudioPlaybackBackend
 
     private let queue = DispatchQueue(label: "app.vela.viewer.audio", qos: .userInteractive)
     private let stateLock = NSLock()
+    private let backendFactory: BackendFactory
+    private let notificationCenter: NotificationCenter
 
     private var converter: AudioConverterRef?
     private var converterSampleRate: UInt32 = 0
     private var converterChannels: UInt8 = 0
     private var pcmScratch: [Float] = [Float](repeating: 0, count: 5760 * 2)
 
-    private var engine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
-    private var playbackFormat: AVAudioFormat?
+    // Audio-queue-owned playback state (serialized strictly on `queue`).
+    private var backend: (any VelaAudioPlaybackBackend)?
+    private var configChangeObserver: NSObjectProtocol?
+    private var engineGeneration: UInt64 = 0
+    private var engineNeedsRebuild: Bool = false
     private var queuedBufferCount: Int = 0
+    private var engineBuildCount: Int = 0
+    private var opusConverterResetCount: Int = 0
+
+    // Lock-protected cross-thread state.
     private var _isMuted: Bool = false
     private var _isRunning: Bool = false
+    private var _streamGeneration: UInt64 = 0
 
-    public init() {}
+    public init() {
+        self.notificationCenter = .default
+        self.backendFactory = { format, volume in
+            LiveAVAudioPlaybackBackend(format: format, volume: volume)
+        }
+    }
+
+    internal init(
+        notificationCenter: NotificationCenter = .default,
+        backendFactory: @escaping BackendFactory
+    ) {
+        self.notificationCenter = notificationCenter
+        self.backendFactory = backendFactory
+    }
 
     deinit {
-        stop()
+        if let obs = configChangeObserver {
+            notificationCenter.removeObserver(obs)
+            configChangeObserver = nil
+        }
+        backend?.stopAll()
+        backend = nil
         if let conv = converter {
             AudioConverterDispose(conv)
+            converter = nil
         }
     }
 
@@ -43,50 +144,71 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
             stateLock.withLock { _isMuted = newValue }
             queue.async { [weak self] in
                 guard let self else { return }
-                self.playerNode?.volume = newValue ? 0.0 : 1.0
+                self.backend?.volume = newValue ? 0.0 : 1.0
             }
         }
     }
 
     /// Starts the playback engine lazily on the audio queue (no idle audio hardware held before needed).
     public func start() {
-        queue.async { [weak self] in
-            self?.stateLock.withLock { self?._isRunning = true }
+        stateLock.withLock {
+            _isRunning = true
         }
     }
 
-    /// Stops playback and releases the `AVAudioEngine` & Opus converter cleanly.
+    /// Stops playback and releases the `AVAudioEngine` & Opus converter cleanly without blocking the caller
+    /// (safe to invoke directly from MainActor without `queue.sync` jank or deadlock).
     public func stop() {
-        stateLock.withLock { _isRunning = false }
-        queue.sync {
-            playerNode?.stop()
-            engine?.stop()
-            playerNode = nil
-            engine = nil
-            playbackFormat = nil
-            queuedBufferCount = 0
-            if let conv = converter {
-                AudioConverterReset(conv)
-            }
+        stateLock.withLock {
+            _isRunning = false
+            _streamGeneration &+= 1
+        }
+        queue.async { [weak self] in
+            self?.teardownBackendLocked(resetConverter: true)
+        }
+    }
+
+    /// Flushes all queued/playing audio buffers, fences stale `.dataPlayedBack` callbacks, and resets
+    /// Opus decoder state cleanly across multi-host switches and new dials (non-blocking for MainActor).
+    public func resetStream() {
+        stateLock.withLock {
+            _streamGeneration &+= 1
+        }
+        queue.async { [weak self] in
+            self?.resetStreamLocked()
         }
     }
 
     /// Enqueues a received remote audio frame asynchronously onto the dedicated audio queue.
     public func enqueue(_ frame: VelaDecodedAudioFrame) {
-        let active = stateLock.withLock { _isRunning && !_isMuted }
+        let (active, capturedStreamGen): (Bool, UInt64) = stateLock.withLock {
+            (_isRunning && !_isMuted, _streamGeneration)
+        }
         guard active, !frame.payload.isEmpty else { return }
 
         queue.async { [weak self] in
             guard let self else { return }
-            guard self.stateLock.withLock({ self._isRunning && !self._isMuted }) else { return }
+            let stillValid: Bool = self.stateLock.withLock {
+                self._isRunning && !self._isMuted && self._streamGeneration == capturedStreamGen
+            }
+            guard stillValid else { return }
 
-            // Hard latency ceiling: drop incoming frame if audio hardware queue is backed up.
+            let sampleRate = frame.sampleRate > 0 ? frame.sampleRate : 48_000
+            let channels = max(UInt8(1), min(UInt8(2), frame.channels))
+
+            // 1. Run engine health & route-change recovery BEFORE checking the latency drop gate
+            //    so an invalidated/stopped AVAudioEngine rebuilds and resets `queuedBufferCount`
+            //    instead of getting permanently locked behind `queuedBufferCount >= maxQueuedBuffers`.
+            self.ensureEngineLocked(sampleRate: Double(sampleRate), channels: AVAudioChannelCount(channels))
+            guard let activeBackend = self.backend, activeBackend.isRunning else {
+                return
+            }
+
+            // 2. Hard latency ceiling: drop incoming frame only when a healthy running engine is backed up.
             if self.queuedBufferCount >= Self.maxQueuedBuffers {
                 return
             }
 
-            let sampleRate = frame.sampleRate > 0 ? frame.sampleRate : 48_000
-            let channels = max(UInt8(1), min(UInt8(2), frame.channels))
             guard let interleaved = self.decodeToInterleavedFloat32Locked(
                 frame: frame,
                 sampleRate: sampleRate,
@@ -95,13 +217,7 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
                 return
             }
 
-            self.ensureEngineLocked(sampleRate: Double(sampleRate), channels: AVAudioChannelCount(channels))
-            guard let playerNode = self.playerNode,
-                  let format = self.playbackFormat,
-                  let engine = self.engine,
-                  engine.isRunning
-            else { return }
-
+            let format = activeBackend.format
             let chCount = Int(channels)
             let frameCount = interleaved.count / chCount
             guard frameCount > 0,
@@ -127,15 +243,13 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
                 }
             }
 
+            let scheduledGeneration = self.engineGeneration
             self.queuedBufferCount += 1
-            if !playerNode.isPlaying {
-                playerNode.play()
+            if !activeBackend.isPlaying {
+                activeBackend.play()
             }
-            playerNode.scheduleBuffer(pcmBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                self?.queue.async { [weak self] in
-                    guard let self else { return }
-                    self.queuedBufferCount = max(0, self.queuedBufferCount - 1)
-                }
+            activeBackend.scheduleBuffer(pcmBuffer) { [weak self] in
+                self?.handleBufferPlayedBack(generation: scheduledGeneration)
             }
         }
     }
@@ -150,7 +264,82 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
         }
     }
 
+    // MARK: - Testing Inspection Helpers
+
+    internal func drainQueueForTesting() {
+        queue.sync {}
+    }
+
+    internal func enqueueBarrierOnAudioQueueForTesting(_ work: @escaping @Sendable () -> Void) {
+        queue.async(execute: work)
+    }
+
+    internal var debugSnapshotForTesting: (
+        queuedBufferCount: Int,
+        engineGeneration: UInt64,
+        engineBuildCount: Int,
+        engineNeedsRebuild: Bool,
+        hasActiveBackend: Bool,
+        opusConverterResetCount: Int
+    ) {
+        queue.sync {
+            (
+                queuedBufferCount,
+                engineGeneration,
+                engineBuildCount,
+                engineNeedsRebuild,
+                backend != nil,
+                opusConverterResetCount
+            )
+        }
+    }
+
     // MARK: - Private Decoder & Engine
+
+    private func handleBufferPlayedBack(generation: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.engineGeneration == generation else { return }
+            self.queuedBufferCount = max(0, self.queuedBufferCount - 1)
+        }
+    }
+
+    private func handleEngineConfigurationChange(forGeneration observedGen: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.engineGeneration == observedGen else { return }
+            self.engineNeedsRebuild = true
+            self.teardownBackendLocked(resetConverter: false)
+        }
+    }
+
+    private func resetStreamLocked() {
+        engineGeneration &+= 1
+        queuedBufferCount = 0
+        if let activeBackend = backend {
+            activeBackend.flushPlayer()
+            if !activeBackend.isRunning {
+                engineNeedsRebuild = true
+            }
+        }
+        if let conv = converter {
+            AudioConverterReset(conv)
+            opusConverterResetCount += 1
+        }
+    }
+
+    private func teardownBackendLocked(resetConverter: Bool) {
+        engineGeneration &+= 1
+        if let obs = configChangeObserver {
+            notificationCenter.removeObserver(obs)
+            configChangeObserver = nil
+        }
+        backend?.stopAll()
+        backend = nil
+        queuedBufferCount = 0
+        if resetConverter, let conv = converter {
+            AudioConverterReset(conv)
+            opusConverterResetCount += 1
+        }
+    }
 
     private func decodeToInterleavedFloat32Locked(
         frame: VelaDecodedAudioFrame,
@@ -313,37 +502,43 @@ public final class VelaViewerAudioPlayer: @unchecked Sendable {
     }
 
     private func ensureEngineLocked(sampleRate: Double, channels: AVAudioChannelCount) {
-        if let existing = engine,
-           let fmt = playbackFormat,
+        if !engineNeedsRebuild,
+           let existing = backend,
            existing.isRunning,
-           abs(fmt.sampleRate - sampleRate) < 1.0,
-           fmt.channelCount == channels {
+           abs(existing.format.sampleRate - sampleRate) < 1.0,
+           existing.format.channelCount == channels {
             return
         }
 
-        playerNode?.stop()
-        engine?.stop()
-        queuedBufferCount = 0
+        teardownBackendLocked(resetConverter: false)
 
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels) else {
             return
         }
-        let newEngine = AVAudioEngine()
-        let node = AVAudioPlayerNode()
-        node.volume = stateLock.withLock { _isMuted ? 0.0 : 1.0 }
-        newEngine.attach(node)
-        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
-        newEngine.prepare()
+        let initialVolume: Float = stateLock.withLock { _isMuted ? 0.0 : 1.0 }
+        let newBackend = backendFactory(format, initialVolume)
+        let observedGen = engineGeneration
+        configChangeObserver = notificationCenter.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: newBackend.notificationObject,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleEngineConfigurationChange(forGeneration: observedGen)
+        }
+
         do {
-            try newEngine.start()
-            node.play()
-            self.engine = newEngine
-            self.playerNode = node
-            self.playbackFormat = format
+            try newBackend.start()
+            self.backend = newBackend
+            self.engineNeedsRebuild = false
+            self.engineBuildCount += 1
         } catch {
-            self.engine = nil
-            self.playerNode = nil
-            self.playbackFormat = nil
+            if let obs = configChangeObserver {
+                notificationCenter.removeObserver(obs)
+                configChangeObserver = nil
+            }
+            newBackend.stopAll()
+            self.backend = nil
+            self.engineNeedsRebuild = true
         }
     }
 }

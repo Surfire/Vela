@@ -100,17 +100,29 @@ final class VelaHostCoreTests: XCTestCase {
         let engine = InputAndAXEngine()
         let bounds = CGRect(x: 1920, y: -200, width: 1260, height: 2800)
 
-        // Corners & center
-        XCTAssertEqual(engine.mapNormalized(0.0, 0.0, in: bounds), CGPoint(x: 1920, y: -200))
-        XCTAssertEqual(engine.mapNormalized(1.0, 0.0, in: bounds), CGPoint(x: 3180, y: -200))
-        XCTAssertEqual(engine.mapNormalized(0.0, 1.0, in: bounds), CGPoint(x: 1920, y: 2600))
-        XCTAssertEqual(engine.mapNormalized(1.0, 1.0, in: bounds), CGPoint(x: 3180, y: 2600))
-        XCTAssertEqual(engine.mapNormalized(0.5, 0.5, in: bounds), CGPoint(x: 2550, y: 1200))
+        // Corners & center (right/bottom edges clamped to maxX-1 / maxY-1 so CGRect.contains is always true!)
+        let topLeft = engine.mapNormalized(0.0, 0.0, in: bounds)
+        let topRight = engine.mapNormalized(1.0, 0.0, in: bounds)
+        let bottomLeft = engine.mapNormalized(0.0, 1.0, in: bounds)
+        let bottomRight = engine.mapNormalized(1.0, 1.0, in: bounds)
+        let center = engine.mapNormalized(0.5, 0.5, in: bounds)
+
+        XCTAssertEqual(topLeft, CGPoint(x: 1920, y: -200))
+        XCTAssertEqual(topRight, CGPoint(x: 3179, y: -200))
+        XCTAssertEqual(bottomLeft, CGPoint(x: 1920, y: 2599))
+        XCTAssertEqual(bottomRight, CGPoint(x: 3179, y: 2599))
+        XCTAssertEqual(center, CGPoint(x: 2550, y: 1200))
+
+        XCTAssertTrue(bounds.contains(topLeft))
+        XCTAssertTrue(bounds.contains(topRight))
+        XCTAssertTrue(bounds.contains(bottomLeft))
+        XCTAssertTrue(bounds.contains(bottomRight))
+        XCTAssertTrue(bounds.contains(center))
 
         // Out-of-range clamping
         XCTAssertEqual(engine.mapNormalized(-0.5, -10.0, in: bounds), CGPoint(x: 1920, y: -200))
-        XCTAssertEqual(engine.mapNormalized(1.5, 99.0, in: bounds), CGPoint(x: 3180, y: 2600))
-        XCTAssertEqual(engine.mapNormalized(-1.0, 2.0, in: bounds), CGPoint(x: 1920, y: 2600))
+        XCTAssertEqual(engine.mapNormalized(1.5, 99.0, in: bounds), CGPoint(x: 3179, y: 2599))
+        XCTAssertEqual(engine.mapNormalized(-1.0, 2.0, in: bounds), CGPoint(x: 1920, y: 2599))
     }
 
     // MARK: - ProtocolCodec
@@ -955,8 +967,11 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertTrue(pipeline.updateBitrate(kbps: 24_000, fps: 60))
         XCTAssertEqual(pipeline.currentBitrateKbps, 24_000)
         XCTAssertFalse(pipeline.updateBitrate(kbps: 24_000, fps: 60))
-        XCTAssertTrue(pipeline.updateBitrate(kbps: 50_000, fps: 60))
-        XCTAssertEqual(pipeline.currentBitrateKbps, 25_000)
+        // Round 2 USB ABR handoff: allow ABR-provided kbps up to maxHighRefreshBitrateKbps (50_000) even at 60fps
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 45_000, fps: 60))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 45_000)
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 90_000, fps: 60))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 50_000)
         XCTAssertTrue(pipeline.updateBitrate(kbps: 100, fps: 30))
         XCTAssertEqual(pipeline.currentBitrateKbps, 2_000)
 
@@ -4677,5 +4692,499 @@ final class VelaHostCoreTests: XCTestCase {
         let snap = timing.lock.withLock { (timing.elapsedMs, timing.result) }
         XCTAssertEqual(snap.1, .deferredSemanticPress)
         XCTAssertLessThan(snap.0, 5.0, "inputFastQueue click handling must return <5ms even while axQueue is saturated (took \(snap.0)ms)")
+    }
+
+    // MARK: - Round 2 Host Upgrades Regression Tests (V-INP-1/3, V-CUR-8, V-CLIP-6, V-FILE-7, f3, f5, f8, VELA-R2-004/006)
+
+    func testR2InputAndAXEngineResetPressedButtonsMultiButtonEdgeClampAndIdePaste() {
+        final class EventCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [InputAndAXEngine.PostedSyntheticEvent] = []
+            func append(_ ev: InputAndAXEngine.PostedSyntheticEvent) { lock.withLock { events.append(ev) } }
+            func clear() { lock.withLock { events.removeAll() } }
+            func snapshot() -> [InputAndAXEngine.PostedSyntheticEvent] { lock.withLock { events } }
+        }
+
+        let collector = EventCollector()
+        let engine = InputAndAXEngine(hidIdleProvider: { 10.0 })
+        engine.syntheticEventInterceptorForTest = { collector.append($0) }
+        let bounds = CGRect(x: 100, y: 50, width: 1920, height: 1080)
+
+        // 1. Hold Shift (56) + A (0) AND concurrent Left + Right mouse buttons, then resetPressedButtons()
+        XCTAssertTrue(engine.handleKey(macKeycode: 56, modifiers: 0x01, down: true))
+        XCTAssertTrue(engine.handleKey(macKeycode: 0, modifiers: 0x01, down: true))
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.5, yNorm: 0.5, button: .left, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.5, yNorm: 0.5, button: .right, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        collector.clear()
+
+        engine.resetPressedButtons()
+        let resetEvents = collector.snapshot()
+
+        // Must emit key-ups with empty flags, non-modifier A (0) strictly BEFORE modifier Shift (56)
+        let keyUps = resetEvents.compactMap { ev -> (UInt16, UInt64)? in
+            if case let .key(code, down, flags) = ev, !down { return (code, flags) }
+            return nil
+        }
+        XCTAssertEqual(keyUps.map(\.0), [0, 56], "Non-modifier keys must release before modifier keys")
+        XCTAssertEqual(keyUps.map(\.1), [0, 0], "Synthetic key-ups must carry empty CGEventFlags")
+
+        // Must emit BOTH leftMouseUp and rightMouseUp
+        let mouseUpTypes = resetEvents.compactMap { ev -> UInt32? in
+            if case let .mouse(typeRaw, _, _, _) = ev { return typeRaw }
+            return nil
+        }
+        XCTAssertEqual(
+            mouseUpTypes,
+            [CGEventType.leftMouseUp.rawValue, CGEventType.rightMouseUp.rawValue],
+            "Both concurrently held Left and Right mouse buttons must be released on reset"
+        )
+
+        // 2. Concurrent multi-button independent release: releasing Left leaves Right held until reset
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.25, yNorm: 0.25, button: .left, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.25, yNorm: 0.25, button: .right, down: true, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        XCTAssertEqual(
+            engine.dispatchPointerButton(xNorm: 0.25, yNorm: 0.25, button: .left, down: false, useCurrentPos: false, displayBounds: bounds),
+            .handled
+        )
+        collector.clear()
+        engine.resetPressedButtons()
+        let remainingMouseUps = collector.snapshot().compactMap { ev -> UInt32? in
+            if case let .mouse(typeRaw, _, _, _) = ev { return typeRaw }
+            return nil
+        }
+        XCTAssertEqual(remainingMouseUps, [CGEventType.rightMouseUp.rawValue])
+
+        // 3. mapNormalized(1.0, 1.0, in: rect) satisfies rect.contains(pt) and equals (maxX - 1, maxY - 1)
+        let edgePt = engine.mapNormalized(1.0, 1.0, in: bounds)
+        XCTAssertEqual(edgePt, CGPoint(x: bounds.maxX - 1, y: bounds.maxY - 1))
+        XCTAssertTrue(bounds.contains(edgePt))
+
+        let degenerate = CGRect(x: 40, y: 60, width: 0, height: 0)
+        XCTAssertEqual(engine.mapNormalized(1.0, 1.0, in: degenerate), CGPoint(x: 40, y: 60))
+
+        // 4. Multiline IDE / Electron pastes route to .transientClipboardPaste when bracketedPasteIfMultiline == true
+        let ideBundles = [
+            "com.microsoft.VSCode",
+            "com.microsoft.VSCodeInsiders",
+            "com.todesktop.230313mzl4w4u92",
+            "com.exafunction.windsurf",
+            "com.google.antigravity",
+            "com.jetbrains.intellij",
+            "com.apple.dt.Xcode",
+        ]
+        for bid in ideBundles {
+            let route = InputAndAXEngine.planTextInjection(
+                text: "rm -rf a\r\necho b",
+                bundleId: bid,
+                bracketedPasteIfMultiline: true,
+                canUseAX: false
+            )
+            XCTAssertEqual(
+                route,
+                .transientClipboardPaste(text: "rm -rf a\necho b"),
+                "Expected multiline paste in \(bid) to use transient clipboard paste"
+            )
+        }
+        // Single-line VS Code remains Tier-2 CGEventUnicode (zero clipboard churn)
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "echo hi",
+                bundleId: "com.microsoft.VSCode",
+                bracketedPasteIfMultiline: true,
+                canUseAX: false
+            ),
+            .cgEventUnicode(text: "echo hi")
+        )
+        // Explicit bracketedPasteIfMultiline == false keeps CGEventUnicode for short text
+        XCTAssertEqual(
+            InputAndAXEngine.planTextInjection(
+                text: "a\nb",
+                bundleId: "com.microsoft.VSCode",
+                bracketedPasteIfMultiline: false,
+                canUseAX: false
+            ),
+            .cgEventUnicode(text: "a\nb")
+        )
+    }
+
+    func testR2CapturePipelineWarmPauseAbrSyncZeroCopyAndHostSessionControllerUpgrades() async throws {
+        // 1. CapturePipeline: enqueueStart + concurrent warm-pause preserves isWarmPaused=true and aborts live capture start
+        let callbacks = EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, _, _ in },
+            onStill: { _, _, _, _, _, _ in }
+        )
+        let pipeline = CapturePipeline(callbacks: callbacks)
+        final class AsyncGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func open() {
+                let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+                    opened = true
+                    let w = waiters
+                    waiters.removeAll()
+                    return w
+                }
+                for c in toResume { c.resume() }
+            }
+
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let alreadyOpen: Bool = lock.withLock {
+                        if opened { return true }
+                        waiters.append(cont)
+                        return false
+                    }
+                    if alreadyOpen { cont.resume() }
+                }
+            }
+        }
+        let prepareEntered = AsyncGate()
+        let releasePrepare = AsyncGate()
+        final class CounterBox: @unchecked Sendable {
+            let lock = NSLock()
+            var startResourceCalls = 0
+            var cleanupCalls = 0
+        }
+        let counters = CounterBox()
+
+        let startTask = pipeline.enqueueSerializedLifecycleStartWithGeneration(
+            prepare: { _, _ in
+                prepareEntered.open()
+                await releasePrepare.wait()
+                return "prepared-stream"
+            },
+            activate: { _ in },
+            startResource: { _ in
+                counters.lock.withLock { counters.startResourceCalls += 1 }
+            },
+            cleanup: { _ in
+                counters.lock.withLock { counters.cleanupCalls += 1 }
+            }
+        )
+
+        await prepareEntered.wait()
+        // Simulate concurrent VideoStreamControl(paused: true) while prepare is pending
+        pipeline.setWarmPaused(true)
+        XCTAssertTrue(pipeline.isWarmPaused)
+        releasePrepare.open()
+
+        let didStart = try await startTask.value
+        XCTAssertFalse(didStart, "Concurrent warm-pause during prepare must prevent live capture commit")
+        XCTAssertTrue(pipeline.isWarmPaused, "stopActiveResources()/cleanup must preserve desired isWarmPaused=true")
+        XCTAssertEqual(counters.lock.withLock { counters.startResourceCalls }, 0)
+        XCTAssertEqual(counters.lock.withLock { counters.cleanupCalls }, 1)
+
+        // 2. CapturePipeline: cached ABR (bitrate, fps) reapplies across restarts & 60Hz USB retains 45 Mbps
+        pipeline.setWarmPaused(false)
+        pipeline.dynamicMaxBitrateKbps = CapturePipeline.maxBitrateKbps // 25_000 host cap for 60Hz
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 45_000, fps: 60))
+        XCTAssertEqual(pipeline.currentBitrateKbps, 45_000, "60Hz USB ABR 45 Mbps boost must not be clamped to 25 Mbps")
+        XCTAssertEqual(pipeline.currentTargetFps, 60)
+
+        let restartUsb = pipeline.applyStartupAbrTargetForTesting(requestedFps: 60)
+        XCTAssertEqual(restartUsb.bitrateKbps, 45_000, "Capture restart must retain cached 45 Mbps USB ABR target")
+        XCTAssertEqual(restartUsb.targetFps, 60)
+
+        // Congested WAN ABR (4 Mbps / 30fps) also survives capture restart instead of spiking to 20 Mbps / 60fps
+        XCTAssertTrue(pipeline.updateBitrate(kbps: 4_000, fps: 30))
+        let restartWan = pipeline.applyStartupAbrTargetForTesting(requestedFps: 60)
+        XCTAssertEqual(restartWan.bitrateKbps, 4_000)
+        XCTAssertEqual(restartWan.targetFps, 30)
+
+        // Session disconnect reset clears ABR cache back to default 20 Mbps / requested FPS
+        pipeline.resetAbrTarget()
+        let freshStart = pipeline.applyStartupAbrTargetForTesting(requestedFps: 60)
+        XCTAssertEqual(freshStart.bitrateKbps, CapturePipeline.initialBitrateKbps)
+        XCTAssertEqual(freshStart.targetFps, 60)
+
+        // 3. Zero-copy CapturePipeline.handleEncodedSampleBuffer -> EncodedVideoCallback(onVideoBorrowed:)
+        //    feeds a real VideoToolbox-encoded HEVC CMSampleBuffer directly via UnsafeBufferPointer<UInt8>
+        final class BorrowedCaptureRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var frameCount = 0
+            var totalBytes = 0
+            var sawStartCode = false
+            var sawKeyframeFlag = false
+        }
+        let borrowedRec = BorrowedCaptureRecorder()
+        let borrowedCallbacks = EncodedVideoCallback(
+            onVideoBorrowed: { _, _, _, _, _, _, flags, buf in
+                borrowedRec.lock.withLock {
+                    borrowedRec.frameCount += 1
+                    borrowedRec.totalBytes += buf.count
+                    if buf.count >= 4 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 1 {
+                        borrowedRec.sawStartCode = true
+                    }
+                    if (flags & CapturePipeline.videoFlagKeyframe) != 0 {
+                        borrowedRec.sawKeyframeFlag = true
+                    }
+                }
+            },
+            onStill: { _, _, _, _, _, _ in }
+        )
+        XCTAssertNotNil(borrowedCallbacks.onVideoBorrowed)
+        XCTAssertNil(borrowedCallbacks.onVideo)
+        let borrowedPipeline = CapturePipeline(callbacks: borrowedCallbacks)
+        var vtCompOpt: VTCompressionSession?
+        let vtCreate = VTCompressionSessionCreate(
+            allocator: nil,
+            width: 320,
+            height: 180,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &vtCompOpt
+        )
+        if vtCreate == noErr, let vtComp = vtCompOpt {
+            defer { VTCompressionSessionInvalidate(vtComp) }
+            VTSessionSetProperty(vtComp, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(vtComp, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            VTCompressionSessionPrepareToEncodeFrames(vtComp)
+            var pbOpt: CVPixelBuffer?
+            let pbSt = CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pbOpt)
+            XCTAssertEqual(pbSt, kCVReturnSuccess)
+            if let pb = pbOpt {
+                let encSt = VTCompressionSessionEncodeFrame(
+                    vtComp,
+                    imageBuffer: pb,
+                    presentationTimeStamp: CMTime(value: 16_666, timescale: 1_000_000),
+                    duration: .invalid,
+                    frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary,
+                    infoFlagsOut: nil
+                ) { status, _, sb in
+                    guard status == noErr, let sb else { return }
+                    borrowedPipeline.handleEncodedSampleBuffer(sb, sourceFrameRefcon: nil)
+                }
+                XCTAssertEqual(encSt, noErr)
+                VTCompressionSessionCompleteFrames(vtComp, untilPresentationTimeStamp: .invalid)
+            }
+            let borrowedSnap = borrowedRec.lock.withLock {
+                (borrowedRec.frameCount, borrowedRec.totalBytes, borrowedRec.sawStartCode, borrowedRec.sawKeyframeFlag)
+            }
+            XCTAssertEqual(borrowedSnap.0, 1, "handleEncodedSampleBuffer must emit via zero-copy onVideoBorrowed")
+            XCTAssertGreaterThan(borrowedSnap.1, 16)
+            XCTAssertTrue(borrowedSnap.2, "Annex-B borrowed buffer must start with 0x00000001 start code")
+            XCTAssertTrue(borrowedSnap.3, "Encoded IDR must carry videoFlagKeyframe")
+        }
+
+        // 4. HostSessionController: sendVideo false on non-disposable frame triggers rate-limited requestKeyframe()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-r2-host-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let profileStore = WorkspaceProfileStore(fileURL: tempDir.appendingPathComponent("profiles.json"))
+        let ctrl = HostSessionController(workspaceProfileStore: profileStore)
+        let ctrlPipe = try XCTUnwrap(ctrl.testCapturePipeline)
+
+        ctrlPipe.clearPendingKeyframeRequestForTest()
+        XCTAssertFalse(ctrl.handleSendVideoOutcome(sent: true, flags: 0x00, nowNs: 1_000_000_000))
+        XCTAssertFalse(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // Disposable drop must NOT trigger keyframe request
+        XCTAssertFalse(ctrl.handleSendVideoOutcome(sent: false, flags: CapturePipeline.videoFlagDisposable, nowNs: 1_000_000_000))
+        XCTAssertFalse(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // Non-disposable reference frame drop MUST request keyframe
+        XCTAssertTrue(ctrl.handleSendVideoOutcome(sent: false, flags: 0x00, nowNs: 1_000_000_000))
+        XCTAssertTrue(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // Within 250ms cooldown -> rate-limited
+        ctrlPipe.clearPendingKeyframeRequestForTest()
+        XCTAssertFalse(ctrl.handleSendVideoOutcome(sent: false, flags: 0x00, nowNs: 1_100_000_000))
+        XCTAssertFalse(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // After 250ms cooldown -> requests keyframe again
+        XCTAssertTrue(ctrl.handleSendVideoOutcome(sent: false, flags: 0x00, nowNs: 1_300_000_000))
+        XCTAssertTrue(ctrlPipe.hasPendingKeyframeRequestForTest)
+
+        // 5. HostSessionController: pre-unlock SetOrientation updates pendingLockedDisplaySpec AND persists scale
+        ctrl.testSeedLockedSessionState(
+            clientName: "Pixel-9-Locked",
+            width: 1260,
+            height: 2800,
+            scale: 2,
+            orientation: .portrait,
+            codec: .hevc
+        )
+        ctrl.testProcessControlSync(.setOrientation(orientation: .landscape, width: 2800, height: 1260, scale: 1))
+        profileStore.flush()
+
+        let lockedSnap = ctrl.testSessionSnapshot
+        XCTAssertEqual(lockedSnap.pendingLockedOrientation, .landscape)
+        XCTAssertEqual(lockedSnap.pendingLockedWidth, 2800)
+        XCTAssertEqual(lockedSnap.pendingLockedHeight, 1260)
+        XCTAssertEqual(lockedSnap.pendingLockedScale, 1)
+        XCTAssertEqual(profileStore.profile(forClient: "Pixel-9-Locked")?.preferredScale, 1)
+
+        // 6. HostSessionController: restoredSavedWorkspaceProfile does NOT trap explicit ClientCapabilities,
+        //    and redundant HelloAck resync controls skip capture restarts when effective config is unchanged.
+        profileStore.saveProfile(
+            forClient: "Pixel-9-Saved",
+            displayPlacement: .corner,
+            targetRefreshHz: 60,
+            colorMode: .sdr8Bit420,
+            preferredScale: 2,
+            synchronous: true
+        )
+        ctrl.testSeedRestoredSessionState(clientName: "Pixel-9-Saved", width: 1920, height: 1080, codec: .hevc)
+        // Same effective config controls must NOT trigger redundant capture restarts
+        ctrl.testProcessControlSync(.videoQualityControl(colorMode: "auto"))
+        ctrl.testProcessControlSync(.refreshRateControl(targetHz: 60))
+        ctrl.testProcessControlSync(.displayPlacementControl(placement: "corner"))
+        XCTAssertEqual(ctrl.testSessionSnapshot.captureStartCount, 0, "Unchanged HelloAck resync controls must skip redundant capture restarts")
+
+        // Explicit ClientCapabilities with higher 120Hz and "right" placement MUST override stale saved profile!
+        ctrl.testProcessControlSync(.clientCapabilities(
+            maxRefreshHz: 120,
+            formFactor: "tablet",
+            displayPlacement: "right",
+            supportsHevc10Bit: false,
+            supportsHevc444: false,
+            supportsClientCursor: false,
+            supportsStylus: true
+        ))
+        profileStore.flush()
+        let updatedSnap = ctrl.testSessionSnapshot
+        XCTAssertEqual(updatedSnap.targetRefreshHz, 120, "restoredSavedWorkspaceProfile must not clamp explicit 120Hz ClientCapabilities to 60Hz")
+        XCTAssertEqual(updatedSnap.displayPlacement, .right, "restoredSavedWorkspaceProfile must not ignore explicit displayPlacement")
+        XCTAssertEqual(updatedSnap.captureStartCount, 1)
+        XCTAssertEqual(profileStore.profile(forClient: "Pixel-9-Saved")?.targetRefreshHz, 120)
+        XCTAssertEqual(profileStore.profile(forClient: "Pixel-9-Saved")?.resolvedPlacement, .right)
+
+        // 7. HostSessionController: sendFileToClient rejects >512 MiB BEFORE computing SHA-256
+        let oversizedURL = tempDir.appendingPathComponent("too-large.bin")
+        let fd = open(oversizedURL.path, O_CREAT | O_RDWR | O_TRUNC, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        let oversizedBytes = off_t(HostSessionController.maxFileTransferBytes) + 1024
+        XCTAssertEqual(ftruncate(fd, oversizedBytes), 0)
+        close(fd)
+
+        final class HashCallCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let hashCounter = HashCallCounter()
+        ctrl.fileSha256ProviderForTest = { _ in
+            hashCounter.lock.withLock { hashCounter.count += 1 }
+            return String(repeating: "0", count: 64)
+        }
+
+        let rejectExp = expectation(description: "sendFileToClient rejects >512 MiB file before SHA-256")
+        final class ErrorBox: @unchecked Sendable {
+            let lock = NSLock()
+            var error: NSError?
+        }
+        let errBox = ErrorBox()
+        ctrl.sendFileToClient(url: oversizedURL) { result in
+            if case let .failure(err) = result {
+                errBox.lock.withLock { errBox.error = err as NSError }
+            }
+            rejectExp.fulfill()
+        }
+        await fulfillment(of: [rejectExp], timeout: 2.0)
+
+        let capturedErr = errBox.lock.withLock { errBox.error }
+        XCTAssertNotNil(capturedErr)
+        XCTAssertEqual(capturedErr?.code, 4, "Oversized >512 MiB file must fail with size-limit error code 4")
+        XCTAssertEqual(hashCounter.lock.withLock { hashCounter.count }, 0, "SHA-256 must NOT run on files exceeding 512 MiB")
+    }
+
+    func testR2ClipboardSyncSystemPasteboardPreEncodesPngOffMainThread() throws {
+        // Generate real 8x8 JPEG data for transcoding
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 8,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 32,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let jpegData = try XCTUnwrap(ClipboardSyncManager.encodeJPEG(cgImage, quality: 0.85))
+
+        final class ThreadAudit: @unchecked Sendable {
+            let lock = NSLock()
+            var encodeOnMainThread: Bool?
+            var writeOnMainThread: Bool?
+            var order: [String] = []
+            var writtenPrimaryType: NSPasteboard.PasteboardType?
+            var writtenPngDerivative: Data?
+            var writtenMarkers: [NSPasteboard.PasteboardType] = []
+        }
+        let audit = ThreadAudit()
+
+        let pasteboard = SystemVelaPasteboard(
+            pngDerivativeEncoder: { rawJpeg in
+                let isMain = Thread.isMainThread
+                let png = SystemVelaPasteboard.defaultTranscodeToPNGDerivative(rawJpeg)
+                audit.lock.withLock {
+                    audit.encodeOnMainThread = isMain
+                    audit.order.append("encode")
+                }
+                return png
+            },
+            imagePasteboardWriter: { primaryType, _, pngDerivative, markers in
+                let isMain = Thread.isMainThread
+                audit.lock.withLock {
+                    audit.writeOnMainThread = isMain
+                    audit.order.append("write")
+                    audit.writtenPrimaryType = primaryType
+                    audit.writtenPngDerivative = pngDerivative
+                    audit.writtenMarkers = markers
+                }
+            }
+        )
+
+        let exp = expectation(description: "writeTransientImage completes from background utility queue")
+        DispatchQueue.global(qos: .utility).async {
+            pasteboard.writeTransientImage(
+                jpegData,
+                mime: "image/jpeg",
+                markerTypes: ClipboardSyncManager.writeMarkerTypes
+            )
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 3.0)
+
+        let snap = audit.lock.withLock {
+            (
+                audit.encodeOnMainThread,
+                audit.writeOnMainThread,
+                audit.order,
+                audit.writtenPrimaryType,
+                audit.writtenPngDerivative,
+                audit.writtenMarkers
+            )
+        }
+        XCTAssertEqual(snap.0, false, "JPEG->PNG transcode MUST execute off MainActor before entering onMainSync")
+        XCTAssertEqual(snap.1, true, "Pasteboard mutation MUST execute inside onMainSync on the main thread")
+        XCTAssertEqual(snap.2, ["encode", "write"], "PNG encoding must finish before main-thread pasteboard write begins")
+        XCTAssertEqual(snap.3, SystemVelaPasteboard.jpegType)
+        let pngBytes = try XCTUnwrap(snap.4)
+        XCTAssertGreaterThan(pngBytes.count, 8)
+        XCTAssertEqual(Array(pngBytes.prefix(4)), [0x89, 0x50, 0x4E, 0x47], "Pre-encoded derivative must be valid PNG")
+        XCTAssertEqual(snap.5, ClipboardSyncManager.writeMarkerTypes)
     }
 }

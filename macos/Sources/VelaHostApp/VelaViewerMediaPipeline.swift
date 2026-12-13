@@ -102,7 +102,7 @@ final class VelaViewerCanvasNSView: NSView {
         didSet {
             if !isRemoteConnected {
                 clearPendingPointerMove()
-                commandHeldKeyCodes.removeAll()
+                heldInputs.clearWithoutEmitting()
                 remoteCursor = nil
                 remoteCursorVisible = true
                 isPointerInside = false
@@ -128,14 +128,15 @@ final class VelaViewerCanvasNSView: NSView {
     private var lastPointerSendTime: CFAbsoluteTime = 0
     private var pendingPointerNorm: (Float, Float)?
     private var pointerFlushWorkItem: DispatchWorkItem?
-    /// Tracks keycodes pressed while `Command` was held (AppKit suppresses `keyUp` for Cmd+Key chords).
-    private var commandHeldKeyCodes: Set<UInt16> = []
+    /// Tracks held regular keys, modifier keys, Command-chord keys, and mouse buttons for the active slot.
+    let heldInputs = VelaViewerHeldInputTracker()
 
     var onPointerMove: ((Float, Float) -> Void)?
     var onMouseButton: ((Double, Double, VelaMouseButton, Bool) -> Void)?
     var onScroll: ((Float, Float, Float, Float, UInt8) -> Void)?
     var onPinchZoom: ((Double, Double, Double) -> Void)?
     var onKeyEvent: ((UInt16, UInt32, Bool) -> Void)?
+    var onResignFirstResponderFlush: (() -> Void)?
     var onTopEdgeHoverChanged: ((Bool) -> Void)?
     var onToggleFullScreenRequested: (() -> Void)?
     var onSwitchHostTabShortcut: ((Int) -> Bool)?
@@ -173,6 +174,30 @@ final class VelaViewerCanvasNSView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func resignFirstResponder() -> Bool {
+        if let onResignFirstResponderFlush {
+            onResignFirstResponderFlush()
+        } else {
+            flushHeldInputsToActiveCallbacks()
+        }
+        return super.resignFirstResponder()
+    }
+
+    func flushHeldInputsToActiveCallbacks() {
+        guard isRemoteConnected else {
+            heldInputs.clearWithoutEmitting()
+            return
+        }
+        for release in heldInputs.releaseAll() {
+            switch release.kind {
+            case let .mouseUp(xNorm, yNorm, button):
+                onMouseButton?(xNorm, yNorm, button, false)
+            case let .keyUp(keycode, modifiers):
+                onKeyEvent?(keycode, modifiers, false)
+            }
+        }
+    }
 
     override func layout() {
         super.layout()
@@ -213,6 +238,9 @@ final class VelaViewerCanvasNSView: NSView {
     }
 
     func setStillOverlayImage(_ image: CGImage?) {
+        if image == nil && stillOverlayLayer.contents == nil {
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         stillOverlayLayer.frame = Self.aspectFittedVideoRect(videoSize: remoteVideoSize, in: bounds)
@@ -379,24 +407,28 @@ final class VelaViewerCanvasNSView: NSView {
         updateFullScreenTopEdgeHover(for: event)
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
     override func rightMouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
     override func otherMouseDragged(with event: NSEvent) {
         guard isRemoteConnected else { return }
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.updatePointerNorm(x: x, y: y)
         enqueueCoalescedPointerMove(x: Float(x), y: Float(y))
     }
 
@@ -405,6 +437,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.recordMouseDown(button: .left, xNorm: x, yNorm: y)
         onMouseButton?(x, y, .left, true)
     }
 
@@ -412,6 +445,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        guard heldInputs.recordMouseUp(button: .left, xNorm: x, yNorm: y) else { return }
         onMouseButton?(x, y, .left, false)
     }
 
@@ -420,6 +454,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.recordMouseDown(button: .right, xNorm: x, yNorm: y)
         onMouseButton?(x, y, .right, true)
     }
 
@@ -427,6 +462,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        guard heldInputs.recordMouseUp(button: .right, xNorm: x, yNorm: y) else { return }
         onMouseButton?(x, y, .right, false)
     }
 
@@ -435,6 +471,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        heldInputs.recordMouseDown(button: .middle, xNorm: x, yNorm: y)
         onMouseButton?(x, y, .middle, true)
     }
 
@@ -442,6 +479,7 @@ final class VelaViewerCanvasNSView: NSView {
         guard isRemoteConnected else { return }
         flushPendingPointerMove()
         let (x, y) = normalizedPoint(for: event)
+        guard heldInputs.recordMouseUp(button: .middle, xNorm: x, yNorm: y) else { return }
         onMouseButton?(x, y, .middle, false)
     }
 
@@ -510,10 +548,8 @@ final class VelaViewerCanvasNSView: NSView {
             return super.performKeyEquivalent(with: event)
         }
         let mask = Self.modifierMask(for: event.modifierFlags)
+        heldInputs.recordKeyDown(keycode: event.keyCode, commandHeld: mods.contains(.command))
         onKeyEvent?(event.keyCode, mask, true)
-        if mods.contains(.command) {
-            commandHeldKeyCodes.insert(event.keyCode)
-        }
         return true
     }
 
@@ -528,10 +564,8 @@ final class VelaViewerCanvasNSView: NSView {
             return
         }
         let mask = Self.modifierMask(for: event.modifierFlags)
+        heldInputs.recordKeyDown(keycode: event.keyCode, commandHeld: mods.contains(.command))
         onKeyEvent?(event.keyCode, mask, true)
-        if mods.contains(.command) {
-            commandHeldKeyCodes.insert(event.keyCode)
-        }
     }
 
     override func keyUp(with event: NSEvent) {
@@ -543,7 +577,7 @@ final class VelaViewerCanvasNSView: NSView {
             super.keyUp(with: event)
             return
         }
-        commandHeldKeyCodes.remove(event.keyCode)
+        guard heldInputs.recordKeyUp(keycode: event.keyCode) else { return }
         onKeyEvent?(event.keyCode, Self.modifierMask(for: event.modifierFlags), false)
     }
 
@@ -558,13 +592,12 @@ final class VelaViewerCanvasNSView: NSView {
         case 55, 54: isDown = event.modifierFlags.contains(.command)
         default: return
         }
-        if (event.keyCode == 55 || event.keyCode == 54) && !isDown && !commandHeldKeyCodes.isEmpty {
-            let held = commandHeldKeyCodes
-            commandHeldKeyCodes.removeAll()
-            for code in held {
-                onKeyEvent?(code, mask, false)
-            }
+        let decision = heldInputs.recordModifierChanged(keycode: event.keyCode, isDown: isDown)
+        for code in decision.flushedCommandKeys {
+            onKeyEvent?(code, mask, false)
         }
-        onKeyEvent?(event.keyCode, mask, isDown)
+        if decision.shouldEmitModifier {
+            onKeyEvent?(event.keyCode, mask, isDown)
+        }
     }
 }

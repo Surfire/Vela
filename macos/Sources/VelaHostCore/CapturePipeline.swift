@@ -10,16 +10,51 @@ import UniformTypeIdentifiers
 import VideoToolbox
 
 public struct EncodedVideoCallback: Sendable {
-    public let onVideo: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void
+    public typealias DataVideoHandler = @Sendable (
+        _ gopId: UInt32,
+        _ frameId: UInt32,
+        _ ptsUs: UInt64,
+        _ width: UInt16,
+        _ height: UInt16,
+        _ codec: VelaVideoCodec,
+        _ flags: UInt8,
+        _ annexB: Data
+    ) -> Void
+
+    public typealias BorrowedVideoHandler = @Sendable (
+        _ gopId: UInt32,
+        _ frameId: UInt32,
+        _ ptsUs: UInt64,
+        _ width: UInt16,
+        _ height: UInt16,
+        _ codec: VelaVideoCodec,
+        _ flags: UInt8,
+        _ annexB: UnsafeBufferPointer<UInt8>
+    ) -> Void
+
+    public let onVideo: DataVideoHandler?
+    public let onVideoBorrowed: BorrowedVideoHandler?
     public let onStill: @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void
     public let onAudio: EncodedAudioHandler?
 
     public init(
-        onVideo: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ ptsUs: UInt64, _ width: UInt16, _ height: UInt16, _ codec: VelaVideoCodec, _ flags: UInt8, _ annexB: Data) -> Void,
+        onVideo: @escaping DataVideoHandler,
         onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
         onAudio: EncodedAudioHandler? = nil
     ) {
         self.onVideo = onVideo
+        self.onVideoBorrowed = nil
+        self.onStill = onStill
+        self.onAudio = onAudio
+    }
+
+    public init(
+        onVideoBorrowed: @escaping BorrowedVideoHandler,
+        onStill: @escaping @Sendable (_ gopId: UInt32, _ frameId: UInt32, _ width: UInt16, _ height: UInt16, _ format: UInt8, _ payload: Data) -> Void,
+        onAudio: EncodedAudioHandler? = nil
+    ) {
+        self.onVideo = nil
+        self.onVideoBorrowed = onVideoBorrowed
         self.onStill = onStill
         self.onAudio = onAudio
     }
@@ -143,9 +178,20 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private let annexBLock = NSLock()
     private var reusableAnnexB = Data(capacity: 256 * 1024)
 
+    private struct CaptureConfigSignature: Equatable {
+        let displayID: CGDirectDisplayID
+        let width: UInt16
+        let height: UInt16
+        let codec: VelaVideoCodec
+        let targetFps: Int
+        let colorMode: VelaVideoColorMode
+        let hideCursor: Bool
+    }
+
     private var stream: SCStream?
     private var activeFilter: SCContentFilter?
     private var activeDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var pendingOrActiveConfig: CaptureConfigSignature?
     private var compressionSession: VTCompressionSession?
     private var compressionCallbackBoxPtr: UnsafeMutableRawPointer?
     private var compressionSessionGeneration: UInt64 = 0
@@ -158,6 +204,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var height: UInt16 = 2800
     private var bitrateKbps: UInt32 = CapturePipeline.initialBitrateKbps
     private var explicitMaxBitrateKbps: UInt32 = CapturePipeline.maxBitrateKbps
+    private var cachedAbrTarget: (kbps: UInt32, fps: Int)?
     private var targetFps: Int = 60
     private var activeColorModeStorage: VelaVideoColorMode = .sdr8Bit420
     private var hideCursorStorage: Bool = false
@@ -232,6 +279,43 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
     }
 
+    /// Clears any session-cached ABR `(bitrate, fps)` target (invoked on client connect/disconnect).
+    public func resetAbrTarget() {
+        stateLock.withLock {
+            cachedAbrTarget = nil
+            bitrateKbps = Self.initialBitrateKbps
+            targetFps = 60
+        }
+    }
+
+    /// Computes startup `(bitrateKbps, targetFps)` preserving the last ABR target across capture restarts.
+    internal func resolvedStartupAbrTargetLocked(requestedFps: Int) -> (bitrateKbps: UInt32, targetFps: Int) {
+        let clampedRequested = max(30, min(120, requestedFps))
+        if let abr = cachedAbrTarget {
+            let effectiveBitrate = Self.clampBitrateKbps(abr.kbps, maxKbps: Self.maxHighRefreshBitrateKbps)
+            let effectiveFps = min(clampedRequested, max(15, abr.fps))
+            return (effectiveBitrate, effectiveFps)
+        }
+        return (Self.initialBitrateKbps, clampedRequested)
+    }
+
+    internal func applyStartupAbrTargetForTesting(requestedFps: Int) -> (bitrateKbps: UInt32, targetFps: Int) {
+        stateLock.withLock {
+            let resolved = resolvedStartupAbrTargetLocked(requestedFps: requestedFps)
+            self.bitrateKbps = resolved.bitrateKbps
+            self.targetFps = resolved.targetFps
+            return resolved
+        }
+    }
+
+    internal var hasPendingKeyframeRequestForTest: Bool {
+        stateLock.withLock { forceNextKeyframe }
+    }
+
+    internal func clearPendingKeyframeRequestForTest() {
+        stateLock.withLock { forceNextKeyframe = false }
+    }
+
     /// Returns whether the pipeline currently holds an active `SCStream` + `VTCompressionSession`
     /// matching the requested display target, resolution, and codec.
     public func isActivelyCapturing(
@@ -247,6 +331,32 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 && self.width == width
                 && self.height == height
                 && self.codec == codec
+        }
+    }
+
+    /// Returns true if an identical effective capture configuration is already active or starting.
+    public func hasActiveOrPendingCapture(
+        displayID: CGDirectDisplayID,
+        width: UInt16,
+        height: UInt16,
+        codec: VelaVideoCodec,
+        targetFps: Int,
+        colorMode: VelaVideoColorMode,
+        hideCursor: Bool
+    ) -> Bool {
+        let clampedFps = max(30, min(120, targetFps))
+        let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
+        let sig = CaptureConfigSignature(
+            displayID: displayID,
+            width: width,
+            height: height,
+            codec: codec,
+            targetFps: clampedFps,
+            colorMode: requestedMode,
+            hideCursor: hideCursor
+        )
+        return stateLock.withLock {
+            pendingOrActiveConfig == sig
         }
     }
 
@@ -334,9 +444,9 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     /// Stops any currently installed `SCStream` and invalidates the active `VTCompressionSession`
-    /// without advancing `lifecycleGeneration`. Called strictly inside serialized lifecycle tasks.
+    /// without advancing `lifecycleGeneration` or clobbering the caller's latest desired `warmPaused` state.
+    /// Called strictly inside serialized lifecycle tasks.
     private func stopActiveResources() async {
-        setWarmPaused(false)
         let oldStream: SCStream? = stateLock.withLock {
             let s = stream
             stream = nil
@@ -389,17 +499,33 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
 
                 await self.stopActiveResources()
-                guard self.isGenerationCurrent(myGen) else {
+                guard self.isGenerationCurrent(myGen), !self.isWarmPaused else {
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
 
                 guard let resource = try await prepare(myGen, { [weak self] in
-                    self?.isGenerationCurrent(myGen) ?? false
+                    guard let self else { return false }
+                    return self.isGenerationCurrent(myGen) && !self.isWarmPaused
                 }) else {
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
-                guard self.isGenerationCurrent(myGen) else {
+                guard self.isGenerationCurrent(myGen), !self.isWarmPaused else {
                     await cleanup(resource)
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     return false
                 }
 
@@ -408,6 +534,11 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                     try await startResource(resource)
                 } catch {
                     await cleanup(resource)
+                    self.stateLock.withLock {
+                        if self.lifecycleGeneration == myGen {
+                            self.pendingOrActiveConfig = nil
+                        }
+                    }
                     throw error
                 }
 
@@ -438,7 +569,18 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     ) -> Task<Bool, Error> {
         let clampedFps = max(30, min(120, targetFps))
         let requestedMode: VelaVideoColorMode = (codec == .hevc && colorMode != .auto) ? colorMode : .sdr8Bit420
-        setWarmPaused(false)
+        let startSig = CaptureConfigSignature(
+            displayID: displayID,
+            width: width,
+            height: height,
+            codec: codec,
+            targetFps: clampedFps,
+            colorMode: requestedMode,
+            hideCursor: hideCursor
+        )
+        stateLock.withLock {
+            pendingOrActiveConfig = startSig
+        }
 
         struct PreparedCapture: @unchecked Sendable {
             let stream: SCStream
@@ -471,12 +613,13 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
 
                 let stillCurrent: Bool = self.stateLock.withLock {
-                    guard self.lifecycleGeneration == myGen else { return false }
+                    guard self.lifecycleGeneration == myGen, !self.isWarmPaused else { return false }
                     self.codec = codec
                     self.width = width
                     self.height = height
-                    self.bitrateKbps = Self.initialBitrateKbps
-                    self.targetFps = clampedFps
+                    let resolvedAbr = self.resolvedStartupAbrTargetLocked(requestedFps: clampedFps)
+                    self.bitrateKbps = resolvedAbr.bitrateKbps
+                    self.targetFps = resolvedAbr.targetFps
                     self.hideCursorStorage = hideCursor
                     self.gopId &+= 1
                     self.frameId = 0
@@ -573,6 +716,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         setWarmPaused(false)
         return stateLock.withLock {
             lifecycleGeneration &+= 1
+            pendingOrActiveConfig = nil
             let prevTask = lifecycleTailTask
             let runner = Task<Void, Never> { [weak self] in
                 await prevTask?.value
@@ -597,15 +741,15 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
     public func updateBitrate(kbps: UInt32, fps: UInt8) -> Bool {
         let clampedFps = Int(max(15, min(120, fps)))
         stateLock.lock()
-        let effectiveMaxKbps = max(
-            explicitMaxBitrateKbps,
-            clampedFps > 60 ? Self.maxHighRefreshBitrateKbps : Self.maxBitrateKbps
-        )
+        // Honor ABR-provided bitrates up to `maxHighRefreshBitrateKbps` (50 Mbps) even at <=60Hz
+        // so ultra-low-RTT USB 45 Mbps ABR boosts from `vela-ffi` are never clamped away.
+        let effectiveMaxKbps = max(explicitMaxBitrateKbps, Self.maxHighRefreshBitrateKbps)
         let clampedKbps = Self.clampBitrateKbps(kbps, maxKbps: effectiveMaxKbps)
         let bitrateChanged = (clampedKbps != self.bitrateKbps)
         let fpsChanged = (clampedFps != self.targetFps)
         self.bitrateKbps = clampedKbps
         self.targetFps = clampedFps
+        self.cachedAbrTarget = (kbps: clampedKbps, fps: clampedFps)
         let session = self.compressionSession
         stateLock.unlock()
 
@@ -1241,7 +1385,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
         return indexedResults.map { $0.1 }
     }
 
-    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
+    internal func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, sourceFrameRefcon: UnsafeMutableRawPointer?) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
         else { return }
@@ -1330,19 +1474,31 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             offset += nalLen
         }
 
-        // Make an independent byte snapshot before unlocking so `reusableAnnexB` keeps unique CoW
-        // ownership and cannot race with concurrent VT callbacks or consumers reading `payload`.
-        let payload: Data
-        if reusableAnnexB.isEmpty {
-            payload = Data()
-        } else {
-            payload = reusableAnnexB.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return Data() }
-                return Data(bytes: base, count: raw.count)
+        let payloadCount = reusableAnnexB.count
+        if let onVideoBorrowed = callbacks.onVideoBorrowed {
+            // Zero-copy hot path: pass the reusable Annex-B buffer pointer directly into
+            // `vela_server_send_video` under `annexBLock`, eliminating the per-frame `Data(bytes:count:)` copy.
+            reusableAnnexB.withUnsafeBytes { raw in
+                let typed = raw.bindMemory(to: UInt8.self)
+                onVideoBorrowed(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, typed)
             }
+            annexBLock.unlock()
+        } else if let onVideo = callbacks.onVideo {
+            // Compatibility path for legacy `Data`-based test callbacks.
+            let payload: Data
+            if reusableAnnexB.isEmpty {
+                payload = Data()
+            } else {
+                payload = reusableAnnexB.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return Data() }
+                    return Data(bytes: base, count: raw.count)
+                }
+            }
+            annexBLock.unlock()
+            onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
+        } else {
+            annexBLock.unlock()
         }
-        let payloadCount = payload.count
-        annexBLock.unlock()
 
         if let telemetry, telemetry.isEnabled, let refcon = sourceFrameRefcon {
             let nowUs = DispatchTime.now().uptimeNanoseconds / 1_000
@@ -1351,7 +1507,6 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
             telemetry.recordEncode(durationUs: durationUs, byteCount: payloadCount)
         }
 
-        callbacks.onVideo(curGop, curFrame, ptsUs, curW, curH, curCodec, flags, payload)
         if shouldLogFirstKeyframe {
             print("[vela-capture] First keyframe sent gop=\(curGop) frame=\(curFrame) \(curW)x\(curH) codec=\(curCodec.rawValue) mode=\(curColorMode.rawValue) bytes=\(payloadCount)")
         }
@@ -1363,6 +1518,7 @@ public final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, 
                 self.stream = nil
                 self.activeFilter = nil
                 self.activeDisplayID = kCGNullDirectDisplay
+                self.pendingOrActiveConfig = nil
             }
         }
         print("[vela-capture] SCStream stopped with error: \(error)")

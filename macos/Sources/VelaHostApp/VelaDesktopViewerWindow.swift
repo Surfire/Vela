@@ -73,6 +73,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     let bonjourBrowser = VelaBonjourBrowser()
 
     private let sessionPool = VelaViewerSessionPool()
+    private let inputLifecycleCoordinator: VelaViewerInputLifecycleCoordinator
     private let videoPipeline: VelaViewerVideoPipeline
     private let audioPlayer = VelaViewerAudioPlayer()
     private let cursorCache = VelaRemoteCursorCache()
@@ -117,6 +118,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         localHostFingerprint: String = ""
     ) {
         self.hostsStore = hostsStore
+        self.inputLifecycleCoordinator = VelaViewerInputLifecycleCoordinator(
+            pool: sessionPool,
+            heldInputs: canvasView.heldInputs
+        )
         self.videoPipeline = VelaViewerVideoPipeline(hdrDisplayLayer: canvasView.hdrDisplayLayer)
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -203,6 +208,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         canvasView.onKeyEvent = { [weak self] keycode, mods, down in
             guard let data = ProtocolCodec.keyInput(macKeycode: keycode, modifiers: mods, down: down) else { return }
             _ = self?.activeBridge?.sendControlJSON(data)
+        }
+        canvasView.onResignFirstResponderFlush = { [weak self] in
+            self?.flushHeldInputsForFocusLoss()
         }
         canvasView.onTopEdgeHoverChanged = { [weak self] hovered in
             self?.handleFullScreenEdgeHover(hovered)
@@ -383,7 +391,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             return
         }
 
-        let openRes = sessionPool.openSlot(for: host)
+        let openRes = inputLifecycleCoordinator.openSlot(for: host) { [weak self] outgoingId, release in
+            self?.sendReleasedInput(release, toSlotId: outgoingId)
+        }
         if openRes.atCapacity {
             statusText = "最多同时连接 \(VelaViewerSessionPool.maxConcurrentHosts) 台主机，请先断开其中一台"
             return
@@ -395,7 +405,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             return
         }
 
-        // Pause outgoing slot cleanly before resetting shared decoder/canvas for incoming slot.
+        // Pause outgoing slot cleanly before resetting shared decoder/canvas/audio for incoming slot.
         executeSlotCommands(openRes.commands)
         resetSharedDecoderAndCanvas(removingDisplayedImage: true)
 
@@ -444,6 +454,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         slotRoutes[initialSlotId] = route
         bridges[initialSlotId] = bridge
         syncPublishedFromPool()
+        applyLocalAudioPlayerState()
 
         let localHostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let clientId = "macos-\(localHostName)"
@@ -501,10 +512,32 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         }
     }
 
+    func flushHeldInputsForFocusLoss() {
+        inputLifecycleCoordinator.flushActiveSlotForFocusLoss { [weak self] slotId, release in
+            self?.sendReleasedInput(release, toSlotId: slotId)
+        }
+    }
+
+    private func sendReleasedInput(_ release: VelaViewerReleasedInput, toSlotId slotId: String) {
+        guard let bridge = bridges[slotId] else { return }
+        switch release.kind {
+        case let .mouseUp(xNorm, yNorm, button):
+            if let data = ProtocolCodec.pointerButton(xNorm: xNorm, yNorm: yNorm, button: button, down: false) {
+                _ = bridge.sendControlJSON(data)
+            }
+        case let .keyUp(keycode, modifiers):
+            if let data = ProtocolCodec.keyInput(macKeycode: keycode, modifiers: modifiers, down: false) {
+                _ = bridge.sendControlJSON(data)
+            }
+        }
+    }
+
     func switchToSlot(_ targetSlotId: String) {
-        let res = sessionPool.switchToSlot(targetSlotId)
-        guard res.switched else { return }
-        activateSwitchedSlot(incomingId: targetSlotId, commands: res.commands)
+        let outcome = inputLifecycleCoordinator.switchToSlot(targetSlotId) { [weak self] outgoingId, release in
+            self?.sendReleasedInput(release, toSlotId: outgoingId)
+        }
+        guard outcome.result.switched else { return }
+        activateSwitchedSlot(incomingId: targetSlotId, commands: outcome.result.commands)
     }
 
     @discardableResult
@@ -519,13 +552,18 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     @discardableResult
     func cycleSlot(forward: Bool) -> Bool {
         guard connectedSlots.count > 1 else { return false }
-        let res = sessionPool.cycleSlot(forward: forward)
-        guard res.switched, let nextId = sessionPool.activeSlotId else { return false }
-        activateSwitchedSlot(incomingId: nextId, commands: res.commands)
+        let outcome = inputLifecycleCoordinator.cycleSlot(forward: forward) { [weak self] outgoingId, release in
+            self?.sendReleasedInput(release, toSlotId: outgoingId)
+        }
+        guard outcome.result.switched, let nextId = outcome.incomingSlotId else { return false }
+        activateSwitchedSlot(incomingId: nextId, commands: outcome.result.commands)
         return true
     }
 
     func disconnectSlot(_ slotId: String) {
+        inputLifecycleCoordinator.prepareDisconnectSlot(slotId) { [weak self] outgoingId, release in
+            self?.sendReleasedInput(release, toSlotId: outgoingId)
+        }
         slotRoutes.removeValue(forKey: slotId)?.invalidate()
         if let bridge = bridges.removeValue(forKey: slotId) {
             if let bye = ProtocolCodec.disconnectJSON() {
@@ -545,6 +583,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
     }
 
     func disconnect() {
+        inputLifecycleCoordinator.prepareDisconnectAll { [weak self] outgoingId, release in
+            self?.sendReleasedInput(release, toSlotId: outgoingId)
+        }
         stopSessionSidecars()
         for (_, route) in slotRoutes {
             route.invalidate()
@@ -576,6 +617,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         executeSlotCommands(commands)
         syncPublishedFromPool()
         applyLocalAudioPlayerState()
+        if sessionPool.shouldApplyAdaptiveResize(for: incomingId) {
+            applyCurrentDisplayTargetToRemote(force: false)
+        }
         canvasView.window?.makeFirstResponder(canvasView)
     }
 
@@ -589,6 +633,9 @@ final class VelaDesktopViewerViewModel: ObservableObject {
         executeSlotCommands(rem.commands)
         syncPublishedFromPool()
         applyLocalAudioPlayerState()
+        if let nextId = rem.nextActiveSlotId, sessionPool.shouldApplyAdaptiveResize(for: nextId) {
+            applyCurrentDisplayTargetToRemote(force: false)
+        }
         if let failureBanner {
             statusText = failureBanner
         }
@@ -597,6 +644,7 @@ final class VelaDesktopViewerViewModel: ObservableObject {
 
     private func resetSharedDecoderAndCanvas(removingDisplayedImage: Bool) {
         videoPipeline.reset(removingDisplayedImage: removingDisplayedImage)
+        audioPlayer.resetStream()
         cursorCache.reset()
         lastCursorShapeLock.withLock { $0 = (0, true) }
         canvasView.isRemoteConnected = false
@@ -1131,8 +1179,10 @@ final class VelaDesktopViewerViewModel: ObservableObject {
             }
 
         case let .clipboardImage(mime, dataBase64, contentHash):
-            if isActive && clipboardSyncEnabled {
-                clipboardSync?.handleIncomingImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
+            if isActive && clipboardSyncEnabled, let sync = clipboardSync {
+                DispatchQueue.global(qos: .utility).async {
+                    sync.handleIncomingImage(mime: mime, dataBase64: dataBase64, contentHash: contentHash)
+                }
             }
 
         case let .focusRequiredNotice(reason, xNorm, yNorm):
@@ -2490,6 +2540,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
     private var window: NSWindow?
     private var viewModel: VelaDesktopViewerViewModel?
     private var didInstallMenuBar = false
+    private var appResignActiveObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
@@ -2538,9 +2589,34 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
         win.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
         self.window = win
+        installAppResignActiveObserver()
+    }
+
+    private func installAppResignActiveObserver() {
+        removeAppResignActiveObserver()
+        appResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.viewModel?.flushHeldInputsForFocusLoss()
+            }
+        }
+    }
+
+    private func removeAppResignActiveObserver() {
+        if let obs = appResignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appResignActiveObserver = nil
+        }
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidResignKey(_ notification: Notification) {
+        viewModel?.flushHeldInputsForFocusLoss()
+    }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         viewModel?.updateFullScreenState(true)
@@ -2558,6 +2634,7 @@ final class VelaDesktopViewerWindowController: NSObject, NSWindowDelegate, NSMen
     }
 
     func windowWillClose(_ notification: Notification) {
+        removeAppResignActiveObserver()
         viewModel?.shutdown()
         viewModel = nil
         window = nil
