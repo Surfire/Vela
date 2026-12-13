@@ -230,6 +230,8 @@ pub trait HostPlatform: Send + Sync + 'static {
         );
     }
     fn inject_fast_input(&self, pkt: &FastInputPacket);
+    /// Releases all held remote keyboard keys, mouse buttons, synthetic pen contact/range, and
+    /// zeroes all connected virtual gamepad slots to neutral without unplugging them.
     fn release_all_keys(&self) {}
     /// Switches between Mac/Android adaptive chord translation (`false`) and native Windows
     /// keyboard passthrough (`true`, used when a Windows Desktop Viewer connects).
@@ -1909,8 +1911,9 @@ async fn handle_session_with_options(
                                 let was_locked = last_lock.locked;
                                 last_lock = snap.clone();
                                 if snap.locked && !was_locked {
-                                    // Immediately release held remote keys, mouse buttons, and
-                                    // synthetic pen contact/range on Win+L lock transitions.
+                                    // Immediately release held remote keys, mouse buttons,
+                                    // synthetic pen contact/range, and active virtual gamepad
+                                    // state on Win+L lock transitions.
                                     plat_l.release_all_keys();
                                 }
                                 if sess_l
@@ -4056,6 +4059,7 @@ mod tests {
         }
         fn release_all_keys(&self) {
             self.release_all_keys_count.fetch_add(1, Ordering::SeqCst);
+            self.gamepad_manager.reset_all_neutral();
         }
         fn check_focus_click(&self, force_borrow: bool) -> FocusDecision {
             if !force_borrow && self.require_borrow.load(Ordering::SeqCst) {
@@ -8049,6 +8053,217 @@ mod tests {
                 message: VIGEMBUS_MISSING_MESSAGE.into(),
             }
         );
+
+        client
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn win_l_lock_transition_zeroes_active_gamepads_without_unplugging() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::with_gamepad_driver(true));
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+
+        let server_ref = Arc::clone(&server);
+        let plat_ref = Arc::clone(&platform);
+        let srv_task = tokio::spawn(async move {
+            let sess = Arc::new(server_ref.accept().await.expect("accept"));
+            handle_session(sess, plat_ref, status_tx).await.unwrap();
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect");
+        client
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "GamepadLockClient".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                orientation: Orientation::Landscape,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let _ = client.recv_control().await.unwrap();
+        }
+
+        // Wait deterministically for handle_session to start lock monitor.
+        let lock_tx = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(tx) = platform.lock_tx.lock().unwrap().clone() {
+                    break tx;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for handle_session to start lock monitor"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+        // 1. Attach slot 0 (Xbox360) and slot 1 (DualShock4) and hold active buttons/sticks.
+        client
+            .send_control(&ControlMessage::GamepadConnect {
+                slot: 0,
+                kind: GamepadKind::Xbox360,
+                name: "Xbox Wireless".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::GamepadStatus {
+                slot: 0,
+                connected: true,
+                ..
+            }
+        ));
+        client
+            .send_control(&ControlMessage::GamepadConnect {
+                slot: 1,
+                kind: GamepadKind::DualShock4,
+                name: "DualSense".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::GamepadStatus {
+                slot: 1,
+                connected: true,
+                ..
+            }
+        ));
+
+        let held_0 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            lx: 1.0,
+            ly: -0.5,
+            rx: 0.0,
+            ry: 0.5,
+            lt: 200,
+            rt: 255,
+        };
+        let held_1 = GamepadState {
+            slot: 1,
+            buttons: GAMEPAD_BTN_TOUCHPAD,
+            lx: -1.0,
+            ly: 1.0,
+            rx: 0.25,
+            ry: -0.25,
+            lt: 100,
+            rt: 180,
+        };
+        client
+            .send_fast_input(held_0.to_fast_packet(true))
+            .await
+            .unwrap();
+        client
+            .send_fast_input(held_1.to_fast_packet(true))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while platform.gamepad_backend.applied_states().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(platform.gamepad_backend.applied_states().len(), 2);
+
+        // 2. Simulate Win+L transition -> MUST zero both connected gamepads WITHOUT unplugging!
+        lock_tx
+            .send(LockStateSnapshot {
+                locked: true,
+                secure_desktop: true,
+                desktop_name: "Winlogon".into(),
+                service_unlock_available: false,
+                suggested_username: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState { locked: true, .. }
+        ));
+        assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 1);
+
+        let applied_after_lock = platform.gamepad_backend.applied_states();
+        assert_eq!(applied_after_lock.len(), 4);
+        assert_eq!(
+            applied_after_lock[2],
+            GamepadState {
+                slot: 0,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            applied_after_lock[3],
+            GamepadState {
+                slot: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            platform.gamepad_backend.connected_slots(),
+            vec![(0, GamepadKind::Xbox360), (1, GamepadKind::DualShock4)]
+        );
+        assert!(platform.gamepad_backend.zeroed_disconnects().is_empty());
+
+        // 3. Gamepad packets sent while locked remain blocked by FastInputStylusGate.
+        client
+            .send_fast_input(held_0.to_fast_packet(true))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1234 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::Pong { ts_us: 1234, .. }
+        ));
+        assert_eq!(platform.gamepad_backend.applied_states().len(), 4);
+
+        // 4. After unlock, still-attached virtual controllers resume receiving input seamlessly.
+        lock_tx
+            .send(LockStateSnapshot {
+                locked: false,
+                secure_desktop: false,
+                desktop_name: "Default".into(),
+                service_unlock_available: false,
+                suggested_username: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv_control().await.unwrap(),
+            ControlMessage::ScreenLockState { locked: false, .. }
+        ));
+        let resumed = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH,
+            ..Default::default()
+        };
+        client
+            .send_fast_input(resumed.to_fast_packet(true))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while platform.gamepad_backend.applied_states().len() < 5 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(platform.gamepad_backend.applied_states()[4], resumed);
 
         client
             .send_control(&ControlMessage::Disconnect)

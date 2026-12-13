@@ -366,8 +366,12 @@ pub fn to_ds4_report(state: &GamepadState) -> Ds4MappedReport {
 /// Rate limiter and deduplicator for virtual gamepad motor vibration updates.
 ///
 /// Safety guarantees:
-/// - Zero stop (`large_motor == 0 && small_motor == 0`) ALWAYS passes through immediately
-///   (never throttled or deduped) with `duration_ms = 0`, preventing stuck vibration on Android.
+/// - The first transition from active vibration (`large_motor > 0 || small_motor > 0`) to zero
+///   stop (`0, 0`) ALWAYS passes through immediately (0ms latency, never throttled) with
+///   `duration_ms = 0`, preventing stuck vibration on Android.
+/// - Initial idle `(0, 0)` notifications (before any non-zero vibration occurred) and consecutive
+///   redundant `(0, 0)` notifications are suppressed so idle 60–120Hz `XInputSetState(0, 0)`
+///   polling never floods Stream 0 or `Vibrator.cancel()`.
 /// - Identical non-zero `(large, small)` updates within `200ms` are deduplicated, then re-emitted
 ///   at `>= 200ms` as keepalives for `300ms` vibration pulses.
 /// - Distinct non-zero updates are throttled to max 30Hz (`>= 33ms` interval).
@@ -406,6 +410,10 @@ impl RumbleThrottle {
         now: Instant,
     ) -> Option<GamepadRumbleEvent> {
         if large_motor == 0 && small_motor == 0 {
+            if matches!(self.last_motors, None | Some((0, 0))) {
+                self.last_motors = Some((0, 0));
+                return None;
+            }
             self.last_emitted_at = Some(now);
             self.last_motors = Some((0, 0));
             return Some(GamepadRumbleEvent {
@@ -551,6 +559,29 @@ impl GamepadManager {
 
     pub fn update_state(&self, state: &GamepadState) {
         self.backend.update_state(state);
+    }
+
+    /// Sends a neutral zeroed report to every currently connected virtual gamepad slot without
+    /// unplugging them (e.g. on `Win+L` lock transitions / `release_all_keys()` so held buttons,
+    /// triggers, or thumbsticks never remain stuck across lock/unlock).
+    pub fn reset_all_neutral(&self) {
+        let connected_slots: Vec<u8> = self
+            .active_slots
+            .lock()
+            .map(|slots| slots.keys().copied().collect())
+            .unwrap_or_default();
+        for slot in connected_slots {
+            self.backend.update_state(&GamepadState {
+                slot,
+                buttons: 0,
+                lx: 0.0,
+                ly: 0.0,
+                rx: 0.0,
+                ry: 0.0,
+                lt: 0,
+                rt: 0,
+            });
+        }
     }
 
     pub fn disconnect_all(&self) {
@@ -1453,5 +1484,145 @@ mod tests {
             sim.zeroed_disconnects(),
             vec![(0, GamepadKind::Xbox360), (0, GamepadKind::DualShock4)]
         );
+    }
+
+    #[test]
+    fn rumble_throttle_suppresses_initial_and_consecutive_idle_zero_stops() {
+        let mut throttle = RumbleThrottle::new();
+        let t0 = Instant::now();
+
+        // 1. Initial idle `(0, 0)` notifications before any vibration (e.g. 60Hz idle polling)
+        //    must be suppressed so Stream 0 is never flooded.
+        for i in 0..60u64 {
+            assert_eq!(
+                throttle.filter(0, 0, 0, t0 + Duration::from_millis(i * 16)),
+                None,
+                "initial idle zero sample {i} must be suppressed"
+            );
+        }
+
+        // 2. First non-zero pulse right after suppressed idle zeros emits immediately (not
+        //    artificially delayed by the 33ms rate limit).
+        let t_on = t0 + Duration::from_millis(60 * 16 + 2);
+        assert_eq!(
+            throttle.filter(0, 180, 90, t_on),
+            Some(GamepadRumbleEvent {
+                slot: 0,
+                large_motor: 180,
+                small_motor: 90,
+                duration_ms: 300,
+            })
+        );
+
+        // 3. First non-zero -> `(0, 0)` transition passes immediately (1ms latency) with duration 0.
+        let t_off = t_on + Duration::from_millis(1);
+        assert_eq!(
+            throttle.filter(0, 0, 0, t_off),
+            Some(GamepadRumbleEvent {
+                slot: 0,
+                large_motor: 0,
+                small_motor: 0,
+                duration_ms: 0,
+            })
+        );
+
+        // 4. Subsequent consecutive `(0, 0)` samples at 60Hz across 2 full seconds (well beyond
+        //    the 200ms dedup window) are ALL suppressed.
+        for i in 1..=120u64 {
+            assert_eq!(
+                throttle.filter(0, 0, 0, t_off + Duration::from_millis(i * 16)),
+                None,
+                "consecutive idle zero sample {i} after stop must be suppressed"
+            );
+        }
+
+        // 5. A new non-zero pulse followed by `(0, 0)` emits the stop once immediately again.
+        let t_on2 = t_off + Duration::from_millis(2_000);
+        assert!(throttle.filter(0, 0, 200, t_on2).is_some());
+        assert_eq!(
+            throttle.filter(0, 0, 0, t_on2 + Duration::from_millis(2)),
+            Some(GamepadRumbleEvent {
+                slot: 0,
+                large_motor: 0,
+                small_motor: 0,
+                duration_ms: 0,
+            })
+        );
+        assert_eq!(
+            throttle.filter(0, 0, 0, t_on2 + Duration::from_millis(18)),
+            None
+        );
+    }
+
+    #[test]
+    fn gamepad_manager_reset_all_neutral_zeroes_connected_slots_without_unplugging() {
+        let sim = Arc::new(SimulatedGamepadBackend::new(true));
+        let mgr = GamepadManager::with_backend(Arc::clone(&sim) as Arc<dyn GamepadBackend>);
+        let (tx, _rx) = mpsc::channel(8);
+
+        assert!(
+            mgr.connect_slot(0, GamepadKind::Xbox360, "Xbox Pad".into(), tx.clone())
+                .connected
+        );
+        assert!(
+            mgr.connect_slot(2, GamepadKind::DualShock4, "DualSense".into(), tx)
+                .connected
+        );
+
+        let held_0 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_SOUTH | GAMEPAD_BTN_RIGHT_SHOULDER,
+            lx: 0.75,
+            ly: -0.5,
+            rx: -1.0,
+            ry: 1.0,
+            lt: 180,
+            rt: 255,
+        };
+        let held_2 = GamepadState {
+            slot: 2,
+            buttons: GAMEPAD_BTN_WEST | GAMEPAD_BTN_TOUCHPAD,
+            lx: -0.25,
+            ly: 1.0,
+            rx: 0.5,
+            ry: -0.5,
+            lt: 255,
+            rt: 64,
+        };
+        mgr.update_state(&held_0);
+        mgr.update_state(&held_2);
+        assert_eq!(sim.applied_states(), vec![held_0, held_2]);
+
+        // Zero all connected slots without detaching/unplugging them.
+        mgr.reset_all_neutral();
+
+        let neutral_0 = GamepadState {
+            slot: 0,
+            ..Default::default()
+        };
+        let neutral_2 = GamepadState {
+            slot: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            sim.applied_states(),
+            vec![held_0, held_2, neutral_0, neutral_2]
+        );
+        assert_eq!(
+            sim.connected_slots(),
+            vec![(0, GamepadKind::Xbox360), (2, GamepadKind::DualShock4)]
+        );
+        assert_eq!(mgr.active_gamepads().len(), 2);
+        assert!(sim.zeroed_disconnects().is_empty());
+        assert_eq!(sim.disconnect_all_calls(), 0);
+
+        // Slots remain usable after neutral reset without re-attaching.
+        let resumed_0 = GamepadState {
+            slot: 0,
+            buttons: GAMEPAD_BTN_NORTH,
+            ..Default::default()
+        };
+        mgr.update_state(&resumed_0);
+        assert_eq!(sim.applied_states().last(), Some(&resumed_0));
     }
 }

@@ -639,6 +639,7 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn release_all_keys(&self) {
         self.input_worker.release_all_keys();
+        self.gamepad_manager.reset_all_neutral();
     }
 
     fn set_windows_native_keys(&self, enabled: bool) {
