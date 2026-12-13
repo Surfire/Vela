@@ -20,7 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -55,11 +55,13 @@ pub const VELA_CLIENT_EVENT_AUDIO_FRAME: u32 = 6;
 pub const VELA_CLIENT_EVENT_CURSOR_UPDATE: u32 = 7;
 pub const VELA_CLIENT_EVENT_BINARY_ASSET: u32 = 8;
 
-pub type VelaHostEventCallback =
+pub type VelaHostEventCallbackFn =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
+pub type VelaHostEventCallback = Option<VelaHostEventCallbackFn>;
 
-pub type VelaClientEventCallback =
+pub type VelaClientEventCallbackFn =
     extern "C" fn(userdata: *mut c_void, event_kind: u32, data: *const u8, len: usize);
+pub type VelaClientEventCallback = Option<VelaClientEventCallbackFn>;
 
 /// Opaque C handle type. Actual values are sequential non-zero IDs stored in `SERVER_HANDLES`,
 /// NEVER dereferenced as raw pointers.
@@ -92,18 +94,26 @@ fn copy_c_string(src: &str, out_buf: *mut c_char, out_len: usize) -> usize {
     n
 }
 
-/// Wrapper around `tokio::runtime::Runtime` that shuts down cleanly with a bounded timeout on
-/// normal threads (ensuring in-flight tasks/callbacks finish before `stop`/`disconnect` returns),
-/// falling back to `shutdown_background()` only if invoked re-entrantly from inside a Tokio worker.
-pub(crate) struct SafeRuntime(RwLock<Option<Runtime>>);
+/// Wrapper around `tokio::runtime::Runtime` that shuts down deterministically with a bounded
+/// timeout whenever invoked from a non-Tokio thread or a *different* Tokio runtime (via a short
+/// helper OS thread), falling back to `shutdown_background()` ONLY when invoked re-entrantly from
+/// one of its own worker threads.
+pub(crate) struct SafeRuntime {
+    rt: RwLock<Option<Runtime>>,
+    rt_id: tokio::runtime::Id,
+}
 
 impl SafeRuntime {
     pub(crate) fn new(rt: Runtime) -> Self {
-        Self(RwLock::new(Some(rt)))
+        let rt_id = rt.handle().id();
+        Self {
+            rt: RwLock::new(Some(rt)),
+            rt_id,
+        }
     }
 
     pub(crate) fn handle(&self) -> Option<tokio::runtime::Handle> {
-        self.0
+        self.rt
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -111,12 +121,41 @@ impl SafeRuntime {
     }
 
     pub(crate) fn shutdown(&self) {
-        let rt = self.0.write().unwrap_or_else(|e| e.into_inner()).take();
+        let rt = self.rt.write().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(rt) = rt {
-            if tokio::runtime::Handle::try_current().is_err() {
-                rt.shutdown_timeout(Duration::from_millis(250));
-            } else {
-                rt.shutdown_background();
+            match tokio::runtime::Handle::try_current() {
+                Err(_) => {
+                    rt.shutdown_timeout(Duration::from_millis(250));
+                }
+                Ok(curr) if curr.id() == self.rt_id => {
+                    rt.shutdown_background();
+                }
+                Ok(_) => {
+                    // Called from a different Tokio runtime: offload `shutdown_timeout` to a
+                    // brief helper OS thread so we wait deterministically without triggering
+                    // Tokio's nested-runtime drop panic.
+                    let slot = Arc::new(Mutex::new(Some(rt)));
+                    let slot_bg = slot.clone();
+                    match std::thread::Builder::new()
+                        .name("vela-rt-shutdown".into())
+                        .spawn(move || {
+                            if let Some(rt) =
+                                slot_bg.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                rt.shutdown_timeout(Duration::from_millis(250));
+                            }
+                        }) {
+                        Ok(jh) => {
+                            let _ = jh.join();
+                        }
+                        Err(_) => {
+                            if let Some(rt) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                rt.shutdown_background();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -128,29 +167,166 @@ impl Drop for SafeRuntime {
     }
 }
 
+thread_local! {
+    static CALLBACK_BARRIER_DEPTHS: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Unified, deadlock-free callback drain barrier shared by C-ABI (`lib.rs`) and Android JNI
+/// (`android_jni.rs`).
+///
+/// Guarantees:
+/// - Once `mark_stopped()` returns, no new callback invocation can begin.
+/// - `drain()` blocks deterministically until every sibling thread currently executing a callback
+///   on this barrier has exited, even when called from a Tokio worker thread or re-entrantly from
+///   inside a callback on this barrier (tracked via thread-local depth keyed by barrier address).
+/// - Panics unwinding out of a callback still release the active count and wake `drain()`.
+pub(crate) struct CallbackBarrier {
+    stopped: AtomicBool,
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl CallbackBarrier {
+    pub(crate) fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn key(&self) -> usize {
+        (self as *const Self) as usize
+    }
+
+    #[inline]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Marks the barrier stopped so no future `run()` invocation can start.
+    /// Synchronizes through `self.active` so every concurrent `run()` strictly orders either
+    /// before (counted in `active` and awaited by `drain()`) or after (rejected immediately).
+    pub(crate) fn mark_stopped(&self) {
+        let _guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    fn inc_thread_depth(key: usize) {
+        let _ = CALLBACK_BARRIER_DEPTHS.try_with(|cell| {
+            let mut depths = cell.borrow_mut();
+            if let Some((_, count)) = depths.iter_mut().find(|(k, _)| *k == key) {
+                *count += 1;
+            } else {
+                depths.push((key, 1));
+            }
+        });
+    }
+
+    fn dec_thread_depth(key: usize) {
+        let _ = CALLBACK_BARRIER_DEPTHS.try_with(|cell| {
+            let mut depths = cell.borrow_mut();
+            if let Some(pos) = depths.iter().position(|(k, _)| *k == key) {
+                if depths[pos].1 > 1 {
+                    depths[pos].1 -= 1;
+                } else {
+                    depths.swap_remove(pos);
+                }
+            }
+        });
+    }
+
+    fn current_thread_depth(key: usize) -> usize {
+        CALLBACK_BARRIER_DEPTHS
+            .try_with(|cell| {
+                cell.borrow()
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(0, |(_, count)| *count)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Executes `f` while counted in `active`, or returns `false` without invoking `f` once stopped.
+    pub(crate) fn run<F: FnOnce()>(&self, f: F) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let key = self.key();
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            *active += 1;
+        }
+        Self::inc_thread_depth(key);
+        let _guard = CallbackBarrierGuard { barrier: self, key };
+        f();
+        true
+    }
+
+    /// Marks the barrier stopped (if not already) and waits until all sibling threads have exited
+    /// their callbacks (`active <= current_thread_depth`), draining all sibling callback threads
+    /// deterministically without self-deadlock even on re-entrant teardown.
+    pub(crate) fn drain(&self) {
+        let key = self.key();
+        let self_depth = Self::current_thread_depth(key);
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(true, Ordering::Release);
+        while *active > self_depth {
+            active = self.cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn current_thread_depth_for_test(&self) -> usize {
+        Self::current_thread_depth(self.key())
+    }
+}
+
+struct CallbackBarrierGuard<'a> {
+    barrier: &'a CallbackBarrier,
+    key: usize,
+}
+
+impl Drop for CallbackBarrierGuard<'_> {
+    fn drop(&mut self) {
+        CallbackBarrier::dec_thread_depth(self.key);
+        let mut active = self
+            .barrier
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.barrier.cvar.notify_all();
+    }
+}
+
 #[derive(Clone)]
 struct CallbackCtx {
-    cb: VelaHostEventCallback,
+    cb: VelaHostEventCallbackFn,
     userdata: usize, // store raw pointer as usize for Send+Sync across tokio tasks
-    stopped: Arc<AtomicBool>,
-    callback_gate: Arc<RwLock<()>>,
+    barrier: Arc<CallbackBarrier>,
 }
 
 impl CallbackCtx {
     fn emit(&self, kind: u32, bytes: &[u8]) {
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        let _read_guard = self.callback_gate.read().unwrap_or_else(|e| e.into_inner());
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        (self.cb)(
-            self.userdata as *mut c_void,
-            kind,
-            bytes.as_ptr(),
-            bytes.len(),
-        );
+        self.barrier.run(|| {
+            (self.cb)(
+                self.userdata as *mut c_void,
+                kind,
+                bytes.as_ptr(),
+                bytes.len(),
+            );
+        });
     }
 }
 
@@ -179,8 +355,7 @@ struct VelaServerInner {
     active_session: Arc<Mutex<Option<ActiveSessionSlot>>>,
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
-    stopped: Arc<AtomicBool>,
-    callback_gate: Arc<RwLock<()>>,
+    barrier: Arc<CallbackBarrier>,
     fingerprint: String,
     p2p_endpoint_id: Option<String>,
     port: u16,
@@ -270,6 +445,9 @@ pub unsafe extern "C" fn vela_server_start_ex(
     userdata: *mut c_void,
 ) -> *mut VelaServerHandle {
     ffi_guard(std::ptr::null_mut(), || {
+        let Some(callback_fn) = callback else {
+            return std::ptr::null_mut();
+        };
         if bind_addr.is_null() {
             return std::ptr::null_mut();
         }
@@ -331,13 +509,11 @@ pub unsafe extern "C" fn vela_server_start_ex(
         let active_session: Arc<Mutex<Option<ActiveSessionSlot>>> = Arc::new(Mutex::new(None));
         let download_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let download_dir_notify = Arc::new(Notify::new());
-        let stopped = Arc::new(AtomicBool::new(false));
-        let callback_gate = Arc::new(RwLock::new(()));
+        let barrier = Arc::new(CallbackBarrier::new());
         let cb = CallbackCtx {
-            cb: callback,
+            cb: callback_fn,
             userdata: userdata as usize,
-            stopped: stopped.clone(),
-            callback_gate: callback_gate.clone(),
+            barrier: barrier.clone(),
         };
 
         // Non-blocking accept loop: spawn each incoming handshake & mutual-auth check so an
@@ -358,6 +534,10 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     let Ok(session) = incoming.accept().await else {
                         return;
                     };
+                    if cb.barrier.is_stopped() {
+                        session.close();
+                        return;
+                    }
                     let session = Arc::new(session);
                     let remote = session.remote_label();
 
@@ -703,8 +883,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
             active_session,
             download_dir,
             download_dir_notify,
-            stopped,
-            callback_gate,
+            barrier,
             fingerprint,
             p2p_endpoint_id,
             port,
@@ -1387,7 +1566,7 @@ pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
         let Some(h) = remove_server_handle(handle) else {
             return;
         };
-        h.stopped.store(true, Ordering::Release);
+        h.barrier.mark_stopped();
         if let Some(slot) = h
             .active_session
             .lock()
@@ -1397,11 +1576,7 @@ pub unsafe extern "C" fn vela_server_stop(handle: *mut VelaServerHandle) {
             slot.session.close();
         }
         h.server.close();
-        // When invoked from a normal non-Tokio thread, wait for any in-flight `CallbackCtx::emit`
-        // call to exit before returning so the caller can immediately free `userdata` without UAF.
-        if tokio::runtime::Handle::try_current().is_err() {
-            let _drain = h.callback_gate.write().unwrap_or_else(|e| e.into_inner());
-        }
+        h.barrier.drain();
         h.rt.shutdown();
         drop(h);
     });
@@ -1491,8 +1666,7 @@ struct VelaClientInner {
     fast_input_tx: mpsc::Sender<FastInputPacket>,
     client_audio_tx: mpsc::Sender<(AudioFrameHeader, Bytes)>,
     asset_tx: mpsc::Sender<(AssetFrameHeader, Bytes)>,
-    stopped: Arc<AtomicBool>,
-    callback_gate: Arc<RwLock<()>>,
+    barrier: Arc<CallbackBarrier>,
 }
 
 static NEXT_CLIENT_C_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1568,6 +1742,9 @@ pub unsafe extern "C" fn vela_client_connect(
     userdata: *mut c_void,
 ) -> *mut VelaClientHandle {
     ffi_guard(std::ptr::null_mut(), || {
+        let Some(cb_fn) = cb else {
+            return std::ptr::null_mut();
+        };
         let mut candidates = Vec::new();
         if let Some(csv) = parse_optional_cstr(candidates_csv) {
             for part in csv.split(',') {
@@ -1594,13 +1771,11 @@ pub unsafe extern "C" fn vela_client_connect(
             return std::ptr::null_mut();
         };
 
-        let stopped = Arc::new(AtomicBool::new(false));
-        let callback_gate = Arc::new(RwLock::new(()));
+        let barrier = Arc::new(CallbackBarrier::new());
         let cb_ctx = CallbackCtx {
-            cb,
+            cb: cb_fn,
             userdata: userdata as usize,
-            stopped: stopped.clone(),
-            callback_gate: callback_gate.clone(),
+            barrier: barrier.clone(),
         };
 
         let timeout = if p2p_enabled {
@@ -1787,8 +1962,7 @@ pub unsafe extern "C" fn vela_client_connect(
             fast_input_tx,
             client_audio_tx,
             asset_tx,
-            stopped,
-            callback_gate,
+            barrier,
         }))
     })
 }
@@ -1805,11 +1979,9 @@ pub unsafe extern "C" fn vela_client_disconnect(handle: *mut VelaClientHandle) {
         let Some(h) = remove_client_c_handle(handle) else {
             return;
         };
-        h.stopped.store(true, Ordering::Release);
+        h.barrier.mark_stopped();
         h.session.close();
-        if tokio::runtime::Handle::try_current().is_err() {
-            let _drain = h.callback_gate.write().unwrap_or_else(|e| e.into_inner());
-        }
+        h.barrier.drain();
         h.rt.shutdown();
         drop(h);
     });
@@ -2072,8 +2244,14 @@ mod tests {
         let connected = Box::new(AtomicBool::new(false));
         let connected_ptr = &*connected as *const AtomicBool as *mut c_void;
         let bind = CString::new("127.0.0.1:0").unwrap();
-        let handle =
-            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), test_cb, connected_ptr) };
+        let handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(test_cb),
+                connected_ptr,
+            )
+        };
         assert!(!handle.is_null());
 
         let port = unsafe { vela_server_port(handle) };
@@ -2239,7 +2417,7 @@ mod tests {
                 cert_c.as_ptr(),
                 true,
                 std::ptr::null(),
-                capture_cb,
+                Some(capture_cb),
                 state_ptr,
             )
         };
@@ -2524,7 +2702,7 @@ mod tests {
         let state_ptr = &*state as *const V03State as *mut c_void;
         let bind = CString::new("127.0.0.1:0").unwrap();
         let handle =
-            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), v03_cb, state_ptr) };
+            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), Some(v03_cb), state_ptr) };
         assert!(!handle.is_null());
 
         let port = unsafe { vela_server_port(handle) };
@@ -2692,7 +2870,8 @@ mod tests {
         }
 
         let bind = CString::new("127.0.0.1:0").unwrap();
-        let handle = unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), auth_cb, ev_ptr) };
+        let handle =
+            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), Some(auth_cb), ev_ptr) };
         assert!(!handle.is_null());
         // Explicitly enable mutual auth enforcement via additive C-ABI
         assert!(unsafe { vela_server_set_auth_policy(handle, true) });
@@ -2814,7 +2993,7 @@ mod tests {
             vela_server_start(
                 bind.as_ptr(),
                 std::ptr::null(),
-                test_cb,
+                Some(test_cb),
                 std::ptr::null_mut(),
             )
         };
@@ -2880,8 +3059,14 @@ mod tests {
         let connected = Box::new(AtomicBool::new(false));
         let connected_ptr = &*connected as *const AtomicBool as *mut c_void;
         let bind = CString::new("127.0.0.1:0").unwrap();
-        let handle =
-            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), test_cb, connected_ptr) };
+        let handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(test_cb),
+                connected_ptr,
+            )
+        };
         assert!(!handle.is_null());
 
         let port = unsafe { vela_server_port(handle) };
@@ -3044,7 +3229,7 @@ mod tests {
 
         let bind = CString::new("127.0.0.1:0").unwrap();
         let handle =
-            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), race_cb, state_ptr) };
+            unsafe { vela_server_start(bind.as_ptr(), std::ptr::null(), Some(race_cb), state_ptr) };
         assert!(!handle.is_null());
 
         let port = unsafe { vela_server_port(handle) };
@@ -3366,7 +3551,7 @@ mod tests {
             vela_server_start(
                 bind.as_ptr(),
                 host_dir_c.as_ptr(),
-                srv_cb,
+                Some(srv_cb),
                 Arc::as_ptr(&srv_state) as *mut c_void,
             )
         };
@@ -3405,7 +3590,7 @@ mod tests {
                 candidates_c.as_ptr(),
                 fp_c.as_ptr(),
                 std::ptr::null(),
-                cli_cb,
+                Some(cli_cb),
                 Arc::as_ptr(&cli_state) as *mut c_void,
             )
         };
@@ -3652,7 +3837,7 @@ mod tests {
                 candidates_c.as_ptr(),
                 fp_c.as_ptr(),
                 std::ptr::null(),
-                cli_cb,
+                Some(cli_cb),
                 Arc::as_ptr(&cli_state2) as *mut c_void,
             )
         };
@@ -3687,5 +3872,638 @@ mod tests {
         unsafe { vela_server_stop(srv_handle) };
         assert!(unsafe { vela_client_set_identity_dir(std::ptr::null()) });
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn ffi_null_callbacks_return_null_cleanly_without_ub() {
+        assert_eq!(
+            std::mem::size_of::<VelaHostEventCallback>(),
+            std::mem::size_of::<*const c_void>()
+        );
+        assert_eq!(
+            std::mem::size_of::<VelaClientEventCallback>(),
+            std::mem::size_of::<*const c_void>()
+        );
+        let null_host_cb: VelaHostEventCallback = unsafe {
+            std::mem::transmute::<*const c_void, VelaHostEventCallback>(std::ptr::null())
+        };
+        let null_client_cb: VelaClientEventCallback = unsafe {
+            std::mem::transmute::<*const c_void, VelaClientEventCallback>(std::ptr::null())
+        };
+        assert!(null_host_cb.is_none());
+        assert!(null_client_cb.is_none());
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let h1 = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                null_host_cb,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(h1.is_null());
+
+        let h2 = unsafe {
+            vela_server_start_ex(
+                bind.as_ptr(),
+                std::ptr::null(),
+                false,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(h2.is_null());
+
+        let candidates = CString::new("127.0.0.1:47890").unwrap();
+        let h3 = unsafe {
+            vela_client_connect(
+                candidates.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                null_client_cb,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(h3.is_null());
+    }
+
+    #[test]
+    fn ffi_reentrant_client_disconnect_drains_sibling_tokio_callbacks_without_deadlock_or_uaf() {
+        let _id_guard = CLIENT_IDENTITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(unsafe { vela_client_set_identity_dir(std::ptr::null()) });
+
+        let srv_connected = Arc::new(AtomicBool::new(false));
+        extern "C" fn srv_cb(userdata: *mut c_void, kind: u32, _data: *const u8, _len: usize) {
+            if kind == VELA_EVENT_CLIENT_CONNECTED && !userdata.is_null() {
+                let flag = unsafe { &*(userdata as *const AtomicBool) };
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(srv_cb),
+                Arc::as_ptr(&srv_connected) as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        struct ReentrantClientState {
+            handle_slot: AtomicUsize,
+            sibling_entered: AtomicBool,
+            sibling_finished_cleanly: AtomicBool,
+            disconnect_started: AtomicBool,
+            disconnect_returned: AtomicBool,
+            userdata_invalidated: AtomicBool,
+            touches_after_invalidate: AtomicUsize,
+            disconnect_elapsed_ms: AtomicU64,
+        }
+
+        extern "C" fn reentrant_cli_cb(
+            userdata: *mut c_void,
+            kind: u32,
+            _data: *const u8,
+            _len: usize,
+        ) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const ReentrantClientState) };
+            if st.userdata_invalidated.load(Ordering::Acquire) {
+                st.touches_after_invalidate.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            match kind {
+                VELA_CLIENT_EVENT_VIDEO_FRAME => {
+                    st.sibling_entered.store(true, Ordering::Release);
+                    // Hold sibling Tokio worker thread inside C callback for 40ms.
+                    std::thread::sleep(Duration::from_millis(40));
+                    if st.userdata_invalidated.load(Ordering::Acquire) {
+                        st.touches_after_invalidate.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        st.sibling_finished_cleanly.store(true, Ordering::Release);
+                    }
+                }
+                VELA_CLIENT_EVENT_CONTROL_JSON
+                    if !st.disconnect_started.swap(true, Ordering::AcqRel) =>
+                {
+                    let raw_handle = st.handle_slot.load(Ordering::Acquire);
+                    assert_ne!(raw_handle, 0);
+                    let started = std::time::Instant::now();
+                    // Re-entrantly disconnect from inside `vela-client-quic` Tokio worker!
+                    unsafe { vela_client_disconnect(raw_handle as *mut VelaClientHandle) };
+                    st.disconnect_elapsed_ms
+                        .store(started.elapsed().as_millis() as u64, Ordering::Release);
+                    // Immediately invalidate userdata upon return (simulating free/release).
+                    st.userdata_invalidated.store(true, Ordering::Release);
+                    st.disconnect_returned.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+
+        let cli_state = Arc::new(ReentrantClientState {
+            handle_slot: AtomicUsize::new(0),
+            sibling_entered: AtomicBool::new(false),
+            sibling_finished_cleanly: AtomicBool::new(false),
+            disconnect_started: AtomicBool::new(false),
+            disconnect_returned: AtomicBool::new(false),
+            userdata_invalidated: AtomicBool::new(false),
+            touches_after_invalidate: AtomicUsize::new(0),
+            disconnect_elapsed_ms: AtomicU64::new(0),
+        });
+
+        let candidates_c = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let fp_c = CString::new(fp).unwrap();
+        let cli_handle = unsafe {
+            vela_client_connect(
+                candidates_c.as_ptr(),
+                fp_c.as_ptr(),
+                std::ptr::null(),
+                Some(reentrant_cli_cb),
+                Arc::as_ptr(&cli_state) as *mut c_void,
+            )
+        };
+        assert!(!cli_handle.is_null());
+        cli_state
+            .handle_slot
+            .store(cli_handle as usize, Ordering::Release);
+
+        // Open Stream-0 on server so active_session registers
+        let ping_json = serde_json::to_vec(&ControlMessage::Ping { ts_us: 1 }).unwrap();
+        assert!(unsafe {
+            vela_client_send_control_json(cli_handle, ping_json.as_ptr(), ping_json.len())
+        });
+        for _ in 0..200 {
+            if srv_connected.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(srv_connected.load(Ordering::SeqCst));
+
+        // 1. Trigger a 40ms sleeping video callback on sibling worker thread #1
+        let video_payload = b"\x00\x00\x00\x01\x40\x01-reentrant-drain";
+        assert!(unsafe {
+            vela_server_send_video(
+                srv_handle,
+                1,
+                0,
+                1000,
+                1280,
+                720,
+                VideoCodec::Hevc as u8,
+                vela_protocol::VIDEO_FLAG_KEYFRAME,
+                video_payload.as_ptr(),
+                video_payload.len(),
+            )
+        });
+        for _ in 0..200 {
+            if cli_state.sibling_entered.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            cli_state.sibling_entered.load(Ordering::Acquire),
+            "video callback must enter sibling Tokio worker before triggering re-entrant disconnect"
+        );
+
+        // 2. While worker #1 is sleeping inside video callback, trigger control callback on worker #2
+        //    which invokes `vela_client_disconnect` re-entrantly and invalidates userdata on return.
+        let pong_json = serde_json::to_vec(&ControlMessage::Pong {
+            ts_us: 7,
+            rtt_us: 100,
+            fps: 60,
+            bitrate_kbps: 20_000,
+        })
+        .unwrap();
+        assert!(unsafe {
+            vela_server_send_control_json(srv_handle, pong_json.as_ptr(), pong_json.len())
+        });
+
+        for _ in 0..400 {
+            if cli_state.disconnect_returned.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cli_state.disconnect_returned.load(Ordering::Acquire),
+            "re-entrant vela_client_disconnect must complete without self-deadlock"
+        );
+        // Give any leaked sibling callbacks time to manifest if drain had been skipped.
+        std::thread::sleep(Duration::from_millis(80));
+
+        assert!(
+            cli_state.sibling_finished_cleanly.load(Ordering::Acquire),
+            "sibling video callback must have finished BEFORE re-entrant vela_client_disconnect returned"
+        );
+        assert_eq!(
+            cli_state.touches_after_invalidate.load(Ordering::SeqCst),
+            0,
+            "ZERO sibling callbacks may touch userdata after re-entrant vela_client_disconnect returns"
+        );
+        assert!(
+            cli_state.disconnect_elapsed_ms.load(Ordering::Acquire) >= 15,
+            "re-entrant vela_client_disconnect must wait for sleeping sibling callback"
+        );
+
+        unsafe { vela_server_stop(srv_handle) };
+    }
+
+    #[test]
+    fn ffi_reentrant_server_stop_drains_sibling_tokio_callbacks_without_deadlock_or_uaf() {
+        struct ReentrantServerState {
+            handle_slot: AtomicUsize,
+            connected: AtomicBool,
+            sibling_entered: AtomicBool,
+            sibling_finished_cleanly: AtomicBool,
+            stop_started: AtomicBool,
+            stop_returned: AtomicBool,
+            userdata_invalidated: AtomicBool,
+            touches_after_invalidate: AtomicUsize,
+            stop_elapsed_ms: AtomicU64,
+        }
+
+        extern "C" fn reentrant_srv_cb(
+            userdata: *mut c_void,
+            kind: u32,
+            _data: *const u8,
+            _len: usize,
+        ) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const ReentrantServerState) };
+            if st.userdata_invalidated.load(Ordering::Acquire) {
+                st.touches_after_invalidate.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            match kind {
+                VELA_EVENT_CLIENT_CONNECTED => {
+                    st.connected.store(true, Ordering::Release);
+                }
+                VELA_EVENT_FAST_INPUT => {
+                    st.sibling_entered.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(40));
+                    if st.userdata_invalidated.load(Ordering::Acquire) {
+                        st.touches_after_invalidate.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        st.sibling_finished_cleanly.store(true, Ordering::Release);
+                    }
+                }
+                VELA_EVENT_CONTROL_JSON
+                    // Only trigger stop once sibling FastInput callback is active.
+                    if st.sibling_entered.load(Ordering::Acquire)
+                        && !st.stop_started.swap(true, Ordering::AcqRel) =>
+                {
+                    let raw_handle = st.handle_slot.load(Ordering::Acquire);
+                    assert_ne!(raw_handle, 0);
+                    let started = std::time::Instant::now();
+                    unsafe { vela_server_stop(raw_handle as *mut VelaServerHandle) };
+                    st.stop_elapsed_ms
+                        .store(started.elapsed().as_millis() as u64, Ordering::Release);
+                    st.userdata_invalidated.store(true, Ordering::Release);
+                    st.stop_returned.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+
+        let srv_state = Arc::new(ReentrantServerState {
+            handle_slot: AtomicUsize::new(0),
+            connected: AtomicBool::new(false),
+            sibling_entered: AtomicBool::new(false),
+            sibling_finished_cleanly: AtomicBool::new(false),
+            stop_started: AtomicBool::new(false),
+            stop_returned: AtomicBool::new(false),
+            userdata_invalidated: AtomicBool::new(false),
+            touches_after_invalidate: AtomicUsize::new(0),
+            stop_elapsed_ms: AtomicU64::new(0),
+        });
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let srv_handle = unsafe {
+            vela_server_start(
+                bind.as_ptr(),
+                std::ptr::null(),
+                Some(reentrant_srv_cb),
+                Arc::as_ptr(&srv_state) as *mut c_void,
+            )
+        };
+        assert!(!srv_handle.is_null());
+        srv_state
+            .handle_slot
+            .store(srv_handle as usize, Ordering::Release);
+
+        let port = unsafe { vela_server_port(srv_handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(srv_handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect");
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .unwrap();
+            for _ in 0..200 {
+                if srv_state.connected.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(srv_state.connected.load(Ordering::Acquire));
+
+            // Enter 40ms sleeping FastInput callback on server worker #1
+            client
+                .send_fast_input(FastInputPacket {
+                    op: FastInputOp::PointerDelta as u8,
+                    flags: 0,
+                    aux: 0,
+                    f0: 1.0,
+                    f1: 1.0,
+                    f2: 0.0,
+                    f3: 0.0,
+                    f4: 0.0,
+                })
+                .await
+                .unwrap();
+            for _ in 0..200 {
+                if srv_state.sibling_entered.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(srv_state.sibling_entered.load(Ordering::Acquire));
+
+            // Trigger re-entrant vela_server_stop from server control callback worker #2
+            let _ = client
+                .send_control(&ControlMessage::Ping { ts_us: 2 })
+                .await;
+            for _ in 0..400 {
+                if srv_state.stop_returned.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.close();
+        });
+
+        assert!(
+            srv_state.stop_returned.load(Ordering::Acquire),
+            "re-entrant vela_server_stop must complete without self-deadlock"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            srv_state.sibling_finished_cleanly.load(Ordering::Acquire),
+            "sibling FastInput callback must finish BEFORE re-entrant vela_server_stop returns"
+        );
+        assert_eq!(
+            srv_state.touches_after_invalidate.load(Ordering::SeqCst),
+            0,
+            "ZERO sibling callbacks may touch userdata after re-entrant vela_server_stop returns"
+        );
+        assert!(
+            srv_state.stop_elapsed_ms.load(Ordering::Acquire) >= 15,
+            "re-entrant vela_server_stop must drain sleeping sibling callback"
+        );
+    }
+
+    #[test]
+    fn callback_barrier_intentional_disconnect_suppresses_disconnected_and_waits_300ms_inflight() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("vela-jni-barrier-test")
+            .build()
+            .unwrap();
+        let barrier = Arc::new(CallbackBarrier::new());
+        let close_notify = Arc::new(Notify::new());
+
+        let inflight_started = Arc::new(AtomicBool::new(false));
+        let inflight_finished_before_return = Arc::new(AtomicBool::new(false));
+        let disconnect_returned = Arc::new(AtomicBool::new(false));
+        let post_disconnect_callbacks = Arc::new(AtomicUsize::new(0));
+        let disconnected_emitted = Arc::new(AtomicUsize::new(0));
+
+        // 1. Slow 300ms in-flight callback (longer than SafeRuntime's 250ms shutdown timeout)
+        {
+            let barrier = barrier.clone();
+            let started = inflight_started.clone();
+            let finished = inflight_finished_before_return.clone();
+            let returned = disconnect_returned.clone();
+            let post = post_disconnect_callbacks.clone();
+            rt.spawn(async move {
+                barrier.run(|| {
+                    started.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(300));
+                    if returned.load(Ordering::Acquire) {
+                        post.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        finished.store(true, Ordering::Release);
+                    }
+                });
+            });
+        }
+
+        // 2. Simulated control receive loop that emits `onDisconnected` when session closes
+        {
+            let barrier = barrier.clone();
+            let notify = close_notify.clone();
+            let disc = disconnected_emitted.clone();
+            let returned = disconnect_returned.clone();
+            let post = post_disconnect_callbacks.clone();
+            rt.spawn(async move {
+                notify.notified().await;
+                barrier.run(|| {
+                    disc.fetch_add(1, Ordering::SeqCst);
+                    if returned.load(Ordering::Acquire) {
+                        post.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            });
+        }
+
+        for _ in 0..200 {
+            if inflight_started.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(inflight_started.load(Ordering::Acquire));
+
+        let safe_rt = SafeRuntime::new(rt);
+        let t0 = std::time::Instant::now();
+        // Exact nativeDisconnect / nativeRfbDisconnect sequence:
+        barrier.mark_stopped();
+        close_notify.notify_waiters();
+        barrier.drain();
+        safe_rt.shutdown();
+        disconnect_returned.store(true, Ordering::Release);
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "barrier.drain() must wait for full 300ms in-flight callback (elapsed={elapsed:?})"
+        );
+        assert!(
+            inflight_finished_before_return.load(Ordering::Acquire),
+            "300ms in-flight callback must finish BEFORE disconnect returns"
+        );
+        assert_eq!(
+            disconnected_emitted.load(Ordering::SeqCst),
+            0,
+            "intentional disconnect must suppress spurious onDisconnected"
+        );
+        assert_eq!(
+            post_disconnect_callbacks.load(Ordering::SeqCst),
+            0,
+            "ZERO callbacks may execute after disconnect returns"
+        );
+    }
+
+    #[test]
+    fn safe_runtime_cross_runtime_shutdown_waits_without_panic_and_self_runtime_uses_background() {
+        // 1. Cross-runtime shutdown: shutting down Runtime A from inside a DIFFERENT Runtime B
+        //    must offload `shutdown_timeout` to a helper OS thread (waits for blocking task, zero panic).
+        let rt_a = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let blocking_started = Arc::new(AtomicBool::new(false));
+        let blocking_finished = Arc::new(AtomicBool::new(false));
+        {
+            let started = blocking_started.clone();
+            let finished = blocking_finished.clone();
+            rt_a.spawn_blocking(move || {
+                started.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(60));
+                finished.store(true, Ordering::Release);
+            });
+        }
+        for _ in 0..200 {
+            if blocking_started.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(blocking_started.load(Ordering::Acquire));
+
+        let safe_rt_a = SafeRuntime::new(rt_a);
+        let rt_b = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt_b.block_on(async move {
+            safe_rt_a.shutdown();
+        });
+        assert!(
+            blocking_finished.load(Ordering::Acquire),
+            "cross-runtime SafeRuntime::shutdown must wait via helper OS thread shutdown_timeout"
+        );
+        rt_b.shutdown_timeout(Duration::from_millis(250));
+
+        // 2. Self-runtime shutdown: shutting down Runtime C from its OWN worker thread must
+        //    detect matching runtime ID and use `shutdown_background()` with zero panic/deadlock.
+        let rt_c = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle_c = rt_c.handle().clone();
+        let safe_rt_c = Arc::new(SafeRuntime::new(rt_c));
+        let done = Arc::new(AtomicBool::new(false));
+        let safe_rt_c_bg = safe_rt_c.clone();
+        let done_bg = done.clone();
+        handle_c.spawn(async move {
+            safe_rt_c_bg.shutdown();
+            done_bg.store(true, Ordering::Release);
+        });
+        for _ in 0..200 {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            done.load(Ordering::Acquire),
+            "self-runtime SafeRuntime::shutdown must complete cleanly via shutdown_background"
+        );
+    }
+
+    #[test]
+    fn callback_barrier_persistent_worker_2500_emissions_and_panic_unwind_keep_depth_zero() {
+        let barrier = Arc::new(CallbackBarrier::new());
+        let executed = Arc::new(AtomicUsize::new(0));
+        let b_bg = barrier.clone();
+        let e_bg = executed.clone();
+
+        let jh = std::thread::spawn(move || {
+            for i in 0..2_500usize {
+                let ran = b_bg.run(|| {
+                    e_bg.fetch_add(1, Ordering::Relaxed);
+                    // Exercise nested re-entrant emission periodically
+                    if i.is_multiple_of(250) {
+                        assert_eq!(b_bg.current_thread_depth_for_test(), 1);
+                        b_bg.run(|| {
+                            assert_eq!(b_bg.current_thread_depth_for_test(), 2);
+                        });
+                        assert_eq!(b_bg.current_thread_depth_for_test(), 1);
+                    }
+                });
+                assert!(ran);
+                assert_eq!(b_bg.current_thread_depth_for_test(), 0);
+            }
+
+            // Verify panic inside callback still runs Drop guard and cleans depth + active count.
+            let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                b_bg.run(|| {
+                    assert_eq!(b_bg.current_thread_depth_for_test(), 1);
+                    panic!("simulated callback panic");
+                });
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(b_bg.current_thread_depth_for_test(), 0);
+            assert_eq!(b_bg.active_count(), 0);
+        });
+        jh.join().unwrap();
+
+        assert_eq!(executed.load(Ordering::SeqCst), 2_500);
+        barrier.mark_stopped();
+        assert!(!barrier.run(|| {
+            executed.fetch_add(1, Ordering::SeqCst);
+        }));
+        barrier.drain();
+        assert_eq!(barrier.active_count(), 0);
+        assert_eq!(executed.load(Ordering::SeqCst), 2_500);
     }
 }
