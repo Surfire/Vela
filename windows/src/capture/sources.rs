@@ -26,7 +26,10 @@ pub fn dxgi_should_process_frame(
 #[cfg(windows)]
 pub(crate) mod win32 {
     use super::dxgi_should_process_frame;
-    use crate::capture::gpu_yuv::win32::{create_d3d11_device, create_d3d11_device_for_adapter};
+    use crate::capture::gpu_yuv::resolve_dxgi_capture_rotation;
+    use crate::capture::gpu_yuv::win32::{
+        GpuRotationBlitter, create_d3d11_device, create_d3d11_device_for_adapter,
+    };
     use crate::display::{target_hmonitor, target_hmonitor_for_device};
     use anyhow::{Context, Result, anyhow};
     use windows::Graphics::Capture::{
@@ -38,7 +41,8 @@ pub(crate) mod win32 {
     use windows::Graphics::SizeInt32;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+        ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -118,10 +122,17 @@ pub(crate) mod win32 {
             session: GraphicsCaptureSession,
             last_capture_frame: Option<Direct3D11CaptureFrame>,
             expected_size: SizeInt32,
+            needs_reopen: bool,
         },
         DxgiDupl {
             duplication: IDXGIOutputDuplication,
             last_frame_tex: Option<ID3D11Texture2D>,
+            last_frame_rtv: Option<ID3D11RenderTargetView>,
+            rotator: Option<GpuRotationBlitter>,
+            dupl_rotation_raw: i32,
+            output_rotation_raw: i32,
+            mon_w: u32,
+            mon_h: u32,
             hide_cursor: bool,
         },
         Gdi {
@@ -173,8 +184,16 @@ pub(crate) mod win32 {
                     frame_pool,
                     last_capture_frame,
                     expected_size,
+                    needs_reopen,
                     ..
                 } => {
+                    if *needs_reopen {
+                        anyhow::bail!(
+                            "WGC capture ContentSize changed from {}x{}; reopening capture pipeline",
+                            expected_size.Width,
+                            expected_size.Height
+                        );
+                    }
                     let mut latest_frame = None;
                     while let Ok(frame) = frame_pool.TryGetNextFrame() {
                         latest_frame = Some(frame);
@@ -184,6 +203,7 @@ pub(crate) mod win32 {
                         if content_size.Width != expected_size.Width
                             || content_size.Height != expected_size.Height
                         {
+                            *needs_reopen = true;
                             anyhow::bail!(
                                 "WGC capture ContentSize changed from {}x{} to {}x{}; reopening capture pipeline",
                                 expected_size.Width,
@@ -204,12 +224,21 @@ pub(crate) mod win32 {
                 Self::DxgiDupl {
                     duplication,
                     last_frame_tex,
+                    last_frame_rtv,
+                    rotator,
+                    dupl_rotation_raw,
+                    output_rotation_raw,
+                    mon_w,
+                    mon_h,
                     hide_cursor,
                 } => {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut res_opt: Option<IDXGIResource> = None;
+                    // On the very first frame of a freshly opened / switched monitor, wait up to one
+                    // 60Hz vblank (16ms) so an idle display delivers its initial frame promptly.
+                    let wait_ms = if last_frame_tex.is_none() { 16 } else { 0 };
                     let acquire =
-                        unsafe { duplication.AcquireNextFrame(0, &mut info, &mut res_opt) };
+                        unsafe { duplication.AcquireNextFrame(wait_ms, &mut info, &mut res_opt) };
                     match acquire {
                         Ok(()) => {
                             let should_copy = dxgi_should_process_frame(
@@ -226,18 +255,30 @@ pub(crate) mod win32 {
                                         let src_tex: ID3D11Texture2D = res_obj.cast()?;
                                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                                         unsafe { src_tex.GetDesc(&mut desc) };
+                                        let rot = resolve_dxgi_capture_rotation(
+                                            *dupl_rotation_raw,
+                                            *output_rotation_raw,
+                                            desc.Width,
+                                            desc.Height,
+                                            *mon_w,
+                                            *mon_h,
+                                        );
+                                        let (dst_w, dst_h) =
+                                            rot.output_dimensions(desc.Width, desc.Height);
                                         let need_alloc = match last_frame_tex.as_ref() {
                                             None => true,
                                             Some(t) => {
                                                 let mut cur = D3D11_TEXTURE2D_DESC::default();
                                                 unsafe { t.GetDesc(&mut cur) };
-                                                cur.Width != desc.Width
-                                                    || cur.Height != desc.Height
+                                                cur.Width != dst_w
+                                                    || cur.Height != dst_h
                                                     || cur.Format != desc.Format
                                             }
                                         };
                                         if need_alloc {
                                             let mut cdesc = desc;
+                                            cdesc.Width = dst_w;
+                                            cdesc.Height = dst_h;
                                             cdesc.Usage = D3D11_USAGE_DEFAULT;
                                             cdesc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0
                                                 | D3D11_BIND_RENDER_TARGET.0)
@@ -253,10 +294,39 @@ pub(crate) mod win32 {
                                                 )
                                             }?;
                                             *last_frame_tex = copy_tex;
+                                            *last_frame_rtv = None;
                                         }
                                         if let Some(dst_tex) = last_frame_tex.as_ref() {
-                                            unsafe {
-                                                context.CopyResource(dst_tex, &src_tex);
+                                            if rot.is_identity() {
+                                                unsafe {
+                                                    context.CopyResource(dst_tex, &src_tex);
+                                                }
+                                            } else {
+                                                if last_frame_rtv.is_none() {
+                                                    let mut rtv_opt = None;
+                                                    unsafe {
+                                                        device.CreateRenderTargetView(
+                                                            dst_tex,
+                                                            None,
+                                                            Some(&mut rtv_opt),
+                                                        )
+                                                    }?;
+                                                    *last_frame_rtv = rtv_opt;
+                                                }
+                                                if rotator.is_none() {
+                                                    *rotator = Some(GpuRotationBlitter::create(
+                                                        device, context,
+                                                    )?);
+                                                }
+                                                let rtv = last_frame_rtv.as_ref().ok_or_else(
+                                                    || anyhow!("DXGI rotation RTV missing"),
+                                                )?;
+                                                let blitter = rotator.as_mut().ok_or_else(
+                                                    || anyhow!("DXGI rotation blitter missing"),
+                                                )?;
+                                                blitter.rotate_into(
+                                                    &src_tex, rtv, dst_w, dst_h, rot,
+                                                )?;
                                             }
                                             return Ok(Some(dst_tex.clone()));
                                         }
@@ -384,6 +454,7 @@ pub(crate) mod win32 {
                 session,
                 last_capture_frame: None,
                 expected_size: item_size,
+                needs_reopen: false,
             },
             mon_w,
             mon_h,
@@ -447,17 +518,46 @@ pub(crate) mod win32 {
                     (dupl, false)
                 };
 
+                let dupl_desc = unsafe { duplication.GetDesc() };
+                let dupl_rotation_raw = dupl_desc.Rotation.0;
+                let output_rotation_raw = desc.Rotation.0;
                 let rect = desc.DesktopCoordinates;
                 let mon_w =
                     (((rect.right - rect.left).max(2) as u32) & !1).min(u32::from(u16::MAX)) as u16;
                 let mon_h =
                     (((rect.bottom - rect.top).max(2) as u32) & !1).min(u32::from(u16::MAX)) as u16;
+                let effective_rot = resolve_dxgi_capture_rotation(
+                    dupl_rotation_raw,
+                    output_rotation_raw,
+                    dupl_desc.ModeDesc.Width,
+                    dupl_desc.ModeDesc.Height,
+                    u32::from(mon_w),
+                    u32::from(mon_h),
+                );
+                if !effective_rot.is_identity() {
+                    tracing::info!(
+                        "[vela-win-capture] DXGI output rotated {}deg CW (scanout={}x{}, desktop={}x{}, dupl_rot={}, out_rot={}); enabling lossless GPU rotation pass",
+                        effective_rot.degrees_cw(),
+                        dupl_desc.ModeDesc.Width,
+                        dupl_desc.ModeDesc.Height,
+                        mon_w,
+                        mon_h,
+                        dupl_rotation_raw,
+                        output_rotation_raw
+                    );
+                }
                 return Ok(OpenedCaptureSource {
                     device,
                     context,
                     source: CaptureSource::DxgiDupl {
                         duplication,
                         last_frame_tex: None,
+                        last_frame_rtv: None,
+                        rotator: None,
+                        dupl_rotation_raw,
+                        output_rotation_raw,
+                        mon_w: u32::from(mon_w),
+                        mon_h: u32::from(mon_h),
                         hide_cursor,
                     },
                     mon_w,

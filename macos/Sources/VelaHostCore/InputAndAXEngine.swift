@@ -185,6 +185,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var isStylusBarrelDown: Bool = false
     private var isStylusInProximity: Bool = false
     private var isStylusEraser: Bool = false
+    private var isScrollGestureActive: Bool = false
     private var isScrollInMomentum: Bool = false
     private var lastPinchZoomUptime: TimeInterval = 0
     private var lastCursorUnhideUptime: TimeInterval = 0
@@ -437,6 +438,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         isStylusBarrelDown = false
         isStylusInProximity = false
         isStylusEraser = false
+        isScrollGestureActive = false
         isScrollInMomentum = false
         stateLock.unlock()
 
@@ -749,6 +751,31 @@ public final class InputAndAXEngine: @unchecked Sendable {
         return .handled
     }
 
+    /// Resolved macOS CoreGraphics scroll wheel parameters distinguishing discrete mouse wheels
+    /// (`isContinuous = false, scrollPhase = 0, momentumPhase = 0`) from continuous trackpad or
+    /// touch gestures (`began -> changed -> ended -> momentum`), preventing Chrome/Chromium/Electron's
+    /// `MouseWheelPhaseHandler` from silently dropping orphan `.changed` wheel packets.
+    public struct ScrollEventSpec: Equatable, Sendable {
+        public let isContinuous: Bool
+        public let scrollPhase: Int64
+        public let momentumPhase: Int64
+        public let wheelCount: UInt32
+        public let wheel1: Int32
+        public let wheel2: Int32
+        public let nowGestureActive: Bool
+        public let nowMomentum: Bool
+    }
+
+    private static func quantizedScrollDelta(_ delta: Double) -> Int32 {
+        guard delta.isFinite, abs(delta) > 0.01 else { return 0 }
+        let clamped = max(-10_000.0, min(10_000.0, delta))
+        let rounded = Int32(clamped.rounded())
+        if rounded != 0 {
+            return rounded
+        }
+        return clamped > 0 ? 1 : -1
+    }
+
     /// Maps `VelaScrollPhase` onto macOS CoreGraphics `CGScrollPhase` and `CGMomentumScrollPhase`
     /// fields so native inertial & rubber-band scrolling works smoothly in AppKit/WebKit/Electron.
     public static func scrollPhaseFields(
@@ -771,11 +798,105 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    /// Checks if the given bundle ID belongs to Chrome/Chromium/Electron apps
-    /// that ignore synthetic CGEvent scroll wheel events.
-    private static func isChromeLikeBundleId(_ bundleId: String) -> Bool {
-        let lower = bundleId.lowercased()
-        return lower.contains("chrome") || lower.contains("chromium") || lower.contains("electron")
+    /// Computes complete CoreGraphics scroll-wheel properties for both discrete mouse wheels and
+    /// continuous multi-touch/trackpad scroll gestures without app-specific keystroke hacks.
+    public static func scrollEventSpec(
+        for phase: VelaScrollPhase,
+        dx: Double,
+        dy: Double,
+        wasGestureActive: Bool,
+        wasMomentum: Bool
+    ) -> ScrollEventSpec {
+        let wheel1 = quantizedScrollDelta(dy)
+        let wheel2 = quantizedScrollDelta(dx)
+        let wheelCount: UInt32 = (wheel2 == 0) ? 1 : 2
+
+        switch phase {
+        case .began:
+            return ScrollEventSpec(
+                isContinuous: true,
+                scrollPhase: Int64(CGScrollPhase.began.rawValue),
+                momentumPhase: Int64(CGMomentumScrollPhase.none.rawValue),
+                wheelCount: wheelCount,
+                wheel1: wheel1,
+                wheel2: wheel2,
+                nowGestureActive: true,
+                nowMomentum: false
+            )
+        case .changed:
+            if wasGestureActive {
+                return ScrollEventSpec(
+                    isContinuous: true,
+                    scrollPhase: Int64(CGScrollPhase.changed.rawValue),
+                    momentumPhase: Int64(CGMomentumScrollPhase.none.rawValue),
+                    wheelCount: wheelCount,
+                    wheel1: wheel1,
+                    wheel2: wheel2,
+                    nowGestureActive: true,
+                    nowMomentum: false
+                )
+            }
+            // Orphan `.changed` without `.began` comes from a discrete mouse wheel (macOS viewer
+            // `!hasPreciseScrollingDeltas`, Windows `WM_MOUSEWHEEL`, or Android mouse `ACTION_SCROLL`).
+            // Stamp `isContinuous = 0` and `phase = 0` so Chromium/Electron/AppKit process it natively.
+            return ScrollEventSpec(
+                isContinuous: false,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                wheelCount: wheelCount,
+                wheel1: wheel1,
+                wheel2: wheel2,
+                nowGestureActive: false,
+                nowMomentum: false
+            )
+        case .ended:
+            if wasMomentum {
+                return ScrollEventSpec(
+                    isContinuous: true,
+                    scrollPhase: 0,
+                    momentumPhase: Int64(CGMomentumScrollPhase.end.rawValue),
+                    wheelCount: wheelCount,
+                    wheel1: wheel1,
+                    wheel2: wheel2,
+                    nowGestureActive: false,
+                    nowMomentum: false
+                )
+            }
+            if wasGestureActive {
+                return ScrollEventSpec(
+                    isContinuous: true,
+                    scrollPhase: Int64(CGScrollPhase.ended.rawValue),
+                    momentumPhase: Int64(CGMomentumScrollPhase.none.rawValue),
+                    wheelCount: wheelCount,
+                    wheel1: wheel1,
+                    wheel2: wheel2,
+                    nowGestureActive: false,
+                    nowMomentum: false
+                )
+            }
+            return ScrollEventSpec(
+                isContinuous: false,
+                scrollPhase: 0,
+                momentumPhase: 0,
+                wheelCount: wheelCount,
+                wheel1: wheel1,
+                wheel2: wheel2,
+                nowGestureActive: false,
+                nowMomentum: false
+            )
+        case .momentum:
+            let mPhase: CGMomentumScrollPhase = wasMomentum ? .continuous : .begin
+            return ScrollEventSpec(
+                isContinuous: true,
+                scrollPhase: 0,
+                momentumPhase: Int64(mPhase.rawValue),
+                wheelCount: wheelCount,
+                wheel1: wheel1,
+                wheel2: wheel2,
+                nowGestureActive: false,
+                nowMomentum: true
+            )
+        }
     }
 
     public func handleScroll(
@@ -788,16 +909,23 @@ public final class InputAndAXEngine: @unchecked Sendable {
     ) {
         guard !isMacPhysicalHidActive() else { return }
 
-        // Check if frontmost app is Chrome/Chromium/Electron which ignores synthetic scroll events
-        let (_, frontmostBundleId) = currentFrontmostApp()
-        let isChromeLike = Self.isChromeLikeBundleId(frontmostBundleId)
-
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
-        let phaseSpec: (scrollPhase: Int64, momentumPhase: Int64, nowMomentum: Bool) = stateLock.withLock {
-            let spec = Self.scrollPhaseFields(for: phase, wasMomentum: isScrollInMomentum)
-            isScrollInMomentum = spec.nowMomentum
-            return spec
+        let spec: ScrollEventSpec = stateLock.withLock {
+            let resolved = Self.scrollEventSpec(
+                for: phase,
+                dx: dx,
+                dy: dy,
+                wasGestureActive: isScrollGestureActive,
+                wasMomentum: isScrollInMomentum
+            )
+            isScrollGestureActive = resolved.nowGestureActive
+            isScrollInMomentum = resolved.nowMomentum
+            return resolved
         }
+        if !spec.isContinuous && spec.wheel1 == 0 && spec.wheel2 == 0 {
+            return
+        }
+
         let currentPos = CGEvent(source: nil)?.location
         let shouldMoveCursor = currentPos.map { hypot($0.x - pt.x, $0.y - pt.y) > 2.0 } ?? true
         if shouldMoveCursor,
@@ -805,30 +933,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
             move.post(tap: .cgSessionEventTap)
         }
 
-        // Chrome/Chromium/Electron apps ignore synthetic CGEvent scroll events.
-        // Use PageUp/PageDown key injection as a fallback for discrete scrolling.
-        if isChromeLike {
-            // Only handle discrete scroll events (not momentum) to avoid key spam
-            guard phase == .changed || phase == .began else { return }
-
-            // Calculate number of page keys to send based on scroll delta magnitude
-            let pageCount = max(1, min(Int(abs(dy) / 100), 5)) // Clamp between 1-5 page keys
-            let keyCode: CGKeyCode = dy > 0 ? 116 : 121 // PageUp : PageDown (inverted for natural scrolling)
-
-            for _ in 0..<pageCount {
-                let keyDown = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keyCode, keyDown: true)
-                let keyUp = CGEvent(keyboardEventSource: syntheticEventSource, virtualKey: keyCode, keyDown: false)
-                keyDown?.post(tap: .cgSessionEventTap)
-                keyUp?.post(tap: .cgSessionEventTap)
-            }
-            return
-        }
-
-        // Standard CGEvent scroll for native apps (Safari, Finder, etc.)
-        if let scroll = CGEvent(scrollWheelEvent2Source: syntheticEventSource, units: .pixel, wheelCount: 2, wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) {
-            scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: phaseSpec.scrollPhase)
-            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: phaseSpec.momentumPhase)
+        if let scroll = CGEvent(
+            scrollWheelEvent2Source: syntheticEventSource,
+            units: .pixel,
+            wheelCount: spec.wheelCount,
+            wheel1: spec.wheel1,
+            wheel2: spec.wheel2,
+            wheel3: 0
+        ) {
+            scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: spec.isContinuous ? 1 : 0)
+            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: spec.scrollPhase)
+            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: spec.momentumPhase)
             scroll.post(tap: .cgSessionEventTap)
         }
     }

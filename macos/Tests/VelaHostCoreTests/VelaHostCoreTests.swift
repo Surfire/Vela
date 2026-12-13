@@ -2739,6 +2739,141 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(HostSessionController.computePingProcessingUs(arrivedNs: 1_000_000, respondedNs: 1_000_200), 1)
     }
 
+    func testScrollEventSpecDistinguishesDiscreteMouseWheelAndContinuousTrackpad() {
+        // 1. Discrete physical mouse wheel (orphan `.changed` without `.began`):
+        //    must emit `isContinuous = false, scrollPhase = 0, momentumPhase = 0` so Chrome/Electron
+        //    process the scroll natively rather than rejecting an orphan gesture phase.
+        let discreteVert = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 0.0,
+            dy: -30.0,
+            wasGestureActive: false,
+            wasMomentum: false
+        )
+        XCTAssertFalse(discreteVert.isContinuous)
+        XCTAssertEqual(discreteVert.scrollPhase, 0)
+        XCTAssertEqual(discreteVert.momentumPhase, 0)
+        XCTAssertEqual(discreteVert.wheelCount, 1)
+        XCTAssertEqual(discreteVert.wheel1, -30)
+        XCTAssertEqual(discreteVert.wheel2, 0)
+        XCTAssertFalse(discreteVert.nowGestureActive)
+        XCTAssertFalse(discreteVert.nowMomentum)
+
+        // Small non-zero discrete delta must never round away to zero; horizontal adds 2nd wheel axis.
+        let discreteDiag = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 0.3,
+            dy: -0.25,
+            wasGestureActive: false,
+            wasMomentum: false
+        )
+        XCTAssertFalse(discreteDiag.isContinuous)
+        XCTAssertEqual(discreteDiag.wheelCount, 2)
+        XCTAssertEqual(discreteDiag.wheel1, -1)
+        XCTAssertEqual(discreteDiag.wheel2, 1)
+
+        // Verify real CoreGraphics -> NSEvent roundtrip matches a physical discrete mouse wheel.
+        if let cg = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: discreteVert.wheelCount,
+            wheel1: discreteVert.wheel1,
+            wheel2: discreteVert.wheel2,
+            wheel3: 0
+        ) {
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: discreteVert.isContinuous ? 1 : 0)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: discreteVert.scrollPhase)
+            cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: discreteVert.momentumPhase)
+            let ns = NSEvent(cgEvent: cg)
+            XCTAssertNotNil(ns)
+            XCTAssertEqual(ns?.hasPreciseScrollingDeltas, false)
+            XCTAssertEqual(ns?.phase, [])
+            XCTAssertEqual(ns?.momentumPhase, [])
+            XCTAssertLessThan(ns?.scrollingDeltaY ?? 0, 0)
+        }
+
+        // 2. Continuous trackpad / two-finger touch gesture lifecycle:
+        //    began -> changed -> ended -> momentum(begin) -> momentum(continuous) -> ended(momentumEnd).
+        let began = InputAndAXEngine.scrollEventSpec(
+            for: .began,
+            dx: 0.0,
+            dy: -4.0,
+            wasGestureActive: false,
+            wasMomentum: false
+        )
+        XCTAssertTrue(began.isContinuous)
+        XCTAssertEqual(began.scrollPhase, Int64(CGScrollPhase.began.rawValue))
+        XCTAssertTrue(began.nowGestureActive)
+        XCTAssertFalse(began.nowMomentum)
+
+        let changed = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 2.0,
+            dy: -8.0,
+            wasGestureActive: began.nowGestureActive,
+            wasMomentum: began.nowMomentum
+        )
+        XCTAssertTrue(changed.isContinuous)
+        XCTAssertEqual(changed.scrollPhase, Int64(CGScrollPhase.changed.rawValue))
+        XCTAssertEqual(changed.wheelCount, 2)
+        XCTAssertTrue(changed.nowGestureActive)
+
+        let ended = InputAndAXEngine.scrollEventSpec(
+            for: .ended,
+            dx: 0.0,
+            dy: 0.0,
+            wasGestureActive: changed.nowGestureActive,
+            wasMomentum: changed.nowMomentum
+        )
+        XCTAssertTrue(ended.isContinuous)
+        XCTAssertEqual(ended.scrollPhase, Int64(CGScrollPhase.ended.rawValue))
+        XCTAssertFalse(ended.nowGestureActive)
+
+        let momBegin = InputAndAXEngine.scrollEventSpec(
+            for: .momentum,
+            dx: 0.0,
+            dy: -6.0,
+            wasGestureActive: ended.nowGestureActive,
+            wasMomentum: ended.nowMomentum
+        )
+        XCTAssertTrue(momBegin.isContinuous)
+        XCTAssertEqual(momBegin.scrollPhase, 0)
+        XCTAssertEqual(momBegin.momentumPhase, Int64(CGMomentumScrollPhase.begin.rawValue))
+        XCTAssertTrue(momBegin.nowMomentum)
+
+        let momCont = InputAndAXEngine.scrollEventSpec(
+            for: .momentum,
+            dx: 0.0,
+            dy: -3.0,
+            wasGestureActive: momBegin.nowGestureActive,
+            wasMomentum: momBegin.nowMomentum
+        )
+        XCTAssertEqual(momCont.momentumPhase, Int64(CGMomentumScrollPhase.continuous.rawValue))
+
+        let momEnd = InputAndAXEngine.scrollEventSpec(
+            for: .ended,
+            dx: 0.0,
+            dy: 0.0,
+            wasGestureActive: momCont.nowGestureActive,
+            wasMomentum: momCont.nowMomentum
+        )
+        XCTAssertTrue(momEnd.isContinuous)
+        XCTAssertEqual(momEnd.momentumPhase, Int64(CGMomentumScrollPhase.end.rawValue))
+        XCTAssertFalse(momEnd.nowMomentum)
+
+        // Subsequent discrete mouse wheel immediately reverts cleanly to discrete mode.
+        let afterDiscrete = InputAndAXEngine.scrollEventSpec(
+            for: .changed,
+            dx: 0.0,
+            dy: 30.0,
+            wasGestureActive: momEnd.nowGestureActive,
+            wasMomentum: momEnd.nowMomentum
+        )
+        XCTAssertFalse(afterDiscrete.isContinuous)
+        XCTAssertEqual(afterDiscrete.scrollPhase, 0)
+        XCTAssertEqual(afterDiscrete.wheel1, 30)
+    }
+
     func testAudioCaptureEncoderPtsDriftResetOnSilenceGapAndRingWraparound() {
         final class PtsSink: @unchecked Sendable {
             private let lock = NSLock()

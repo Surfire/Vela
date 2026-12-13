@@ -723,6 +723,30 @@ pub fn should_log_capture_retry(attempt: u32) -> bool {
     attempt == 1 || (attempt > 0 && attempt.is_multiple_of(10))
 }
 
+/// Computes safe aspect-preserving fallback encode dimensions when a hardware or software Media
+/// Foundation encoder rejects tall portrait or high-resolution modes (e.g. `1848x2960` exceeding
+/// H.264/HEVC MFT `2160`/`2304` height limits on Intel/AMD/SW encoders).
+pub fn fallback_mft_encode_dimensions(enc_w: u16, enc_h: u16) -> Option<(u16, u16)> {
+    const SAFE_MAX_LONG_EDGE: u16 = 2160;
+    if enc_h <= SAFE_MAX_LONG_EDGE && enc_w <= 2560 {
+        return None;
+    }
+    let (fb_w, fb_h) = compute_encode_dimensions(enc_w, enc_h, SAFE_MAX_LONG_EDGE, SAFE_MAX_LONG_EDGE);
+    if fb_w == enc_w && fb_h == enc_h {
+        None
+    } else {
+        Some((fb_w, fb_h))
+    }
+}
+
+/// Returns `true` when a capture poll error represents an irreversible desktop topology or WGC
+/// surface size transition that requires immediate pipeline reopening rather than waiting through
+/// multi-frame retry ticks.
+pub fn is_immediate_pipeline_reopen_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("ContentSize changed") || msg.contains("Desktop Duplication access lost")
+}
+
 pub fn should_restart_pipeline_after_error(consecutive_errors: u32) -> bool {
     consecutive_errors >= CAPTURE_CONSECUTIVE_ERROR_THRESHOLD
 }
@@ -1037,7 +1061,9 @@ fn run_capture_loop_with_factory<P, F>(
                     }
                 }
                 Ok(None) => {
-                    consecutive_errors = 0;
+                    // Never clear `consecutive_errors` on an empty poll: otherwise an intermittent
+                    // WGC ContentSize mismatch on a mostly-idle rotated display resets to 0 before
+                    // hitting the recovery threshold and freezes permanently.
                     if let Some(worker) = still_worker.as_ref()
                         && let Some(stx) = still_tx.as_ref()
                         && !stx.is_closed()
@@ -1081,9 +1107,11 @@ fn run_capture_loop_with_factory<P, F>(
                 }
                 Err(err) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
-                    if should_restart_pipeline_after_error(consecutive_errors) {
+                    if is_immediate_pipeline_reopen_error(&err)
+                        || should_restart_pipeline_after_error(consecutive_errors)
+                    {
                         tracing::warn!(
-                            "[vela-win-capture] {consecutive_errors} consecutive frame errors; recycling pipeline in {}ms: {err:#}",
+                            "[vela-win-capture] recycling pipeline after error (consecutive={consecutive_errors}) in {}ms: {err:#}",
                             recover_delay.as_millis()
                         );
                         last_kf_gen = 0;
@@ -1174,7 +1202,10 @@ mod windows_pipeline {
     use super::mf_encoder::{apply_video_color_flags, make_video_header};
     use super::sources::win32::{CaptureSource, open_capture_source, resolve_target_hmonitor};
     use super::still_worker;
-    use super::{CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions};
+    use super::{
+        CaptureConfig, CaptureExtras, EncodedVideoFrame, compute_encode_dimensions,
+        fallback_mft_encode_dimensions,
+    };
     use anyhow::{Context, Result, anyhow};
     use bytes::Bytes;
     use std::time::Instant;
@@ -1264,7 +1295,7 @@ mod windows_pipeline {
                     "WGC/DXGI capture start failed (if this Windows host is in a disconnected RDP session 'WinDisc', re-attach the desktop/console or install an IddCx Virtual Display Driver)",
                 )?;
 
-            let (enc_width, enc_height) =
+            let (mut enc_width, mut enc_height) =
                 compute_encode_dimensions(opened.mon_w, opened.mon_h, config.width, config.height);
 
             unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.context("MFStartup failed")?;
@@ -1272,7 +1303,7 @@ mod windows_pipeline {
 
             let fps = u32::from(config.fps.clamp(15, 120));
             let bitrate_bps = config.bitrate_kbps.saturating_mul(1000).max(500_000);
-            let encoder = MfEncoderSession::open(
+            let encoder = match MfEncoderSession::open(
                 &opened.device,
                 &opened.context,
                 u32::from(opened.mon_w),
@@ -1285,7 +1316,39 @@ mod windows_pipeline {
                 extras.color_mode,
                 opened.desktop_is_hdr,
                 opened.is_fp16,
-            )?;
+            ) {
+                Ok(enc) => enc,
+                Err(first_err) => {
+                    if let Some((fb_w, fb_h)) = fallback_mft_encode_dimensions(enc_width, enc_height)
+                    {
+                        tracing::warn!(
+                            "[vela-win-capture] MfEncoderSession::open rejected {}x{} ({first_err:#}); retrying aspect-preserving fallback {}x{}",
+                            enc_width,
+                            enc_height,
+                            fb_w,
+                            fb_h
+                        );
+                        enc_width = fb_w;
+                        enc_height = fb_h;
+                        MfEncoderSession::open(
+                            &opened.device,
+                            &opened.context,
+                            u32::from(opened.mon_w),
+                            u32::from(opened.mon_h),
+                            enc_width,
+                            enc_height,
+                            fps,
+                            bitrate_bps,
+                            config.codec,
+                            extras.color_mode,
+                            opened.desktop_is_hdr,
+                            opened.is_fp16,
+                        )?
+                    } else {
+                        return Err(first_err);
+                    }
+                }
+            };
 
             let is_hw_encoder = encoder.is_hw_encoder;
             let dxgi_zero_copy = encoder.dxgi_zero_copy;
@@ -2303,5 +2366,158 @@ mod tests {
             ),
             CaptureEnqueueOutcome::ChannelClosed
         );
+    }
+
+    #[test]
+    fn fallback_mft_encode_dimensions_rescues_tall_portrait_within_2160_limit() {
+        // Tab S9 Ultra portrait (1848x2960) exceeds 2160/2304 MFT height limits on some GPUs/SW MFT.
+        let (fb_w, fb_h) = fallback_mft_encode_dimensions(1848, 2960).unwrap();
+        assert_eq!(fb_h, 2160);
+        assert_eq!(fb_w % 2, 0);
+        assert!((1346..=1350).contains(&fb_w), "fb_w={fb_w}");
+
+        // Standard 2560x1600 / 1920x1080 needs no fallback.
+        assert_eq!(fallback_mft_encode_dimensions(2560, 1600), None);
+        assert_eq!(fallback_mft_encode_dimensions(1920, 1080), None);
+    }
+
+    #[tokio::test]
+    async fn wgc_content_size_change_recovers_even_when_interleaved_with_idle_none_polls() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        struct RotatingIdlePipeline {
+            generation: usize,
+            step: usize,
+            gop_id: u32,
+            frame_id: u32,
+        }
+
+        impl CapturePipelineOps for RotatingIdlePipeline {
+            fn active_dimensions(&self) -> (u16, u16) {
+                if self.generation == 1 {
+                    (2960, 1848)
+                } else {
+                    (1848, 2960)
+                }
+            }
+            fn active_codec(&self) -> VideoCodec {
+                VideoCodec::H264
+            }
+            fn active_color_profile(&self) -> CaptureColorProfile {
+                CaptureColorProfile::Sdr8Bit420Bt709
+            }
+            fn is_ten_bit(&self) -> bool {
+                false
+            }
+            fn is_hardware_encoder(&self) -> bool {
+                false
+            }
+            fn is_gpu_zero_copy(&self) -> bool {
+                false
+            }
+            fn set_hide_cursor(&mut self, _hide: bool) {}
+            fn set_bitrate_kbps(&mut self, _kbps: u32) {}
+            fn poll_queued_encoded_frame(&mut self) -> Result<Option<EncodedVideoFrame>> {
+                Ok(None)
+            }
+            fn poll_encoded_frame(
+                &mut self,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideoFrame>> {
+                self.step += 1;
+                if self.generation == 1 {
+                    if self.step == 1 {
+                        let payload = Bytes::from_static(b"\x00\x00\x00\x01\x65land-idr");
+                        let header = make_video_header(
+                            &mut self.gop_id,
+                            &mut self.frame_id,
+                            10_000,
+                            2960,
+                            1848,
+                            VideoCodec::H264,
+                            &payload,
+                        );
+                        return Ok(Some(EncodedVideoFrame {
+                            header,
+                            payload,
+                            encode_us: 100,
+                        }));
+                    }
+                    // Single ContentSize change error (historically wiped by subsequent Ok(None) polls!).
+                    anyhow::bail!(
+                        "WGC capture ContentSize changed from 2960x1848 to 1848x2960; reopening capture pipeline"
+                    );
+                }
+                if self.step == 1 {
+                    let payload = Bytes::from_static(b"\x00\x00\x00\x01\x65port-idr");
+                    let header = make_video_header(
+                        &mut self.gop_id,
+                        &mut self.frame_id,
+                        50_000,
+                        1848,
+                        2960,
+                        VideoCodec::H264,
+                        &payload,
+                    );
+                    return Ok(Some(EncodedVideoFrame {
+                        header,
+                        payload,
+                        encode_us: 100,
+                    }));
+                }
+                Ok(None)
+            }
+            fn capture_still_raw_into(
+                &mut self,
+                _out_buf: &mut Vec<u8>,
+            ) -> Result<Option<(u32, u32, usize, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let control = CaptureControl::new(60, 20_000, false);
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(8);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starts_bg = Arc::clone(&starts);
+        let ctrl_bg = Arc::clone(&control);
+        let handle = std::thread::spawn(move || {
+            run_capture_loop_with_factory(
+                CaptureConfig::default(),
+                CaptureExtras::default(),
+                ctrl_bg,
+                video_tx,
+                None,
+                Duration::from_millis(250),
+                Duration::from_millis(10),
+                move |_cfg, _extras| {
+                    let generation = starts_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(RotatingIdlePipeline {
+                        generation,
+                        step: 0,
+                        gop_id: 0,
+                        frame_id: 0,
+                    })
+                },
+            );
+        });
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), video_rx.recv())
+            .await
+            .expect("initial landscape frame")
+            .expect("open");
+        assert_eq!((f1.header.width, f1.header.height), (2960, 1848));
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), video_rx.recv())
+            .await
+            .expect("recovered portrait frame must arrive immediately after WGC ContentSize change")
+            .expect("open");
+        assert_eq!((f2.header.width, f2.header.height), (1848, 2960));
+        assert!(f2.header.is_keyframe());
+        assert!(f2.header.gop_id > f1.header.gop_id);
+
+        control.stop();
+        handle.join().expect("clean stop");
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 }
