@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
+use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use vela_protocol::{
     AppIconEntry, AudioFrameHeader, CursorUpdateHeader, DisplayThumbnailEntry, FastInputPacket,
     InputEvent, VideoCodec, WindowInfo, WindowThumbnailEntry,
@@ -27,6 +28,7 @@ use vela_win::capture::{
 use vela_win::clipboard;
 use vela_win::config::{self, HostConfig};
 use vela_win::cursor::CursorTrackerController;
+use vela_win::diag_log;
 use vela_win::display::vdd::{
     DisplayPlacement, VirtualDisplayManager, VirtualDisplayResult, VirtualDisplaySpec,
 };
@@ -445,7 +447,16 @@ impl LiveWindowsPlatform {
             cursor: CursorTrackerController::new(),
             host_clip_tx,
             workspace_profiles: Arc::new(session::WorkspaceProfileStore::load_default()),
-            telemetry: Arc::new(session::SessionTelemetry::default()),
+            telemetry: {
+                let t = Arc::new(session::SessionTelemetry::from_env());
+                if t.is_enabled() {
+                    info!(
+                        "[vela-diagnostics] Opt-in telemetry enabled via {}=1 (redacted zero-PII export active)",
+                        session::DIAGNOSTICS_ENV_VAR
+                    );
+                }
+                t
+            },
             client_mic: Arc::new(session::ClientMicReceiver::new()),
         }
     }
@@ -572,6 +583,12 @@ impl HostPlatform for LiveWindowsPlatform {
     }
 
     fn restore_virtual_display(&self) {
+        let auto_detach = self
+            .config
+            .read()
+            .map(|c| c.auto_detach_virtual_display)
+            .unwrap_or(true);
+        self.vdd.set_auto_detach_virtual_display(auto_detach);
         let _ = self.vdd.restore_and_release();
     }
 
@@ -650,6 +667,43 @@ impl HostPlatform for LiveWindowsPlatform {
 
     fn return_all_windows(&self) {
         self.windows_mgr.return_all_windows();
+    }
+
+    fn evacuate_virtual_display_windows(&self) -> usize {
+        let monitors = display::enumerate_monitors();
+        if monitors.len() < 2 {
+            return 0;
+        }
+        let active_dev = self.vdd.active_device_name();
+        let vdd_mon = active_dev
+            .as_deref()
+            .and_then(|dev| {
+                monitors
+                    .iter()
+                    .find(|m| m.is_virtual && m.device_name.eq_ignore_ascii_case(dev))
+            })
+            .or_else(|| monitors.iter().find(|m| m.is_virtual));
+        let Some(vdd_mon) = vdd_mon else {
+            return 0;
+        };
+        if vdd_mon.is_primary {
+            return 0;
+        }
+        let primary_work_area = display::primary_monitor_work_area().or_else(|| {
+            display::find_primary_monitor(&monitors)
+                .map(|p| (p.left, p.top, i32::from(p.width), i32::from(p.height)))
+        });
+        let Some(primary_work_area) = primary_work_area else {
+            return 0;
+        };
+        let vdd_bounds = (
+            vdd_mon.left,
+            vdd_mon.top,
+            i32::from(vdd_mon.width),
+            i32::from(vdd_mon.height),
+        );
+        self.windows_mgr
+            .evacuate_windows_from_monitor(vdd_bounds, primary_work_area)
     }
 
     fn focus_window(&self, window_id: u32) {
@@ -1092,12 +1146,13 @@ fn wait_session_agent_with_clipboard(
     let (security_events, initial_user_sid) =
         match service::create_current_session_security_events() {
             Some((rot, rev, sid)) => (Some((rot, rev)), sid),
-            None => (None, None),
+            None => (None, config::active_interactive_user_sid()),
         };
+    let disconnect_event = service::create_current_session_disconnect_event();
     let mut acl_tracker = service::SecurityEventAclTracker::new(initial_user_sid.as_deref());
-    if security_events.is_some() {
+    if security_events.is_some() || disconnect_event.is_some() {
         info!(
-            "Session agent registered ACL-hardened rotate/revoke security events (initial_user_sid={:?}).",
+            "Session agent registered ACL-hardened disconnect/rotate/revoke security events (initial_user_sid={:?}).",
             acl_tracker.applied_user_sid()
         );
     }
@@ -1111,7 +1166,7 @@ fn wait_session_agent_with_clipboard(
         }
     });
 
-    let mut wait_handles: Vec<windows::Win32::Foundation::HANDLE> = Vec::with_capacity(3);
+    let mut wait_handles: Vec<windows::Win32::Foundation::HANDLE> = Vec::with_capacity(4);
     let stop_idx = stop_event.map(|(_, ev)| {
         let idx = wait_handles.len();
         wait_handles.push(ev);
@@ -1127,6 +1182,11 @@ fn wait_session_agent_with_clipboard(
         }
         None => (None, None),
     };
+    let disconnect_idx = disconnect_event.map(|ev| {
+        let idx = wait_handles.len();
+        wait_handles.push(ev);
+        idx
+    });
 
     let mut running = true;
     while running {
@@ -1167,6 +1227,13 @@ fn wait_session_agent_with_clipboard(
                 Err(err) => warn!("Session agent revoke_all_authorized_peers failed: {err}"),
             }
         }
+        if let Some(idx) = disconnect_idx
+            && wait_res.0 == WAIT_OBJECT_0.0 + (idx as u32)
+        {
+            let closed = session_control.disconnect_active();
+            info!("Session agent handled non-destructive disconnect request (closed={closed}).");
+            state_refresh_notify.notify_one();
+        }
 
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
@@ -1188,13 +1255,22 @@ fn wait_session_agent_with_clipboard(
             }
         }
 
-        // WIN-F7: Reconcile RotateToken/RevokePeers named event DACLs (and service-state.json)
+        // WIN-F7: Reconcile RotateToken/RevokePeers/Disconnect named event DACLs (and service-state.json)
         // whenever the interactive user SID transitions (e.g. pre-login None -> Some(sid)).
-        if let Some((rot, rev)) = security_events {
+        if security_events.is_some() || disconnect_event.is_some() {
             let live_user_sid = config::active_interactive_user_sid();
             let mut next_tracker = acl_tracker.clone();
             if let Some(new_sddl) = next_tracker.poll_next_sddl(live_user_sid.as_deref()) {
-                match service::update_current_session_security_events_dacl(rot, rev, &new_sddl) {
+                let (rot, rev) = match security_events {
+                    Some((r, v)) => (Some(r), Some(v)),
+                    None => (None, None),
+                };
+                match service::update_current_session_security_events_dacl(
+                    rot,
+                    rev,
+                    disconnect_event,
+                    &new_sddl,
+                ) {
                     Ok(()) => {
                         acl_tracker = next_tracker;
                         info!(
@@ -1234,13 +1310,19 @@ fn wait_session_agent_with_clipboard(
                 let _ = CloseHandle(rev);
             }
         }
+        if let Some(disc) = disconnect_event
+            && !disc.is_invalid()
+        {
+            let _ = CloseHandle(disc);
+        }
     }
     drop(clip_box);
 }
 
 /// Coordinates clean host shutdown: closes the accept loop, awaits active session teardown
-/// (bounded well inside SCM's 3s cap to avoid racing dual teardowns), restores VDD topology
-/// strictly BEFORE non-blocking window return, and cleans up `service-state.json`.
+/// (bounded well inside SCM's 3s cap to avoid racing dual teardowns), evacuates stranded virtual
+/// display windows asynchronously, restores/detaches VDD topology strictly BEFORE non-blocking
+/// window return, and cleans up `service-state.json`.
 fn shutdown_host_cleanly(
     server: &VelaServer,
     session_control: &SessionControlHandle,
@@ -1251,6 +1333,7 @@ fn shutdown_host_cleanly(
     server.close();
     let _ = session_control.disconnect_and_wait_teardown(std::time::Duration::from_millis(1_800));
     platform.release_all_keys();
+    let _ = platform.evacuate_virtual_display_windows();
     let _ = vdd.restore_and_release();
     platform.return_all_windows();
     if is_service_agent {
@@ -1258,17 +1341,107 @@ fn shutdown_host_cleanly(
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+struct HeadlessConsoleShutdownCtx {
+    vdd: Arc<VirtualDisplayManager>,
+    platform: Arc<dyn HostPlatform>,
+    session_control: SessionControlHandle,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(windows)]
+static HEADLESS_CONSOLE_SHUTDOWN_CTX: Mutex<Option<HeadlessConsoleShutdownCtx>> = Mutex::new(None);
+
+#[cfg(windows)]
+unsafe extern "system" fn headless_console_ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
+    use windows::Win32::System::Console::{
+        CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+
+    match ctrl_type {
+        CTRL_SHUTDOWN_EVENT | CTRL_LOGOFF_EVENT | CTRL_CLOSE_EVENT => {
+            info!(
+                "Headless console control event ({ctrl_type}) received; restoring display topology before exit."
+            );
+            let ctx = HEADLESS_CONSOLE_SHUTDOWN_CTX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(ctx) = ctx {
+                ctx.session_control.disconnect_active();
+                ctx.platform.release_all_keys();
+                let _ = ctx.platform.evacuate_virtual_display_windows();
+                let _ = ctx.vdd.restore_and_release();
+                ctx.platform.return_all_windows();
+                ctx.shutdown_notify.notify_waiters();
+            }
+            windows::core::BOOL(1)
+        }
+        _ => windows::core::BOOL(0),
+    }
+}
+
+#[cfg(windows)]
+struct HeadlessConsoleCtrlGuard;
+
+#[cfg(windows)]
+impl Drop for HeadlessConsoleCtrlGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(headless_console_ctrl_handler), false);
+        }
+        *HEADLESS_CONSOLE_SHUTDOWN_CTX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(windows)]
+fn install_headless_console_ctrl_handler(
+    vdd: Arc<VirtualDisplayManager>,
+    platform: Arc<dyn HostPlatform>,
+    session_control: SessionControlHandle,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) -> Option<HeadlessConsoleCtrlGuard> {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    *HEADLESS_CONSOLE_SHUTDOWN_CTX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(HeadlessConsoleShutdownCtx {
+        vdd,
+        platform,
+        session_control,
+        shutdown_notify,
+    });
+    match unsafe { SetConsoleCtrlHandler(Some(headless_console_ctrl_handler), true) } {
+        Ok(()) => Some(HeadlessConsoleCtrlGuard),
+        Err(err) => {
+            warn!("SetConsoleCtrlHandler registration failed in --headless mode: {err}");
+            *HEADLESS_CONSOLE_SHUTDOWN_CTX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            None
+        }
+    }
+}
+
 fn main() -> Result<()> {
     install_panic_hook();
     enable_per_monitor_v2_dpi_awareness();
+
+    let opts = parse_cli_args(std::env::args_os().skip(1))?;
+    let is_service_log_mode = opts.service || opts.session_agent || service::is_running_as_system();
+    let rolling_log_writer = diag_log::RollingLogWriter::new(is_service_log_mode);
+    let combined_writer = diag_log::BestEffortStderr.and(rolling_log_writer);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_ansi(false)
+        .with_writer(combined_writer)
         .init();
-
-    let opts = parse_cli_args(std::env::args_os().skip(1))?;
 
     if opts.service {
         return service::run_windows_service();
@@ -1422,6 +1595,7 @@ fn main() -> Result<()> {
     }
 
     let vdd = Arc::new(VirtualDisplayManager::new());
+    vdd.set_auto_detach_virtual_display(cfg.auto_detach_virtual_display);
     let host_name = pairing::detect_host_name();
     let (lan_ip, ts_ip) = pairing::detect_local_ipv4s();
 
@@ -1553,6 +1727,7 @@ fn main() -> Result<()> {
         let mdns_ref = Arc::clone(&mdns_holder);
         let cfg_ref = Arc::clone(&config_arc);
         let prefer_vdd_ref = Arc::clone(&prefer_virtual_flag);
+        let vdd_ref = Arc::clone(&vdd);
         let mdns_host = host_name.clone();
         let mdns_fp = fp.clone();
         let refresh_notify_bg = Arc::clone(&state_refresh_notify);
@@ -1611,6 +1786,9 @@ fn main() -> Result<()> {
                         .to_string();
                         let reloaded = HostConfig::load_for_service_agent();
                         prefer_vdd_ref.store(reloaded.prefer_virtual_display, Ordering::Relaxed);
+                        vdd_ref.set_auto_detach_virtual_display(
+                            reloaded.auto_detach_virtual_display,
+                        );
                         if let Ok(mut guard) = cfg_ref.write() {
                             *guard = reloaded;
                         }
@@ -1678,8 +1856,18 @@ fn main() -> Result<()> {
                 Arc::clone(&state_refresh_notify),
             );
         } else {
+            let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+            let _console_ctrl_guard = install_headless_console_ctrl_handler(
+                Arc::clone(&vdd),
+                Arc::clone(&platform),
+                session_control.clone(),
+                Arc::clone(&shutdown_notify),
+            );
             rt.block_on(async {
-                let _ = tokio::signal::ctrl_c().await;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_notify.notified() => {}
+                }
             });
         }
         #[cfg(not(windows))]
@@ -1711,6 +1899,7 @@ fn main() -> Result<()> {
             status_rx,
             session_control.clone(),
             Arc::clone(&platform),
+            Arc::clone(&vdd),
             opts.start_hidden,
             opts.open_viewer,
         )?;
@@ -1754,8 +1943,12 @@ mod windows_shell {
     #[cfg(windows)]
     use vela_win::clipboard;
     use vela_win::config::{self, HostConfig, ServiceRuntimeState};
+    use vela_win::diag_log;
     use vela_win::display;
-    use vela_win::display::vdd::detect_installed_vdd_driver;
+    use vela_win::display::vdd::{
+        SnapshotRestoreStatus, VirtualDisplayManager, detect_installed_vdd_driver,
+        has_pending_recovery_snapshots,
+    };
     use vela_win::pairing::PairingPayload;
     use vela_win::service;
     use vela_win::session::{HostPlatform, SessionControlHandle, SessionStatusSnapshot};
@@ -1778,9 +1971,10 @@ mod windows_shell {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_SETTINGCHANGE, WNDCLASSEXW,
+        GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+        SetWindowLongPtrW, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND,
+        WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+        WNDCLASSEXW, WS_EX_TOOLWINDOW,
     };
     use windows::core::w;
 
@@ -1818,6 +2012,7 @@ mod windows_shell {
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
+        vdd: Option<Arc<VirtualDisplayManager>>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -1942,6 +2137,12 @@ mod windows_shell {
                 .map(|g| g.clone())
                 .unwrap_or_default();
             let can_manage_security = self.server.is_some() || self.companion_state.is_some();
+            let serving_display_mode = if disp.has_virtual_display {
+                "virtual"
+            } else {
+                "primary"
+            }
+            .to_string();
             HostToUi::StateSnapshot {
                 version: APP_VERSION.to_string(),
                 host_name: id.host_name,
@@ -1955,11 +2156,15 @@ mod windows_shell {
                 config: cfg,
                 display: disp,
                 session: id.session,
+                control_mode: "full_control".to_string(),
+                serving_display_mode,
                 virtual_display_guide_url: vdd_kind.guide_url().to_string(),
                 vdd_driver: id.vdd_driver,
                 service_mode_active: id.service_mode_active,
                 update_available_version: self.update_available_version.borrow().clone(),
-                session_controls_available: self.session_control.is_some(),
+                session_controls_available: self.session_control.is_some()
+                    || self.companion_state.is_some(),
+                can_return_windows: self.platform.is_some(),
                 can_rotate_pairing_token: can_manage_security,
                 can_revoke_authorized_peers: can_manage_security,
                 saved_hosts: self.saved_hosts.list(),
@@ -2166,6 +2371,9 @@ mod windows_shell {
                     let save_res = config.save_default();
                     self.prefer_virtual_flag
                         .store(config.prefer_virtual_display, Ordering::Relaxed);
+                    if let Some(ref vdd) = self.vdd {
+                        vdd.set_auto_detach_virtual_display(config.auto_detach_virtual_display);
+                    }
                     self.viewer_is_zh
                         .store(config.language != "en", Ordering::Relaxed);
                     if let Ok(mut relay) = self.viewer_relay.write() {
@@ -2302,6 +2510,7 @@ mod windows_shell {
                             .name("vela-win-return-windows".to_string())
                             .spawn(move || {
                                 plat_bg.return_all_windows();
+                                let _ = plat_bg.evacuate_virtual_display_windows();
                             });
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message: "已归还所有窗口 / Returned all windows".to_string(),
@@ -2312,14 +2521,76 @@ mod windows_shell {
                 UiToHost::DisconnectSession => {
                     if let Some(ref ctrl) = self.session_control {
                         let closed = ctrl.disconnect_active();
+                        self.ui_window.send_to_ui(&self.build_snapshot());
                         self.ui_window.send_to_ui(&HostToUi::Toast {
                             message: if closed {
-                                "已断开当前连接 / Session disconnected".to_string()
+                                "已停止控制并断开当前连接 / Stopped control & disconnected"
+                                    .to_string()
                             } else {
                                 "当前无活动连接 / No active session".to_string()
                             },
                             is_error: false,
                         });
+                    } else if service::signal_service_disconnect_session() {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        self.refresh_companion_state_now();
+                        self.ui_window.send_to_ui(&self.build_snapshot());
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message: "已停止控制并断开当前连接 / Stopped control & disconnected"
+                                .to_string(),
+                            is_error: false,
+                        });
+                    } else {
+                        self.ui_window.send_to_ui(&HostToUi::Toast {
+                            message:
+                                "无法通知后台服务断开当前连接 / Could not signal service to disconnect"
+                                    .to_string(),
+                            is_error: true,
+                        });
+                    }
+                }
+                UiToHost::ExportDiagnosticsLog => {
+                    self.refresh_companion_state_now();
+                    let id = self.effective_identity();
+                    let extra_header = vec![
+                        ("Service Mode Active", id.service_mode_active.to_string()),
+                        ("Session Connected", id.session.connected.to_string()),
+                        (
+                            "Connected Client",
+                            if id.session.client_name.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                id.session.client_name.clone()
+                            },
+                        ),
+                        ("VDD Driver Label", id.vdd_driver.clone()),
+                    ];
+                    match diag_log::export_diagnostics_log(&extra_header) {
+                        Ok(path) => {
+                            let reveal_res = diag_log::reveal_in_explorer(&path);
+                            let fname = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            if let Err(err) = reveal_res {
+                                tracing::warn!(
+                                    "Failed to reveal exported diagnostics log: {err:#}"
+                                );
+                            }
+                            self.ui_window.send_to_ui(&HostToUi::Toast {
+                                message: format!(
+                                    "已导出诊断日志: {fname} / Exported diagnostics: {fname}"
+                                ),
+                                is_error: false,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("Failed to export diagnostics log: {err:#}");
+                            self.ui_window.send_to_ui(&HostToUi::Toast {
+                                message: format!("导出诊断日志失败: {err}"),
+                                is_error: true,
+                            });
+                        }
                     }
                 }
                 UiToHost::OpenExternalUrl { url } => {
@@ -2399,12 +2670,16 @@ mod windows_shell {
                     };
                     match SavedHost::from_pairing_json(&raw) {
                         Ok(parsed) => {
-                            let saved = self.saved_hosts.upsert(parsed);
-                            let label = saved.name.clone();
-                            self.viewer.connect_host(saved);
+                            // Defer `saved_hosts.upsert` until `HelloAck` succeeds inside
+                            // `ViewerState::persist_connected_host` so rejected/expired pairing
+                            // tokens are never saved to disk.
+                            let label = parsed.name.clone();
+                            self.viewer.connect_host(parsed);
                             self.ui_window.send_to_ui(&self.build_snapshot());
                             self.ui_window.send_to_ui(&HostToUi::Toast {
-                                message: format!("已导入「{label}」并正在打开远程控制窗口…"),
+                                message: format!(
+                                    "正在验证并连接「{label}」（配对确认后自动保存）…"
+                                ),
                                 is_error: false,
                             });
                         }
@@ -2445,15 +2720,18 @@ mod windows_shell {
                         });
                         return;
                     }
-                    let saved = self.saved_hosts.upsert(host);
-                    let label = saved.name.clone();
+                    let label = host.name.clone();
                     if connect_now {
-                        self.viewer.connect_host(saved);
+                        // Defer persistence until `HelloAck` succeeds so invalid/expired tokens
+                        // are never written to `saved-hosts.json`.
+                        self.viewer.connect_host(host);
+                    } else {
+                        let _ = self.saved_hosts.upsert(host);
                     }
                     self.ui_window.send_to_ui(&self.build_snapshot());
                     self.ui_window.send_to_ui(&HostToUi::Toast {
                         message: if connect_now {
-                            format!("已保存并正在连接「{label}」…")
+                            format!("正在验证并连接「{label}」（配对确认后自动保存）…")
                         } else {
                             format!("已保存「{label}」")
                         },
@@ -2472,7 +2750,21 @@ mod windows_shell {
                     }
                 }
                 UiToHost::ViewerSwitchSlot { slot_id } => {
-                    self.viewer.switch_slot(slot_id);
+                    let is_disconnected = self
+                        .active_viewer_slots
+                        .lock()
+                        .ok()
+                        .and_then(|slots| {
+                            slots
+                                .iter()
+                                .find(|s| s.id == slot_id)
+                                .map(|s| s.is_disconnected)
+                        })
+                        .unwrap_or(false);
+                    self.viewer.switch_slot(slot_id.clone());
+                    if is_disconnected {
+                        self.viewer.reconnect_slot(slot_id);
+                    }
                     self.viewer.bring_to_front();
                 }
                 UiToHost::ViewerDisconnectSlot { slot_id } => {
@@ -2501,6 +2793,7 @@ mod windows_shell {
         status_rx: watch::Receiver<SessionStatusSnapshot>,
         session_control: SessionControlHandle,
         platform: Arc<dyn HostPlatform>,
+        vdd: Arc<VirtualDisplayManager>,
         start_hidden: bool,
         open_viewer_tab: bool,
     ) -> Result<()> {
@@ -2516,6 +2809,7 @@ mod windows_shell {
             None,
             Some(session_control),
             Some(platform),
+            Some(vdd),
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -2548,6 +2842,7 @@ mod windows_shell {
             Some(companion_state),
             None,
             None,
+            None,
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -2570,6 +2865,7 @@ mod windows_shell {
         companion_state: Option<Arc<RwLock<ServiceRuntimeState>>>,
         session_control: Option<SessionControlHandle>,
         platform: Option<Arc<dyn HostPlatform>>,
+        vdd: Option<Arc<VirtualDisplayManager>>,
         config: Arc<RwLock<HostConfig>>,
         prefer_virtual_flag: Arc<AtomicBool>,
         host_clip_tx: broadcast::Sender<String>,
@@ -2591,9 +2887,11 @@ mod windows_shell {
         };
         let _ = unsafe { RegisterClassExW(&cls) };
 
+        // Hidden top-level tool window (NOT `HWND_MESSAGE`) so Windows delivers broadcast system
+        // notifications (`WM_QUERYENDSESSION`, `WM_ENDSESSION`, `WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE`).
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                WS_EX_TOOLWINDOW,
                 w!("VelaWinHostShell"),
                 w!("Vela Host Shell"),
                 WINDOW_STYLE(0),
@@ -2601,7 +2899,7 @@ mod windows_shell {
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
+                None,
                 None,
                 Some(hinstance),
                 None,
@@ -2686,6 +2984,7 @@ mod windows_shell {
             companion_state,
             session_control,
             platform,
+            vdd,
             config,
             prefer_virtual_flag,
             host_clip_tx,
@@ -2894,6 +3193,58 @@ mod windows_shell {
             WM_SETTINGCHANGE => {
                 state.ui_window.set_dark_mode(system_prefers_dark_mode());
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DISPLAYCHANGE => {
+                if let Some(ref vdd) = state.vdd
+                    && has_pending_recovery_snapshots()
+                {
+                    match vdd.retry_pending_recovery_on_display_change() {
+                        Some(SnapshotRestoreStatus::Complete) => {
+                            tracing::info!(
+                                "Recovered pending VDD recovery snapshot(s) on WM_DISPLAYCHANGE."
+                            );
+                        }
+                        Some(SnapshotRestoreStatus::Partial {
+                            mode_restored,
+                            dpi_restored,
+                        }) => {
+                            tracing::warn!(
+                                "Partially recovered pending VDD snapshot(s) on WM_DISPLAYCHANGE (mode_restored={mode_restored}, dpi_restored={dpi_restored}); remaining entries retained."
+                            );
+                        }
+                        Some(SnapshotRestoreStatus::Failed) => {
+                            tracing::debug!(
+                                "Deferred pending VDD snapshot recovery on WM_DISPLAYCHANGE (display still unavailable)."
+                            );
+                        }
+                        None => {}
+                    }
+                }
+                state.ui_window.send_to_ui(&state.build_snapshot());
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    tracing::info!(
+                        "WM_ENDSESSION received; releasing remote session and restoring display topology."
+                    );
+                    if let Some(ref ctrl) = state.session_control {
+                        ctrl.disconnect_active();
+                    }
+                    if let Some(ref platform) = state.platform {
+                        platform.release_all_keys();
+                        let _ = platform.evacuate_virtual_display_windows();
+                    }
+                    if let Some(ref vdd) = state.vdd {
+                        let _ = vdd.restore_and_release();
+                    }
+                    if let Some(ref platform) = state.platform {
+                        platform.return_all_windows();
+                    }
+                    unsafe { PostQuitMessage(0) };
+                }
+                LRESULT(0)
             }
             WM_COMMAND => {
                 let cmd_id = (wparam.0 & 0xFFFF) as u16;

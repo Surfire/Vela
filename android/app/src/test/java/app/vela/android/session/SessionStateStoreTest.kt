@@ -246,6 +246,8 @@ class SessionStateStoreTest {
         store.onConnectionError("QUIC timeout")
         assertFalse("onConnectionError must reset hasFirstFrame", store.current.hasFirstFrame)
         assertFalse(store.current.isConnected)
+        assertFalse(store.current.isHandshaking)
+        assertFalse(store.current.waitingForFrameRecovery)
         assertNull(store.current.pendingIncomingFileOffer)
         assertNull(store.current.voiceCapsuleText)
         assertFalse(store.current.isListeningVoice)
@@ -340,5 +342,238 @@ class SessionStateStoreTest {
                 reconnectExhausted = true
             )
         )
+    }
+
+    @Test
+    fun handshakingBeforeHelloAckKeepsIsConnectedFalseAndRejectsPrematureFirstFrame() {
+        val store = SessionStateStore()
+
+        // 1. Transport connected (pre-HelloAck): isHandshaking = true, isConnected = false
+        store.onTransportConnected("192.168.1.42:47890", "正在握手认证…")
+        assertTrue(store.current.isHandshaking)
+        assertFalse(store.current.isConnected)
+        assertFalse(store.current.hasFirstFrame)
+        assertFalse(store.current.waitingForFrameRecovery)
+
+        // Premature first-frame before HelloAck MUST be rejected
+        assertFalse(store.onFirstFrameRendered())
+        assertFalse(store.current.hasFirstFrame)
+
+        // 2. Rejected before HelloAck: never flips isConnected to true
+        store.onAuthRejected("配对令牌已失效")
+        assertFalse(store.current.isConnected)
+        assertFalse(store.current.isHandshaking)
+        assertTrue(store.current.authRejected)
+
+        // 3. Reconnect -> Transport connected -> HelloAck -> frame wait timeout -> explicit recovery (NOT fake first frame)
+        store.onManualReconnectStarted()
+        store.onTransportConnected("192.168.1.42:47890", "正在握手认证…")
+        assertTrue(store.current.isHandshaking)
+        assertFalse(store.current.isConnected)
+
+        store.onConnected("192.168.1.42:47890", "已连接 · 局域网直连")
+        assertTrue(store.current.isConnected)
+        assertFalse(store.current.isHandshaking)
+        assertFalse(store.current.hasFirstFrame)
+
+        // Timeout enters explicit waitingForFrameRecovery WITHOUT falsely declaring hasFirstFrame = true
+        store.onFrameWaitTimedOut()
+        assertTrue(store.current.waitingForFrameRecovery)
+        assertFalse(store.current.hasFirstFrame)
+
+        // Real decoded output clears recovery and marks hasFirstFrame = true
+        assertTrue(store.onFirstFrameRendered())
+        assertTrue(store.current.hasFirstFrame)
+        assertFalse(store.current.waitingForFrameRecovery)
+    }
+
+    @Test
+    fun switchTransitionTokenIsolationAndSameResolutionABASwitchSafety() {
+        val coord = SwitchTransitionCoordinator()
+
+        // 1. Switch #1 (A -> B): monotonic token #1 freezes input
+        val sw1 = coord.arm(
+            targetHostId = "host-b",
+            targetConnectGeneration = 2,
+            kind = SwitchTransitionKind.HOST_SWITCH,
+            nowMs = 1_000L,
+            baselineGopId = 5,
+            baselineFrameId = 10,
+            baselineWidth = 1920,
+            baselineHeight = 1080
+        )
+        assertEquals(1L, sw1.token)
+        assertTrue(coord.isBlockingInput)
+
+        // Late frame from wrong host A, wrong generation, or un-acked B cannot clear Switch #1
+        assertFalse(
+            coord.onRenderedFrame(
+                hostId = "host-a",
+                connectGeneration = 1,
+                helloAcked = true,
+                nowMs = 1_050L,
+                gopId = 5,
+                frameId = 11,
+                width = 1920,
+                height = 1080,
+                callbackToken = sw1.token
+            )
+        )
+        assertFalse(
+            coord.onRenderedFrame(
+                hostId = "host-b",
+                connectGeneration = 1, // stale generation
+                helloAcked = true,
+                nowMs = 1_060L,
+                callbackToken = sw1.token
+            )
+        )
+        assertFalse(
+            coord.onRenderedFrame(
+                hostId = "host-b",
+                connectGeneration = 2,
+                helloAcked = false, // pre-HelloAck!
+                nowMs = 1_070L,
+                callbackToken = sw1.token
+            )
+        )
+        assertTrue(coord.isBlockingInput)
+
+        // 2. Switch #2 (B -> A) armed BEFORE Switch #1's late callback / timeout fires!
+        val sw2 = coord.arm(
+            targetHostId = "host-a",
+            targetConnectGeneration = 1,
+            kind = SwitchTransitionKind.HOST_SWITCH,
+            nowMs = 1_100L,
+            baselineGopId = 5,
+            baselineFrameId = 10,
+            baselineWidth = 1920,
+            baselineHeight = 1080
+        )
+        assertEquals(2L, sw2.token)
+
+        // Late callback from Switch #1 (token 1) targeting host-b OR stale token 1 targeting host-a MUST NOT clear Switch #2!
+        assertFalse(
+            coord.onRenderedFrame(
+                hostId = "host-b",
+                connectGeneration = 2,
+                helloAcked = true,
+                nowMs = 1_110L,
+                callbackToken = sw1.token
+            )
+        )
+        assertFalse(
+            coord.onRenderedFrame(
+                hostId = "host-a",
+                connectGeneration = 1,
+                helloAcked = true,
+                nowMs = 1_115L,
+                gopId = 5,
+                frameId = 10,
+                width = 1920,
+                height = 1080,
+                callbackToken = sw1.token // stale callback from before Switch #2!
+            )
+        )
+        // Late timeout from Switch #1 cannot time out Switch #2
+        assertFalse(coord.onTimeout("host-b", 2, sw1.token))
+        assertFalse(coord.isTimedOut)
+        assertTrue(coord.isBlockingInput)
+
+        // 3. Same resolution (1920x1080) & same frameId (gop=5, frame=10) on A->B->A:
+        //    Fresh rendered output matching (host-a, gen=1, token=2, helloAcked=true) cleanly clears Switch #2!
+        assertTrue(
+            coord.onRenderedFrame(
+                hostId = "host-a",
+                connectGeneration = 1,
+                helloAcked = true,
+                nowMs = 1_130L,
+                gopId = 5,
+                frameId = 10,
+                width = 1920,
+                height = 1080,
+                callbackToken = sw2.token
+            )
+        )
+        assertFalse(coord.isBlockingInput)
+        assertNull(coord.activeSnapshot)
+
+        // 4. Timeout on Switch #3 enters explicit timedOut recovery state & KEEPS input frozen!
+        val sw3 = coord.arm(
+            targetHostId = "host-b",
+            targetConnectGeneration = 3,
+            kind = SwitchTransitionKind.HOST_SWITCH,
+            nowMs = 2_000L
+        )
+        assertTrue(coord.onTimeout("host-b", 3, sw3.token))
+        assertTrue(coord.isTimedOut)
+        assertTrue("Timeout must NEVER auto-clear to operable; remote input stays frozen", coord.isBlockingInput)
+
+        // User retry mints a fresh token while keeping input frozen until real rendered output lands
+        val retried = coord.onRetry(nowMs = 5_100L)
+        assertNotNull(retried)
+        assertTrue(retried!!.token > sw3.token)
+        assertFalse(coord.isTimedOut)
+        assertTrue(coord.isBlockingInput)
+
+        assertTrue(
+            coord.onRenderedFrame(
+                hostId = "host-b",
+                connectGeneration = 3,
+                helloAcked = true,
+                nowMs = 5_200L,
+                callbackToken = retried.token
+            )
+        )
+        assertFalse(coord.isBlockingInput)
+    }
+
+    @Test
+    fun orientationModeSupportsManualPortraitOverrideAndTrueLockReturnToAuto() {
+        val store = SessionStateStore()
+        store.initialize(
+            hostId = "mac-1",
+            hostName = "MacBook Pro",
+            hostOs = "macos",
+            directTouchMode = false,
+            remoteAudioEnabled = true,
+            preferredRefreshHz = 120,
+            displayPlacement = "right",
+            clientCursorEnabled = true,
+            videoColorMode = "auto",
+            swapCtrlAndCmd = false,
+            sessionAutoAcceptFiles = false,
+            telemetryHudEnabled = false,
+            isPortrait = false
+        )
+        assertEquals(SessionOrientationMode.AUTO, store.current.orientationMode)
+        assertFalse(store.current.orientationLocked)
+
+        // 1. From landscape tablet -> tap "转竖屏": forces portrait WITHOUT blocking host sync!
+        val forcedPortrait = store.rotateToOppositeOrientation()
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, forcedPortrait)
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, store.current.orientationMode)
+        assertFalse("Manual portrait switch must allow host SetOrientation sync", store.current.orientationLocked)
+
+        // Container actually rotates to portrait -> tapping rotate again flips to FORCE_LANDSCAPE
+        store.setPortrait(true)
+        val forcedLandscape = store.rotateToOppositeOrientation()
+        assertEquals(SessionOrientationMode.FORCE_LANDSCAPE, forcedLandscape)
+        assertFalse(store.current.orientationLocked)
+
+        // 2. Tapping lock tile while in manual override ("跟随系统") returns cleanly to AUTO
+        assertFalse(store.toggleOrientationLocked())
+        assertEquals(SessionOrientationMode.AUTO, store.current.orientationMode)
+        assertFalse(store.current.orientationLocked)
+
+        // 3. Tapping lock tile while in AUTO locks BOTH Android & host sync
+        assertTrue(store.toggleOrientationLocked())
+        assertEquals(SessionOrientationMode.LOCKED, store.current.orientationMode)
+        assertTrue(store.current.orientationLocked)
+
+        // 4. Tapping rotate while locked breaks lock so deliberate portrait/landscape switch still works
+        store.setPortrait(false)
+        assertEquals(SessionOrientationMode.FORCE_PORTRAIT, store.rotateToOppositeOrientation())
+        assertFalse(store.current.orientationLocked)
     }
 }

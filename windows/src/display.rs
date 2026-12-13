@@ -104,6 +104,8 @@ pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool
         "sudovda",
         "sudomaker",
         "mttvdd",
+        "mtt virtual",
+        "virtual-display-driver",
         "parsec virtual",
         "parsec vdd",
         "parsecvdd",
@@ -113,6 +115,9 @@ pub fn is_virtual_display_adapter(adapter_string: &str, device_id: &str) -> bool
         "usb mobile monitor",
         "spacedesk",
         "amyuni",
+        "orayidd",
+        "oray virtual",
+        "sunlogin",
         "apollo virtual",
     ];
     MARKERS.iter().any(|m| combined.contains(m))
@@ -190,6 +195,18 @@ pub fn find_primary_monitor(monitors: &[MonitorDescriptor]) -> Option<MonitorDes
 pub fn primary_monitor() -> Option<MonitorDescriptor> {
     let monitors = enumerate_monitors();
     find_primary_monitor(&monitors)
+}
+
+/// Returns the primary monitor's work area `(left, top, width, height)` (`rcWork`, excluding the
+/// Windows taskbar), falling back to the primary monitor's full bounds if unavailable.
+pub fn primary_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(windows)]
+    {
+        if let Some(work) = windows_impl::primary_monitor_work_area_win32() {
+            return Some(work);
+        }
+    }
+    primary_monitor().map(|m| (m.left, m.top, i32::from(m.width), i32::from(m.height)))
 }
 
 /// Looks up desktop pixel bounds `(left, top, width, height)` for an exact Win32 device name
@@ -870,6 +887,26 @@ mod windows_impl {
         let fallback = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
         (!fallback.is_invalid()).then_some(fallback)
     }
+
+    pub fn primary_monitor_work_area_win32() -> Option<(i32, i32, i32, i32)> {
+        let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() } {
+            return None;
+        }
+        let r = info.monitorInfo.rcWork;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w > 0 && h > 0 {
+            Some((r.left, r.top, w, h))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -889,6 +926,10 @@ mod tests {
         assert!(is_virtual_display_adapter(
             "Indirect Display Device",
             "IddSampleDriver"
+        ));
+        assert!(is_virtual_display_adapter(
+            "OrayIddDriver Device",
+            "ROOT\\DISPLAY\\0000"
         ));
         assert!(!is_virtual_display_adapter(
             "NVIDIA GeForce RTX 4080",

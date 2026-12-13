@@ -128,10 +128,30 @@ data class DisplayThumbnailPayload(
 enum class HostSlotStatus {
     ACTIVE,
     WARM_STANDBY,
+    HANDSHAKING,
     CONNECTING,
     RECONNECTING,
     DISCONNECTED,
     SAVED
+}
+
+/**
+ * Unified Android Activity + remote host virtual-display orientation mode.
+ *
+ * - [AUTO]: Obeys device/system rotation (`SCREEN_ORIENTATION_FULL_USER`) and syncs host virtual display.
+ * - [LOCKED]: Locks both Android (`SCREEN_ORIENTATION_LOCKED`) and host orientation.
+ * - [FORCE_PORTRAIT] / [FORCE_LANDSCAPE]: Explicitly overrides tablet system landscape lock or keyboard-dock
+ *   orientation lock via `SCREEN_ORIENTATION_SENSOR_PORTRAIT` / `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` while
+ *   allowing the host virtual display to adapt immediately to the chosen orientation.
+ */
+enum class SessionOrientationMode {
+    AUTO,
+    LOCKED,
+    FORCE_PORTRAIT,
+    FORCE_LANDSCAPE;
+
+    val blocksHostOrientationSync: Boolean
+        get() = this == LOCKED
 }
 
 /**
@@ -146,7 +166,8 @@ data class SessionHostSummary(
     val isActive: Boolean,
     val rttMs: Float = 0f,
     val activeDisplayId: String = "",
-    val supportsV06Controls: Boolean = false
+    val supportsV06Controls: Boolean = false,
+    val displays: List<HostDisplayOption> = emptyList()
 )
 
 /**
@@ -164,12 +185,15 @@ data class SessionUiState(
     val lastError: String = "",
     val connectedAddr: String = "",
     val isConnected: Boolean = false,
+    val isHandshaking: Boolean = false,
     val hasFirstFrame: Boolean = false,
+    val waitingForFrameRecovery: Boolean = false,
     val isReconnecting: Boolean = false,
     val reconnectExhausted: Boolean = false,
     val authRejected: Boolean = false,
     val liveFps: Int = 0,
     val liveStillActive: Boolean = false,
+    val hasReceivedFpsSample: Boolean = false,
     val thermalThrottled: Boolean = false,
     val transientToast: String? = null,
     val ambientBadgeText: String? = null,
@@ -181,6 +205,7 @@ data class SessionUiState(
     val showShortcutStrip: Boolean = false,
     val directTouchMode: Boolean = false,
     val orientationLocked: Boolean = false,
+    val orientationMode: SessionOrientationMode = SessionOrientationMode.AUTO,
     val isPortrait: Boolean = true,
     val preferredRefreshHz: Int = VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ,
     val displayPlacement: String = VelaAppPrefs.DEFAULT_PHONE_DISPLAY_PLACEMENT,

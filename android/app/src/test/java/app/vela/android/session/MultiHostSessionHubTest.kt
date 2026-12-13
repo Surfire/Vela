@@ -117,6 +117,11 @@ class MultiHostSessionHubTest {
         val mac = hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)
         assertNotNull(mac)
         assertTrue(hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface))
+        assertEquals(HostSlotStatus.HANDSHAKING, mac!!.status)
+        assertFalse(mac.isConnected)
+        assertNotNull(hub.onSlotHelloAcked("mac-1"))
+        assertEquals(HostSlotStatus.ACTIVE, mac.status)
+        assertTrue(mac.isConnected)
         hub.onHostCapabilities("mac-1", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
         hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "virtual"))
 
@@ -124,6 +129,11 @@ class MultiHostSessionHubTest {
         val win = hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = false)
         assertNotNull(win)
         assertFalse(hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface))
+        assertEquals(HostSlotStatus.HANDSHAKING, win!!.status)
+        assertFalse(win.isConnected)
+        assertNotNull(hub.onSlotHelloAcked("win-1"))
+        assertEquals(HostSlotStatus.WARM_STANDBY, win.status)
+        assertTrue(win.isConnected)
         hub.onHostCapabilities("win-1", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
         val winDisplaysRes = hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
         assertNotNull(winDisplaysRes)
@@ -152,11 +162,13 @@ class MultiHostSessionHubTest {
 
         hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), initialAudioEnabled = true, makeActive = true)
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-1")
         hub.onHostCapabilities("mac-1", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
         hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "virtual"))
 
         hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), initialAudioEnabled = true, makeActive = false)
         hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-1")
         hub.onHostCapabilities("win-1", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
         hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
 
@@ -204,6 +216,7 @@ class MultiHostSessionHubTest {
         // Legacy v0.5 host: connects and sends HostCapabilities, but NEVER emits HostDisplaysUpdate
         hub.openOrGetSlot(HostSessionSpec("legacy-mac", "Old Mac", "macos"), makeActive = true)
         hub.onSlotConnected("legacy-mac", "192.168.1.15:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("legacy-mac")
         hub.onHostCapabilities("legacy-mac", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = false)
 
         // Display target request must be refused silently without sending anything on wire
@@ -213,6 +226,7 @@ class MultiHostSessionHubTest {
         // Switching away to a second host must detach surface & mute audio, but NEVER send VideoStreamControl
         hub.openOrGetSlot(HostSessionSpec("win-new", "Windows 11", "windows"), makeActive = false)
         hub.onSlotConnected("win-new", "192.168.1.25:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-new")
         transports["legacy-mac"]!!.events.clear()
 
         hub.switchToHost("win-new", currentSurface = surface)
@@ -235,16 +249,19 @@ class MultiHostSessionHubTest {
         // Connected v0.6 active slot
         hub.openOrGetSlot(HostSessionSpec("mac-v06", "MacBook Pro", "macos"), makeActive = true)
         hub.onSlotConnected("mac-v06", "10.0.0.1:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-v06")
         hub.onHostDisplaysUpdate("mac-v06", v06Displays(activeId = "virtual"))
 
         // Connected v0.6 standby slot
         hub.openOrGetSlot(HostSessionSpec("win-v06", "Windows PC", "windows"), makeActive = false)
         hub.onSlotConnected("win-v06", "10.0.0.2:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-v06")
         hub.onHostDisplaysUpdate("win-v06", v06Displays(activeId = "primary"))
 
         // Connected legacy v0.5 slot (must NOT receive DisplayThumbnailsRequest)
         hub.openOrGetSlot(HostSessionSpec("old-mac", "Legacy Mac", "macos"), makeActive = false)
         hub.onSlotConnected("old-mac", "10.0.0.3:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("old-mac")
 
         transports.values.forEach { it.events.clear() }
 
@@ -274,6 +291,7 @@ class MultiHostSessionHubTest {
             makeActive = true
         )
         hub.onSlotConnected("host-a", "10.0.0.10:47890", "已连接")
+        hub.onSlotHelloAcked("host-a")
         val resA = hub.onHostDisplaysUpdate("host-a", v06Displays(activeId = "primary", includeVirtual = true))
         assertEquals("virtual", resA?.autoSwitchedTarget)
         assertEquals(listOf("display_target:virtual"), transports["host-a"]!!.events)
@@ -290,6 +308,7 @@ class MultiHostSessionHubTest {
             makeActive = false
         )
         hub.onSlotConnected("host-b", "10.0.0.20:47890", "已连接")
+        hub.onSlotHelloAcked("host-b")
         val resB = hub.onHostDisplaysUpdate("host-b", v06Displays(activeId = "virtual", includeVirtual = true))
         assertEquals("primary", resB?.autoSwitchedTarget)
         assertTrue(transports["host-b"]!!.events.contains("display_target:primary"))
@@ -300,6 +319,7 @@ class MultiHostSessionHubTest {
             makeActive = false
         )
         hub.onSlotConnected("host-c", "10.0.0.30:47890", "已连接")
+        hub.onSlotHelloAcked("host-c")
         val resC = hub.onHostDisplaysUpdate("host-c", v06Displays(activeId = "primary", includeVirtual = false))
         assertNull(resC?.autoSwitchedTarget)
         assertFalse(transports["host-c"]!!.events.any { it.startsWith("display_target:") })
@@ -312,10 +332,12 @@ class MultiHostSessionHubTest {
 
         hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)
         hub.onSlotConnected("mac-1", "10.0.0.1:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-1")
         hub.onHostDisplaysUpdate("mac-1", v06Displays())
 
         hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = false)
         hub.onSlotConnected("win-1", "10.0.0.2:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-1")
         hub.onHostDisplaysUpdate("win-1", v06Displays())
 
         // Close active mac-1 -> should disconnect mac-1 and smoothly activate win-1
@@ -395,6 +417,7 @@ class MultiHostSessionHubTest {
             makeActive = true
         )
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = "surface-main")
+        hub.onSlotHelloAcked("mac-1")
         hub.recordSyncedVirtualSpec("mac-1", portrait)
         hub.onHostDisplaysUpdate(
             "mac-1",
@@ -452,6 +475,7 @@ class MultiHostSessionHubTest {
 
         hub.openOrGetSlot(HostSessionSpec("mac-1", "Mac", "macos", lanIp = "192.168.1.10"), makeActive = true)
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = "surface-main")
+        hub.onSlotHelloAcked("mac-1")
         hub.recordSyncedVirtualSpec("mac-1", portrait)
         hub.onHostDisplaysUpdate(
             "mac-1",
@@ -465,6 +489,7 @@ class MultiHostSessionHubTest {
         // Switch to Windows host, rotate phone to Landscape, then switch back to Mac
         hub.openOrGetSlot(HostSessionSpec("win-1", "Win", "windows", lanIp = "192.168.1.20"), makeActive = true)
         hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = "surface-main")
+        hub.onSlotHelloAcked("win-1")
         hub.recordSyncedVirtualSpec("win-1", landscape)
 
         val macTr = transports["mac-1"]!!
@@ -481,10 +506,12 @@ class MultiHostSessionHubTest {
 
         hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-1")
         hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "virtual"))
 
         hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = false)
         hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-1")
         hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
         assertTrue(hub.getSlot("win-1")!!.supportsV06Controls)
         assertEquals("192.168.1.20:47890", hub.getSlot("win-1")!!.connectedAddr)
@@ -503,7 +530,8 @@ class MultiHostSessionHubTest {
             transports["win-1"]!!.events.any { it.startsWith("video_paused:") }
         )
 
-        // Once HostDisplaysUpdate arrives post-Hello, standby video is paused cleanly
+        // Once HelloAck + HostDisplaysUpdate arrive post-Hello, standby video is paused cleanly
+        hub.onSlotHelloAcked("win-1")
         val displaysRes = hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
         assertTrue(displaysRes!!.pausedForStandby)
         assertTrue(transports["win-1"]!!.events.contains("video_paused:true"))
@@ -521,7 +549,7 @@ class MultiHostSessionHubTest {
         val mutatorsDone = java.util.concurrent.CountDownLatch(2)
         val done = java.util.concurrent.CountDownLatch(6)
 
-        // Mutator threads: openOrGetSlot, onSlotConnected, switchToHost, onSlotDisconnected, closeSlot
+        // Mutator threads: openOrGetSlot, onSlotConnected, onSlotHelloAcked, switchToHost, onSlotDisconnected, closeSlot
         repeat(2) { workerIdx ->
             pool.execute {
                 try {
@@ -530,6 +558,7 @@ class MultiHostSessionHubTest {
                         val id = hostIds[(iter + workerIdx) % hostIds.size]
                         hub.openOrGetSlot(HostSessionSpec(id, "Host $id", "macos"), makeActive = iter % 2 == 0)
                         hub.onSlotConnected(id, "192.168.1.${10 + iter % 20}:47890", "ok", currentSurface = "surf")
+                        hub.onSlotHelloAcked(id)
                         hub.switchToHost(hostIds[(iter + 1) % hostIds.size], currentSurface = "surf")
                         if (iter % 5 == 0) {
                             hub.onSlotDisconnected(id)
@@ -609,9 +638,14 @@ class MultiHostSessionHubTest {
             )
         )
 
-        // Once connected, hasAnyConnectedOrReconnectingSlot becomes true
+        // Pre-HelloAck initial HANDSHAKING also must NOT trigger FGS start yet
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接")
-        initialSlot.hasConnectedOnce = true
+        assertEquals(HostSlotStatus.HANDSHAKING, initialSlot.status)
+        assertFalse(hub.hasAnyConnectedOrReconnectingSlot())
+
+        // Once HelloAck succeeds, hasAnyConnectedOrReconnectingSlot becomes true
+        hub.onSlotHelloAcked("mac-1")
+        assertTrue(initialSlot.hasConnectedOnce)
         assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
 
         // Backgrounded Activity without running FGS MUST skip startForegroundService
@@ -653,10 +687,12 @@ class MultiHostSessionHubTest {
             )
         )
 
-        // Reconnecting (or CONNECTING after prior connect) keeps FGS eligible, exhaustion stops it
+        // Reconnecting (or CONNECTING/HANDSHAKING after prior connect) keeps FGS eligible, exhaustion stops it
         hub.getSlot("mac-1")!!.status = HostSlotStatus.RECONNECTING
         assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
         hub.getSlot("mac-1")!!.status = HostSlotStatus.CONNECTING
+        assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
+        hub.getSlot("mac-1")!!.status = HostSlotStatus.HANDSHAKING
         assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
         hub.getSlot("mac-1")!!.status = HostSlotStatus.DISCONNECTED
         hub.getSlot("mac-1")!!.reconnectExhausted = true
@@ -703,12 +739,14 @@ class MultiHostSessionHubTest {
 
         val mac = hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)!!
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-1")
         hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "virtual"))
         mac.hasFirstFrame = true
         mac.remoteLocked = true
 
         val win = hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = false)!!
         hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-1")
         hub.onHostDisplaysUpdate("win-1", v06Displays(activeId = "virtual"))
         win.hasFirstFrame = true
         assertTrue("Standby v0.6 slot must be video-paused", win.videoPausedByStandby)
@@ -726,6 +764,221 @@ class MultiHostSessionHubTest {
         assertFalse("onSlotDisconnected must clear remoteLocked", win.remoteLocked)
         assertTrue(win.authRejected)
         assertTrue(win.reconnectExhausted)
+    }
+
+    @Test
+    fun standbyReconnectMustLeaveHelloAsFirstControlMessage() {
+        val (hub, transports) = createHub()
+        val surface = "surface-main"
+
+        // 1. Connect active host A and standby host B with persistent user preferences
+        hub.openOrGetSlot(HostSessionSpec("host-a", "Mac Studio", "macos"), makeActive = true)
+        hub.onSlotConnected("host-a", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("host-a")
+        hub.onHostDisplaysUpdate("host-a", v06Displays(activeId = "virtual"))
+
+        val slotB = hub.openOrGetSlot(
+            HostSessionSpec("host-b", "Windows PC", "windows", preferredDisplayTarget = "primary"),
+            initialAudioEnabled = false,
+            makeActive = false
+        )!!
+        hub.onSlotConnected("host-b", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("host-b")
+        val firstDisplays = hub.onHostDisplaysUpdate("host-b", v06Displays(activeId = "virtual"))
+        assertNotNull(firstDisplays)
+        assertTrue(firstDisplays!!.pausedForStandby)
+        assertTrue(slotB.supportsV06Controls)
+        assertTrue(slotB.videoPausedByStandby)
+        assertTrue(slotB.helloAcked)
+
+        // 2. Standby host B disconnects: per-connection negotiated flags MUST reset while
+        //    persistent user host preferences (preferredDisplayTarget, audioEnabled, hasConnectedOnce) stay intact.
+        hub.onSlotDisconnected("host-b")
+        assertFalse(slotB.supportsV06Controls)
+        assertFalse(slotB.helloAcked)
+        assertFalse(slotB.videoPausedByStandby)
+        assertFalse(slotB.isConnected)
+        assertEquals(HostSlotStatus.DISCONNECTED, slotB.status)
+        assertEquals("primary", slotB.spec.preferredDisplayTarget)
+        assertFalse(slotB.audioEnabled)
+        assertTrue(slotB.hasConnectedOnce)
+
+        // 3. Standby host B reconnects at transport layer: MUST remain un-acked & emit ZERO control
+        //    messages before `Hello` is sent on Stream 0!
+        val trB = transports["host-b"]!!
+        trB.events.clear()
+        slotB.connectGeneration += 1
+        assertFalse(
+            hub.onSlotConnected(
+                hostId = "host-b",
+                remoteAddr = "192.168.1.20:47890",
+                connectedLabel = "已自动重连",
+                currentSurface = surface,
+                connectGeneration = slotB.connectGeneration
+            )
+        )
+        assertFalse("Standby slot must not be helloAcked before HelloAck", slotB.helloAcked)
+        assertFalse("Standby slot must not be isConnected before HelloAck", slotB.isConnected)
+        assertEquals(HostSlotStatus.HANDSHAKING, slotB.status)
+        assertTrue(
+            "Zero control packets may be sent before Hello on standby reconnect, got=${trB.events}",
+            trB.events.isEmpty()
+        )
+
+        // 4. After HelloAck + v0.6 HostDisplaysUpdate, standby pause and preferred display apply cleanly
+        val ackRes = hub.onSlotHelloAcked("host-b", connectGeneration = slotB.connectGeneration)
+        assertNotNull(ackRes)
+        assertFalse(ackRes!!.isActiveSlot)
+        assertTrue(slotB.helloAcked)
+        assertTrue(slotB.isConnected)
+        assertEquals(HostSlotStatus.WARM_STANDBY, slotB.status)
+        assertTrue("No video_paused before new connection advertises v0.6", trB.events.isEmpty())
+
+        val secondDisplays = hub.onHostDisplaysUpdate("host-b", v06Displays(activeId = "virtual"))
+        assertNotNull(secondDisplays)
+        assertTrue(secondDisplays!!.pausedForStandby)
+        assertEquals("primary", secondDisplays.autoSwitchedTarget)
+        assertEquals(listOf("display_target:primary", "video_paused:true"), trB.events)
+    }
+
+    @Test
+    fun preHelloAckHandshakingKeepsIsConnectedFalseAndRejectsStaleGenerations() {
+        val (hub, transports) = createHub()
+        val surface = "surface-main"
+
+        val slot = hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)!!
+        slot.connectGeneration = 1
+
+        // Transport connected: HANDSHAKING allows pre-attaching surface for frame #0 IDR,
+        // but isConnected MUST stay false and ZERO control packets may be sent before HelloAck.
+        assertTrue(
+            hub.onSlotConnected(
+                hostId = "mac-1",
+                remoteAddr = "192.168.1.10:47890",
+                connectedLabel = "已连接 · 局域网直连",
+                currentSurface = surface,
+                attachSurfaceIfActive = true,
+                connectGeneration = 1
+            )
+        )
+        val tr = transports["mac-1"]!!
+        assertEquals(HostSlotStatus.HANDSHAKING, slot.status)
+        assertTrue(slot.isTransportConnected)
+        assertTrue(slot.canAttachSurface)
+        assertFalse(slot.helloAcked)
+        assertFalse(slot.isConnected)
+        assertEquals(listOf("attach:$surface"), tr.events)
+
+        // Pre-HelloAck capabilities/displays must not emit AudioControl or DisplayTargetControl
+        tr.events.clear()
+        hub.onHostCapabilities("mac-1", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "primary"))
+        assertTrue("No wire control messages allowed prior to HelloAck", tr.events.isEmpty())
+
+        // Stale generation HelloAck / disconnect must be ignored
+        assertNull(hub.onSlotHelloAcked("mac-1", connectGeneration = 0))
+        assertNull(hub.onSlotDisconnected("mac-1", authRejected = true, connectGeneration = 0))
+        assertFalse(slot.isConnected)
+        assertEquals(HostSlotStatus.HANDSHAKING, slot.status)
+
+        // Auth rejection before HelloAck disconnects cleanly and NEVER flips isConnected to true
+        val rejected = hub.onSlotDisconnected("mac-1", authRejected = true, statusText = "配对被拒绝", connectGeneration = 1)
+        assertNotNull(rejected)
+        assertFalse(slot.isConnected)
+        assertFalse(slot.helloAcked)
+        assertFalse(slot.isTransportConnected)
+        assertTrue(slot.authRejected)
+        assertEquals(HostSlotStatus.DISCONNECTED, slot.status)
+        assertNull(tr.attachedSurface)
+    }
+
+    @Test
+    fun summariesCarryStandbyV06DisplaysAndCrossHostDisplayJumpOrdersWireBeforeResume() {
+        val (hub, transports) = createHub()
+        val surface = "surface-main"
+        val portrait = VirtualDisplayOrientationSpec(isPortrait = true, pixelWidth = 1260, pixelHeight = 2800, scale = 3)
+        val landscape = VirtualDisplayOrientationSpec(isPortrait = false, pixelWidth = 2800, pixelHeight = 1260, scale = 3)
+
+        // 1. Connect Mac v0.6 on "primary" (with portrait virtual spec synced earlier)
+        hub.openOrGetSlot(
+            HostSessionSpec("mac-1", "MacBook Pro", "macos", preferredDisplayTarget = "primary"),
+            initialAudioEnabled = true,
+            makeActive = true
+        )
+        hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("mac-1")
+        hub.recordSyncedVirtualSpec("mac-1", portrait)
+        hub.onHostCapabilities("mac-1", "macos", audioSupported = true, p2pEndpointId = "", fileTransferSupported = true)
+        hub.onHostDisplaysUpdate("mac-1", v06Displays(activeId = "primary"))
+
+        // 2. Connect legacy v0.5 Windows and switch to it -> Mac enters WARM_STANDBY
+        hub.openOrGetSlot(HostSessionSpec("win-1", "Windows PC", "windows"), makeActive = true)
+        hub.onSlotConnected("win-1", "192.168.1.20:47890", "已连接", currentSurface = surface)
+        hub.onSlotHelloAcked("win-1")
+        hub.onHostCapabilities("win-1", "windows", audioSupported = true, p2pEndpointId = "", fileTransferSupported = false)
+
+        // Summaries MUST keep Mac's 3 live displays while Windows is active
+        val summaries = hub.buildHostSummaries(emptyList())
+        assertEquals(2, summaries.size)
+        assertEquals("win-1", summaries[0].hostId)
+        assertTrue(summaries[0].displays.isEmpty())
+        assertEquals("mac-1", summaries[1].hostId)
+        assertEquals(HostSlotStatus.WARM_STANDBY, summaries[1].status)
+        assertTrue(summaries[1].supportsV06Controls)
+        assertEquals(listOf("virtual", "primary", "physical:2"), summaries[1].displays.map { it.id })
+
+        // 3. 1-step cross-host jump from Windows directly to Mac's "virtual" while phone is Landscape:
+        //    MUST attach surface -> SetOrientation(landscape) -> DisplayTargetControl(virtual) -> VideoStreamControl(false) -> AudioControl(true)
+        val macTr = transports["mac-1"]!!
+        macTr.events.clear()
+        val jumpToVirtual = hub.switchToHost(
+            targetHostId = "mac-1",
+            currentSurface = surface,
+            targetDisplayId = "virtual",
+            desiredVirtualSpec = landscape,
+            orientationLocked = false
+        )
+        assertNotNull(jumpToVirtual)
+        assertTrue(jumpToVirtual!!.switched)
+        assertEquals("virtual", jumpToVirtual.switchedDisplayTarget)
+        assertEquals("virtual", hub.getSlot("mac-1")!!.activeDisplayId)
+        assertEquals(
+            listOf(
+                "attach:$surface",
+                "orientation:landscape:2800x1260@3x",
+                "display_target:virtual",
+                "video_paused:false",
+                "audio:true"
+            ),
+            macTr.events
+        )
+
+        // 4. Switch to Windows and jump back to Mac's SAME display ("virtual"):
+        //    MUST take warm-resume IDR fast path with ZERO redundant DisplayTargetControl
+        hub.switchToHost("win-1", currentSurface = surface)
+        macTr.events.clear()
+        val jumpSameDisplay = hub.switchToHost(
+            targetHostId = "mac-1",
+            currentSurface = surface,
+            targetDisplayId = "virtual",
+            desiredVirtualSpec = landscape,
+            orientationLocked = false
+        )
+        assertNotNull(jumpSameDisplay)
+        assertTrue(jumpSameDisplay!!.switched)
+        assertNull(jumpSameDisplay.switchedDisplayTarget)
+        assertEquals(
+            listOf("attach:$surface", "video_paused:false", "audio:true"),
+            macTr.events
+        )
+
+        // 5. Disconnect standby Mac -> summaries must immediately clear stale displays
+        hub.switchToHost("win-1", currentSurface = surface)
+        hub.onSlotDisconnected("mac-1")
+        val afterDisconnect = hub.buildHostSummaries(emptyList())
+        val macSummary = afterDisconnect.first { it.hostId == "mac-1" }
+        assertEquals(HostSlotStatus.DISCONNECTED, macSummary.status)
+        assertTrue(macSummary.displays.isEmpty())
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

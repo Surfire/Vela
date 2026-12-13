@@ -43,6 +43,12 @@ typedef struct VelaClientHandle VelaClientHandle;
 #define VELA_CLIENT_EVENT_CURSOR_UPDATE 7
 #define VELA_CLIENT_EVENT_BINARY_ASSET  8
 
+/// Status codes returned by `vela_server_send_video_ex`.
+#define VELA_SEND_OK            0
+#define VELA_SEND_QUEUE_FULL    1
+#define VELA_SEND_DISCONNECTED  2
+#define VELA_SEND_INVALID_ARG   3
+
 typedef void (*VelaHostEventCallback)(
     void *userdata,
     uint32_t event_kind,
@@ -146,6 +152,24 @@ uint16_t vela_server_port(const VelaServerHandle *handle);
 /// Enqueues a JSON-encoded ControlMessage onto the active session's strictly ordered FIFO control pump.
 /// Returns true if accepted into the bounded queue; actual QUIC transmission happens asynchronously.
 bool vela_server_send_control_json(const VelaServerHandle *handle, const uint8_t *json_utf8, size_t len);
+
+/// Enqueues an encoded video frame (Annex-B H.264/HEVC) onto the active session's strictly ordered
+/// FIFO QUIC Stream-per-Frame sender pump, returning a granular `VELA_SEND_*` status code
+/// (`0=OK`, `1=QUEUE_FULL`, `2=DISCONNECTED`, `3=INVALID_ARG`). Checks queue capacity before copying
+/// `payload` so backpressure incurs zero wasted copies and callers can request an IDR on dropped
+/// reference frames.
+int32_t vela_server_send_video_ex(
+    const VelaServerHandle *handle,
+    uint32_t gop_id,
+    uint32_t frame_id,
+    uint64_t pts_us,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t flags,
+    const uint8_t *payload,
+    size_t payload_len
+);
 
 /// Enqueues an encoded video frame (Annex-B H.264/HEVC) onto the active session's strictly ordered
 /// FIFO QUIC Stream-per-Frame sender pump.

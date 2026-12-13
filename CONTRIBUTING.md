@@ -40,7 +40,7 @@ python3 -B scripts/check-version-sync.py
 - **Keep PRs focused**: One clear fix or feature per PR; include real regression tests that fail without the fix and assert observable contracts rather than mocking the unit under test.
 - **Respect Vela's hard engineering red lines** (see [AGENTS.md](AGENTS.md)):
   - Anchor single-seat focus arbitration strictly to OS HID idle telemetry (`1.5s`); never claim dual-cursor OS hacks or run permanent full-tree AX/UIA observers without an `80ms` circuit breaker.
-  - Keep video on **QUIC Stream-per-Frame** with `max_udp_payload_size <= 1120` bytes and `gop_id` epoch fencing.
+  - Keep video on **QUIC Stream-per-Frame** pinned to the RFC 9000 `1200`-byte UDP payload floor (PMTUD disabled) and `gop_id` epoch fencing.
   - Never auto-append `\r`/`\n` for voice input in terminal/IDE apps; keep Android gestures conflict-free with system back and 3-finger screenshot gestures.
   - Strictly distinguish **compiled**, **unit-tested**, and **live-verified** on real hardware.
 - **Keep personal data out of commits**: Never commit real LAN/Tailscale IPs, local home paths, keystores, private certificates, signing material, or private screenshots (`scripts/privacy-scan.sh` enforces this in CI).

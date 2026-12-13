@@ -62,6 +62,63 @@ impl VideoColorMode {
     }
 }
 
+/// Outcome of non-blocking bounded-queue video submission from the capture thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureEnqueueOutcome {
+    /// Frame was accepted into the bounded channel.
+    Sent,
+    /// Disposable non-reference frame was dropped cleanly under backpressure (GOP intact).
+    DroppedDisposable,
+    /// Reference frame (IDR or reference P-frame) could not be enqueued under sustained
+    /// backpressure; caller MUST force a fresh IDR GOP on the next frame instead of silently
+    /// continuing a broken reference chain.
+    DroppedReferenceNeedsIdr,
+    /// Capture should yield immediately because `control` was paused or stopped while waiting.
+    InterruptedByControl,
+    /// Receiver closed (session ended); capture loop MUST exit.
+    ChannelClosed,
+}
+
+/// Attempts to enqueue `frame` onto `video_tx` without ever stalling the capture thread indefinitely:
+/// - Immediately delivers when capacity is available.
+/// - Drops disposable non-reference frames immediately when full (preserving GOP continuity).
+/// - For reference frames when full, waits in short 2ms interruptible slices up to `max_ref_wait`
+///   checking `control.is_stopped()` / `control.is_paused()`; if still full, drops and returns
+///   `DroppedReferenceNeedsIdr` so the encoder starts a clean new GOP instead of hanging or
+///   silently breaking P-frame references.
+pub fn try_enqueue_capture_frame(
+    video_tx: &tokio::sync::mpsc::Sender<EncodedVideoFrame>,
+    control: &CaptureControl,
+    mut frame: EncodedVideoFrame,
+    max_ref_wait: std::time::Duration,
+) -> CaptureEnqueueOutcome {
+    let is_disposable = frame.header.is_disposable();
+    let deadline = std::time::Instant::now() + max_ref_wait;
+    loop {
+        match video_tx.try_send(frame) {
+            Ok(()) => return CaptureEnqueueOutcome::Sent,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return CaptureEnqueueOutcome::ChannelClosed;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                if is_disposable {
+                    return CaptureEnqueueOutcome::DroppedDisposable;
+                }
+                if control.is_stopped() || control.is_paused() {
+                    return CaptureEnqueueOutcome::InterruptedByControl;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return CaptureEnqueueOutcome::DroppedReferenceNeedsIdr;
+                }
+                frame = returned;
+                let slice = (deadline - now).min(std::time::Duration::from_millis(2));
+                std::thread::sleep(slice);
+            }
+        }
+    }
+}
+
 /// Computes the deterministic next wait slice toward `next_deadline`, advancing `next_deadline`
 /// cleanly without cumulative drift at 120Hz (`8.33ms` budget) while capping each wait to `8ms`
 /// so stop/keyframe signals remain responsive.
@@ -198,6 +255,10 @@ pub struct CaptureControl {
     target_bitrate_kbps: AtomicU32,
     force_keyframe_gen: AtomicU64,
     hide_cursor: AtomicBool,
+    dropped_disposable: AtomicU64,
+    dropped_reference: AtomicU64,
+    queue_full_events: AtomicU64,
+    measured_fps_x100: AtomicU32,
 }
 
 impl CaptureControl {
@@ -209,6 +270,10 @@ impl CaptureControl {
             target_bitrate_kbps: AtomicU32::new(initial_bitrate_kbps.clamp(2_000, 50_000)),
             force_keyframe_gen: AtomicU64::new(1),
             hide_cursor: AtomicBool::new(hide_cursor),
+            dropped_disposable: AtomicU64::new(0),
+            dropped_reference: AtomicU64::new(0),
+            queue_full_events: AtomicU64::new(0),
+            measured_fps_x100: AtomicU32::new(0),
         })
     }
 
@@ -262,6 +327,37 @@ impl CaptureControl {
 
     pub fn hide_cursor(&self) -> bool {
         self.hide_cursor.load(Ordering::Relaxed)
+    }
+
+    pub fn record_dropped_disposable(&self) {
+        self.dropped_disposable.fetch_add(1, Ordering::Relaxed);
+        self.queue_full_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dropped_reference(&self) {
+        self.dropped_reference.fetch_add(1, Ordering::Relaxed);
+        self.queue_full_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn take_drop_counters(&self) -> (u64, u64, u64) {
+        (
+            self.dropped_disposable.swap(0, Ordering::Relaxed),
+            self.dropped_reference.swap(0, Ordering::Relaxed),
+            self.queue_full_events.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_measured_fps(&self, fps: f64) {
+        let centi = if fps.is_finite() && fps > 0.0 {
+            (fps.clamp(0.0, 1000.0) * 100.0).round() as u32
+        } else {
+            0
+        };
+        self.measured_fps_x100.store(centi, Ordering::Relaxed);
+    }
+
+    pub fn measured_fps_x100(&self) -> u32 {
+        self.measured_fps_x100.load(Ordering::Relaxed)
     }
 }
 
@@ -911,9 +1007,28 @@ fn run_capture_loop_with_factory<P, F>(
                                 frame.payload.len()
                             );
                         }
-                        if video_tx.blocking_send(frame).is_err() {
-                            channel_closed = true;
-                            break;
+                        match try_enqueue_capture_frame(
+                            &video_tx,
+                            &control,
+                            frame,
+                            std::time::Duration::from_millis(16),
+                        ) {
+                            CaptureEnqueueOutcome::Sent => {}
+                            CaptureEnqueueOutcome::DroppedDisposable => {
+                                control.record_dropped_disposable();
+                            }
+                            CaptureEnqueueOutcome::DroppedReferenceNeedsIdr => {
+                                control.record_dropped_reference();
+                                resume_force_kf = true;
+                            }
+                            CaptureEnqueueOutcome::InterruptedByControl => {
+                                resume_force_kf = true;
+                                break;
+                            }
+                            CaptureEnqueueOutcome::ChannelClosed => {
+                                channel_closed = true;
+                                break;
+                            }
                         }
                         next_ready = pipeline.poll_queued_encoded_frame().ok().flatten();
                     }
@@ -985,9 +1100,11 @@ fn run_capture_loop_with_factory<P, F>(
             if stats_window_start.elapsed() >= std::time::Duration::from_secs(5) {
                 if stats_frames > 0 {
                     let secs = stats_window_start.elapsed().as_secs_f64();
+                    let measured_fps = stats_frames as f64 / secs;
+                    control.set_measured_fps(measured_fps);
                     tracing::debug!(
                         "[vela-win-capture] {:.1} fps (target={} bitrate={}kbps total={} stills={})",
-                        stats_frames as f64 / secs,
+                        measured_fps,
                         target_fps,
                         last_bitrate_kbps,
                         sent_frames,
@@ -2102,5 +2219,89 @@ mod tests {
         client.close();
         server_session.close();
         server.close();
+    }
+
+    #[test]
+    fn capture_enqueue_handles_backpressure_without_blocking_and_flags_idr_on_ref_drop() {
+        use vela_protocol::{VIDEO_FLAG_DISPOSABLE, VIDEO_FLAG_KEYFRAME};
+
+        let make_frame = |frame_id: u32, flags: u8| EncodedVideoFrame {
+            header: VideoFrameHeader {
+                gop_id: 1,
+                frame_id,
+                pts_us: frame_id as u64 * 8_333,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                flags,
+            },
+            payload: Bytes::from_static(b"nal"),
+            encode_us: 100,
+        };
+
+        let control = CaptureControl::new(120, 20_000, false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        // 1. Capacity available -> Sent
+        assert_eq!(
+            try_enqueue_capture_frame(
+                &tx,
+                &control,
+                make_frame(1, VIDEO_FLAG_KEYFRAME),
+                std::time::Duration::from_millis(10)
+            ),
+            CaptureEnqueueOutcome::Sent
+        );
+
+        // 2. Queue full + disposable frame -> immediately DroppedDisposable (0ms wait)
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            try_enqueue_capture_frame(
+                &tx,
+                &control,
+                make_frame(2, VIDEO_FLAG_DISPOSABLE),
+                std::time::Duration::from_millis(50)
+            ),
+            CaptureEnqueueOutcome::DroppedDisposable
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_millis(20));
+
+        // 3. Queue full + reference P-frame -> bounded wait then DroppedReferenceNeedsIdr
+        assert_eq!(
+            try_enqueue_capture_frame(
+                &tx,
+                &control,
+                make_frame(3, 0),
+                std::time::Duration::from_millis(6)
+            ),
+            CaptureEnqueueOutcome::DroppedReferenceNeedsIdr
+        );
+
+        // 4. Queue full + pause requested -> yields immediately with InterruptedByControl
+        control.set_paused(true);
+        let t_pause = std::time::Instant::now();
+        assert_eq!(
+            try_enqueue_capture_frame(
+                &tx,
+                &control,
+                make_frame(4, 0),
+                std::time::Duration::from_millis(200)
+            ),
+            CaptureEnqueueOutcome::InterruptedByControl
+        );
+        assert!(t_pause.elapsed() < std::time::Duration::from_millis(25));
+
+        // 5. Receiver dropped -> ChannelClosed
+        drop(rx.try_recv());
+        drop(rx);
+        assert_eq!(
+            try_enqueue_capture_frame(
+                &tx,
+                &control,
+                make_frame(5, 0),
+                std::time::Duration::from_millis(10)
+            ),
+            CaptureEnqueueOutcome::ChannelClosed
+        );
     }
 }

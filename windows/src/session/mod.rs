@@ -25,8 +25,9 @@ pub use input_worker::{
     should_wake_lock_curtain,
 };
 pub use telemetry::{
-    LATENCY_RING_CAPACITY, LatencyPercentiles, SessionTelemetry, TelemetrySnapshot,
-    ZeroAllocLatencyRing,
+    DIAGNOSTICS_ENV_VAR, LATENCY_RING_CAPACITY, LatencyPercentiles, SessionTelemetry,
+    TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryReport, TelemetrySnapshot, ZeroAllocLatencyRing,
+    diagnostics_enabled_from_env, parse_diagnostics_env,
 };
 pub use workspace_profile::{
     MAX_WORKSPACE_PROFILES, WorkspaceProfile, WorkspaceProfileStore,
@@ -241,6 +242,12 @@ pub trait HostPlatform: Send + Sync + 'static {
     }
     fn return_window(&self, window_id: u32);
     fn return_all_windows(&self);
+    /// Evacuates any remaining visible top-level user windows still on the virtual display
+    /// (e.g. user-dragged or newly created windows) safely onto the primary physical work area
+    /// before restoring or detaching the virtual display.
+    fn evacuate_virtual_display_windows(&self) -> usize {
+        0
+    }
     fn focus_window(&self, window_id: u32);
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_image(&self, mime: &str, bytes: &[u8]);
@@ -949,6 +956,16 @@ impl ActiveVideoHandles {
 
         let (v_tx, mut v_rx) = mpsc::channel::<EncodedVideoFrame>(4);
         let (s_tx, mut s_rx) = mpsc::channel::<EncodedStillFrame>(2);
+        info!(
+            "Restarting capture pipeline: {}x{} @ {}fps {}kbps codec={:?} color={:?} target={:?}",
+            req.width,
+            req.height,
+            req.fps,
+            req.bitrate_kbps,
+            req.codec,
+            req.color_mode,
+            req.target_device_name
+        );
         if let Some(started) = platform.start_video_session(req, v_tx, Some(s_tx)) {
             if let Ok(mut guard) = self.shared_ctrl.lock() {
                 *guard = Some(Arc::clone(&started.control));
@@ -964,8 +981,19 @@ impl ActiveVideoHandles {
                     }
                     frame.header.gop_id = frame.header.gop_id.saturating_add(base_gop);
                     frame.header.frame_id = frame.header.frame_id.saturating_add(base_frame);
-                    if let Some(ref t) = telemetry {
+                    if let Some(ref t) = telemetry
+                        && t.is_enabled()
+                    {
                         t.record_encode_us(frame.encode_us);
+                        t.set_target_hz(ctrl_v.target_fps() as u16);
+                        let (disp, ref_drop, qfull) = ctrl_v.take_drop_counters();
+                        if disp > 0 || ref_drop > 0 || qfull > 0 {
+                            t.add_drop_counters(disp, ref_drop, qfull);
+                        }
+                        let measured = ctrl_v.measured_fps_x100();
+                        if measured > 0 {
+                            t.set_actual_hz_x100(measured);
+                        }
                     }
                     let (prev_gop, prev_frame) = unpack_video_ids(ids_v.load(Ordering::Acquire));
                     ids_v.store(
@@ -993,7 +1021,10 @@ impl ActiveVideoHandles {
                             ctrl_v.request_keyframe();
                         }
                         Ok(false) => {}
-                        Err(_) => break,
+                        Err(err) => {
+                            warn!("Video frame pump stopped on transport send error: {err}");
+                            break;
+                        }
                     }
                 }
             }));
@@ -1019,6 +1050,8 @@ impl ActiveVideoHandles {
 
             self.active_sig = Some(sig);
             self.started = Some(started);
+        } else {
+            warn!("HostPlatform::start_video_session returned None; video capture did not start");
         }
     }
 
@@ -1416,28 +1449,33 @@ async fn handle_session_with_grace(
     };
 
     let session_result: Result<()> = async {
-        loop {
-            let msg = tokio::select! {
-                biased;
-                recv_res = session.recv_control() => match recv_res {
-                    Ok(m) => m,
-                    Err(_) => break,
-                },
-                _ = async {
-                    match warm_pause_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
+        'session_loop: loop {
+            let msg = {
+                let recv_fut = session.recv_control();
+                tokio::pin!(recv_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        recv_res = &mut recv_fut => match recv_res {
+                            Ok(m) => break m,
+                            Err(_) => break 'session_loop,
+                        },
+                        _ = async {
+                            match warm_pause_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            warm_pause_deadline = None;
+                            if video_paused {
+                                info!(
+                                    "Warm-pause grace ({:.1}s) expired while still paused; tearing down capture for 0 idle footprint",
+                                    warm_pause_grace.as_secs_f32()
+                                );
+                                video_handles.stop().await;
+                            }
+                        }
                     }
-                } => {
-                    warm_pause_deadline = None;
-                    if video_paused {
-                        info!(
-                            "Warm-pause grace ({:.1}s) expired while still paused; tearing down capture for 0 idle footprint",
-                            warm_pause_grace.as_secs_f32()
-                        );
-                        video_handles.stop().await;
-                    }
-                    continue;
                 }
             };
 
@@ -2424,6 +2462,16 @@ async fn handle_session_with_grace(
                     height,
                     scale,
                 } => {
+                    info!(
+                        "SetOrientation received: orientation={:?} req={}x{} scale={} active_is_virtual={} target={:?} video_paused={}",
+                        orientation,
+                        width,
+                        height,
+                        scale,
+                        active_target_is_virtual,
+                        current_display_target,
+                        video_paused
+                    );
                     current_req_width = width;
                     current_req_height = height;
                     current_req_scale = scale.clamp(1, 3);
@@ -2566,6 +2614,29 @@ async fn handle_session_with_grace(
                             Some(res) => res.is_virtual(),
                             None => disp.has_virtual_display && resolved_dev.is_some(),
                         };
+                        match vdd_res.as_ref() {
+                            Some(VirtualDisplayResult::FallbackPhysical {
+                                driver_detected,
+                                reason,
+                                ..
+                            }) => {
+                                warn!(
+                                    "SetOrientation virtual display fallback to physical: driver={:?} resolved={}x{} dev={:?} reason={}",
+                                    driver_detected, enc_w, enc_h, resolved_dev, reason
+                                );
+                            }
+                            _ => {
+                                info!(
+                                    "SetOrientation resolved: {}x{} scale={}x orient={:?} dev={:?} is_virtual={}",
+                                    enc_w,
+                                    enc_h,
+                                    resolved_scale,
+                                    resolved_orientation,
+                                    resolved_dev,
+                                    is_actually_virtual
+                                );
+                            }
+                        }
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
                         current_enc_scale = resolved_scale;
@@ -2673,11 +2744,24 @@ async fn handle_session_with_grace(
 
                     match parsed_target {
                         DisplayTargetRequest::Primary | DisplayTargetRequest::Physical(_) => {
+                            info!(
+                                "DisplayTargetControl switching to physical target '{}' (was_virtual={})",
+                                sanitized_target, active_target_is_virtual
+                            );
                             if active_target_is_virtual || has_vdd_flag.load(Ordering::Relaxed) {
                                 let plat_teardown = Arc::clone(&platform);
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    // Restore VDD display topology strictly BEFORE returning pulled
-                                    // windows so a hung external process can never stall display restore.
+                                    // Evacuate stranded windows off the virtual display asynchronously
+                                    // while VDD bounds are still active, then restore/detach VDD
+                                    // topology strictly BEFORE returning pulled windows so a hung
+                                    // external process can never stall display restore.
+                                    let evacuated =
+                                        plat_teardown.evacuate_virtual_display_windows();
+                                    if evacuated > 0 {
+                                        info!(
+                                            "Evacuated {evacuated} stranded window(s) from virtual display before switching to physical monitor"
+                                        );
+                                    }
                                     plat_teardown.restore_virtual_display();
                                     plat_teardown.return_all_windows();
                                 })
@@ -2990,7 +3074,10 @@ async fn handle_session_with_grace(
                             },
                         })
                         .await?;
-                    if let Some(ref t) = telemetry {
+                    if let Some(ref t) = telemetry
+                        && t.is_enabled()
+                    {
+                        t.set_target_hz(u16::from(action.target_fps));
                         t.record_rtt_us(u64::from(rtt_us));
                         t.record_ping_processing_us(
                             ping_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
@@ -3046,15 +3133,41 @@ async fn handle_session_with_grace(
     if let Some(task) = cursor_pump_task {
         task.abort();
     }
+    if let Some(ctrl) = video_handles.control()
+        && let Some(ref t) = telemetry
+        && t.is_enabled()
+    {
+        let (disp, ref_drop, qfull) = ctrl.take_drop_counters();
+        t.add_drop_counters(disp, ref_drop, qfull);
+        let measured = ctrl.measured_fps_x100();
+        if measured > 0 {
+            t.set_actual_hz_x100(measured);
+        }
+    }
     video_handles.stop().await;
+    if let Some(ref t) = telemetry
+        && t.is_enabled()
+    {
+        info!("[vela-diagnostics] {}", t.export_diagnostic_json());
+    }
 
     platform.release_all_keys();
     platform.set_windows_native_keys(false);
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
     let _ = tokio::task::spawn_blocking(move || {
-        // Restore VDD display topology strictly BEFORE returning pulled windows so a hung external
-        // window can never block display restore past SCM's 3s shutdown budget.
+        // Evacuate stranded windows off the virtual display asynchronously while VDD bounds are
+        // still active, then restore/detach VDD topology strictly BEFORE returning pulled windows
+        // so a hung external window can never block display restore past SCM's 3s shutdown budget.
+        info!(
+            "Session disconnected; evacuating virtual display, restoring/detaching VDD, and returning pulled windows"
+        );
+        let evacuated = plat_cleanup.evacuate_virtual_display_windows();
+        if evacuated > 0 {
+            info!(
+                "Evacuated {evacuated} stranded window(s) from virtual display on session disconnect"
+            );
+        }
         plat_cleanup.restore_virtual_display();
         plat_cleanup.return_all_windows();
     })
@@ -7006,8 +7119,20 @@ mod tests {
         }
         assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 0);
 
-        // Simulate Win+L transition unlocked -> locked.
-        let lock_tx = platform.lock_tx.lock().unwrap().clone().unwrap();
+        // Wait deterministically for handle_session to wire the lock monitor before simulating Win+L.
+        let lock_tx = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(tx) = platform.lock_tx.lock().unwrap().clone() {
+                    break tx;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for handle_session to start lock monitor"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
         lock_tx
             .send(LockStateSnapshot {
                 locked: true,

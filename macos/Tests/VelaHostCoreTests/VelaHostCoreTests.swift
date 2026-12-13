@@ -549,6 +549,83 @@ final class VelaHostCoreTests: XCTestCase {
         ))
     }
 
+    func testAutoShowKeyboardOpaqueElectronIBeamFallbackGatesPrecisionCleanly() {
+        let winBounds = CGRect(x: 0, y: 39, width: 1800, height: 1068)
+
+        // 1. Electron/Chromium (Antigravity, VS Code, Codex) with DOM AX lazily off:
+        //    focusedPid=0, directHitRole="AXScrollArea" with 0 children -> allow I-Beam check.
+        XCTAssertTrue(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 900, y: 980),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 33780,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 2. Chromium browser where AXFocusedUIElement is opaque AXGroup wrapper and hit is empty AXScrollArea -> allow.
+        XCTAssertTrue(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 600, y: 400),
+            windowBounds: winBounds,
+            focusedPid: 52477,
+            hitPid: 52477,
+            focusedRole: "AXGroup",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 3. Titlebar click inside opaque Electron app -> MUST reject (never pop while dragging window).
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 900, y: 55),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 33780,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 4. Accessible app stale-focus rejection (e.g. WeChat top chat click while bottom input still focused) -> MUST reject.
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 300, y: 260),
+            windowBounds: winBounds,
+            focusedPid: 42,
+            hitPid: 42,
+            focusedRole: "AXTextArea",
+            focusedIsEditable: true,
+            directHitRole: "AXScrollArea",
+            directHitHasChildren: false
+        ))
+
+        // 5. Accessible app tapping read-only AXStaticText (or AXButton/AXLink) -> MUST reject!
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 300, y: 400),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 88,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXStaticText",
+            directHitHasChildren: false
+        ))
+
+        // 6. Populated AXWebArea / AXScrollArea (live AX tree with children) -> MUST reject!
+        XCTAssertFalse(InputAndAXEngine.shouldAllowIBeamFallbackForOpaqueAX(
+            clickPoint: CGPoint(x: 300, y: 400),
+            windowBounds: winBounds,
+            focusedPid: 0,
+            hitPid: 88,
+            focusedRole: "",
+            focusedIsEditable: false,
+            directHitRole: "AXWebArea",
+            directHitHasChildren: true
+        ))
+    }
+
     func testFindWindowOwnerPidSkipsEmptyDesktopAndSystemChrome() {
         let windows: [[String: Any]] = [
             [
@@ -2381,6 +2458,232 @@ final class VelaHostCoreTests: XCTestCase {
         // Clipboard restore guard verifies pb.changeCount == expectedChangeCount
         XCTAssertTrue(InputAndAXEngine.shouldRestoreClipboard(currentChangeCount: 42, expectedChangeCount: 42))
         XCTAssertFalse(InputAndAXEngine.shouldRestoreClipboard(currentChangeCount: 43, expectedChangeCount: 42))
+
+        // Ordinary editor (non-terminal) multiline text with bracketedPasteIfMultiline=true:
+        // must NEVER leak literal \x1b[200~ escape sequences; uses AX (when available) or CGEventUnicode (when <=100 UTF-16).
+        let editorAxRoute = InputAndAXEngine.planTextInjection(
+            text: "line 1\nline 2",
+            bundleId: "com.apple.TextEdit",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(editorAxRoute, .axSelectedText(text: "line 1\nline 2"))
+        if case let .axSelectedText(payload) = editorAxRoute {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+        }
+
+        // IDEs hosting integrated terminals (VS Code, Cursor, etc.) route multiline text safely via
+        // TransientClipboard without literal \x1b[200~ escapes; non-IDE AX-excluded apps (Chrome) stay on CGEventUnicode.
+        let vscodeShortMultiline = InputAndAXEngine.planTextInjection(
+            text: "let a = 1\nlet b = 2",
+            bundleId: "com.microsoft.VSCode",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(vscodeShortMultiline, .transientClipboardPaste(text: "let a = 1\nlet b = 2"))
+        if case let .transientClipboardPaste(payload) = vscodeShortMultiline {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+        }
+
+        let chromeShortMultiline = InputAndAXEngine.planTextInjection(
+            text: "let a = 1\nlet b = 2",
+            bundleId: "com.google.Chrome",
+            bracketedPasteIfMultiline: true,
+            canUseAX: true
+        )
+        XCTAssertEqual(chromeShortMultiline, .cgEventUnicode(text: "let a = 1\nlet b = 2"))
+        if case let .cgEventUnicode(payload) = chromeShortMultiline {
+            XCTAssertFalse(payload.contains("\u{1B}[200~"))
+            XCTAssertFalse(payload.contains("\u{1B}[201~"))
+        }
+
+        // Terminal with bracketedPasteIfMultiline=false stays on CGEventUnicode for short text
+        let unbracketedTerm = InputAndAXEngine.planTextInjection(
+            text: "echo a\necho b",
+            bundleId: "com.googlecode.iterm2",
+            bracketedPasteIfMultiline: false,
+            canUseAX: false
+        )
+        XCTAssertEqual(unbracketedTerm, .cgEventUnicode(text: "echo a\necho b"))
+    }
+
+    func testInjectUnicodeTextRespectsHidGateClipboardPurityAndPostAxOwnership() {
+        final class TestState: @unchecked Sendable {
+            private let lock = NSLock()
+            var idleSec: TimeInterval = 0.1
+            var frontmostPid: pid_t = 4001
+            var frontmostBundleId: String = "com.apple.Terminal"
+            var focusedPid: pid_t = 4001
+            var focusedBundleId: String = "com.apple.Terminal"
+            var canUseAX: Bool = false
+            var axInsertResult: Bool = false
+            var axQueryCount: Int = 0
+            var axInsertCalls: [String] = []
+            var cgEventCalls: [(text: String, targetPid: pid_t)] = []
+            var clipboardPasteCalls: [(text: String, targetPid: pid_t, forceBorrow: Bool, expectedPid: pid_t)] = []
+            var onAxQuery: (@Sendable () -> Void)?
+            var onAxInsert: (@Sendable () -> Void)?
+
+            func readIdle() -> TimeInterval { lock.withLock { idleSec } }
+            func setIdle(_ v: TimeInterval) { lock.withLock { idleSec = v } }
+            func readFrontmost() -> (pid: pid_t, bundleId: String) { lock.withLock { (frontmostPid, frontmostBundleId) } }
+            func setFrontmost(pid: pid_t, bundleId: String) {
+                lock.withLock {
+                    frontmostPid = pid
+                    frontmostBundleId = bundleId
+                }
+            }
+            func configureAx(focusedPid: pid_t, focusedBundleId: String, canUseAX: Bool, axInsertResult: Bool) {
+                lock.withLock {
+                    self.focusedPid = focusedPid
+                    self.focusedBundleId = focusedBundleId
+                    self.canUseAX = canUseAX
+                    self.axInsertResult = axInsertResult
+                }
+            }
+            func setHooks(onAxQuery: (@Sendable () -> Void)? = nil, onAxInsert: (@Sendable () -> Void)? = nil) {
+                lock.withLock {
+                    self.onAxQuery = onAxQuery
+                    self.onAxInsert = onAxInsert
+                }
+            }
+            func snapshotCounts() -> (axQuery: Int, axInsert: Int, cgEvent: Int, clipboard: Int) {
+                lock.withLock { (axQueryCount, axInsertCalls.count, cgEventCalls.count, clipboardPasteCalls.count) }
+            }
+            func resetCounts() {
+                lock.withLock {
+                    axQueryCount = 0
+                    axInsertCalls.removeAll()
+                    cgEventCalls.removeAll()
+                    clipboardPasteCalls.removeAll()
+                }
+            }
+            func runAxQuery() -> InputAndAXEngine.AXTextFocusSnapshot {
+                let hook: (@Sendable () -> Void)? = lock.withLock {
+                    axQueryCount += 1
+                    return onAxQuery
+                }
+                hook?()
+                let (fPid, fBid, canAx) = lock.withLock { (focusedPid, focusedBundleId, canUseAX) }
+                return InputAndAXEngine.AXTextFocusSnapshot(
+                    focusedPid: fPid,
+                    focusedBundleId: fBid,
+                    canUseAX: canAx,
+                    tryAXInsert: { [weak self] payload in
+                        guard let self else { return false }
+                        let (insertHook, ok): ((@Sendable () -> Void)?, Bool) = self.lock.withLock {
+                            self.axInsertCalls.append(payload)
+                            return (self.onAxInsert, self.axInsertResult)
+                        }
+                        insertHook?()
+                        return ok
+                    }
+                )
+            }
+            func recordCGEvent(_ text: String, _ targetPid: pid_t) {
+                lock.withLock { cgEventCalls.append((text, targetPid)) }
+            }
+            func recordClipboard(_ text: String, _ targetPid: pid_t, _ forceBorrow: Bool, _ expectedPid: pid_t) {
+                lock.withLock { clipboardPasteCalls.append((text, targetPid, forceBorrow, expectedPid)) }
+            }
+        }
+
+        let state = TestState()
+        let deps = InputAndAXEngine.TextInjectionDependencies(
+            frontmostApp: { state.readFrontmost() },
+            queryFocusedAX: { state.runAxQuery() },
+            dispatchCGEventUnicode: { text, pid in state.recordCGEvent(text, pid) },
+            dispatchTransientClipboardPaste: { text, pid, force, expPid in state.recordClipboard(text, pid, force, expPid) }
+        )
+        let engine = InputAndAXEngine(hidIdleProvider: { state.readIdle() }, textInjectionDeps: deps)
+
+        // 1. Empty text is ignored without notifying FocusRequiredNotice
+        let emptyRes = engine.injectUnicodeText("", bracketedPasteIfMultiline: true)
+        XCTAssertEqual(emptyRes, .ignoredEmpty)
+        XCTAssertFalse(emptyRes.didInject)
+        XCTAssertFalse(emptyRes.shouldNotifyFocusRequired)
+
+        // 2. Active Mac physical HID (<1.5s) with forceBorrow=false blocks immediately:
+        //    zero AX queries, zero CGEvent, zero clipboard mutation, never queued for later replay.
+        state.setIdle(0.2)
+        let blockedRes = engine.injectUnicodeText("echo secret\nls -la", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(blockedRes, .blockedByLocalHid)
+        XCTAssertFalse(blockedRes.didInject)
+        XCTAssertTrue(blockedRes.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().axQuery, 0)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 2b. Verify ZERO mutation to REAL NSPasteboard.general when blocked (even for >100-char Tier 3 payload)
+        let realHidBlockedEngine = InputAndAXEngine(hidIdleProvider: { 0.05 })
+        let pbBefore = NSPasteboard.general.changeCount
+        let bulkPayload = String(repeating: "你好世界\n", count: 40)
+        let realBlocked = realHidBlockedEngine.injectUnicodeText(bulkPayload, bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(realBlocked, .blockedByLocalHid)
+        XCTAssertEqual(NSPasteboard.general.changeCount, pbBefore, "Blocked TextCommit must never touch NSPasteboard.general")
+
+        // 3. forceBorrow=true overrides active HID gate cleanly
+        let forcedRes = engine.injectUnicodeText("git status\r\ngit diff", bracketedPasteIfMultiline: true, forceBorrow: true)
+        XCTAssertEqual(forcedRes, .injected(.transientClipboardPaste(text: "git status\ngit diff")))
+        XCTAssertTrue(forcedRes.didInject)
+        XCTAssertFalse(forcedRes.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 1)
+
+        // 4. HID idle (>=1.5s) allows injection (Tier 2 CGEventUnicode for single-line terminal)
+        state.resetCounts()
+        state.setIdle(2.0)
+        let idleRes = engine.injectUnicodeText("ls -la", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(idleRes, .injected(.cgEventUnicode(text: "ls -la")))
+        XCTAssertTrue(idleRes.didInject)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 1)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 5. Post-AX-wait HID re-check aborts fallback injection if Mac user starts typing during AX query!
+        state.resetCounts()
+        state.setIdle(3.0)
+        state.setFrontmost(pid: 5001, bundleId: "com.apple.Terminal")
+        state.configureAx(focusedPid: 5001, focusedBundleId: "com.apple.Terminal", canUseAX: false, axInsertResult: false)
+        state.setHooks(onAxQuery: { state.setIdle(0.1) })
+        let postAxHidAbort = engine.injectUnicodeText("rm -rf /tmp/test\necho done", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(postAxHidAbort, .blockedByLocalHid)
+        XCTAssertFalse(postAxHidAbort.didInject)
+        XCTAssertTrue(postAxHidAbort.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().axQuery, 1)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 6. Post-AX-set-failure HID re-check aborts Tier 2/3 fallback when AXSelectedText fails after HID becomes active
+        state.resetCounts()
+        state.setIdle(3.0)
+        state.setFrontmost(pid: 6001, bundleId: "com.apple.Notes")
+        state.configureAx(focusedPid: 6001, focusedBundleId: "com.apple.Notes", canUseAX: true, axInsertResult: false)
+        state.setHooks(onAxInsert: { state.setIdle(0.05) })
+        let postAxFailAbort = engine.injectUnicodeText("你好世界", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(postAxFailAbort, .blockedByLocalHid)
+        XCTAssertEqual(state.snapshotCounts().axInsert, 1)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // 7. Target ownership verification aborts injection when frontmost app changes during AX wait
+        state.resetCounts()
+        state.setIdle(3.0)
+        state.setFrontmost(pid: 7001, bundleId: "com.apple.Terminal")
+        state.configureAx(focusedPid: 7001, focusedBundleId: "com.apple.Terminal", canUseAX: false, axInsertResult: false)
+        state.setHooks(onAxQuery: { state.setFrontmost(pid: 7002, bundleId: "com.apple.Safari") })
+        let focusChangedAbort = engine.injectUnicodeText("whoami", bracketedPasteIfMultiline: true, forceBorrow: false)
+        XCTAssertEqual(focusChangedAbort, .abortedFocusChanged)
+        XCTAssertFalse(focusChangedAbort.didInject)
+        XCTAssertTrue(focusChangedAbort.shouldNotifyFocusRequired)
+        XCTAssertEqual(state.snapshotCounts().cgEvent, 0)
+        XCTAssertEqual(state.snapshotCounts().clipboard, 0)
+
+        // Pure ownership helper boundary checks
+        XCTAssertTrue(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 100, currentFrontmostPid: 100))
+        XCTAssertFalse(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 100, currentFrontmostPid: 200))
+        XCTAssertFalse(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 100, currentFrontmostPid: 0))
+        XCTAssertTrue(InputAndAXEngine.isTargetOwnershipPreserved(initialFrontmostPid: 0, currentFrontmostPid: 200))
     }
 
     func testStylusProximityAndScrollPhaseMappingAndPingLatency() {
@@ -2675,7 +2978,7 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testVelaUpdaterHostAllowlistDefaultVersionAndBundleBuildVerification() throws {
-        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.1")
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.2")
 
         // Strict GitHub host allowlist
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.4.0/Vela.zip")!))
@@ -3110,6 +3413,327 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(resetSnap.totalEncodedBytes, 0)
         XCTAssertEqual(resetSnap.encodeLatencyUs, .empty)
         XCTAssertEqual(resetSnap.pingProcessingUs, .empty)
+    }
+
+    func testSessionTelemetryEnvOptInAndRedactedDiagnosticJSONExport() throws {
+        // 1. Env var parser defaults strictly to false and activates on VELA_DIAGNOSTICS=1/true
+        XCTAssertFalse(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: [:]))
+        XCTAssertFalse(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "0"]))
+        XCTAssertFalse(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "false"]))
+        XCTAssertTrue(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "1"]))
+        XCTAssertTrue(SessionTelemetry.isDiagnosticsEnvironmentEnabled(environment: ["VELA_DIAGNOSTICS": "true"]))
+
+        // 2. HostSessionController defaults to disabled (zero hot-path recording)
+        let defaultCtrl = HostSessionController(environment: [:])
+        XCTAssertFalse(defaultCtrl.telemetry.isEnabled)
+        defaultCtrl.telemetry.recordEncode(durationUs: 1_800, byteCount: 32_768, timestampNs: 1_000_000_000)
+        defaultCtrl.telemetry.recordPingProcessing(durationUs: 220)
+        defaultCtrl.telemetry.recordDroppedFrame()
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: false)
+        defaultCtrl.telemetry.recordEncodeError()
+
+        let disabledReport = defaultCtrl.telemetry.diagnosticReport()
+        XCTAssertFalse(disabledReport.enabled)
+        XCTAssertEqual(disabledReport.encodedFrames, 0)
+        XCTAssertEqual(disabledReport.encodeErrors, 0)
+        XCTAssertEqual(disabledReport.droppedFrames, 0)
+        XCTAssertEqual(disabledReport.queueFullCount, 0)
+        XCTAssertEqual(disabledReport.encodeLatencyUs, .empty)
+        XCTAssertEqual(disabledReport.encodeLatencyHistogram.totalCount, 0)
+        XCTAssertEqual(disabledReport.pingProcessingHistogram.totalCount, 0)
+
+        // 3. Env opt-in enables telemetry automatically without any UI setting toggle
+        let envCtrl = HostSessionController(environment: ["VELA_DIAGNOSTICS": "1"])
+        XCTAssertTrue(envCtrl.telemetry.isEnabled)
+
+        // 4. Programmatic enable + deterministic 61 frames at 60 Hz (1.000s span) + backpressure counters
+        defaultCtrl.setDiagnosticsEnabled(true)
+        defaultCtrl.telemetry.setTargetRefreshHz(60)
+        let baseNs: UInt64 = 10_000_000_000
+        let frameStepNs: UInt64 = 1_000_000_000 / 60
+        for i in 0..<61 {
+            // Latency sweep 1_000..4_000 us in 50us increments
+            let latencyUs = UInt32(1_000 + i * 50)
+            let tsNs = baseNs + UInt64(i) * frameStepNs
+            defaultCtrl.telemetry.recordEncode(durationUs: latencyUs, byteCount: 16_000, timestampNs: tsNs)
+        }
+        for pingUs: UInt32 in [80, 180, 420, 950, 2_500] {
+            defaultCtrl.telemetry.recordPingProcessing(durationUs: pingUs)
+        }
+        defaultCtrl.telemetry.recordEncodeError()
+        defaultCtrl.telemetry.recordDroppedFrame()
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: false)
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: false)
+        defaultCtrl.telemetry.recordQueueFull(isDisposable: true)
+
+        let jsonData = try defaultCtrl.exportDiagnosticJSON(prettyPrinted: true)
+        let jsonStr = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        let decoded = try JSONDecoder().decode(SessionTelemetryReport.self, from: jsonData)
+
+        XCTAssertEqual(decoded.schemaVersion, SessionTelemetryReport.currentSchemaVersion)
+        XCTAssertEqual(decoded.platform, "macos")
+        XCTAssertTrue(decoded.redacted)
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertEqual(decoded.targetRefreshHz, 60)
+        XCTAssertEqual(decoded.actualHz, 60.0, accuracy: 0.05)
+        XCTAssertEqual(decoded.sampleWindowMs, 999)
+        XCTAssertEqual(decoded.encodedFrames, 61)
+        XCTAssertEqual(decoded.encodeErrors, 1)
+        XCTAssertEqual(decoded.totalEncodedBytes, 61 * 16_000)
+        XCTAssertEqual(decoded.droppedFrames, 4) // 1 direct drop + 3 queue-full drops
+        XCTAssertEqual(decoded.droppedReferenceFrames, 2)
+        XCTAssertEqual(decoded.droppedDisposableFrames, 1)
+        XCTAssertEqual(decoded.queueFullCount, 3)
+
+        // Verify exact nearest-rank percentiles over 61 samples (1000..4000 step 50)
+        XCTAssertEqual(decoded.encodeLatencyUs.count, 61)
+        XCTAssertEqual(decoded.encodeLatencyUs.minUs, 1_000)
+        XCTAssertEqual(decoded.encodeLatencyUs.p50Us, 2_500) // rank ceil(0.50*61)=31 -> idx 30 -> 1000+1500
+        XCTAssertEqual(decoded.encodeLatencyUs.p95Us, 3_850) // rank ceil(0.95*61)=58 -> idx 57 -> 1000+2850
+        XCTAssertEqual(decoded.encodeLatencyUs.p99Us, 4_000) // rank ceil(0.99*61)=61 -> idx 60 -> 4000
+        XCTAssertEqual(decoded.encodeLatencyUs.maxUs, 4_000)
+
+        // Verify histogram totals equal exact sample counts
+        XCTAssertEqual(decoded.encodeLatencyHistogram.totalCount, 61)
+        XCTAssertEqual(decoded.encodeLatencyHistogram.buckets.reduce(0) { $0 + $1.count }, 61)
+        XCTAssertEqual(decoded.pingProcessingHistogram.totalCount, 5)
+        XCTAssertEqual(decoded.pingProcessingHistogram.buckets.reduce(0) { $0 + $1.count }, 5)
+
+        // Strictly zero PII / sensitive fields in JSON output
+        let rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+        let allowedKeys: Set<String> = [
+            "schema_version", "platform", "redacted", "enabled",
+            "target_refresh_hz", "actual_hz", "sample_window_ms",
+            "encoded_frames", "encode_errors", "total_encoded_bytes",
+            "dropped_frames", "dropped_reference_frames", "dropped_disposable_frames", "queue_full_count",
+            "encode_latency_us", "encode_latency_histogram",
+            "ping_processing_us", "ping_processing_histogram"
+        ]
+        XCTAssertEqual(Set(rawObj.keys), allowedKeys)
+        for forbidden in ["ip", "hostname", "host_name", "client_name", "pairing", "token", "fingerprint", "clipboard", "192.168.", "100.64."] {
+            XCTAssertFalse(jsonStr.lowercased().contains(forbidden), "Redacted telemetry JSON leaked sensitive term '\(forbidden)'")
+        }
+    }
+
+    func testCapturePipelineAnnexBSingleCopyBenchmarkAndByteEquivalence() {
+        // Synthesize a realistic 64 KiB HVCC 4-byte length-prefixed access unit with 4 NALUs (16 KiB each)
+        let naluCount = 4
+        let naluBodyBytes = 16 * 1024
+        var lengthPrefixed = [UInt8]()
+        lengthPrefixed.reserveCapacity(naluCount * (4 + naluBodyBytes))
+        for naluIdx in 0..<naluCount {
+            let len = UInt32(naluBodyBytes)
+            lengthPrefixed.append(UInt8((len >> 24) & 0xFF))
+            lengthPrefixed.append(UInt8((len >> 16) & 0xFF))
+            lengthPrefixed.append(UInt8((len >> 8) & 0xFF))
+            lengthPrefixed.append(UInt8(len & 0xFF))
+            for b in 0..<naluBodyBytes {
+                lengthPrefixed.append(UInt8((naluIdx * 37 + b) & 0xFF))
+            }
+        }
+        let vps: [UInt8] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60]
+        let sps: [UInt8] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90]
+        let pps: [UInt8] = [0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40]
+
+        final class BenchSink: @unchecked Sendable {
+            var totalBytes: Int = 0
+            var fnvHash: UInt64 = 14695981039346656037
+            var firstKeyframeBytes = Data()
+            var firstPFrameBytes = Data()
+            var lastFlags: UInt8 = 0
+            // Simulated downstream Rust FFI `Bytes::copy_from_slice` destination
+            var rustCopyDest = [UInt8](repeating: 0, count: 128 * 1024)
+
+            func consume(flags: UInt8, ptr: UnsafePointer<UInt8>, count: Int, captureSample: Bool, isKeyframe: Bool) {
+                lastFlags = flags
+                totalBytes &+= count
+                // Perform the single downstream FFI copy (`Bytes::copy_from_slice` equivalent)
+                rustCopyDest.withUnsafeMutableBufferPointer { dst in
+                    _ = memcpy(dst.baseAddress!, ptr, count)
+                }
+                // Lightweight spot-check hash over head/mid/tail bytes so optimizer cannot elide copy
+                if count >= 16 {
+                    let s0 = UInt64(rustCopyDest[0])
+                    let s1 = UInt64(rustCopyDest[4])
+                    let s2 = UInt64(rustCopyDest[count / 2])
+                    let s3 = UInt64(rustCopyDest[count - 1])
+                    fnvHash = (fnvHash ^ (s0 | (s1 << 8) | (s2 << 16) | (s3 << 24))) &* 1099511628211
+                }
+                if captureSample {
+                    if isKeyframe && firstKeyframeBytes.isEmpty {
+                        firstKeyframeBytes = Data(bytes: ptr, count: count)
+                    } else if !isKeyframe && firstPFrameBytes.isEmpty {
+                        firstPFrameBytes = Data(bytes: ptr, count: count)
+                    }
+                }
+            }
+        }
+
+        let copySink = BenchSink()
+        let directSink = BenchSink()
+
+        let copyPipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideo: { _, _, _, _, _, _, flags, data in
+                let isKf = (flags & CapturePipeline.videoFlagKeyframe) != 0
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    copySink.consume(flags: flags, ptr: base, count: raw.count, captureSample: true, isKeyframe: isKf)
+                }
+            },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+
+        let directPipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideoBuffer: { _, _, _, _, _, _, flags, buf in
+                let isKf = (flags & CapturePipeline.videoFlagKeyframe) != 0
+                guard let base = buf.baseAddress else { return }
+                directSink.consume(flags: flags, ptr: base, count: buf.count, captureSample: true, isKeyframe: isKf)
+            },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+
+        let frameCount = 2_000
+        let rounds = 3
+        var copyTimesMs: [Double] = []
+        var directTimesMs: [Double] = []
+
+        lengthPrefixed.withUnsafeBufferPointer { auBuf in
+            vps.withUnsafeBufferPointer { vpsBuf in
+                sps.withUnsafeBufferPointer { spsBuf in
+                    pps.withUnsafeBufferPointer { ppsBuf in
+                        let psList = [vpsBuf, spsBuf, ppsBuf]
+                        let emptyPs: [UnsafeBufferPointer<UInt8>] = []
+
+                        // Warm up reusable buffers
+                        for i in 0..<50 {
+                            let isKf = (i == 0)
+                            let flags = (isKf ? CapturePipeline.videoFlagKeyframe : 0) | CapturePipeline.videoFlagTenBit
+                            copyPipeline.packAndDispatchLengthPrefixedNALUs(
+                                basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                parameterSets: isKf ? psList : emptyPs,
+                                gopId: 1, frameId: UInt32(i), ptsUs: UInt64(i) * 8333,
+                                width: 1920, height: 1080, codec: .hevc, flags: flags
+                            )
+                            directPipeline.packAndDispatchLengthPrefixedNALUs(
+                                basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                parameterSets: isKf ? psList : emptyPs,
+                                gopId: 1, frameId: UInt32(i), ptsUs: UInt64(i) * 8333,
+                                width: 1920, height: 1080, codec: .hevc, flags: flags
+                            )
+                        }
+
+                        // Reset counters after warmup
+                        copySink.totalBytes = 0
+                        copySink.fnvHash = 14695981039346656037
+                        directSink.totalBytes = 0
+                        directSink.fnvHash = 14695981039346656037
+
+                        for round in 0..<rounds {
+                            let runCopyFirst = (round % 2 == 0)
+                            let runCopy: () -> Double = {
+                                let t0 = DispatchTime.now().uptimeNanoseconds
+                                for i in 0..<frameCount {
+                                    let isKf = (i % 60 == 0)
+                                    let flags = (isKf ? CapturePipeline.videoFlagKeyframe : 0) | CapturePipeline.videoFlagTenBit
+                                    copyPipeline.packAndDispatchLengthPrefixedNALUs(
+                                        basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                        parameterSets: isKf ? psList : emptyPs,
+                                        gopId: UInt32(i / 60 + 1), frameId: UInt32(i + 1), ptsUs: UInt64(i) * 8333,
+                                        width: 1920, height: 1080, codec: .hevc, flags: flags
+                                    )
+                                }
+                                let t1 = DispatchTime.now().uptimeNanoseconds
+                                return Double(t1 - t0) / 1_000_000.0
+                            }
+                            let runDirect: () -> Double = {
+                                let t0 = DispatchTime.now().uptimeNanoseconds
+                                for i in 0..<frameCount {
+                                    let isKf = (i % 60 == 0)
+                                    let flags = (isKf ? CapturePipeline.videoFlagKeyframe : 0) | CapturePipeline.videoFlagTenBit
+                                    directPipeline.packAndDispatchLengthPrefixedNALUs(
+                                        basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                                        parameterSets: isKf ? psList : emptyPs,
+                                        gopId: UInt32(i / 60 + 1), frameId: UInt32(i + 1), ptsUs: UInt64(i) * 8333,
+                                        width: 1920, height: 1080, codec: .hevc, flags: flags
+                                    )
+                                }
+                                let t1 = DispatchTime.now().uptimeNanoseconds
+                                return Double(t1 - t0) / 1_000_000.0
+                            }
+                            if runCopyFirst {
+                                copyTimesMs.append(runCopy())
+                                directTimesMs.append(runDirect())
+                            } else {
+                                directTimesMs.append(runDirect())
+                                copyTimesMs.append(runCopy())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact byte-for-byte & flag equivalence between legacy Data copy and direct buffer handoff
+        XCTAssertEqual(directSink.firstKeyframeBytes, copySink.firstKeyframeBytes)
+        XCTAssertEqual(directSink.firstPFrameBytes, copySink.firstPFrameBytes)
+        XCTAssertEqual(directSink.totalBytes, copySink.totalBytes)
+        XCTAssertEqual(directSink.fnvHash, copySink.fnvHash)
+        XCTAssertEqual(directSink.lastFlags, copySink.lastFlags)
+        XCTAssertEqual(directSink.firstPFrameBytes.count, lengthPrefixed.count)
+        XCTAssertEqual(Array(directSink.firstKeyframeBytes.prefix(4)), [0x00, 0x00, 0x00, 0x01])
+
+        // Verify concurrency safety under annexBLock across two simultaneous callers
+        let expectedPFrame = directSink.firstPFrameBytes
+        final class MismatchCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let concMismatch = MismatchCounter()
+        let concPipeline = CapturePipeline(callbacks: EncodedVideoCallback(
+            onVideoBuffer: { _, _, _, _, _, _, _, buf in
+                guard buf.count == expectedPFrame.count, let base = buf.baseAddress else {
+                    concMismatch.increment()
+                    return
+                }
+                let ok = expectedPFrame.withUnsafeBytes { exp in
+                    memcmp(exp.baseAddress!, base, buf.count) == 0
+                }
+                if !ok {
+                    concMismatch.increment()
+                }
+            },
+            onStill: { _, _, _, _, _, _ in }
+        ))
+        let group = DispatchGroup()
+        let auCopy = lengthPrefixed
+        for t in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                auCopy.withUnsafeBufferPointer { auBuf in
+                    for i in 0..<200 {
+                        concPipeline.packAndDispatchLengthPrefixedNALUs(
+                            basePtr: auBuf.baseAddress!, totalLen: auBuf.count,
+                            gopId: UInt32(t + 1), frameId: UInt32(i + 1), ptsUs: UInt64(i) * 8333,
+                            width: 1920, height: 1080, codec: .hevc, flags: CapturePipeline.videoFlagChroma444
+                        )
+                    }
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(concMismatch.get(), 0)
+
+        let medianCopyMs = copyTimesMs.sorted()[rounds / 2]
+        let medianDirectMs = directTimesMs.sorted()[rounds / 2]
+        let speedup = medianDirectMs > 0 ? (medianCopyMs / medianDirectMs) : 1.0
+        let savedPct = medianCopyMs > 0 ? ((medianCopyMs - medianDirectMs) / medianCopyMs * 100.0) : 0.0
+        print(String(
+            format: "[vela-bench] Annex-B %dx64KiB frames: copyPath=%.2fms directBufferPath=%.2fms speedup=%.2fx saved=%.1f%%",
+            frameCount, medianCopyMs, medianDirectMs, speedup, savedPct
+        ))
     }
 
     // MARK: - Wave 3 Integration: Pairing Token, Ed25519 Manifest, ClientMic 0x08, Golden Vectors & Loopback
@@ -4410,7 +5034,8 @@ final class VelaHostCoreTests: XCTestCase {
                     return goodManifestData
                 }
                 throw VelaUpdateError("unexpected URL \(url.absoluteString)")
-            }
+            },
+            preferCDNRaceOverride: false
         )
         let failoverResult = try await failoverUpdater.checkForUpdates(channel: .stable)
         XCTAssertEqual(failoverResult.release?.version, "9.0.0")
@@ -4430,11 +5055,38 @@ final class VelaHostCoreTests: XCTestCase {
                 }
                 XCTFail("Must not fail over to CDN/mirror after Tier-1 cryptographic signature failure")
                 throw VelaUpdateError("should not reach CDN")
-            }
+            },
+            preferCDNRaceOverride: false
         )
         do {
             _ = try await badSigUpdater.checkForUpdates(channel: .stable)
             XCTFail("Expected bad Tier-1 signature to throw security failure")
+        } catch let err as VelaUpdateError {
+            XCTAssertTrue(err.isSecurityFailure)
+        }
+
+        // 6b. CN race mode: cryptographic signature failure aborts race immediately and NEVER falls over to mirrors
+        let badSigRaceUpdater = VelaUpdater(
+            bundleURL: URL(fileURLWithPath: "/Applications/VelaHost.app"),
+            pinnedPublicKeyHex: pubHex,
+            byteFetcher: { url, _, _, _ in
+                if url.host == "github.com" && url.path.hasSuffix(".sig") {
+                    return Data(badSigB64.utf8)
+                }
+                if url.host == "github.com" {
+                    return goodManifestData
+                }
+                if let host = url.host, VelaUpdater.allowedCDNHosts.contains(host) {
+                    throw VelaUpdateError("cdn timeout", isSecurityFailure: false)
+                }
+                XCTFail("Must not fall over to mirrors after cryptographic signature failure in CN race mode")
+                throw VelaUpdateError("should not reach mirrors")
+            },
+            preferCDNRaceOverride: true
+        )
+        do {
+            _ = try await badSigRaceUpdater.checkForUpdates(channel: .stable)
+            XCTFail("Expected bad signature in CN race mode to throw security failure")
         } catch let err as VelaUpdateError {
             XCTAssertTrue(err.isSecurityFailure)
         }
@@ -4787,7 +5439,9 @@ final class VelaHostCoreTests: XCTestCase {
         let activeHidEngine = InputAndAXEngine(hidIdleProvider: { 0.25 })
         let pbBefore = NSPasteboard.general.changeCount
         let bulkText = String(repeating: "你好世界Vela", count: 30) // >100 UTF-16 -> would use TransientClipboard if ungated
-        XCTAssertFalse(activeHidEngine.injectUnicodeText(bulkText, bracketedPasteIfMultiline: true))
+        let activeHidResult = activeHidEngine.injectUnicodeText(bulkText, bracketedPasteIfMultiline: true)
+        XCTAssertEqual(activeHidResult, .blockedByLocalHid)
+        XCTAssertFalse(activeHidResult.didInject)
         XCTAssertEqual(NSPasteboard.general.changeCount, pbBefore, "Active Mac HID must block injectUnicodeText from mutating NSPasteboard")
 
         // 3. inputFastQueue click handling returns <5ms even while axQueue is completely blocked!
@@ -5518,8 +6172,9 @@ final class VelaHostCoreTests: XCTestCase {
     }
 
     func testR3VelaUpdaterPathPinningPrereleaseFailoverDetachedSigSemVerAndBuild() async throws {
-        // 1. defaultBuild synced to "8"
-        XCTAssertEqual(VelaUpdater.defaultBuild, "8")
+        // 1. defaultVersion & defaultBuild synced to "0.6.2" / "11"
+        XCTAssertEqual(VelaUpdater.defaultVersion, "0.6.2")
+        XCTAssertEqual(VelaUpdater.defaultBuild, "11")
 
         // 2. github.com pinned to /surfire/vela/releases/ in isAllowedDownloadURL
         XCTAssertTrue(VelaUpdater.isAllowedDownloadURL(URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-macos-arm64.zip")!))
@@ -5611,7 +6266,8 @@ final class VelaHostCoreTests: XCTestCase {
                     return prereleaseManifest
                 }
                 throw VelaUpdateError("unexpected URL \(url.absoluteString)")
-            }
+            },
+            preferCDNRaceOverride: false
         )
         let res = try await failoverUpdater.checkForUpdates(channel: .prerelease)
         XCTAssertEqual(res.release?.version, "9.1.0-rc.1")
@@ -5673,5 +6329,236 @@ final class VelaHostCoreTests: XCTestCase {
         XCTAssertEqual(parsedBlankOptional.tailscaleIp, "")
         XCTAssertNil(parsedBlankOptional.p2pEndpointId)
         XCTAssertNil(parsedBlankOptional.pairingToken)
+    }
+
+    func testHostSessionControllerVideoBackpressureRequestsDebouncedIdrOnlyForDroppedReferenceFrames() {
+        // OK / Disconnected / InvalidArg -> never request IDR
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_OK, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_DISCONNECTED, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_INVALID_ARG, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+
+        // QueueFull on disposable non-reference frame (0x02) -> never break GOP with IDR
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x02, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+
+        // QueueFull on reference P-frame / IDR -> requests IDR, debounced for 250ms
+        XCTAssertTrue(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x00, nowUptime: 10.0, lastIdrRequestUptime: 0.0
+        ))
+        XCTAssertFalse(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x00, nowUptime: 10.10, lastIdrRequestUptime: 10.0
+        ))
+        XCTAssertTrue(HostSessionController.shouldRequestKeyframeForVideoSend(
+            status: VELA_SEND_QUEUE_FULL, flags: 0x01, nowUptime: 10.30, lastIdrRequestUptime: 10.0
+        ))
+    }
+
+    func testCursorVisibilityGraceAndQuantizedDeltaAndHotSwitchDimensionGate() {
+        // Out-of-bounds cursor is never visible even if system cursor is visible or remote just moved.
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: true,
+            cursorInBounds: false,
+            elapsedSinceRemoteMotionNs: 1_000_000
+        ))
+
+        // Typing hides macOS cursor (`systemCursorVisible == false`): active remote pointer motion
+        // within the 2s grace window MUST keep authoritative cursor coordinates flowing!
+        XCTAssertTrue(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: 50_000_000
+        ))
+        XCTAssertTrue(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: CursorOverlayTracker.remoteMotionVisibilityGraceNs
+        ))
+        // Once remote pointer is idle beyond grace (e.g. fullscreen video playback), respect OS hide.
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: CursorOverlayTracker.remoteMotionVisibilityGraceNs + 1
+        ))
+        XCTAssertFalse(CursorOverlayTracker.resolveCursorVisibility(
+            systemCursorVisible: false,
+            cursorInBounds: true,
+            elapsedSinceRemoteMotionNs: nil
+        ))
+
+        // Fractional non-zero pointer deltas quantize to non-zero CGEvent delta fields so macOS
+        // cancels `NSCursor.setHiddenUntilMouseMoves(true)`.
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.0), 0)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(0.25), 1)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-0.25), -1)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(12.6), 13)
+        XCTAssertEqual(InputAndAXEngine.quantizedMouseEventDelta(-7.4), -7)
+
+        // Hot-switch dimension guard rejects residual pre-switch buffers with stale dimensions.
+        XCTAssertTrue(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 1056, bufferHeight: 2240, expectedWidth: 1056, expectedHeight: 2240
+        ))
+        XCTAssertFalse(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 3600, bufferHeight: 2338, expectedWidth: 1056, expectedHeight: 2240
+        ))
+        XCTAssertFalse(CapturePipeline.doesPixelBufferMatchExpectedSize(
+            bufferWidth: 0, bufferHeight: 0, expectedWidth: 1056, expectedHeight: 2240
+        ))
+    }
+
+    func testVelaUpdaterDomesticWatchdogAndMirrorCandidateRanking() {
+        XCTAssertTrue(VelaUpdater.isChinaNetworkHint(regionIdentifier: "CN", timeZoneIdentifier: "UTC"))
+        XCTAssertTrue(VelaUpdater.isChinaNetworkHint(regionIdentifier: "US", timeZoneIdentifier: "Asia/Shanghai"))
+        XCTAssertFalse(VelaUpdater.isChinaNetworkHint(regionIdentifier: "US", timeZoneIdentifier: "America/Los_Angeles"))
+
+        var wd = VelaDownloadSpeedWatchdog(
+            startedAt: 100.0,
+            minThroughputBytesPerSec: 100 * 1024,
+            warmupSeconds: 4.0,
+            stallTimeoutSeconds: 6.0,
+            enforceMinThroughput: true
+        )
+        // Warmup grace period allows initial slow bytes.
+        XCTAssertNil(wd.onChunk(now: 102.0, bytesRead: 60 * 1024))
+        // After warmup, 90 KB in 4.5s (20 KB/s < 100 KB/s) triggers abort.
+        let slowReason = wd.onChunk(now: 104.5, bytesRead: 30 * 1024)
+        XCTAssertNotNil(slowReason)
+        XCTAssertTrue(slowReason?.contains("速度过慢") == true)
+
+        // Final candidate disables low-speed cutoff, only tripping on full stall.
+        var lastWd = VelaDownloadSpeedWatchdog(
+            startedAt: 100.0,
+            minThroughputBytesPerSec: 100 * 1024,
+            warmupSeconds: 4.0,
+            stallTimeoutSeconds: 6.0,
+            enforceMinThroughput: false
+        )
+        XCTAssertNil(lastWd.onChunk(now: 105.0, bytesRead: 20 * 1024))
+        XCTAssertNil(lastWd.evaluate(now: 110.5))
+        XCTAssertNotNil(lastWd.evaluate(now: 111.2))
+
+        let releaseURL = URL(string: "https://github.com/Surfire/Vela/releases/download/v0.6.2-rc.1/VelaHost-0.6.2-rc.1.zip")!
+        let mirrors = ["https://gh-proxy.org/", "https://ghfast.top/", "https://hk.gh-proxy.com/"]
+        let cnOrder = VelaUpdater.buildDownloadCandidates(
+            releaseURL: releaseURL,
+            mirrors: mirrors,
+            preferMirrors: true,
+            lastFastestMirror: "https://ghfast.top/"
+        )
+        XCTAssertEqual(cnOrder.map(\.id), ["https://ghfast.top/", "https://gh-proxy.org/", "https://hk.gh-proxy.com/", "direct"])
+
+        let switched = VelaUpdater.buildDownloadCandidates(
+            releaseURL: releaseURL,
+            mirrors: mirrors,
+            preferMirrors: true,
+            lastFastestMirror: "https://ghfast.top/",
+            excludeSourceIds: ["https://ghfast.top/"]
+        )
+        XCTAssertEqual(switched.map(\.id), ["https://gh-proxy.org/", "https://hk.gh-proxy.com/", "direct"])
+
+        let ranked = VelaUpdater.rankCandidatesWithProbeScores(
+            cnOrder,
+            scores: [
+                "https://gh-proxy.org/": VelaProbeScore(candidateId: "https://gh-proxy.org/", bytesPerSecond: 160_000, elapsedSeconds: 0.4),
+                "https://hk.gh-proxy.com/": VelaProbeScore(candidateId: "https://hk.gh-proxy.com/", bytesPerSecond: 310_000, elapsedSeconds: 0.2),
+            ],
+            failedProbeIds: ["direct"]
+        )
+        XCTAssertEqual(ranked.map(\.id), ["https://hk.gh-proxy.com/", "https://gh-proxy.org/", "https://ghfast.top/", "direct"])
+        XCTAssertEqual(VelaUpdater.formatTransferSpeed(260 * 1024), "260 KB/s")
+        XCTAssertEqual(VelaUpdater.formatTransferSpeed(1536 * 1024), "1.5 MB/s")
+    }
+
+    func testVelaDiagnosticLogRedactionPreservesDiagnosticsAndScrubsSecretsAndIPs() {
+        let raw = """
+        2026-12-12T16:53:39.123Z Client connected 192.168.1.42:47890 peer=[2001:db8::1]:47890 link=fe80::1a2b:3c4d:5e6f:7a8b%en0 full=2001:0db8:85a3:0000:0000:8a2e:0370:7334 loopback=::1
+        pairing_token=VELA_PAIR_998877 token=abc123XYZ secret="top_secret_val" key=myPrivateKey99 Bearer eyJhbGciOiJFZERTQSJ9
+        {"pairing_token": "jsonSecret123", "keyframe": true}
+        vela://pair?host=10.0.0.8&t=URI_SECRET_777
+        displayID=69733382 2560x1600 @2x codec=hevc mode=sdr8Bit420 macOS 15.4.1 v0.6.2 code=-3801 OSStatus=-12903 keyframe=1
+        """
+
+        let redacted = VelaDiagnosticLog.redactSensitiveText(raw)
+
+        // Secrets & IPs must be scrubbed.
+        XCTAssertFalse(redacted.contains("192.168.1.42"))
+        XCTAssertFalse(redacted.contains("10.0.0.8"))
+        XCTAssertFalse(redacted.contains("2001:db8::1"))
+        XCTAssertFalse(redacted.contains("fe80::1a2b"))
+        XCTAssertFalse(redacted.contains("2001:0db8:85a3"))
+        XCTAssertFalse(redacted.contains("::1"))
+        XCTAssertFalse(redacted.contains("VELA_PAIR_998877"))
+        XCTAssertFalse(redacted.contains("abc123XYZ"))
+        XCTAssertFalse(redacted.contains("top_secret_val"))
+        XCTAssertFalse(redacted.contains("myPrivateKey99"))
+        XCTAssertFalse(redacted.contains("eyJhbGciOiJFZERTQSJ9"))
+        XCTAssertFalse(redacted.contains("jsonSecret123"))
+        XCTAssertFalse(redacted.contains("URI_SECRET_777"))
+        XCTAssertTrue(redacted.contains("[REDACTED]"))
+        XCTAssertTrue(redacted.contains("[REDACTED_IP]"))
+
+        // Diagnostic metadata must stay intact.
+        XCTAssertTrue(redacted.contains("16:53:39.123Z"))
+        XCTAssertTrue(redacted.contains("displayID=69733382"))
+        XCTAssertTrue(redacted.contains("2560x1600"))
+        XCTAssertTrue(redacted.contains("codec=hevc"))
+        XCTAssertTrue(redacted.contains("macOS 15.4.1"))
+        XCTAssertTrue(redacted.contains("v0.6.2"))
+        XCTAssertTrue(redacted.contains("code=-3801"))
+        XCTAssertTrue(redacted.contains("OSStatus=-12903"))
+        XCTAssertTrue(redacted.contains("keyframe=1"))
+        XCTAssertTrue(redacted.contains("\"keyframe\": true"))
+    }
+
+    func testVelaDiagnosticLogRotationAndExportInTempDirectory() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("vela-diag-test-\(UUID().uuidString)", isDirectory: true)
+        let logDir = tempRoot.appendingPathComponent("logs", isDirectory: true)
+        let exportDir = tempRoot.appendingPathComponent("exports", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let logger = VelaDiagnosticLog(logDirectory: logDir, maxFileBytes: 1024, ringCapacity: 64)
+        for idx in 0..<24 {
+            logger.log(
+                "session",
+                "Event #\(idx) client=192.168.50.\(idx + 1):47890 token=secretTok\(idx) displayID=1001 2560x1600 codec=hevc"
+            )
+        }
+        logger.flush()
+
+        XCTAssertTrue(fm.fileExists(atPath: logger.currentLogFileURL.path), "Current log file should exist")
+        XCTAssertTrue(fm.fileExists(atPath: logger.previousLogFileURL.path), "Rotated previous log file should exist")
+
+        let currentAttrs = try fm.attributesOfItem(atPath: logger.currentLogFileURL.path)
+        let currentSize = (currentAttrs[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(currentSize, 0)
+        XCTAssertLessThanOrEqual(currentSize, 1024)
+
+        let exportedURL = try logger.exportDiagnostics(
+            to: exportDir,
+            extraHeader: [("ClientProbe", "peer=10.20.30.40 secret=headerSecret99")]
+        )
+        XCTAssertTrue(exportedURL.lastPathComponent.hasPrefix("vela-macos-diagnostics-"))
+        XCTAssertEqual(exportedURL.pathExtension, "log")
+
+        let exported = try String(contentsOf: exportedURL, encoding: .utf8)
+        XCTAssertTrue(exported.contains("=== Vela macOS Diagnostics ==="))
+        XCTAssertTrue(exported.contains("AppVersion:"))
+        XCTAssertTrue(exported.contains("macOSVersion:"))
+        XCTAssertTrue(exported.contains("SigningMode:"))
+        XCTAssertTrue(exported.contains("ActiveDisplays"))
+        XCTAssertTrue(exported.contains("=== Redacted Host Log ==="))
+        XCTAssertTrue(exported.contains("Event #23"))
+        XCTAssertTrue(exported.contains("displayID=1001 2560x1600 codec=hevc"))
+        XCTAssertTrue(exported.contains("ClientProbe: peer=[REDACTED_IP] secret=[REDACTED]"))
+        XCTAssertFalse(exported.contains("192.168.50."))
+        XCTAssertFalse(exported.contains("secretTok"))
+        XCTAssertFalse(exported.contains("headerSecret99"))
     }
 }

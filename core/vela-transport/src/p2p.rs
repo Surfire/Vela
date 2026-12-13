@@ -13,7 +13,7 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use noq_proto::congestion::Bbr3Config;
-use vela_protocol::SAFE_QUIC_MAX_UDP_PAYLOAD;
+use vela_protocol::QUIC_RFC9000_MIN_UDP_PAYLOAD;
 
 use crate::TransportError;
 
@@ -136,8 +136,8 @@ pub fn parse_custom_relay_url(raw: Option<&str>) -> Result<Option<RelayUrl>, Tra
 
 fn build_p2p_transport_config() -> QuicTransportConfig {
     let mut builder = QuicTransportConfig::builder()
-        .initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD)
-        .min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD)
+        .initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD)
+        .min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD)
         .mtu_discovery_config(None)
         .congestion_controller_factory(Arc::new(Bbr3Config::default()))
         .datagram_receive_buffer_size(Some(64 * 1024))

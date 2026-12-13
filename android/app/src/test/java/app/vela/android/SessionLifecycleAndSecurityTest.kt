@@ -166,6 +166,7 @@ class SessionLifecycleAndSecurityTest {
         val slot = hub.openOrGetSlot(HostSessionSpec("mac-1", "Mac", "macos"), makeActive = true)!!
         val gen1 = ++slot.connectGeneration
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "ok", currentSurface = "surf-1")
+        hub.onSlotHelloAcked("mac-1", connectGeneration = gen1)
         assertTrue(slot.surfaceAttached)
 
         // Roaming or manual reconnect advances slot to generation 2
@@ -191,7 +192,9 @@ class SessionLifecycleAndSecurityTest {
         val hostA = hub.openOrGetSlot(HostSessionSpec("host-a", "Mac A", "macos"), makeActive = true)!!
         val hostB = hub.openOrGetSlot(HostSessionSpec("host-b", "Win B", "windows"), makeActive = false)!!
         hub.onSlotConnected("host-a", "192.168.1.10:47890", "ok")
+        hub.onSlotHelloAcked("host-a")
         hub.onSlotConnected("host-b", "192.168.1.20:47890", "ok")
+        hub.onSlotHelloAcked("host-b")
         hostA.remoteLocked = true
 
         // Case 1: Host A unlocks locally (ScreenLockState locked=false) while BiometricPrompt was open

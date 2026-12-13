@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Validate docs/brand/design-tokens.json WCAG AA (>= 4.5:1) contrast AND cross-platform hex color parity.
+"""Validate docs/brand/design-tokens.json WCAG AA (>= 4.5:1) contrast (including CTAs & RGBA soft pills)
+AND cross-platform exact hex color + UI contrast guard parity.
 
 Checks:
-1. Canonical schema & WCAG AA (>= 4.5:1) contrast pairs in docs/brand/design-tokens.json.
-2. Exact hex color parity across:
-   - site/styles.css (lightEditorial + darkEditorial)
-   - macos/Sources/VelaHostApp/VelaDesignSystem.swift (VelaPalette + VelaTheme)
-   - windows/ui/styles.css (lightEditorial + darkEditorial)
-   - android/app/src/main/java/app/vela/android/ui/VelaDesignSystem.kt (sessionOled)
+1. Canonical schema & WCAG AA (>= 4.5:1) contrast pairs in docs/brand/design-tokens.json:
+   - Primary/secondary/muted inks across canvas, card, well, and sidebar surfaces.
+   - Primary CTA (bg/hover vs ink) and inks.onAccent vs cta.bg.
+   - Accent primary & semantic colors across all text surfaces AND alpha-composited RGBA soft pills over card.
+   - Standard integer typography font weights (multiples of 100).
+2. Exact hex color & UI regression parity across all 4 platforms:
+   - site/styles.css (:root lightEditorial + @media dark + html[data-theme="dark"] darkEditorial)
+   - windows/ui/styles.css (:root lightEditorial + @media dark darkEditorial + .btn.primary var(--cta-ink))
+   - macos/Sources/VelaHostApp/VelaDesignSystem.swift (VelaPalette + VelaTheme + *Soft base hex)
+     plus macOS SwiftUI view guards against `.foregroundStyle(.white)` over `palette.primaryCtaFill`
+   - android/app/src/main/java/app/vela/android/ui/VelaDesignSystem.kt (VelaColors sessionOled + onSecondary)
+     plus MainActivity.kt guard against `Color.White` over `VelaColors.ConnectedGreen`
 """
 
 from __future__ import annotations
@@ -22,6 +29,9 @@ import tempfile
 
 HEX_COLOR_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
 CSS_VAR_HEX_RE = re.compile(r"(--[a-z0-9-]+)\s*:\s*(#[0-9A-Fa-f]{6})\s*;")
+RGBA_COLOR_RE = re.compile(
+    r"^rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*([0-9]*\.?[0-9]+)\s*\)$"
+)
 MIN_CONTRAST_AA = 4.5
 
 
@@ -32,6 +42,10 @@ def normalize_hex(value: str) -> str:
     return f"#{m.group(1).upper()}"
 
 
+def hex_to_swift(hex_str: str) -> str:
+    return f"0x{normalize_hex(hex_str)[1:]}"
+
+
 def parse_hex_rgb(color: str) -> tuple[float, float, float]:
     norm = normalize_hex(color)
     raw = norm[1:]
@@ -40,6 +54,19 @@ def parse_hex_rgb(color: str) -> tuple[float, float, float]:
         int(raw[2:4], 16) / 255.0,
         int(raw[4:6], 16) / 255.0,
     )
+
+
+def composite_rgba_over_hex(rgba: str, base_hex: str) -> str:
+    m = RGBA_COLOR_RE.fullmatch(rgba.strip())
+    if not m:
+        raise ValueError(f"Expected rgba(r,g,b,a), got '{rgba}'")
+    fr, fg, fb = int(m.group(1)) / 255.0, int(m.group(2)) / 255.0, int(m.group(3)) / 255.0
+    alpha = float(m.group(4))
+    br, bg, bb = parse_hex_rgb(base_hex)
+    r = round((fr * alpha + br * (1.0 - alpha)) * 255)
+    g = round((fg * alpha + bg * (1.0 - alpha)) * 255)
+    b = round((fb * alpha + bb * (1.0 - alpha)) * 255)
+    return f"#{r:02X}{g:02X}{b:02X}"
 
 
 def relative_luminance(color: str) -> float:
@@ -116,6 +143,21 @@ def _check_expected(
     return checked
 
 
+def _parse_swift_color_expr(expr: str) -> str | None:
+    expr = expr.strip()
+    if expr == "Color.white":
+        return "#FFFFFF"
+    if expr == "Color.black":
+        return "#000000"
+    m = re.fullmatch(
+        r"Color\(\s*hex:\s*0x([0-9A-Fa-f]{6})(?:\s*,\s*opacity:\s*[^)]+)?\s*\)",
+        expr,
+    )
+    if m:
+        return f"#{m.group(1).upper()}"
+    return None
+
+
 def _check_site_styles(root: Path, themes: dict, failures: list[str]) -> int:
     path = root / "site/styles.css"
     if not path.is_file():
@@ -136,9 +178,9 @@ def _check_site_styles(root: Path, themes: dict, failures: list[str]) -> int:
         "--ink-3": light["inks"]["muted"],
         "--accent": light["accent"]["primary"],
         "--accent-bright": light["accent"]["bright"],
-        "--cta-bg": light["accent"]["primary"],
-        "--cta-hover": light["accent"]["hover"],
-        "--cta-ink": light["inks"]["onAccent"],
+        "--cta-bg": light["cta"]["bg"],
+        "--cta-hover": light["cta"]["hover"],
+        "--cta-ink": light["cta"]["ink"],
         "--green": light["semantic"]["success"],
         "--amber": light["semantic"]["warning"],
         "--red": light["semantic"]["danger"],
@@ -153,9 +195,9 @@ def _check_site_styles(root: Path, themes: dict, failures: list[str]) -> int:
         "--ink-3": dark["inks"]["muted"],
         "--accent": dark["accent"]["primary"],
         "--accent-bright": dark["accent"]["deep"],
-        "--cta-bg": dark["accent"]["deep"],
-        "--cta-hover": dark["accent"]["hover"],
-        "--cta-ink": dark["inks"]["onAccent"],
+        "--cta-bg": dark["cta"]["bg"],
+        "--cta-hover": dark["cta"]["hover"],
+        "--cta-ink": dark["cta"]["ink"],
         "--green": dark["semantic"]["success"],
         "--amber": dark["semantic"]["warning"],
         "--red": dark["semantic"]["danger"],
@@ -207,19 +249,22 @@ def _check_windows_styles(root: Path, themes: dict, failures: list[str]) -> int:
     dark = themes["darkEditorial"]
 
     light_expected: dict[str, str | tuple[str, ...]] = {
+        "--sidebar-bg": light["surfaces"]["sidebar"],
         "--canvas-bg": light["surfaces"]["canvas"],
         "--card-bg": light["surfaces"]["card"],
         "--well-bg": light["surfaces"]["well"],
         "--text": light["inks"]["primary"],
         "--text-secondary": light["inks"]["secondary"],
         "--text-muted": light["inks"]["muted"],
-        "--accent": (light["accent"]["primary"], light["accent"]["bright"]),
-        "--cta-bg": light["accent"]["primary"],
+        "--accent": light["accent"]["primary"],
+        "--cta-bg": light["cta"]["bg"],
+        "--cta-ink": light["cta"]["ink"],
         "--green": light["semantic"]["success"],
         "--amber": light["semantic"]["warning"],
         "--red": light["semantic"]["danger"],
     }
     dark_expected: dict[str, str | tuple[str, ...]] = {
+        "--sidebar-bg": dark["surfaces"]["sidebar"],
         "--canvas-bg": dark["surfaces"]["canvas"],
         "--card-bg": dark["surfaces"]["card"],
         "--well-bg": dark["surfaces"]["well"],
@@ -227,7 +272,8 @@ def _check_windows_styles(root: Path, themes: dict, failures: list[str]) -> int:
         "--text-secondary": dark["inks"]["secondary"],
         "--text-muted": dark["inks"]["muted"],
         "--accent": dark["accent"]["primary"],
-        "--cta-bg": dark["accent"]["deep"],
+        "--cta-bg": dark["cta"]["bg"],
+        "--cta-ink": dark["cta"]["ink"],
         "--green": dark["semantic"]["success"],
         "--amber": dark["semantic"]["warning"],
         "--red": dark["semantic"]["danger"],
@@ -254,6 +300,17 @@ def _check_windows_styles(root: Path, themes: dict, failures: list[str]) -> int:
     except ValueError as exc:
         failures.append(f"windows/ui/styles.css (@media dark): {exc}")
 
+    # Guard that primary CTA buttons bind color to var(--cta-ink) instead of hardcoded #fff
+    checked += 1
+    if not re.search(
+        r"\.btn\.primary\s*\{\s*background\s*:\s*var\(--cta-bg\)\s*;\s*color\s*:\s*var\(--cta-ink\)\s*;\s*\}",
+        text,
+        re.IGNORECASE,
+    ):
+        failures.append(
+            "windows/ui/styles.css: expected '.btn.primary { background: var(--cta-bg); color: var(--cta-ink); }'"
+        )
+
     return checked
 
 
@@ -268,19 +325,22 @@ def _check_macos_swift(root: Path, themes: dict, failures: list[str]) -> int:
     dark = themes["darkEditorial"]
 
     light_expected: dict[str, str | tuple[str, ...]] = {
+        "sidebarBg": light["surfaces"]["sidebar"],
         "canvasBg": light["surfaces"]["canvas"],
         "cardBg": light["surfaces"]["card"],
         "wellBg": light["surfaces"]["well"],
         "inkPrimary": light["inks"]["primary"],
         "inkSecondary": light["inks"]["secondary"],
         "inkTertiary": light["inks"]["muted"],
-        "accent": (light["accent"]["primary"], light["accent"]["bright"]),
-        "primaryCtaFill": light["accent"]["primary"],
+        "accent": light["accent"]["primary"],
+        "primaryCtaFill": light["cta"]["bg"],
+        "primaryCtaInk": light["cta"]["ink"],
         "green": light["semantic"]["success"],
         "amber": light["semantic"]["warning"],
         "red": light["semantic"]["danger"],
     }
     dark_expected: dict[str, str | tuple[str, ...]] = {
+        "sidebarBg": dark["surfaces"]["sidebar"],
         "canvasBg": dark["surfaces"]["canvas"],
         "cardBg": dark["surfaces"]["card"],
         "wellBg": dark["surfaces"]["well"],
@@ -288,7 +348,8 @@ def _check_macos_swift(root: Path, themes: dict, failures: list[str]) -> int:
         "inkSecondary": dark["inks"]["secondary"],
         "inkTertiary": dark["inks"]["muted"],
         "accent": dark["accent"]["primary"],
-        "primaryCtaFill": dark["accent"]["deep"],
+        "primaryCtaFill": dark["cta"]["bg"],
+        "primaryCtaInk": dark["cta"]["ink"],
         "green": dark["semantic"]["success"],
         "amber": dark["semantic"]["warning"],
         "red": dark["semantic"]["danger"],
@@ -301,33 +362,41 @@ def _check_macos_swift(root: Path, themes: dict, failures: list[str]) -> int:
         palette_light: dict[str, str] = {}
         palette_dark: dict[str, str] = {}
         for m in re.finditer(
-            r"\bvar\s+(\w+)\s*:\s*Color\s*\{\s*isDark\s*\?\s*Color\(\s*hex:\s*0x([0-9A-Fa-f]{6})(?:\s*,\s*opacity:\s*[^)]+)?\s*\)\s*:\s*Color\(\s*hex:\s*0x([0-9A-Fa-f]{6})(?:\s*,\s*opacity:\s*[^)]+)?\s*\)\s*\}",
+            r"\bvar\s+(\w+)\s*:\s*Color\s*\{\s*isDark\s*\?\s*(Color\([^)]+\)|Color\.\w+)\s*:\s*(Color\([^)]+\)|Color\.\w+)\s*\}",
             palette_block,
         ):
-            name, dark_hex, light_hex = m.group(1), f"#{m.group(2).upper()}", f"#{m.group(3).upper()}"
-            palette_dark[name] = dark_hex
-            palette_light[name] = light_hex
+            name = m.group(1)
+            dark_hex = _parse_swift_color_expr(m.group(2))
+            light_hex = _parse_swift_color_expr(m.group(3))
+            if dark_hex and light_hex:
+                palette_dark[name] = dark_hex
+                palette_light[name] = light_hex
         checked += _check_expected(
             failures, "VelaDesignSystem.swift (VelaPalette light)", palette_light, light_expected
         )
         checked += _check_expected(
             failures, "VelaDesignSystem.swift (VelaPalette dark)", palette_dark, dark_expected
         )
-        # If *Soft tokens use literal Color(hex:), verify their base hex matches semantic tokens too.
-        for soft_name, sem_key in (("greenSoft", "success"), ("amberSoft", "warning"), ("redSoft", "danger")):
+        soft_pairs = (
+            ("accentSoft", light["accent"]["primary"], dark["accent"]["primary"]),
+            ("greenSoft", light["semantic"]["success"], dark["semantic"]["success"]),
+            ("amberSoft", light["semantic"]["warning"], dark["semantic"]["warning"]),
+            ("redSoft", light["semantic"]["danger"], dark["semantic"]["danger"]),
+        )
+        for soft_name, light_hex_exp, dark_hex_exp in soft_pairs:
             if soft_name in palette_light:
                 checked += _check_expected(
                     failures,
                     "VelaDesignSystem.swift (VelaPalette light soft)",
                     palette_light,
-                    {soft_name: light["semantic"][sem_key]},
+                    {soft_name: light_hex_exp},
                 )
             if soft_name in palette_dark:
                 checked += _check_expected(
                     failures,
                     "VelaDesignSystem.swift (VelaPalette dark soft)",
                     palette_dark,
-                    {soft_name: dark["semantic"][sem_key]},
+                    {soft_name: dark_hex_exp},
                 )
     except ValueError as exc:
         failures.append(f"VelaDesignSystem.swift (VelaPalette): {exc}")
@@ -350,23 +419,50 @@ def _check_macos_swift(root: Path, themes: dict, failures: list[str]) -> int:
         checked += _check_expected(
             failures, "VelaDesignSystem.swift (VelaTheme dark)", theme_dark, dark_expected
         )
-        for soft_name, sem_key in (("greenSoft", "success"), ("amberSoft", "warning"), ("redSoft", "danger")):
+        soft_pairs = (
+            ("accentSoft", light["accent"]["primary"], dark["accent"]["primary"]),
+            ("greenSoft", light["semantic"]["success"], dark["semantic"]["success"]),
+            ("amberSoft", light["semantic"]["warning"], dark["semantic"]["warning"]),
+            ("redSoft", light["semantic"]["danger"], dark["semantic"]["danger"]),
+        )
+        for soft_name, light_hex_exp, dark_hex_exp in soft_pairs:
             if soft_name in theme_light:
                 checked += _check_expected(
                     failures,
                     "VelaDesignSystem.swift (VelaTheme light soft)",
                     theme_light,
-                    {soft_name: light["semantic"][sem_key]},
+                    {soft_name: light_hex_exp},
                 )
             if soft_name in theme_dark:
                 checked += _check_expected(
                     failures,
                     "VelaDesignSystem.swift (VelaTheme dark soft)",
                     theme_dark,
-                    {soft_name: dark["semantic"][sem_key]},
+                    {soft_name: dark_hex_exp},
                 )
     except ValueError as exc:
         failures.append(f"VelaDesignSystem.swift (VelaTheme): {exc}")
+
+    # 3. Guard against white text hardcoded onto primaryCtaFill in macOS SwiftUI views
+    white_on_cta_re = re.compile(
+        r"\.foregroundStyle\(\s*\.white\s*\)(?:[^}]{0,220})\.background\(\s*palette\.primaryCtaFill"
+    )
+    for swift_rel in (
+        "macos/Sources/VelaHostApp/VelaMenuBarApp.swift",
+        "macos/Sources/VelaHostApp/VelaSettingsWindow.swift",
+        "macos/Sources/VelaHostApp/VelaDesktopViewerWindow.swift",
+    ):
+        swift_file = root / swift_rel
+        checked += 1
+        if not swift_file.is_file():
+            failures.append(f"parity[{swift_rel}]: missing file {swift_rel}")
+            continue
+        src = swift_file.read_text(encoding="utf-8")
+        if white_on_cta_re.search(src):
+            failures.append(
+                f"parity[{swift_rel}]: found .foregroundStyle(.white) paired with palette.primaryCtaFill "
+                "(use palette.primaryCtaInk)"
+            )
 
     return checked
 
@@ -408,6 +504,27 @@ def _check_android_kotlin(root: Path, themes: dict, failures: list[str]) -> int:
     except ValueError as exc:
         failures.append(f"VelaDesignSystem.kt (VelaColors): {exc}")
 
+    # Compose darkColorScheme onSecondary guard
+    checked += 1
+    if "onSecondary = VelaColors.OnAccent" not in text:
+        failures.append("parity[android.darkColorScheme.onSecondary]: expected 'onSecondary = VelaColors.OnAccent'")
+
+    # Guard against low-contrast Color.White over ConnectedGreen in MainActivity.kt
+    main_rel = "android/app/src/main/java/app/vela/android/MainActivity.kt"
+    main_path = root / main_rel
+    checked += 1
+    if not main_path.is_file():
+        failures.append(f"parity[{main_rel}]: missing file {main_rel}")
+    else:
+        android_main = main_path.read_text(encoding="utf-8")
+        if re.search(
+            r"containerColor\s*=\s*VelaColors\.ConnectedGreen[\s\S]{0,240}color\s*=\s*Color\.White",
+            android_main,
+        ):
+            failures.append(
+                "parity[MainActivity.kt]: found Color.White text over ConnectedGreen button (2.02:1 < 4.5:1)"
+            )
+
     return checked
 
 
@@ -435,10 +552,18 @@ def validate_design_tokens(root: Path) -> tuple[list[str], str]:
     failures: list[str] = []
     contrast_checked = 0
 
+    def check_pair(label: str, fg: str, bg: str) -> None:
+        nonlocal contrast_checked
+        ratio = contrast_ratio(fg, bg)
+        contrast_checked += 1
+        if ratio < MIN_CONTRAST_AA:
+            failures.append(f"{label} ({fg} on {bg}) contrast {ratio:.2f}:1 < {MIN_CONTRAST_AA:.1f}:1")
+
     for theme_name in required_themes:
         theme = themes[theme_name]
         surfaces: dict[str, str] = theme.get("surfaces", {})
         inks: dict[str, str] = theme.get("inks", {})
+        cta: dict[str, str] = theme.get("cta", {})
         accent: dict[str, str] = theme.get("accent", {})
         semantic: dict[str, str] = theme.get("semantic", {})
 
@@ -447,55 +572,57 @@ def validate_design_tokens(root: Path) -> tuple[list[str], str]:
             failures.append(f"{theme_name}: must define 'canvas' and 'card' surfaces")
             continue
 
-        # Check primary, secondary, muted inks against canvas & card
+        all_text_surfaces = {k: v for k, v in surfaces.items() if k in ("canvas", "card", "well", "sidebar")}
+
+        # 1. Primary, secondary, muted inks against canvas, card, well, sidebar
         for ink_name in ("primary", "secondary", "muted"):
             fg = inks.get(ink_name)
             if not fg:
                 failures.append(f"{theme_name}: missing ink '{ink_name}'")
                 continue
-            for surf_name, bg in primary_surfaces.items():
-                ratio = contrast_ratio(fg, bg)
-                contrast_checked += 1
-                if ratio < MIN_CONTRAST_AA:
-                    failures.append(
-                        f"{theme_name}: ink.{ink_name} ({fg}) on surfaces.{surf_name} ({bg}) "
-                        f"contrast {ratio:.2f}:1 < {MIN_CONTRAST_AA:.1f}:1"
-                    )
+            for surf_name, bg in all_text_surfaces.items():
+                check_pair(f"{theme_name}: ink.{ink_name} on surfaces.{surf_name}", fg, bg)
 
-        # Check primary accent text contrast against canvas & card
+        # 2. Primary CTA button contrast (normal + hover) & inks.onAccent
+        for field in ("bg", "hover", "ink"):
+            if field not in cta:
+                failures.append(f"{theme_name}: missing cta.{field}")
+        if "bg" in cta and "ink" in cta:
+            check_pair(f"{theme_name}: cta.ink on cta.bg", cta["ink"], cta["bg"])
+        if "hover" in cta and "ink" in cta:
+            check_pair(f"{theme_name}: cta.ink on cta.hover", cta["ink"], cta["hover"])
+        if "onAccent" in inks and "bg" in cta:
+            check_pair(f"{theme_name}: inks.onAccent on cta.bg", inks["onAccent"], cta["bg"])
+
+        # 3. Primary accent text contrast against surfaces & soft pill over card
         accent_primary = accent.get("primary")
         if accent_primary:
-            for surf_name, bg in primary_surfaces.items():
-                ratio = contrast_ratio(accent_primary, bg)
-                contrast_checked += 1
-                if ratio < MIN_CONTRAST_AA:
-                    failures.append(
-                        f"{theme_name}: accent.primary ({accent_primary}) on surfaces.{surf_name} ({bg}) "
-                        f"contrast {ratio:.2f}:1 < {MIN_CONTRAST_AA:.1f}:1"
-                    )
+            for surf_name, bg in all_text_surfaces.items():
+                check_pair(f"{theme_name}: accent.primary on surfaces.{surf_name}", accent_primary, bg)
+            if "soft" in accent:
+                blended = composite_rgba_over_hex(accent["soft"], surfaces["card"])
+                check_pair(f"{theme_name}: accent.primary on accent.soft/card", accent_primary, blended)
 
-        # Check semantic status colors against canvas & card
+        # 4. Semantic status colors against surfaces & their alpha-composited soft pills over card
         for sem_name in ("success", "warning", "danger"):
             fg = semantic.get(sem_name)
             if not fg:
                 failures.append(f"{theme_name}: missing semantic '{sem_name}'")
                 continue
-            for surf_name, bg in primary_surfaces.items():
-                ratio = contrast_ratio(fg, bg)
-                contrast_checked += 1
-                if ratio < MIN_CONTRAST_AA:
-                    failures.append(
-                        f"{theme_name}: semantic.{sem_name} ({fg}) on surfaces.{surf_name} ({bg}) "
-                        f"contrast {ratio:.2f}:1 < {MIN_CONTRAST_AA:.1f}:1"
-                    )
+            for surf_name, bg in all_text_surfaces.items():
+                check_pair(f"{theme_name}: semantic.{sem_name} on surfaces.{surf_name}", fg, bg)
+            soft_key = f"{sem_name}Soft"
+            if soft_key in semantic:
+                blended = composite_rgba_over_hex(semantic[soft_key], surfaces["card"])
+                check_pair(f"{theme_name}: semantic.{sem_name} on semantic.{soft_key}/card", fg, blended)
 
-    # Check standard integer font weights (no fractional 760/720/680)
+    # 5. Standard integer font weights
     weights = data.get("typography", {}).get("weights", {})
     for w_name, w_val in weights.items():
         if not isinstance(w_val, int) or w_val % 100 != 0:
             failures.append(f"typography.weights.{w_name} ({w_val}) must be a standard multiple of 100")
 
-    # Cross-platform hex color parity checks
+    # 6. Cross-platform exact hex color & UI contrast guard parity checks
     parity_checked = 0
     parity_checked += _check_site_styles(root, themes, failures)
     parity_checked += _check_windows_styles(root, themes, failures)
@@ -505,149 +632,181 @@ def validate_design_tokens(root: Path) -> tuple[list[str], str]:
     summary = (
         f"[vela] Design tokens valid (v{data['version']}, {len(required_themes)} themes, "
         f"{contrast_checked} WCAG AA >= {MIN_CONTRAST_AA:.1f}:1 pairs + "
-        f"{parity_checked} cross-platform hex checks passed)."
+        f"{parity_checked} cross-platform parity checks passed)."
     )
     return failures, summary
 
 
 def _write_synthetic_token_repo(root: Path, spec_json_text: str) -> None:
+    data = json.loads(spec_json_text)
+    light = data["themes"]["lightEditorial"]
+    dark = data["themes"]["darkEditorial"]
+    oled = data["themes"]["sessionOled"]
+
     files = {
         "docs/brand/design-tokens.json": spec_json_text,
-        "site/styles.css": """
-:root {
-  --bg: #FAF8F5;
-  --bg-alt: #F3EFE8;
-  --surface: #FFFFFF;
-  --well: #F1EEE8;
-  --ink: #1C1917;
-  --ink-2: #57534E;
-  --ink-3: #6B655F;
-  --accent: #0C7C94;
-  --accent-bright: #0F91AB;
-  --cta-bg: #0C7C94;
-  --cta-hover: #08667B;
-  --cta-ink: #FFFFFF;
-  --green: #1F7A3F;
-  --amber: #9A5B00;
-  --red: #C42B2B;
-}
-@media (prefers-color-scheme: dark) {
-  html:not([data-theme="light"]) {
-    --bg: #1C1C1F;
-    --bg-alt: #202024;
-    --surface: #232327;
-    --well: #2B2B31;
-    --ink: #F4F4F6;
-    --ink-2: #A9A9B4;
-    --ink-3: #92929E;
-    --accent: #2AD1E3;
-    --accent-bright: #149EB8;
-    --cta-bg: #149EB8;
-    --cta-hover: #17A4C0;
-    --cta-ink: #FFFFFF;
-    --green: #52C47B;
-    --amber: #F2B645;
-    --red: #FF7A7A;
-  }
-}
-html[data-theme="dark"] {
-  --bg: #1C1C1F;
-  --bg-alt: #202024;
-  --surface: #232327;
-  --well: #2B2B31;
-  --ink: #F4F4F6;
-  --ink-2: #A9A9B4;
-  --ink-3: #92929E;
-  --accent: #2AD1E3;
-  --accent-bright: #149EB8;
-  --cta-bg: #149EB8;
-  --cta-hover: #17A4C0;
-  --cta-ink: #FFFFFF;
-  --green: #52C47B;
-  --amber: #F2B645;
-  --red: #FF7A7A;
-}
+        "site/styles.css": f"""
+:root {{
+  --bg: {light["surfaces"]["canvas"]};
+  --bg-alt: {light["surfaces"]["canvasAlt"]};
+  --surface: {light["surfaces"]["card"]};
+  --well: {light["surfaces"]["well"]};
+  --ink: {light["inks"]["primary"]};
+  --ink-2: {light["inks"]["secondary"]};
+  --ink-3: {light["inks"]["muted"]};
+  --accent: {light["accent"]["primary"]};
+  --accent-bright: {light["accent"]["bright"]};
+  --cta-bg: {light["cta"]["bg"]};
+  --cta-hover: {light["cta"]["hover"]};
+  --cta-ink: {light["cta"]["ink"]};
+  --green: {light["semantic"]["success"]};
+  --amber: {light["semantic"]["warning"]};
+  --red: {light["semantic"]["danger"]};
+}}
+@media (prefers-color-scheme: dark) {{
+  html:not([data-theme="light"]) {{
+    --bg: {dark["surfaces"]["canvas"]};
+    --bg-alt: {dark["surfaces"]["canvasAlt"]};
+    --surface: {dark["surfaces"]["card"]};
+    --well: {dark["surfaces"]["well"]};
+    --ink: {dark["inks"]["primary"]};
+    --ink-2: {dark["inks"]["secondary"]};
+    --ink-3: {dark["inks"]["muted"]};
+    --accent: {dark["accent"]["primary"]};
+    --accent-bright: {dark["accent"]["deep"]};
+    --cta-bg: {dark["cta"]["bg"]};
+    --cta-hover: {dark["cta"]["hover"]};
+    --cta-ink: {dark["cta"]["ink"]};
+    --green: {dark["semantic"]["success"]};
+    --amber: {dark["semantic"]["warning"]};
+    --red: {dark["semantic"]["danger"]};
+  }}
+}}
+html[data-theme="dark"] {{
+  --bg: {dark["surfaces"]["canvas"]};
+  --bg-alt: {dark["surfaces"]["canvasAlt"]};
+  --surface: {dark["surfaces"]["card"]};
+  --well: {dark["surfaces"]["well"]};
+  --ink: {dark["inks"]["primary"]};
+  --ink-2: {dark["inks"]["secondary"]};
+  --ink-3: {dark["inks"]["muted"]};
+  --accent: {dark["accent"]["primary"]};
+  --accent-bright: {dark["accent"]["deep"]};
+  --cta-bg: {dark["cta"]["bg"]};
+  --cta-hover: {dark["cta"]["hover"]};
+  --cta-ink: {dark["cta"]["ink"]};
+  --green: {dark["semantic"]["success"]};
+  --amber: {dark["semantic"]["warning"]};
+  --red: {dark["semantic"]["danger"]};
+}}
 """,
-        "windows/ui/styles.css": """
-:root {
-  --canvas-bg: #faf8f5;
-  --card-bg: #ffffff;
-  --well-bg: #f1eee8;
-  --text: #1c1917;
-  --text-secondary: #57534e;
-  --text-muted: #6b655f;
-  --accent: #0c7c94;
-  --cta-bg: #0c7c94;
-  --green: #1f7a3f;
-  --amber: #9a5b00;
-  --red: #c42b2b;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --canvas-bg: #1c1c1f;
-    --card-bg: #232327;
-    --well-bg: #2b2b31;
-    --text: #f4f4f6;
-    --text-secondary: #a9a9b4;
-    --text-muted: #92929e;
-    --accent: #2ad1e3;
-    --cta-bg: #149eb8;
-    --green: #52c47b;
-    --amber: #f2b645;
-    --red: #ff7a7a;
-  }
-}
+        "windows/ui/styles.css": f"""
+:root {{
+  --sidebar-bg: {light["surfaces"]["sidebar"].lower()};
+  --canvas-bg: {light["surfaces"]["canvas"].lower()};
+  --card-bg: {light["surfaces"]["card"].lower()};
+  --well-bg: {light["surfaces"]["well"].lower()};
+  --text: {light["inks"]["primary"].lower()};
+  --text-secondary: {light["inks"]["secondary"].lower()};
+  --text-muted: {light["inks"]["muted"].lower()};
+  --accent: {light["accent"]["primary"].lower()};
+  --cta-bg: {light["cta"]["bg"].lower()};
+  --cta-ink: {light["cta"]["ink"].lower()};
+  --green: {light["semantic"]["success"].lower()};
+  --amber: {light["semantic"]["warning"].lower()};
+  --red: {light["semantic"]["danger"].lower()};
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --sidebar-bg: {dark["surfaces"]["sidebar"].lower()};
+    --canvas-bg: {dark["surfaces"]["canvas"].lower()};
+    --card-bg: {dark["surfaces"]["card"].lower()};
+    --well-bg: {dark["surfaces"]["well"].lower()};
+    --text: {dark["inks"]["primary"].lower()};
+    --text-secondary: {dark["inks"]["secondary"].lower()};
+    --text-muted: {dark["inks"]["muted"].lower()};
+    --accent: {dark["accent"]["primary"].lower()};
+    --cta-bg: {dark["cta"]["bg"].lower()};
+    --cta-ink: {dark["cta"]["ink"].lower()};
+    --green: {dark["semantic"]["success"].lower()};
+    --amber: {dark["semantic"]["warning"].lower()};
+    --red: {dark["semantic"]["danger"].lower()};
+  }}
+}}
+.btn.primary {{ background: var(--cta-bg); color: var(--cta-ink); }}
 """,
-        "macos/Sources/VelaHostApp/VelaDesignSystem.swift": """
-struct VelaPalette {
-    var canvasBg: Color { isDark ? Color(hex: 0x1C1C1F) : Color(hex: 0xFAF8F5) }
-    var cardBg: Color { isDark ? Color(hex: 0x232327) : Color(hex: 0xFFFFFF) }
-    var wellBg: Color { isDark ? Color(hex: 0x2B2B31) : Color(hex: 0xF1EEE8) }
-    var inkPrimary: Color { isDark ? Color(hex: 0xF4F4F6) : Color(hex: 0x1C1917) }
-    var inkSecondary: Color { isDark ? Color(hex: 0xA9A9B4) : Color(hex: 0x57534E) }
-    var inkTertiary: Color { isDark ? Color(hex: 0x92929E) : Color(hex: 0x6B655F) }
-    var accent: Color { isDark ? Color(hex: 0x2AD1E3) : Color(hex: 0x0F91AB) }
-    var primaryCtaFill: Color { isDark ? Color(hex: 0x149EB8) : Color(hex: 0x0C7C94) }
-    var green: Color { isDark ? Color(hex: 0x52C47B) : Color(hex: 0x1F7A3F) }
-    var greenSoft: Color { isDark ? Color(hex: 0x52C47B, opacity: 0.16) : Color(hex: 0x1F7A3F, opacity: 0.12) }
-    var amber: Color { isDark ? Color(hex: 0xF2B645) : Color(hex: 0x9A5B00) }
-    var amberSoft: Color { isDark ? Color(hex: 0xF2B645, opacity: 0.17) : Color(hex: 0x9A5B00, opacity: 0.13) }
-    var red: Color { isDark ? Color(hex: 0xFF7A7A) : Color(hex: 0xC42B2B) }
-    var redSoft: Color { isDark ? Color(hex: 0xFF7A7A, opacity: 0.16) : Color(hex: 0xC42B2B, opacity: 0.12) }
-}
-enum VelaTheme {
-    static let canvasBg = dynamic(light: 0xFAF8F5, dark: 0x1C1C1F)
-    static let cardBg = dynamic(light: 0xFFFFFF, dark: 0x232327)
-    static let wellBg = dynamic(light: 0xF1EEE8, dark: 0x2B2B31)
-    static let inkPrimary = dynamic(light: 0x1C1917, dark: 0xF4F4F6)
-    static let inkSecondary = dynamic(light: 0x57534E, dark: 0xA9A9B4)
-    static let inkTertiary = dynamic(light: 0x6B655F, dark: 0x92929E)
-    static let accent = dynamic(light: 0x0F91AB, dark: 0x2AD1E3)
-    static let primaryCtaFill = dynamic(light: 0x0C7C94, dark: 0x149EB8)
-    static let green = dynamic(light: 0x1F7A3F, dark: 0x52C47B)
-    static let greenSoft = dynamic(light: 0x1F7A3F, lightAlpha: 0.12, dark: 0x52C47B, darkAlpha: 0.16)
-    static let amber = dynamic(light: 0x9A5B00, dark: 0xF2B645)
-    static let amberSoft = dynamic(light: 0x9A5B00, lightAlpha: 0.13, dark: 0xF2B645, darkAlpha: 0.17)
-    static let red = dynamic(light: 0xC42B2B, dark: 0xFF7A7A)
-    static let redSoft = dynamic(light: 0xC42B2B, lightAlpha: 0.12, dark: 0xFF7A7A, darkAlpha: 0.16)
-}
+        "macos/Sources/VelaHostApp/VelaDesignSystem.swift": f"""
+struct VelaPalette {{
+    var sidebarBg: Color {{ isDark ? Color(hex: {hex_to_swift(dark["surfaces"]["sidebar"])}) : Color(hex: {hex_to_swift(light["surfaces"]["sidebar"])}) }}
+    var canvasBg: Color {{ isDark ? Color(hex: {hex_to_swift(dark["surfaces"]["canvas"])}) : Color(hex: {hex_to_swift(light["surfaces"]["canvas"])}) }}
+    var cardBg: Color {{ isDark ? Color(hex: {hex_to_swift(dark["surfaces"]["card"])}) : Color(hex: {hex_to_swift(light["surfaces"]["card"])}) }}
+    var wellBg: Color {{ isDark ? Color(hex: {hex_to_swift(dark["surfaces"]["well"])}) : Color(hex: {hex_to_swift(light["surfaces"]["well"])}) }}
+    var inkPrimary: Color {{ isDark ? Color(hex: {hex_to_swift(dark["inks"]["primary"])}) : Color(hex: {hex_to_swift(light["inks"]["primary"])}) }}
+    var inkSecondary: Color {{ isDark ? Color(hex: {hex_to_swift(dark["inks"]["secondary"])}) : Color(hex: {hex_to_swift(light["inks"]["secondary"])}) }}
+    var inkTertiary: Color {{ isDark ? Color(hex: {hex_to_swift(dark["inks"]["muted"])}) : Color(hex: {hex_to_swift(light["inks"]["muted"])}) }}
+    var accent: Color {{ isDark ? Color(hex: {hex_to_swift(dark["accent"]["primary"])}) : Color(hex: {hex_to_swift(light["accent"]["primary"])}) }}
+    var accentSoft: Color {{ isDark ? Color(hex: {hex_to_swift(dark["accent"]["primary"])}, opacity: 0.16) : Color(hex: {hex_to_swift(light["accent"]["primary"])}, opacity: 0.12) }}
+    var primaryCtaFill: Color {{ isDark ? Color(hex: {hex_to_swift(dark["cta"]["bg"])}) : Color(hex: {hex_to_swift(light["cta"]["bg"])}) }}
+    var primaryCtaInk: Color {{ isDark ? Color(hex: {hex_to_swift(dark["cta"]["ink"])}) : Color.white }}
+    var green: Color {{ isDark ? Color(hex: {hex_to_swift(dark["semantic"]["success"])}) : Color(hex: {hex_to_swift(light["semantic"]["success"])}) }}
+    var greenSoft: Color {{ isDark ? Color(hex: {hex_to_swift(dark["semantic"]["success"])}, opacity: 0.16) : Color(hex: {hex_to_swift(light["semantic"]["success"])}, opacity: 0.12) }}
+    var amber: Color {{ isDark ? Color(hex: {hex_to_swift(dark["semantic"]["warning"])}) : Color(hex: {hex_to_swift(light["semantic"]["warning"])}) }}
+    var amberSoft: Color {{ isDark ? Color(hex: {hex_to_swift(dark["semantic"]["warning"])}, opacity: 0.17) : Color(hex: {hex_to_swift(light["semantic"]["warning"])}, opacity: 0.12) }}
+    var red: Color {{ isDark ? Color(hex: {hex_to_swift(dark["semantic"]["danger"])}) : Color(hex: {hex_to_swift(light["semantic"]["danger"])}) }}
+    var redSoft: Color {{ isDark ? Color(hex: {hex_to_swift(dark["semantic"]["danger"])}, opacity: 0.16) : Color(hex: {hex_to_swift(light["semantic"]["danger"])}, opacity: 0.12) }}
+}}
+enum VelaTheme {{
+    static let sidebarBg = dynamic(light: {hex_to_swift(light["surfaces"]["sidebar"])}, dark: {hex_to_swift(dark["surfaces"]["sidebar"])})
+    static let canvasBg = dynamic(light: {hex_to_swift(light["surfaces"]["canvas"])}, dark: {hex_to_swift(dark["surfaces"]["canvas"])})
+    static let cardBg = dynamic(light: {hex_to_swift(light["surfaces"]["card"])}, dark: {hex_to_swift(dark["surfaces"]["card"])})
+    static let wellBg = dynamic(light: {hex_to_swift(light["surfaces"]["well"])}, dark: {hex_to_swift(dark["surfaces"]["well"])})
+    static let inkPrimary = dynamic(light: {hex_to_swift(light["inks"]["primary"])}, dark: {hex_to_swift(dark["inks"]["primary"])})
+    static let inkSecondary = dynamic(light: {hex_to_swift(light["inks"]["secondary"])}, dark: {hex_to_swift(dark["inks"]["secondary"])})
+    static let inkTertiary = dynamic(light: {hex_to_swift(light["inks"]["muted"])}, dark: {hex_to_swift(dark["inks"]["muted"])})
+    static let accent = dynamic(light: {hex_to_swift(light["accent"]["primary"])}, dark: {hex_to_swift(dark["accent"]["primary"])})
+    static let accentSoft = dynamic(light: {hex_to_swift(light["accent"]["primary"])}, lightAlpha: 0.12, dark: {hex_to_swift(dark["accent"]["primary"])}, darkAlpha: 0.16)
+    static let primaryCtaFill = dynamic(light: {hex_to_swift(light["cta"]["bg"])}, dark: {hex_to_swift(dark["cta"]["bg"])})
+    static let primaryCtaInk = dynamic(light: {hex_to_swift(light["cta"]["ink"])}, dark: {hex_to_swift(dark["cta"]["ink"])})
+    static let green = dynamic(light: {hex_to_swift(light["semantic"]["success"])}, dark: {hex_to_swift(dark["semantic"]["success"])})
+    static let greenSoft = dynamic(light: {hex_to_swift(light["semantic"]["success"])}, lightAlpha: 0.12, dark: {hex_to_swift(dark["semantic"]["success"])}, darkAlpha: 0.16)
+    static let amber = dynamic(light: {hex_to_swift(light["semantic"]["warning"])}, dark: {hex_to_swift(dark["semantic"]["warning"])})
+    static let amberSoft = dynamic(light: {hex_to_swift(light["semantic"]["warning"])}, lightAlpha: 0.12, dark: {hex_to_swift(dark["semantic"]["warning"])}, darkAlpha: 0.17)
+    static let red = dynamic(light: {hex_to_swift(light["semantic"]["danger"])}, dark: {hex_to_swift(dark["semantic"]["danger"])})
+    static let redSoft = dynamic(light: {hex_to_swift(light["semantic"]["danger"])}, lightAlpha: 0.12, dark: {hex_to_swift(dark["semantic"]["danger"])}, darkAlpha: 0.16)
+}}
 """,
-        "android/app/src/main/java/app/vela/android/ui/VelaDesignSystem.kt": """
-object VelaColors {
-    val OledBlack = Color(0xFF000000)
-    val CardSurface = Color(0xFF121417)
-    val ElevatedSurface = Color(0xFF1B1E23)
-    val AccentCyan = Color(0xFF2AD1E3)
-    val AccentTeal = Color(0xFF149EB8)
-    val OnAccent = Color(0xFF04161B)
-    val ConnectedGreen = Color(0xFF4AD67D)
-    val WarningAmber = Color(0xFFF5BD4F)
-    val DestructiveRed = Color(0xFFFF7575)
-    val TextPrimary = Color(0xFFF4F6F8)
-    val TextSecondary = Color(0xFFA2A8B0)
-    val TextTertiary = Color(0xFF8F96A0)
-}
+        "macos/Sources/VelaHostApp/VelaMenuBarApp.swift": (
+            "Text(\"OK\").foregroundStyle(palette.primaryCtaInk).background(palette.primaryCtaFill)\n"
+        ),
+        "macos/Sources/VelaHostApp/VelaSettingsWindow.swift": (
+            "Text(\"OK\").foregroundStyle(palette.primaryCtaInk).background(palette.primaryCtaFill)\n"
+        ),
+        "macos/Sources/VelaHostApp/VelaDesktopViewerWindow.swift": (
+            "Text(\"OK\").foregroundStyle(palette.primaryCtaInk).background(palette.primaryCtaFill)\n"
+        ),
+        "android/app/src/main/java/app/vela/android/ui/VelaDesignSystem.kt": f"""
+object VelaColors {{
+    val OledBlack = Color(0xFF{normalize_hex(oled["surfaces"]["canvas"])[1:]})
+    val CardSurface = Color(0xFF{normalize_hex(oled["surfaces"]["card"])[1:]})
+    val ElevatedSurface = Color(0xFF{normalize_hex(oled["surfaces"]["well"])[1:]})
+    val AccentCyan = Color(0xFF{normalize_hex(oled["accent"]["primary"])[1:]})
+    val AccentTeal = Color(0xFF{normalize_hex(oled["accent"]["deep"])[1:]})
+    val OnAccent = Color(0xFF{normalize_hex(oled["inks"]["onAccent"])[1:]})
+    val ConnectedGreen = Color(0xFF{normalize_hex(oled["semantic"]["success"])[1:]})
+    val WarningAmber = Color(0xFF{normalize_hex(oled["semantic"]["warning"])[1:]})
+    val DestructiveRed = Color(0xFF{normalize_hex(oled["semantic"]["danger"])[1:]})
+    val TextPrimary = Color(0xFF{normalize_hex(oled["inks"]["primary"])[1:]})
+    val TextSecondary = Color(0xFF{normalize_hex(oled["inks"]["secondary"])[1:]})
+    val TextTertiary = Color(0xFF{normalize_hex(oled["inks"]["muted"])[1:]})
+}}
+private val VelaDarkScheme = darkColorScheme(
+    onSecondary = VelaColors.OnAccent
+)
 """,
+        "android/app/src/main/java/app/vela/android/MainActivity.kt": (
+            "Button(colors = ButtonDefaults.buttonColors(containerColor = VelaColors.ConnectedGreen)) "
+            "{ Text(\"Install\", color = VelaColors.OnConnectedGreen) }\n"
+        ),
     }
     for rel, content in files.items():
         path = root / rel
@@ -658,6 +817,9 @@ object VelaColors {
 def run_self_test() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     canonical_spec = (repo_root / "docs/brand/design-tokens.json").read_text(encoding="utf-8")
+    spec_data = json.loads(canonical_spec)
+    light_warning = spec_data["themes"]["lightEditorial"]["semantic"]["warning"]
+    dark_well = spec_data["themes"]["darkEditorial"]["surfaces"]["well"]
 
     with tempfile.TemporaryDirectory(prefix="vela-tokens-selftest-") as tmp:
         root = Path(tmp)
@@ -666,27 +828,31 @@ def run_self_test() -> None:
         assert not failures, f"Expected passing synthetic token repo, got: {failures}"
 
         mutations = [
-            ("docs/brand/design-tokens.json", '"warning": "#9A5B00"', '"warning": "#C47B29"'),
-            ("site/styles.css", "--amber: #9A5B00;", "--amber: #C47B29;"),
-            ("windows/ui/styles.css", "--well-bg: #2b2b31;", "--well-bg: #2a2a2f;"),
+            ("docs/brand/design-tokens.json", f'"warning": "{light_warning}"', '"warning": "#C47B29"'),
+            ("docs/brand/design-tokens.json", '"ink": "#04161B"', '"ink": "#FFFFFF"'),
+            ("site/styles.css", f"--amber: {light_warning};", "--amber: #C47B29;"),
+            ("windows/ui/styles.css", f"--well-bg: {dark_well.lower()};", "--well-bg: #111111;"),
+            ("windows/ui/styles.css", "color: var(--cta-ink);", "color: #ffffff;"),
             ("macos/Sources/VelaHostApp/VelaDesignSystem.swift", "0xF2B645", "0xE09843"),
+            ("macos/Sources/VelaHostApp/VelaMenuBarApp.swift", ".foregroundStyle(palette.primaryCtaInk)", ".foregroundStyle(.white)"),
             ("android/app/src/main/java/app/vela/android/ui/VelaDesignSystem.kt", "0xFF121417", "0xFF101418"),
+            ("android/app/src/main/java/app/vela/android/MainActivity.kt", "color = VelaColors.OnConnectedGreen", "color = Color.White"),
         ]
         for rel, old, new in mutations:
             _write_synthetic_token_repo(root, canonical_spec)
             p = root / rel
             text = p.read_text(encoding="utf-8")
-            assert old in text
+            assert old in text, f"Mutation needle {old!r} not found in {rel}"
             p.write_text(text.replace(old, new, 1), encoding="utf-8")
             errs, _ = validate_design_tokens(root)
             assert errs, f"Expected failure when mutating {rel}"
 
-    print("[vela] check-design-tokens.py self-test passed (WCAG AA + 4-platform passing & failing fixtures).")
+    print("[vela] check-design-tokens.py self-test passed (WCAG AA + CTA/RGBA + 4-platform passing & 9 failing fixtures).")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate Vela design tokens WCAG AA contrast and cross-platform hex parity."
+        description="Validate Vela design tokens WCAG AA contrast and cross-platform hex & UI parity."
     )
     parser.add_argument(
         "--root",

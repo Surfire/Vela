@@ -103,7 +103,7 @@ final class VelaSettingsNavigationState: ObservableObject {
     }
 }
 
-// MARK: - Settings Root View (640x480 Warm Sidebar + Warm Canvas)
+// MARK: - Settings Root View (660x516 Warm Sidebar + Warm Canvas)
 
 struct VelaSettingsRootView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -270,8 +270,8 @@ struct VelaSettingsRootView: View {
             VStack(alignment: .leading, spacing: 0) {
                 content()
                     .padding(.horizontal, 24)
-                    .padding(.top, 26)
-                    .padding(.bottom, 22)
+                    .padding(.top, 20)
+                    .padding(.bottom, 18)
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -286,20 +286,21 @@ private struct VelaGeneralSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @ObservedObject var updateStore: VelaUpdateStore
+    @State private var showTechnicalDetails = false
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             VelaSectionHeader(
                 kicker: "General",
                 title: "通用",
-                description: "配置开机自启、断开时的窗口归位行为以及版本更新渠道。"
+                description: "设置开机启动、窗口归位、剪贴板和更新。"
             )
 
             // Startup & Window Behavior Card
-            VelaEditorialCard(title: "启动与窗口行为", icon: "macwindow") {
-                VStack(spacing: 12) {
+            VelaEditorialCard(title: "启动与窗口行为", icon: "macwindow", padding: 12) {
+                VStack(spacing: 10) {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("登录时自动启动 Vela")
@@ -307,8 +308,8 @@ private struct VelaGeneralSettingsTab: View {
                                 .foregroundStyle(palette.inkPrimary)
                             Text(
                                 model.isRunningFromAppBundle
-                                    ? "使用 macOS ServiceManagement 静默常驻菜单栏。"
-                                    : "当前为命令行调试运行，仅在 .app 安装包中支持开机自启。"
+                                    ? "开机后静默常驻菜单栏，随时可连。"
+                                    : "仅在 .app 安装包中支持开机自启。"
                             )
                             .font(.system(size: 11))
                             .foregroundStyle(palette.inkSecondary)
@@ -328,10 +329,10 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("断开连接时自动归位已拉入窗口")
+                            Text("断开连接后自动归位窗口")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("客户端主动断开后立即归位，意外断网 15 秒后自动归位回物理屏。")
+                            Text("主动断开立即归位；意外断网后等 15 秒再归位。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -344,10 +345,10 @@ private struct VelaGeneralSettingsTab: View {
 
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("双向剪贴板同步（防历史污染）")
+                            Text("双向剪贴板同步")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("仅在客户端连接期间同步文本与图片；写入剪贴板自动附带 TransientType 标记，不污染系统或第三方剪贴板历史管理器。")
+                            Text("仅在连接期间同步文本和图片，不写入剪贴板历史。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -362,6 +363,7 @@ private struct VelaGeneralSettingsTab: View {
             VelaEditorialCard(
                 title: "软件更新",
                 icon: "arrow.triangle.2.circlepath",
+                padding: 12,
                 trailing: {
                     if let release = updateStore.availableRelease {
                         VelaStatusPill(text: "新版本 v\(release.version)", tone: .amber, icon: "sparkles")
@@ -370,13 +372,13 @@ private struct VelaGeneralSettingsTab: View {
                     }
                 }
             ) {
-                VStack(alignment: .leading, spacing: 11) {
-                    VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 7) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("更新渠道")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.inkPrimary)
-                            Text("每 24 小时后台静默检查，零启动阻塞。")
+                            Text("每 24 小时后台自动检查更新。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(palette.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -404,7 +406,7 @@ private struct VelaGeneralSettingsTab: View {
                                 Text(updateStore.isChecking ? "检查中…" : "检查更新")
                                     .font(.system(size: 11.5, weight: .semibold))
                             }
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.primaryCtaInk)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -449,20 +451,80 @@ private struct VelaGeneralSettingsTab: View {
                                 .lineLimit(1)
                         }
                     }
+                }
+            }
 
-                    if updateStore.isAdHocBuild {
-                        Text("当前为社区 Ad-hoc 构建，发现新版本时将打开 GitHub Releases。运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并永久保留系统权限。")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(palette.inkTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if updateStore.isLocalSignerBuild {
-                        Text("已绑定本机签名证书（\(VelaUpdater.localSignerCommonName)），后续原位更新将自动重签并保留辅助功能与录屏权限。")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(palette.inkTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
+            // Collapsible technical details (ServiceManagement / TransientType / local signing)
+            VelaEditorialCard(padding: 11) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        withAnimation(VelaTheme.springSmooth) {
+                            showTechnicalDetails.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "wrench.and.screwdriver")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                            Text("技术细节")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Spacer(minLength: 4)
+                            Text(showTechnicalDetails ? "收起" : "启动服务、剪贴板隔离与签名")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.inkTertiary)
+                            Image(systemName: showTechnicalDetails ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.inkTertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showTechnicalDetails {
+                        VelaHairline()
+                        VStack(alignment: .leading, spacing: 6) {
+                            technicalDetailRow(
+                                label: "开机自启",
+                                detail: "使用 macOS ServiceManagement (SMAppService) 注册登录项。"
+                            )
+                            technicalDetailRow(
+                                label: "剪贴板隔离",
+                                detail: "写入剪贴板时附带 org.nspasteboard.TransientType 标记，避免污染第三方剪贴板历史管理器。"
+                            )
+                            if updateStore.isAdHocBuild {
+                                technicalDetailRow(
+                                    label: "签名与更新",
+                                    detail: "当前为社区 Ad-hoc 构建，发现更新将打开 GitHub Releases；运行 scripts/setup-local-signing.sh 绑定本机证书后可原位更新并保留系统权限。"
+                                )
+                            } else if updateStore.isLocalSignerBuild {
+                                technicalDetailRow(
+                                    label: "签名与更新",
+                                    detail: "已绑定本机签名证书（\(VelaUpdater.localSignerCommonName)），原位更新将自动重签并保留辅助功能与录屏权限。"
+                                )
+                            } else {
+                                technicalDetailRow(
+                                    label: "签名与更新",
+                                    detail: "已签名发布构建支持原位更新并保留系统权限。"
+                                )
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private func technicalDetailRow(label: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.inkSecondary)
+                .frame(width: 64, alignment: .leading)
+            Text(detail)
+                .font(.system(size: 10.5))
+                .foregroundStyle(palette.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -701,7 +763,7 @@ private struct VelaNetworkSettingsTab: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3.5)
                     .background(palette.primaryCtaFill, in: Capsule())
@@ -740,7 +802,7 @@ private struct VelaNetworkSettingsTab: View {
                         Text("复制配对码")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.primaryCtaInk)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -829,6 +891,7 @@ struct VelaAboutSettingsTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var model: VelaMenuBarViewModel
     @ObservedObject var updateStore: VelaUpdateStore
+    @State private var diagnosticExportError: String?
 
     private var palette: VelaPalette { VelaPalette(scheme: colorScheme) }
 
@@ -880,7 +943,7 @@ struct VelaAboutSettingsTab: View {
                             Text(updateStore.isChecking ? "检查中…" : "检查更新")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.primaryCtaInk)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 6.5)
                         .background(palette.primaryCtaFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -892,6 +955,38 @@ struct VelaAboutSettingsTab: View {
                     secondaryLinkButton(title: "MIT License", icon: "doc.text", url: VelaUpdater.licenseURL)
                 }
                 .padding(.top, 2)
+
+                // Diagnostics export action
+                VStack(spacing: 6) {
+                    Button {
+                        exportDiagnosticLog()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 10.5))
+                            Text("导出诊断日志")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(palette.inkPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6.5)
+                        .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(palette.cardBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    if let exportError = diagnosticExportError {
+                        Text(exportError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.red)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4.5)
+                            .background(palette.redSoft, in: Capsule(style: .continuous))
+                    }
+                }
             }
             .padding(.horizontal, 28)
 
@@ -908,7 +1003,24 @@ struct VelaAboutSettingsTab: View {
 
     @ViewBuilder
     private var updateStatusView: some View {
-        if let release = updateStore.availableRelease {
+        if updateStore.isInstalling {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini)
+                Text(updateStore.statusMessage ?? "正在下载更新…")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(1)
+                Button("换源") {
+                    updateStore.switchDownloadSource()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5.5)
+            .background(palette.cardBg, in: Capsule(style: .continuous))
+        } else if let release = updateStore.availableRelease {
             HStack(spacing: 7) {
                 Image(systemName: "sparkles")
                     .font(.system(size: 11, weight: .semibold))
@@ -949,6 +1061,18 @@ struct VelaAboutSettingsTab: View {
             Text("QUIC Stream-per-Frame · mTLS 1.3 · CGVirtualDisplay")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(palette.inkTertiary)
+        }
+    }
+
+    private func exportDiagnosticLog() {
+        diagnosticExportError = nil
+        do {
+            let exportedURL = try VelaDiagnosticLog.shared.exportDiagnostics(
+                to: VelaDiagnosticLog.defaultLogDirectory
+            )
+            NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+        } catch {
+            diagnosticExportError = "导出诊断日志失败：\(error.localizedDescription)"
         }
     }
 

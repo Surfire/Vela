@@ -168,11 +168,23 @@ sealed class QuickSwitcherItem {
         val isVirtual: Boolean,
         val isPrimary: Boolean = false,
         val width: Int = 0,
-        val height: Int = 0
+        val height: Int = 0,
+        val hostName: String = "",
+        val hostOs: String = "",
+        val hostStatus: HostSlotStatus = HostSlotStatus.ACTIVE,
+        val showHostPrefix: Boolean = false
     ) : QuickSwitcherItem() {
         override val id: String = "display:$hostId:$displayId"
         override val previewKey: String = "display:$hostId:$displayId"
-        override val title: String = displayName
+        override val title: String
+            get() = if (showHostPrefix && hostName.isNotBlank()) "$hostName · $displayName" else displayName
+
+        val osShortTag: String
+            get() = when {
+                hostOs.equals("windows", ignoreCase = true) -> "Win"
+                hostOs.equals("macos", ignoreCase = true) || hostOs.equals("mac", ignoreCase = true) -> "Mac"
+                else -> "PC"
+            }
 
         val displayKindTag: String
             get() = when {
@@ -186,6 +198,8 @@ sealed class QuickSwitcherItem {
                 val res = if (width > 0 && height > 0) "${width}×${height}" else ""
                 return when {
                     isActive && res.isNotEmpty() -> "当前 · $res"
+                    showHostPrefix && hostStatus == HostSlotStatus.WARM_STANDBY && res.isNotEmpty() -> "待机秒切 · $res"
+                    showHostPrefix && hostStatus == HostSlotStatus.WARM_STANDBY -> "待机秒切 · $displayKindTag"
                     res.isNotEmpty() -> "$displayKindTag · $res"
                     isActive -> "当前 · $displayKindTag"
                     else -> displayKindTag
@@ -196,20 +210,80 @@ sealed class QuickSwitcherItem {
 
 /**
  * Builds the deduplicated list of Quick Switcher carousel cards:
- * - When the active host advertises v0.6 displays (`hostSupportsDisplaySwitch && hostDisplays.isNotEmpty()`):
- *   lists all displays of the active host (marking the currently active display `isActive = true`)
- *   followed by all OTHER connected/warm-standby/saved hosts (`HostItem`), eliminating duplicate
- *   "active host + active display" cards.
- * - For legacy v0.5 hosts without `hostDisplays`: lists all connected/saved hosts with the active
- *   host marked `isActive = true`.
+ * - Expands EVERY connected (`ACTIVE` or `WARM_STANDBY`) v0.6 host into its individual display
+ *   cards (`DisplayItem`) so switching to another host (including a legacy v0.5 host) NEVER hides
+ *   a warm-standby host's virtual or physical screens behind an extra step.
+ * - Eliminates duplicate "host + display" cards for expanded hosts, while tagging multi-host
+ *   display cards with `showHostPrefix = true` so users distinguish Mac vs Windows screens at a glance.
+ * - Legacy v0.5, connecting, reconnecting, disconnected, and saved hosts render as single `HostItem`s.
  */
 fun buildQuickSwitcherItems(uiState: SessionUiState): List<QuickSwitcherItem> = buildList {
     val activeHostId = uiState.activeHostId.ifBlank {
         uiState.connectedHosts.firstOrNull { it.isActive }?.hostId ?: "active"
     }
-    val hasActiveHostDisplays = uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()
 
-    if (hasActiveHostDisplays) {
+    if (uiState.connectedHosts.isNotEmpty()) {
+        val isMultiHost = uiState.connectedHosts.size > 1
+        for (host in uiState.connectedHosts) {
+            val isHostActive = host.isActive || (activeHostId.isNotBlank() && host.hostId == activeHostId)
+            val expandableDisplays = if (isHostActive) {
+                if (uiState.hostSupportsDisplaySwitch) {
+                    uiState.hostDisplays.ifEmpty { host.displays }
+                } else {
+                    emptyList()
+                }
+            } else {
+                if (host.supportsV06Controls && host.status == HostSlotStatus.WARM_STANDBY) {
+                    host.displays
+                } else {
+                    emptyList()
+                }
+            }
+
+            if (expandableDisplays.isNotEmpty()) {
+                val resolvedActiveDisplayId = if (isHostActive) {
+                    uiState.activeDisplayId.ifBlank { host.activeDisplayId }
+                } else {
+                    ""
+                }
+                val activeDisplayMatchesAny = isHostActive &&
+                    expandableDisplays.any { it.id == resolvedActiveDisplayId }
+                expandableDisplays.forEachIndexed { idx, display ->
+                    val isCurrentDisplay = isHostActive && if (activeDisplayMatchesAny) {
+                        display.id == resolvedActiveDisplayId
+                    } else {
+                        idx == 0
+                    }
+                    add(
+                        QuickSwitcherItem.DisplayItem(
+                            hostId = host.hostId,
+                            displayId = display.id,
+                            displayName = display.displayLabel,
+                            isActive = isCurrentDisplay,
+                            isVirtual = display.isVirtual,
+                            isPrimary = display.isPrimary,
+                            width = display.width,
+                            height = display.height,
+                            hostName = host.hostName,
+                            hostOs = host.hostOs,
+                            hostStatus = host.status,
+                            showHostPrefix = isMultiHost
+                        )
+                    )
+                }
+            } else {
+                add(
+                    QuickSwitcherItem.HostItem(
+                        hostId = host.hostId,
+                        hostName = host.hostName,
+                        hostOs = host.hostOs,
+                        status = host.status,
+                        isActive = isHostActive
+                    )
+                )
+            }
+        }
+    } else if (uiState.hostSupportsDisplaySwitch && uiState.hostDisplays.isNotEmpty()) {
         val activeDisplayMatchesAny = uiState.hostDisplays.any { it.id == uiState.activeDisplayId }
         uiState.hostDisplays.forEachIndexed { idx, display ->
             val isCurrentDisplay = if (activeDisplayMatchesAny) {
@@ -226,31 +300,11 @@ fun buildQuickSwitcherItems(uiState: SessionUiState): List<QuickSwitcherItem> = 
                     isVirtual = display.isVirtual,
                     isPrimary = display.isPrimary,
                     width = display.width,
-                    height = display.height
-                )
-            )
-        }
-        for (host in uiState.connectedHosts) {
-            if (host.isActive || host.hostId == activeHostId) continue
-            add(
-                QuickSwitcherItem.HostItem(
-                    hostId = host.hostId,
-                    hostName = host.hostName,
-                    hostOs = host.hostOs,
-                    status = host.status,
-                    isActive = false
-                )
-            )
-        }
-    } else if (uiState.connectedHosts.isNotEmpty()) {
-        for (host in uiState.connectedHosts) {
-            add(
-                QuickSwitcherItem.HostItem(
-                    hostId = host.hostId,
-                    hostName = host.hostName,
-                    hostOs = host.hostOs,
-                    status = host.status,
-                    isActive = host.isActive
+                    height = display.height,
+                    hostName = uiState.hostName,
+                    hostOs = uiState.hostOs,
+                    hostStatus = if (uiState.isConnected) HostSlotStatus.ACTIVE else HostSlotStatus.CONNECTING,
+                    showHostPrefix = false
                 )
             )
         }

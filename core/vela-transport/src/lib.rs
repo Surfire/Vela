@@ -1,5 +1,5 @@
 //! QUIC Stream-per-Frame transport with:
-//! - Hard 1120B UDP payload cap (safe over 5G IPv6 + FlClash TUN + Tailscale 1280B MTU)
+//! - QUIC RFC 9000 1200B minimum UDP payload floor with PMTUD disabled (prevents probing >1200B over 1280B IPv6/VPN paths)
 //! - TLS 1.3 certificate SHA-256 fingerprint pinning (with TOFU first-pair support)
 //! - Happy Eyeballs concurrent LAN / Tailscale / pure-Rust `iroh` P2P endpoint racing
 //! - GOP-epoch fenced Stream-per-Frame video sender/receiver (zero broken reference chains)
@@ -27,7 +27,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use vela_protocol::{
     AssetFrameHeader, AudioFrameHeader, BIDI_STREAM_FILE_TRANSFER, ControlMessage,
     CursorPositionDatagram, CursorUpdateHeader, DatagramKind, FastInputDatagram, FastInputOp,
-    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, SAFE_QUIC_MAX_UDP_PAYLOAD,
+    FastInputPacket, FileStreamHeader, MAX_CONTROL_MSG_BYTES, QUIC_RFC9000_MIN_UDP_PAYLOAD,
     StillFrameHeader, UniStreamKind, VideoFrameHeader, decode_control, encode_control,
 };
 
@@ -561,6 +561,24 @@ impl QuicRecvStream {
         }
     }
 
+    /// Cancel-safe single-chunk read suitable for incremental Stream-0 control framing.
+    /// Dropping the returned future before completion never consumes stream bytes.
+    async fn read_control_chunk(
+        &mut self,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, TransportError> {
+        match self {
+            Self::Direct(r) => r
+                .read(buf)
+                .await
+                .map_err(|e| TransportError::Read(quinn::ReadExactError::ReadError(e))),
+            Self::P2p(r) => r
+                .read(buf)
+                .await
+                .map_err(|e| TransportError::P2p(format!("control stream read error: {e}"))),
+        }
+    }
+
     async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransportError> {
         match self {
             Self::Direct(r) => r
@@ -635,8 +653,8 @@ fn create_client_udp_socket(
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
-    cfg.initial_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
-    cfg.min_mtu(SAFE_QUIC_MAX_UDP_PAYLOAD);
+    cfg.initial_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
+    cfg.min_mtu(QUIC_RFC9000_MIN_UDP_PAYLOAD);
     cfg.mtu_discovery_config(None);
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     cfg.initial_rtt(Duration::from_millis(15));
@@ -686,52 +704,140 @@ async fn read_exact_into_incremental(
     Ok(())
 }
 
-async fn read_control_frame_bounded(
-    recv: &mut QuicRecvStream,
-    max_bytes: usize,
-    require_hello_discriminant: bool,
-) -> Result<ControlMessage, TransportError> {
-    let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > max_bytes {
-        return Err(TransportError::Protocol(
-            vela_protocol::ProtocolError::MessageTooLarge(len),
-        ));
+/// Cancel-safe incremental length-prefixed Stream-0 control frame reader.
+///
+/// Persists partial 4-byte length prefix and body bytes inside `VelaSession`'s `ctrl_recv` guard
+/// so cancelling `VelaSession::recv_control()` inside `tokio::select!` or `tokio::time::timeout`
+/// mid-header or mid-body never loses bytes or desynchronizes Stream-0 framing, while growing
+/// `body` incrementally in bounded chunks (zero upfront multi-MiB allocation on declared length).
+struct ControlFrameReader {
+    recv: QuicRecvStream,
+    len_buf: [u8; 4],
+    len_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+}
+
+impl ControlFrameReader {
+    fn new(recv: QuicRecvStream) -> Self {
+        Self {
+            recv,
+            len_buf: [0u8; 4],
+            len_filled: 0,
+            body: Vec::new(),
+            body_filled: 0,
+        }
     }
-    let mut body = Vec::new();
-    if require_hello_discriminant {
-        if len == 0 {
-            return Err(TransportError::Unauthorized(
-                "empty pre-auth control frame".into(),
+
+    fn into_inner(self) -> QuicRecvStream {
+        self.recv
+    }
+
+    fn reset_frame_state(&mut self) {
+        self.len_filled = 0;
+        self.body_filled = 0;
+        // Release oversized temporary buffers (e.g. large clipboard pushes) after decoding so
+        // steady-state sessions do not retain large allocations indefinitely.
+        if self.body.capacity() > 64 * 1024 {
+            self.body = Vec::new();
+        } else {
+            self.body.clear();
+        }
+    }
+
+    fn eof_error(&self, bytes_read: usize) -> TransportError {
+        match &self.recv {
+            QuicRecvStream::Direct(_) => {
+                TransportError::Read(quinn::ReadExactError::FinishedEarly(bytes_read))
+            }
+            QuicRecvStream::P2p(_) => TransportError::P2p("control stream finished early".into()),
+        }
+    }
+
+    async fn read_frame(&mut self) -> Result<ControlMessage, TransportError> {
+        self.read_frame_bounded(MAX_CONTROL_MSG_BYTES, false).await
+    }
+
+    async fn read_preauth_hello_frame(&mut self) -> Result<ControlMessage, TransportError> {
+        self.read_frame_bounded(MAX_PREAUTH_HELLO_BYTES, true).await
+    }
+
+    async fn read_frame_bounded(
+        &mut self,
+        max_bytes: usize,
+        require_hello_discriminant: bool,
+    ) -> Result<ControlMessage, TransportError> {
+        while self.len_filled < 4 {
+            match self
+                .recv
+                .read_control_chunk(&mut self.len_buf[self.len_filled..])
+                .await?
+            {
+                Some(0) => continue,
+                Some(n) => self.len_filled += n,
+                None => return Err(self.eof_error(self.len_filled)),
+            }
+        }
+
+        let len = u32::from_be_bytes(self.len_buf) as usize;
+        if len > max_bytes {
+            self.reset_frame_state();
+            return Err(TransportError::Protocol(
+                vela_protocol::ProtocolError::MessageTooLarge(len),
             ));
         }
-        // Verify leading postcard enum discriminant == 0 (`ControlMessage::Hello`) BEFORE
-        // allocating/reading the remaining body or running full deserialization.
-        let mut first = [0u8; 1];
-        recv.read_exact(&mut first).await?;
-        if first[0] != 0 {
-            return Err(TransportError::Unauthorized(format!(
-                "pre-auth control frame must be Hello (discriminant 0), got 0x{:02x}",
-                first[0]
-            )));
+
+        if require_hello_discriminant {
+            if len == 0 {
+                self.reset_frame_state();
+                return Err(TransportError::Unauthorized(
+                    "empty pre-auth control frame".into(),
+                ));
+            }
+            if self.body_filled == 0 {
+                // Verify leading postcard enum discriminant == 0 (`ControlMessage::Hello`) BEFORE
+                // allocating/reading the remaining body or running full deserialization.
+                let mut first = [0u8; 1];
+                loop {
+                    match self.recv.read_control_chunk(&mut first).await? {
+                        Some(0) => continue,
+                        Some(_) => break,
+                        None => return Err(self.eof_error(0)),
+                    }
+                }
+                if first[0] != 0 {
+                    self.reset_frame_state();
+                    return Err(TransportError::Unauthorized(format!(
+                        "pre-auth control frame must be Hello (discriminant 0), got 0x{:02x}",
+                        first[0]
+                    )));
+                }
+                self.body.resize(1, 0);
+                self.body[0] = first[0];
+                self.body_filled = 1;
+            }
         }
-        body.push(first[0]);
-    }
-    if body.len() < len {
-        read_exact_into_incremental(recv, &mut body, len).await?;
-    }
-    Ok(decode_control(&body)?)
-}
 
-async fn read_control_frame(recv: &mut QuicRecvStream) -> Result<ControlMessage, TransportError> {
-    read_control_frame_bounded(recv, MAX_CONTROL_MSG_BYTES, false).await
-}
+        while self.body_filled < len {
+            let target = (self.body_filled + INCREMENTAL_READ_CHUNK_BYTES).min(len);
+            if self.body.len() < target {
+                self.body.resize(target, 0);
+            }
+            match self
+                .recv
+                .read_control_chunk(&mut self.body[self.body_filled..target])
+                .await?
+            {
+                Some(0) => continue,
+                Some(n) => self.body_filled += n,
+                None => return Err(self.eof_error(self.body_filled)),
+            }
+        }
 
-async fn read_preauth_hello_frame(
-    recv: &mut QuicRecvStream,
-) -> Result<ControlMessage, TransportError> {
-    read_control_frame_bounded(recv, MAX_PREAUTH_HELLO_BYTES, true).await
+        let res = decode_control(&self.body[..len]);
+        self.reset_frame_state();
+        Ok(res?)
+    }
 }
 
 struct AcceptPipeline {
@@ -822,7 +928,7 @@ impl IncomingClient {
                 }
             }
         };
-        let (ctrl_send, mut ctrl_recv) =
+        let (ctrl_send, ctrl_recv) =
             match tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
@@ -836,6 +942,7 @@ impl IncomingClient {
                     ));
                 }
             };
+        let mut ctrl_reader = ControlFrameReader::new(ctrl_recv);
 
         let peer_auth_id = conn.peer_auth_id();
         let mut prefetched_control: Option<ControlMessage> = None;
@@ -856,7 +963,7 @@ impl IncomingClient {
                 // `pairing_token` BEFORE admitting the session.
                 let first_msg = match tokio::time::timeout(
                     Duration::from_secs(5),
-                    read_preauth_hello_frame(&mut ctrl_recv),
+                    ctrl_reader.read_preauth_hello_frame(),
                 )
                 .await
                 {
@@ -903,7 +1010,7 @@ impl IncomingClient {
         Ok(VelaSession::new(
             conn,
             ctrl_send,
-            ctrl_recv,
+            ctrl_reader.into_inner(),
             prefetched_control,
             peer_auth_id,
         ))
@@ -1801,6 +1908,9 @@ impl Drop for ResetOnDropStream {
 /// Small bounded GOP-aware reorder buffer that heals minor Wi-Fi/QUIC uni-stream reordering
 /// (e.g. a small P-frame arriving 0.5ms ahead of a larger preceding frame) while ensuring:
 /// - Dropped disposable frames skip with **0ms stall** when stream reset is observed.
+/// - Any other missing frame within `self.latest_gop` times out after
+///   `compute_video_reorder_timeout(rtt)` (`3 * RTT`, clamped to `[80ms, 200ms]`, default
+///   `VIDEO_REORDER_TIMEOUT = 80ms`) instead of stalling for 16 frames.
 /// - Gap timeouts and overflow drains operate strictly within `self.latest_gop` and NEVER promote
 ///   `latest_gop` on a non-IDR frame; future-GOP deltas wait in a bounded side map until their
 ///   matching IDR arrives (or are discarded if superseded / cap exceeded without an IDR).
@@ -2064,7 +2174,7 @@ pub struct VelaSession {
     peer_auth_id: Option<String>,
     prefetched_control: Mutex<Option<ControlMessage>>,
     ctrl_send: Mutex<QuicSendStream>,
-    ctrl_recv: Mutex<QuicRecvStream>,
+    ctrl_recv: Mutex<ControlFrameReader>,
     fast_input_send: Mutex<Option<QuicSendStream>>,
     cursor_send: Mutex<Option<QuicSendStream>>,
     fast_input_dgram_seq: AtomicU32,
@@ -2400,7 +2510,7 @@ impl VelaSession {
             peer_auth_id,
             prefetched_control: Mutex::new(prefetched_control),
             ctrl_send: Mutex::new(ctrl_send),
-            ctrl_recv: Mutex::new(ctrl_recv),
+            ctrl_recv: Mutex::new(ControlFrameReader::new(ctrl_recv)),
             fast_input_send: Mutex::new(None),
             cursor_send: Mutex::new(None),
             fast_input_dgram_seq: AtomicU32::new(1),
@@ -2529,12 +2639,17 @@ impl VelaSession {
         Ok(())
     }
 
+    /// Receives the next Stream-0 control message.
+    ///
+    /// Natively cancel-safe: partial header/body bytes read from Stream 0 are preserved inside
+    /// `ctrl_recv`, so dropping the returned future inside `tokio::select!` or `tokio::time::timeout`
+    /// never loses bytes or corrupts Stream-0 framing.
     pub async fn recv_control(&self) -> Result<ControlMessage, TransportError> {
         if let Some(prefetched) = self.prefetched_control.lock().await.take() {
             return Ok(prefetched);
         }
         let mut recv = self.ctrl_recv.lock().await;
-        match read_control_frame(&mut recv).await {
+        match recv.read_frame().await {
             Ok(msg) => Ok(msg),
             Err(err) => {
                 if let Some((code, reason)) = self.conn.application_close_detail() {
@@ -4578,7 +4693,7 @@ mod tests {
     }
 
     #[test]
-    fn video_reorder_buffer_skips_disposable_in_0ms_and_times_out_in_12ms() {
+    fn video_reorder_buffer_skips_disposable_in_0ms_and_times_out_within_dynamic_window() {
         let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
             gop_id,
             frame_id,
@@ -4624,7 +4739,7 @@ mod tests {
         assert!(buf.pop_timed_out(t0 + Duration::from_millis(5)).is_none());
         let f5 = buf
             .pop_timed_out(t0 + VIDEO_REORDER_TIMEOUT)
-            .expect("12ms reorder timeout must release frame 5 without waiting 16 frames");
+            .expect("80ms min reorder timeout must release frame 5 without waiting 16 frames");
         assert_eq!(f5.0.frame_id, 5);
     }
 
@@ -5032,7 +5147,7 @@ mod tests {
         );
 
         // Part 2: Deterministic 300-frame chaos schedule through VideoReorderBuffer:
-        // out-of-order arrivals, disposable resets (0ms skip), reference losses (12ms timeout),
+        // out-of-order arrivals, disposable resets (0ms skip), reference losses (80–200ms timeout),
         // and GOP IDR fences (obsolete GOP frames dropped cleanly).
         let mut reorder = VideoReorderBuffer::default();
         let mut sim_t = Instant::now();
@@ -6363,5 +6478,316 @@ mod tests {
 
         client.close();
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn recv_control_is_cancel_safe_under_select_timer_with_256kib_clipboard_and_ping() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        const ITERATIONS: usize = 6;
+        const PAYLOAD_BYTES: usize = 256 * 1024;
+
+        let make_payload = |tag: &str, iter: usize| -> String {
+            let prefix = format!("{tag}-{iter:02}-");
+            let fill = ((b'a' + (iter as u8 % 26)) as char).to_string();
+            let mut s = String::with_capacity(PAYLOAD_BYTES);
+            s.push_str(&prefix);
+            s.push_str(&fill.repeat(PAYLOAD_BYTES - prefix.len()));
+            assert_eq!(s.len(), PAYLOAD_BYTES);
+            s
+        };
+
+        let srv_task = tokio::spawn(async move {
+            let srv = server.accept().await.expect("accept loopback client");
+            // QUIC `open_bi()` materializes Stream 0 on the peer upon the client's first write.
+            let init = srv
+                .recv_control()
+                .await
+                .expect("receive client Stream-0 kickoff Ping");
+            assert!(matches!(init, ControlMessage::Ping { ts_us: 1 }));
+
+            // Phase 1: Standard `send_control` 256 KiB ClipboardPush + Ping with 8ms timer active.
+            for i in 0..ITERATIONS {
+                let text = make_payload("std", i);
+                srv.send_control(&ControlMessage::ClipboardPush { text })
+                    .await
+                    .expect("send standard 256KiB clipboard");
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                srv.send_control(&ControlMessage::Ping {
+                    ts_us: 10_000 + i as u64,
+                })
+                .await
+                .expect("send standard ping");
+            }
+
+            // Phase 2: Fragmented wire writes forcing deterministic mid-header & mid-body
+            // cancellations of `VelaSession::recv_control()` across an 8ms select timer.
+            for i in 0..ITERATIONS {
+                let text = make_payload("frag", i);
+                let clip_wire = encode_control(&ControlMessage::ClipboardPush { text }).unwrap();
+                let ping_wire = encode_control(&ControlMessage::Ping {
+                    ts_us: 20_000 + i as u64,
+                })
+                .unwrap();
+                assert!(clip_wire.len() > 256 * 1024);
+                assert!(ping_wire.len() > 4);
+
+                let mid = 4 + 128 * 1024;
+                let mut combined = Vec::with_capacity(clip_wire.len() + ping_wire.len());
+                combined.extend_from_slice(&clip_wire);
+                combined.extend_from_slice(&ping_wire);
+
+                let cuts = [2usize, 4 + 19, mid, clip_wire.len() + 1, combined.len()];
+                let mut offset = 0usize;
+                for end in cuts {
+                    {
+                        let mut send = srv.ctrl_send.lock().await;
+                        send.write_all(&combined[offset..end])
+                            .await
+                            .expect("write fragmented control chunk");
+                    }
+                    offset = end;
+                    if offset < combined.len() {
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                }
+            }
+
+            // Hold server open until client finishes reading and closes.
+            let _ = tokio::time::timeout(Duration::from_secs(5), srv.recv_control()).await;
+        });
+
+        let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(5))
+            .await
+            .expect("connect loopback client");
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 1 })
+            .await
+            .expect("open Stream 0 toward server");
+
+        let mut ticker = tokio::time::interval(Duration::from_millis(8));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let expected_total = ITERATIONS * 2 * 2;
+        let mut received = Vec::with_capacity(expected_total);
+        let mut ticks: usize = 0;
+
+        let recv_loop = async {
+            while received.len() < expected_total {
+                tokio::select! {
+                    msg = client.recv_control() => {
+                        received.push(msg.expect("recv_control must never error on cancellation"));
+                    }
+                    _ = ticker.tick() => {
+                        // Branch wins -> drops & cancels in-flight `client.recv_control()` future.
+                        ticks += 1;
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), recv_loop)
+            .await
+            .expect("cancel-safe recv_control loop must complete without hanging");
+
+        assert!(
+            ticks > 0,
+            "8ms select timer must fire at least once to exercise recv_control cancellation"
+        );
+        assert_eq!(received.len(), expected_total);
+
+        let mut idx = 0usize;
+        for (tag, base_ts) in [("std", 10_000u64), ("frag", 20_000u64)] {
+            for i in 0..ITERATIONS {
+                let expected_text = make_payload(tag, i);
+                match &received[idx] {
+                    ControlMessage::ClipboardPush { text } => {
+                        assert_eq!(
+                            text.len(),
+                            expected_text.len(),
+                            "clipboard length mismatch at {tag} iter {i}"
+                        );
+                        assert_eq!(
+                            text.as_str(),
+                            expected_text.as_str(),
+                            "clipboard payload mismatch at {tag} iter {i}"
+                        );
+                    }
+                    other => panic!("expected ClipboardPush at {tag} iter {i}, got {other:?}"),
+                }
+                idx += 1;
+                match &received[idx] {
+                    ControlMessage::Ping { ts_us } => {
+                        assert_eq!(
+                            *ts_us,
+                            base_ts + i as u64,
+                            "ping ts_us mismatch at {tag} iter {i}"
+                        );
+                    }
+                    other => panic!("expected Ping at {tag} iter {i}, got {other:?}"),
+                }
+                idx += 1;
+            }
+        }
+
+        client.close();
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_video_state_fences_gop_zero_and_throttles_idr_once_per_gop() {
+        let mut state = SendVideoState::default();
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(20);
+        let make = |gop_id: u32, frame_id: u32, flags: u8| VideoFrameHeader {
+            gop_id,
+            frame_id,
+            pts_us: frame_id as u64 * 8_333,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            flags,
+        };
+
+        // First GOP starting at gop_id = 0 MUST initialize active_gop = Some(0)
+        assert!(
+            !state
+                .prepare_frame(&make(0, 0, VIDEO_FLAG_KEYFRAME), t0, rtt)
+                .expect("gop 0 IDR must be accepted")
+                .1
+        );
+        assert_eq!(state.active_gop, Some(0));
+
+        let stalled_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let stalled_abort = stalled_task.abort_handle();
+        state.in_flight.push(InFlightStream {
+            gop_id: 0,
+            is_keyframe: false,
+            is_disposable: false,
+            payload_bytes: 16 * 1024,
+            started_at: t0,
+            abort_handle: stalled_abort.clone(),
+        });
+
+        // After REF_FRAME_STALL_MS on gop_id = 0, MUST emit needs_idr exactly ONCE
+        let t_stalled = t0 + Duration::from_millis(REF_FRAME_STALL_MS + 10);
+        assert!(
+            state
+                .prepare_frame(&make(0, 1, 0), t_stalled, rtt)
+                .expect("gop 0 P-frame must be accepted")
+                .1,
+            "gop_id == 0 reference stall MUST trigger needs_idr"
+        );
+        assert!(
+            !state
+                .prepare_frame(&make(0, 2, 0), t_stalled + Duration::from_millis(10), rtt)
+                .expect("second gop 0 P-frame must be accepted")
+                .1,
+            "second stalled check in the same GOP MUST NOT storm IDR requests"
+        );
+
+        // New IDR with gop_id = 1 aborts obsolete gop 0 stream and re-arms IDR signaling
+        assert!(
+            !state
+                .prepare_frame(
+                    &make(1, 3, VIDEO_FLAG_KEYFRAME),
+                    t_stalled + Duration::from_millis(20),
+                    rtt,
+                )
+                .expect("gop 1 IDR must be accepted")
+                .1
+        );
+        assert_eq!(state.active_gop, Some(1));
+        assert!(state.in_flight.is_empty());
+        let _ = stalled_task.await;
+    }
+
+    #[tokio::test]
+    async fn direct_quic_loopback_respects_rfc9000_1200b_floor_without_pmtud_expansion() {
+        let server = VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let host = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let via = relay.local_addr().unwrap();
+        let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let forward = tokio::spawn(async move {
+            let mut buf = [0u8; 65536];
+            let mut client_addr = None;
+            loop {
+                let Ok((n, src)) = relay.recv_from(&mut buf).await else {
+                    break;
+                };
+                let dst = if src == host {
+                    match client_addr {
+                        Some(addr) => addr,
+                        None => continue,
+                    }
+                } else {
+                    client_addr.get_or_insert(src);
+                    host
+                };
+                let _ = size_tx.send(n);
+                let _ = relay.send_to(&buf[..n], dst).await;
+            }
+        });
+
+        let payload_len = 96 * 1024;
+        let srv_task = tokio::spawn(async move {
+            let s = server.accept().await.unwrap();
+            let _ = s.recv_control().await.unwrap();
+            s.send_video_frame(
+                VideoFrameHeader {
+                    gop_id: 1,
+                    frame_id: 1,
+                    pts_us: 1000,
+                    width: 1280,
+                    height: 720,
+                    codec: VideoCodec::Hevc,
+                    flags: VIDEO_FLAG_KEYFRAME,
+                },
+                Bytes::from(vec![0x5Au8; payload_len]),
+            )
+            .await
+            .unwrap();
+            (server, s)
+        });
+
+        let (client, _, _) = connect_race(&[via], Some(&fp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        client
+            .send_control(&ControlMessage::Ping { ts_us: 77 })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), client.recv_media())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ReceivedMedia::Video { payload, .. } => assert_eq!(payload.len(), payload_len),
+            other => panic!("expected video frame, got {other:?}"),
+        }
+
+        let (server, _srv_sess) = srv_task.await.unwrap();
+        let mut max_udp = 0usize;
+        let mut count = 0usize;
+        while let Ok(sz) = size_rx.try_recv() {
+            max_udp = max_udp.max(sz);
+            count += 1;
+        }
+        assert!(count > 50, "expected multi-packet video transfer");
+        assert_eq!(
+            max_udp,
+            usize::from(QUIC_RFC9000_MIN_UDP_PAYLOAD),
+            "PMTUD-disabled QUIC must stay pinned at the RFC 9000 1200B floor without expanding"
+        );
+        forward.abort();
+        client.close();
+        server.close();
     }
 }

@@ -275,3 +275,47 @@ internal class ImeViewportSyncState {
         const val ANIM_STALE_TIMEOUT_MS: Long = 450L
     }
 }
+
+/**
+ * Pure JVM-testable converter mapping trackpad relative pointer deltas `(dx, dy)` into the
+ * exact normalized `[0, 1]` screen fraction moved by the remote host, so local cursor prediction
+ * matches the host 1:1 instead of drifting by `viewportPx / hostLogicalPt` (e.g. 2.38x on HiDPI Mac).
+ *
+ * - macOS hosts apply `(dx, dy)` in CoreGraphics logical points (`remoteWidth / remoteScale`).
+ * - Windows hosts apply `(dx, dy)` in Win32 physical desktop pixels (`remoteWidth`, `remoteHeight`).
+ */
+internal object RemotePointerDeltaSpace {
+    fun computeNormalizedDelta(
+        dx: Float,
+        dy: Float,
+        hostOs: String,
+        remoteWidth: Int,
+        remoteHeight: Int,
+        remoteScale: Int,
+        viewportWidth: Int,
+        viewportHeight: Int
+    ): Pair<Float, Float> {
+        if (!dx.isFinite() || !dy.isFinite()) return 0f to 0f
+        val isMacOs = hostOs.trim().equals("macos", ignoreCase = true) ||
+            hostOs.trim().equals("darwin", ignoreCase = true) ||
+            hostOs.trim().isEmpty()
+        val denomW: Float
+        val denomH: Float
+        if (remoteWidth > 0 && remoteHeight > 0) {
+            if (isMacOs) {
+                val safeScale = remoteScale.coerceIn(1, 4).toFloat()
+                denomW = (remoteWidth.toFloat() / safeScale).coerceAtLeast(1f)
+                denomH = (remoteHeight.toFloat() / safeScale).coerceAtLeast(1f)
+            } else {
+                denomW = remoteWidth.toFloat().coerceAtLeast(1f)
+                denomH = remoteHeight.toFloat().coerceAtLeast(1f)
+            }
+        } else if (viewportWidth > 0 && viewportHeight > 0) {
+            denomW = viewportWidth.toFloat()
+            denomH = viewportHeight.toFloat()
+        } else {
+            return 0f to 0f
+        }
+        return (dx / denomW) to (dy / denomH)
+    }
+}

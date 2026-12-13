@@ -5,6 +5,86 @@ All notable changes to Vela are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2-rc.1] - 2026-12-12
+
+> **Android 平板竖屏适配与方向控制增强（预发布候选版）**——解决国产安卓平板在系统关闭自动旋转、连接磁吸键盘或强制横屏/平行视界模式下无法切换竖屏的问题，补齐应用内一键「转竖屏 / 转横屏」、真正的 Android 方向锁定联动与握手期旋转补同步。
+
+### Fixed & Added
+
+- **Android 平板一键转竖屏 / 转横屏与国产平板 ROM 兼容**：
+  - `AndroidManifest.xml` 为 `MainActivity` 补齐 `resizeableActivity="true"`、`screenOrientation="fullUser"` 与完整 `configChanges`，避免华为 HarmonyOS / 小米 HyperOS / 联想 / OPPO / vivo 平板触发强制横屏或平行视界拦截。
+  - 会话「更多」面板新增「**转竖屏 / 转横屏**」快捷按钮（通过 `SCREEN_ORIENTATION_SENSOR_PORTRAIT` / `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` 突破系统横屏锁定与键盘套限制），切换后自动通知 Mac / Windows 虚拟副屏同步旋转至原生竖屏；若当前处于实体屏模式则明确提示切回虚拟副屏。
+  - 修复「**锁定方向**」此前未真正锁定 Android 窗口方向（`SCREEN_ORIENTATION_LOCKED`）的问题，并在手动旋转后提供「**跟随系统**」一键恢复自动旋转。
+  - 修复在建连/握手期间（`HelloAck` 之前）旋转平板导致方向变更被丢弃的问题，握手完成后自动校验并补发 `SetOrientation`。
+
+---
+
+## [0.6.1] - 2026-12-12
+
+> **全平台正式版 GA：Windows 原生桌面客户端、配对安全体系、全端稳定性/性能大加固、多主机跨屏一步直达与键入/切屏体验精修**——整合 `v0.6.1-rc.1` 至 `rc.3` 及最终真机实测收口改动，正式面向 macOS / Windows / Android 全端及 Homebrew 稳定通道发布。
+
+### Highlights（相对 `v0.6.0` 核心升级）
+
+- **Windows 原生桌面客户端与互控齐平**：新增 `windows/src/viewer/`（D3D11 + Media Foundation DXVA 零拷贝硬件解码渲染、系统自带 `MSOpusDecoder.dll` + WASAPI 低延迟音频、4 主机热待机秒切、建连即时取消与 `F11`/`Ctrl+Alt+F` 键盘退全屏），补齐 `WindowsNative` 独立 `Win` 键与热键直通，并扩展 `OrayIddDriver` / `MTT Virtual` 虚拟屏识别与多屏关机还屏恢复。
+- **全端配对二维码安全加固**：上线一次性配对码自动轮换、已配设备默认 QR 模糊防截屏遮罩、一键刷新配对码与二次确认「撤销全部授权」熔断机制（Windows Service 伴随界面零 UAC 安全触发）。
+- **根治多端死锁、失步与假状态**：消除 macOS / Windows 桌面客户端主线程锁重入死锁；Rust `vela-transport` 引入取消安全 `ControlFrameReader`；macOS/Windows 解锁态 `TextCommit` 接入 1.5s 本机 HID 单席位护栏与终端多行安全；Android 严控 `HelloAck` 建连态与真实解码首帧门控，引入 `vela_server_send_video_ex` 满队防抖 IDR 恢复，并如实对齐 RFC 9000 `1200 B` QUIC 载荷地板。
+- **热路径性能与无感切屏/输入体验升级**：
+  - macOS `VideoEncoder` 单拷贝 Annex-B 封装（Release 基准 `2.31x` 提速）、会话期暖保留 `CGVirtualDisplay` 与 `SCStream` 原地热切屏（不中断音频）、修复键入文本后光标隐身/零增量漂移及 Android 逻辑点缩放偏差。
+  - **macOS 自动弹出键盘精准兼容 Electron/Chromium**：新增 `shouldAllowIBeamFallbackForOpaqueAX` 精准门控，在不开启 `AXManualAccessibility`（零渲染卡顿）且零误弹原生只读文本/旧焦点/标题栏的前提下，恢复 Antigravity / VS Code / Chrome / Codex 等透明 WebView 输入框点击自动弹出手机输入法。
+  - **Android 多主机跨屏一步直达**：后台重控制 JSON 卸载与有界 LRU 缩略图缓存、首页一键续接、全端 WCAG AA 对比度与 `>=48dp` 触控热区、快切器与更多面板完整展开所有在线/暖待机 `v0.6` 主机的全部实体屏与虚拟屏并支持一步直切（`SetOrientation → DisplayTargetControl → VideoStreamControl(false)` 零旧屏闪帧）。
+- **可选脱敏遥测、真实能力官网与 CI 门禁**：macOS / Windows 新增 `VELA_DIAGNOSTICS=1` 脱敏导出与 `scripts/collect-baseline.py`；官网与 README 升级角色分流与如实架构说明，并将设计令牌、双份 `vela_ffi.h` 零差异与官网检查接入 CI。
+
+---
+
+## [0.6.1-rc.3] - 2026-12-12
+
+> **M3–M5 全端性能、信息层级重构、多主机跨屏秒切与输入/切屏手感全面打磨（预发布候选版）**——落地 macOS 单拷贝 Annex-B 硬件编码与无感热切屏、Android 主线程卸载/一键续接/全主机跨屏一步直达、Windows 虚拟屏驱动（MTT VDD / SudoVDA / OrayIddDriver）识别与主界面分层重构、桌面客户端取消建连与键盘退出全屏，以及真实能力官网与端到端基线遥测采集工具。
+
+### Added & Changed
+
+- **全端性能热路径优化与可选脱敏遥测导出（macOS · Android · Windows）**：
+  - macOS `VideoEncoder` 切换为单拷贝 Annex-B 封装（Release 基准 `6.37ms → 2.76ms`，提升 `2.31x`），新增可选脱敏 JSON 遥测导出（`VELA_DIAGNOSTICS=1`）。
+  - Android 抽离 `HeavyControlMessageRouter` 与 `ThumbnailBudgetAndCache`，将大体积控制 JSON（窗口/缩略图/图标）卸载出主线程并施加有界 LRU 预算；首页存储/预览/偏好加载全面移入 `Dispatchers.IO`。
+  - Windows Host 新增 `VELA_DIAGNOSTICS=1` 脱敏遥测导出，配套跨平台采集脚本 `scripts/collect-baseline.py` 与 `docs/VERIFICATION_MATRIX.md`。
+- **切屏速度、多主机跨屏直达与键入后光标手感修复（macOS · Android · Windows）**：
+  - **macOS 无感热切屏**：活跃会话期间保持 `CGVirtualDisplay` 暖待命（断连与手动销毁仍完整还窗销毁），`CapturePipeline.enqueueSwitchDisplay` 通过 `SCStream` 原地热更新 `ContentFilter` / `Configuration` 且不中断音频；Android 切屏保持即时输入冻结但将遮罩转圈延后 `280ms` 并推迟 `DisplayChanged` 重排至首帧落地，消除闪黑与重排抖动。
+  - **修复键入后鼠标漂移与减速**：修复 macOS 键入文本后 `NSCursor` 自动隐身未恢复、`CGEvent(.mouseMoved)` 零增量导致 `CursorOverlayTracker` 停更，以及 Android 触控板增量错误按像素而非 macOS 逻辑点缩放的问题。
+  - **Android 多主机跨屏一步直达**：`SessionHostSummary` 与 `buildQuickSwitcherItems` 展开所有在线/暖待机 `v0.6` 主机的全部实体屏与虚拟屏卡片（含更多面板快捷药丸），从 Windows 可直接一步跳至 Mac 任意虚拟屏或实体屏（按 `SetOrientation → DisplayTargetControl → VideoStreamControl(false)` 严序下发，零旧屏闪帧）。
+  - **Windows VDD 识别与桌面端一致提示**：`windows/src/{display,vdd}.rs` 新增对 `OrayIddDriver` / `MTT Virtual` 虚拟屏设备的识别，macOS Viewer 与 Android 更多面板对无 VDD 主机展示明确的不可用提示。
+- **四端信息层级与交互体验升级**：
+  - **Android**：首页新增已配对主机一键续接卡片，底部工具栏与快切面板全面满足 `>=48dp` 触控热区，状态栏如实区分「静态省电」与低帧率异常。
+  - **macOS & Windows Host / Viewer**：macOS 菜单栏二维码优先、合并已连/缺权限主 CTA、优化设置窗口排版防截断；Windows Host 重构主界面层级并将「断开连接」与二次确认「撤销全部授权」彻底分离；macOS / Windows Viewer 补齐建连中即时取消、原位重试焦点恢复与纯键盘退出全屏（`⌃⌘F` / `F11` / `Ctrl+Alt+F`）。
+- **官网与 CI 诚实门禁**：
+  - 重构 `docs/` 官网与 `README.md` 角色分流引导与如实架构文案（HEVC + 锁屏/兜底 4:4:4 与 RFC 9000 `1200 B` 载荷地板），接入 `scripts/check-site-and-ui.py` 至 `.github/workflows/{ci,pages}.yml`。
+
+---
+
+## [0.6.1-rc.2] - 2026-12-12
+
+> **全端稳定性、单席位输入安全、真首帧呈现门控与 WCAG AA 视觉对比度全面加固（预发布候选版）**——修复 macOS / Windows 桌面客户端首连与心跳死锁、QUIC 控制流取消失步、远端文字输入越权写入本机焦点、Android 待机重连越序与假首帧/IME 偏移、视频发送背压静默丢参考帧、Windows VDD 关机与多屏恢复缺口，厘清 RFC 9000 `1200 B` QUIC 载荷地板并上线全端 WCAG AA 对比度与 CI 自动门禁。
+
+### Fixed & Hardened
+
+- **macOS & Windows 桌面客户端零死锁与真实握手门控（PR #1 / #5 / #6）**：
+  - 根治 macOS `VelaDesktopViewerWindow` 在 `.connected`（`isSlotActive`）与自动刷新率 `.pong`（`sessionPool.activeSlot`）上的两处主线程 `NSLock` 重入死锁，以及 Windows `ViewerSessionPool` 同类互斥锁重入问题。
+  - 引入单调连接代次（macOS `connectionEpoch` / Windows `slot_generations` + 原子 `active_conn_gen`），解决 `reconcilePersistedHost` 改键后回调失效与旧连接晚到媒体帧串流；将「已连接」状态与主机持久化严格门控至 `HelloAck` 之后，错误配对码（401）不再假报成功或落盘；Windows Hub UI 正确渲染断线徽章与重连动作。
+- **QUIC 控制流原生取消安全（Rust Core + Windows）**：
+  - 在 `core/vela-transport` 的 `VelaSession` 内引入增量帧读取器 `ControlFrameReader`，使 `recv_control()` 在 `tokio::select!` / 超时取消时不再丢失半包字节或破坏 Stream 0 帧边界，并同步 pin 住 Windows Viewer/Host 三处并发 `select!` 循环。
+- **单席位 `TextCommit` 本地 HID 门控与终端多行安全（macOS + Windows）**：
+  - macOS `InputAndAXEngine.injectUnicodeText` 与 Windows `input_worker` 解锁态 `TextCommit`/`Key` 统一接入 1.5s 本地 HID 空闲裁决（macOS 并在 AX 等待后二次校验焦点归属），本机活跃时不写入本机窗口、不污染剪贴板并回传 `FocusRequiredNotice` 保留远端草稿；Windows `input.rs` 正式按终端进程安全处理 `bracketed_paste_if_multiline`，绝不向普通编辑器泄漏转义符或自动补回车。
+- **Android 会话真相、真首帧呈现与 IME 几何同步（PR #4 / #6）**：
+  - 待机主机断线时重置协商能力态，确保重连首包严格为 `Hello`；新增 `HANDSHAKING` 态分离「预绑 Surface」与 `HelloAck` 门控的 `isConnected`。
+  - Kotlin `MediaCodec` 首帧通知移至 `releaseOutputBuffer(_, true)` 真实输出之后，`clearStillOverlay()` 同步递增 `currentVideoGeneration` 消除静态图竞态；切屏绑定单调 `switchTransitionToken` 并在过渡期冻结输入，取消 2.5s/1.2s 假成功兜底（超时转明确等待/重试态）。
+  - 合入 PR #4 解决国产 ROM 重叠 IME 动画与收起后 BLAST `SurfaceControl` 几何失步导致的触控偏移。
+- **视频背压 IDR 恢复、Windows VDD 多屏/关机还屏与 RFC 9000 `1200 B` 对齐**：
+  - 新增非破坏 FFI 接口 `vela_server_send_video_ex`（`try_reserve` 满队零拷贝并返回 `OK/QUEUE_FULL/DISCONNECTED/INVALID_ARG`），macOS 满队丢参考帧触发 250ms 防抖 IDR；Windows 采集线程去除 `blocking_send` 阻塞并置位 `resume_force_kf`；修复 `SendVideoState` `gop_id == 0` 围栏盲区与过期 `12ms` 注释。
+  - Windows VDD 升级为按 `device_name` 索引多屏恢复快照（兼容旧单条快照），补齐 `WM_QUERYENDSESSION`/`WM_ENDSESSION`/`WM_DISPLAYCHANGE` 与 `--headless` `SetConsoleCtrlHandler` 关机还屏。
+  - 将 `QUIC_RFC9000_MIN_UDP_PAYLOAD = 1200`（禁用 PMTUD）与渲染/传输文档如实对齐 RFC 9000 §14 与 `quinn-proto`/`noq-proto` 实现边界。
+- **四端 WCAG AA 对比度统一与 CI 门禁补齐**：
+  - 统一深色主按钮为 `#04161B / #149EB8`（`5.82:1`）、浅色警告 `#945600`、Android 绿底按钮 `#04140A` 并清除 macOS 预览旧 `v0.5.1` 徽章；升级 `scripts/check-design-tokens.py`（98 组 AA 含 RGBA 胶囊 + 31 项四端源码色值一致性）并与双份 `vela_ffi.h` 零差异校验一起接入 `.github/workflows/ci.yml`。
+
+---
+
 ## [0.6.1-rc.1] - 2026-12-11
 
 > **Windows 原生桌面客户端（支持 Windows ↔ Windows / Windows ↔ macOS 互控）与全端配对码防泄露安全体系升级（预发布候选版）**——补齐 Windows 端缺失的远程控制桌面客户端能力（硬件加速 Media Foundation HEVC/H.264 解码、D3D11 VideoProcessor 零拷贝渲染、系统自带 Opus/PCM16 低延迟音频与最多 4 台多主机热待机秒切），修复 Windows ↔ Windows 键位映射缺陷，并为 macOS / Windows 全端上线一次性配对码自动轮换、防截屏隐私遮罩、一键刷新配对码与紧急撤销全部授权能力。

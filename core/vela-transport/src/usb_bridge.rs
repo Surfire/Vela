@@ -3,7 +3,7 @@
 //! Wire framing on the loopback TCP tunnel:
 //! - Each QUIC UDP datagram is prefixed with a 2-byte big-endian length (`u16`).
 //! - Packets must satisfy `1 <= len <= MAX_USB_BRIDGE_PACKET_BYTES` (2048B, comfortably above
-//!   `SAFE_QUIC_MAX_UDP_PAYLOAD = 1120`).
+//!   RFC 9000 QUIC 1200B UDP datagrams cleanly over `adb forward`).
 //! - `TCP_NODELAY` is enabled on both ends so small ACKs and 24-byte `FastInputPacket` frames
 //!   are never delayed by Nagle's algorithm.
 //! - `UsbBridgeClient` notifies the attached QUIC session immediately on TCP EOF (cable unplug)

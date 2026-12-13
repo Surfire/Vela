@@ -287,10 +287,25 @@ def read_site_html_versions(html_path: Path) -> dict[str, str]:
         r'id="cta-win-download"[^>]*href="https://github\.com/Surfire/Vela/releases/download/v([^/"]+)/Vela-([^/"]+)-win64-setup\.exe"',
         text,
     )
-    if not win_cta:
-        raise RuntimeError(f"Could not find cta-win-download release URL version in {html_path}")
-    out["site/index.html (cta-win-download tag)"] = win_cta.group(1).strip()
-    out["site/index.html (cta-win-download asset)"] = win_cta.group(2).strip()
+    if win_cta:
+        out["site/index.html (cta-win-download tag)"] = win_cta.group(1).strip()
+        out["site/index.html (cta-win-download asset)"] = win_cta.group(2).strip()
+    else:
+        win_latest = re.search(
+            r'id="cta-win-download"[^>]*href="https://github\.com/Surfire/Vela/releases(?:/latest)?"',
+            text,
+        )
+        if not win_latest:
+            raise RuntimeError(f"Could not find valid cta-win-download release URL in {html_path}")
+
+    win_card = re.search(
+        r'data-i18n="winCardFiles"[^>]*>[^<]*Vela-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-win64-setup\.exe',
+        text,
+    )
+    if win_card:
+        out["site/index.html (winCardFiles)"] = win_card.group(1).strip()
+    elif not win_cta:
+        raise RuntimeError(f"Could not find Windows setup version in cta-win-download or winCardFiles in {html_path}")
     return out
 
 
@@ -307,6 +322,18 @@ def read_site_app_js_versions(js_path: Path) -> dict[str, str]:
         out[f"site/app.js (heroBadge[{idx}])"] = ver.strip()
     for idx, ver in enumerate(footer_matches):
         out[f"site/app.js (footerBrand[{idx}])"] = ver.strip()
+    win_card_matches = re.findall(
+        r'\bwinCardFiles\s*:\s*"[^"\n]*Vela-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-win64-setup\.exe',
+        text,
+    )
+    for idx, ver in enumerate(win_card_matches):
+        out[f"site/app.js (winCardFiles[{idx}])"] = ver.strip()
+    note_win_matches = re.findall(
+        r'\bnoteWin\s*:\s*"[^"\n]*Vela-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-win64-setup\.exe',
+        text,
+    )
+    for idx, ver in enumerate(note_win_matches):
+        out[f"site/app.js (noteWin[{idx}])"] = ver.strip()
     return out
 
 
@@ -451,7 +478,18 @@ def check_repo_version_sync(root: Path, *, tag: str = "", strict: bool = False) 
     return errors
 
 
-def _write_synthetic_repo(root: Path, *, version: str = "0.6.1", build: int = 8) -> None:
+def _write_synthetic_repo(
+    root: Path,
+    *,
+    version: str = "0.6.2",
+    build: int = 11,
+    direct_win_cta: bool = False,
+) -> None:
+    cta_href = (
+        f"https://github.com/Surfire/Vela/releases/download/v{version}/Vela-{version}-win64-setup.exe"
+        if direct_win_cta
+        else "https://github.com/Surfire/Vela/releases/latest"
+    )
     files = {
         "core/Cargo.toml": f'[workspace.package]\nversion = "{version}"\n',
         "windows/Cargo.toml": f'[package]\nname = "vela-win"\nversion = "{version}"\n',
@@ -475,12 +513,15 @@ def _write_synthetic_repo(root: Path, *, version: str = "0.6.1", build: int = 8)
         ),
         "site/index.html": (
             f'<span data-i18n="heroBadge">v{version} · MIT</span>\n'
-            f'<a id="cta-win-download" href="https://github.com/Surfire/Vela/releases/download/v{version}/Vela-{version}-win64-setup.exe">Win</a>\n'
+            f'<a id="cta-win-download" href="{cta_href}">Win</a>\n'
+            f'<span data-i18n="winCardFiles">Vela-{version}-win64-setup.exe</span>\n'
             f'<span data-i18n="footerBrand">Vela v{version} · MIT</span>\n'
         ),
         "site/app.js": (
-            f'var COPY = {{ zh: {{ heroBadge: "v{version} · zh", footerBrand: "Vela v{version} · zh" }}, '
-            f'en: {{ heroBadge: "v{version} · en", footerBrand: "Vela v{version} · en" }} }};\n'
+            f'var COPY = {{ zh: {{ heroBadge: "v{version} · zh", winCardFiles: "Vela-{version}-win64-setup.exe", '
+            f'noteWin: "安装版 Vela-{version}-win64-setup.exe", footerBrand: "Vela v{version} · zh" }}, '
+            f'en: {{ heroBadge: "v{version} · en", winCardFiles: "Vela-{version}-win64-setup.exe", '
+            f'noteWin: "Installer Vela-{version}-win64-setup.exe", footerBrand: "Vela v{version} · en" }} }};\n'
         ),
         "windows/ui/index.html": (
             f'<div id="version-meta">v{version} · MIT</div>\n'
@@ -495,12 +536,12 @@ def _write_synthetic_repo(root: Path, *, version: str = "0.6.1", build: int = 8)
 
 def run_self_test() -> None:
     # 1. Strict SemVer 2.0 parity checks (aligned with core/vela-domain/src/semver.rs)
-    assert parse_semver(" v0.6.1 ") == parse_semver("V0.6.1")
-    assert parse_semver("0.6.1-0") < parse_semver("0.6.1--1")
-    assert parse_semver("0.6.1-rc.2") < parse_semver("0.6.1-rc.10")
-    assert parse_semver("0.6.1-rc.10") < parse_semver("0.6.1")
-    assert parse_semver("0.6.1+build.1") == parse_semver("0.6.1+build.2")
-    for bad in ("", "0.6", "01.0.0", "0.01.0", "0.6.00", "vv0.6.1", "0.6.1-", "0.6.1+", "0.6.1-01", "0.6.1+..", "0.6.1-rc..1"):
+    assert parse_semver(" v0.6.2 ") == parse_semver("V0.6.2")
+    assert parse_semver("0.6.2-0") < parse_semver("0.6.2--1")
+    assert parse_semver("0.6.2-rc.2") < parse_semver("0.6.2-rc.10")
+    assert parse_semver("0.6.2-rc.10") < parse_semver("0.6.2")
+    assert parse_semver("0.6.2+build.1") == parse_semver("0.6.2+build.2")
+    for bad in ("", "0.6", "01.0.0", "0.01.0", "0.6.00", "vv0.6.2", "0.6.2-", "0.6.2+", "0.6.2-01", "0.6.2+..", "0.6.2-rc..1"):
         try:
             parse_semver(bad)
         except ValueError:
@@ -510,29 +551,34 @@ def run_self_test() -> None:
 
     with tempfile.TemporaryDirectory(prefix="vela-versync-selftest-") as tmp:
         root = Path(tmp)
-        _write_synthetic_repo(root, version="0.6.1", build=8)
+        _write_synthetic_repo(root, version="0.6.2", build=11, direct_win_cta=False)
 
-        # Passing baseline + strict + valid tags
+        # Passing baseline + strict + valid tags (releases/latest CTA + winCardFiles)
         assert check_repo_version_sync(root, strict=False) == []
-        assert check_repo_version_sync(root, strict=True, tag="v0.6.1") == []
-        assert check_repo_version_sync(root, strict=True, tag="v0.6.1-rc.1") == []
+        assert check_repo_version_sync(root, strict=True, tag="v0.6.2") == []
+        assert check_repo_version_sync(root, strict=True, tag="v0.6.2-rc.3") == []
+
+        # Passing baseline with direct versioned Windows CTA URL
+        _write_synthetic_repo(root, version="0.6.2", build=11, direct_win_cta=True)
+        assert check_repo_version_sync(root, strict=True, tag="v0.6.2") == []
 
         # Invalid tags fail
-        assert check_repo_version_sync(root, strict=True, tag="v0.6.2")
-        assert check_repo_version_sync(root, strict=True, tag="vv0.6.1")
-        assert check_repo_version_sync(root, strict=True, tag="v0.6.1-01")
+        assert check_repo_version_sync(root, strict=True, tag="v0.6.3")
+        assert check_repo_version_sync(root, strict=True, tag="vv0.6.2")
+        assert check_repo_version_sync(root, strict=True, tag="v0.6.2-01")
 
         # Each drifted file must be detected cleanly
         mutations = [
-            ("packaging/homebrew/Casks/vela.rb", 'version "0.6.1"', 'version "0.5.0"'),
-            ("site/index.html", "Vela-0.6.1-win64-setup.exe", "Vela-0.6.0-win64-setup.exe"),
-            ("site/app.js", 'footerBrand: "Vela v0.6.1 · en"', 'footerBrand: "Vela v0.6.0 · en"'),
-            ("windows/ui/index.html", 'id="about-version-pill">v0.6.1', 'id="about-version-pill">v0.6.0'),
-            ("macos/Sources/VelaHostCore/VelaUpdater.swift", 'defaultBuild = "8"', 'defaultBuild = "5"'),
-            ("scripts/build-macos-app.sh", "VELA_BUILD_NUMBER:-8", "VELA_BUILD_NUMBER:-7"),
+            ("packaging/homebrew/Casks/vela.rb", 'version "0.6.2"', 'version "0.5.0"'),
+            ("site/index.html", "Vela-0.6.2-win64-setup.exe", "Vela-0.6.1-win64-setup.exe"),
+            ("site/app.js", 'footerBrand: "Vela v0.6.2 · en"', 'footerBrand: "Vela v0.6.1 · en"'),
+            ("site/app.js", 'noteWin: "Installer Vela-0.6.2-win64-setup.exe"', 'noteWin: "Installer Vela-0.6.1-win64-setup.exe"'),
+            ("windows/ui/index.html", 'id="about-version-pill">v0.6.2', 'id="about-version-pill">v0.6.1'),
+            ("macos/Sources/VelaHostCore/VelaUpdater.swift", 'defaultBuild = "11"', 'defaultBuild = "5"'),
+            ("scripts/build-macos-app.sh", "VELA_BUILD_NUMBER:-11", "VELA_BUILD_NUMBER:-9"),
         ]
         for rel, old, new in mutations:
-            _write_synthetic_repo(root, version="0.6.1", build=8)
+            _write_synthetic_repo(root, version="0.6.2", build=11, direct_win_cta=False)
             p = root / rel
             text = p.read_text(encoding="utf-8")
             assert old in text
@@ -540,7 +586,7 @@ def run_self_test() -> None:
             errs = check_repo_version_sync(root, strict=True)
             assert errs, f"Expected drift detection for mutation in {rel}"
 
-    print("[vela] check-version-sync.py self-test passed (SemVer 2.0 + passing & 6 failing fixtures).")
+    print("[vela] check-version-sync.py self-test passed (SemVer 2.0 + passing & 7 failing fixtures).")
 
 
 def main(argv: list[str]) -> int:

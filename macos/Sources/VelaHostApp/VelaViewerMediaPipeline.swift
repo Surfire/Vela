@@ -513,33 +513,50 @@ final class VelaViewerCanvasNSView: NSView {
         onPinchZoom?(Double(event.magnification), x, y)
     }
 
+    /// Releases any held remote keys, modifiers, and mouse buttons before executing a local viewer
+    /// shortcut (such as toggling native fullscreen or switching host tabs).
+    func releaseHeldRemoteModifiers() {
+        if let onResignFirstResponderFlush {
+            onResignFirstResponderFlush()
+        } else {
+            flushHeldInputsToActiveCallbacks()
+        }
+    }
+
+    private static func classifyShortcut(for event: NSEvent) -> VelaViewerKeyboardShortcut {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        return VelaViewerKeyboardShortcut.classify(
+            keyCode: event.keyCode,
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            hasControl: mods.contains(.control),
+            hasCommand: mods.contains(.command),
+            hasOption: mods.contains(.option),
+            hasShift: mods.contains(.shift)
+        )
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
+        switch Self.classifyShortcut(for: event) {
+        case .toggleFullScreen:
+            releaseHeldRemoteModifiers()
             onToggleFullScreenRequested?()
             return true
-        }
-        if mods == .command {
-            let tabNumber: Int?
-            switch event.keyCode {
-            case 18: tabNumber = 1
-            case 19: tabNumber = 2
-            case 20: tabNumber = 3
-            case 21: tabNumber = 4
-            default: tabNumber = nil
-            }
-            if let tabNumber, onSwitchHostTabShortcut?(tabNumber) == true {
+        case let .switchHostTab(tabNumber):
+            // `switchToShortcutTab` releases held remote modifiers on the outgoing host BEFORE switching `activeHostId`.
+            if onSwitchHostTabShortcut?(tabNumber) == true {
                 return true
             }
-        }
-        if (mods == .control || mods == [.control, .shift]) && event.keyCode == 48 {
-            let forward = !mods.contains(.shift)
+        case let .cycleHostTab(forward):
+            // `cycleSlot` releases held remote modifiers on the outgoing host BEFORE switching `activeHostId`.
             if onCycleHostTabShortcut?(forward) == true {
                 return true
             }
+        case .forwardToRemote:
+            break
         }
         guard isRemoteConnected, window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
@@ -555,7 +572,8 @@ final class VelaViewerCanvasNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
+        if Self.classifyShortcut(for: event) == .toggleFullScreen {
+            releaseHeldRemoteModifiers()
             onToggleFullScreenRequested?()
             return
         }
@@ -569,8 +587,7 @@ final class VelaViewerCanvasNSView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods.contains([.control, .command]) && !mods.contains(.option) && event.keyCode == 3 {
+        if Self.classifyShortcut(for: event) == .toggleFullScreen {
             return
         }
         guard isRemoteConnected else {

@@ -1,0 +1,245 @@
+package app.vela.android.prefs
+
+import android.content.SharedPreferences
+import app.vela.android.transport.DiscoveredVelaHost
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HomeHostStateTest {
+
+    private class InMemoryPrefs : SharedPreferences {
+        private val map = linkedMapOf<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = map
+        override fun getString(key: String?, defValue: String?): String? = map[key] as? String ?: defValue
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+        override fun getInt(key: String?, defValue: Int): Int = map[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = map[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = map[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = map[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = linkedMapOf<String, Any?>()
+            private val removals = linkedSetOf<String>()
+            override fun putString(key: String?, value: String?) = apply {
+                if (key != null) { pending[key] = value; removals.remove(key) }
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = this
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) { removals.add(key); pending.remove(key) } }
+            override fun clear() = apply { map.clear() }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                removals.forEach { map.remove(it) }
+                map.putAll(pending)
+            }
+        }
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+    }
+
+    @Test
+    fun ordersSavedHostsByMostRecentlyUsedAndFormatsResumeHeadlineWithFallback() {
+        val oldest = SavedVelaHost(
+            id = "h1",
+            name = "Mac Mini",
+            lanIp = "192.168.1.10",
+            remoteIp = "",
+            lastConnectedMs = 1_000L,
+            preferredDisplayTarget = null,
+            lastDisplayName = ""
+        )
+        val newest = SavedVelaHost(
+            id = "h2",
+            name = "MacBook Pro",
+            lanIp = "192.168.1.20",
+            remoteIp = "",
+            lastConnectedMs = 5_000L,
+            preferredDisplayTarget = "primary",
+            lastDisplayName = "Studio Display"
+        )
+        val middle = SavedVelaHost(
+            id = "h3",
+            name = "Windows Workstation",
+            lanIp = "192.168.1.30",
+            remoteIp = "",
+            lastConnectedMs = 3_000L,
+            preferredDisplayTarget = "virtual",
+            lastDisplayName = ""
+        )
+
+        val ordering = HomeHostHierarchy.orderHostsForResume(
+            hosts = listOf(oldest, newest, middle),
+            explicitSelectedHostId = "h1",
+            preferExplicitSelection = false
+        )
+        assertEquals("h2", ordering.heroHost?.id)
+        assertEquals(listOf("h3", "h1"), ordering.remainingHosts.map { it.id })
+
+        // Explicit user selection on Home focuses tapped host while keeping remaining hosts MRU-sorted
+        val manualSelection = HomeHostHierarchy.orderHostsForResume(
+            hosts = listOf(oldest, newest, middle),
+            explicitSelectedHostId = "h1",
+            preferExplicitSelection = true
+        )
+        assertEquals("h1", manualSelection.heroHost?.id)
+        assertEquals(listOf("h2", "h3"), manualSelection.remainingHosts.map { it.id })
+
+        // Resume headline with explicit display name, preferred target fallback, and unknown fallback
+        assertEquals("继续到 MacBook Pro · Studio Display", HomeHostHierarchy.formatResumeHeadline(newest))
+        assertEquals("继续到 Windows Workstation · 虚拟副屏", HomeHostHierarchy.formatResumeHeadline(middle))
+        assertEquals("继续到 Mac Mini", HomeHostHierarchy.formatResumeHeadline(oldest))
+    }
+
+    @Test
+    fun differentiatesOnlineOfflineLockedAndRepairStatesAndNeverTreatsPreviewAsOnlineProof() {
+        val fpOnline = "a".repeat(64)
+        val onlineHost = SavedVelaHost(
+            id = "online",
+            name = "Studio Mac",
+            lanIp = "192.168.1.20",
+            remoteIp = "",
+            fingerprint = fpOnline,
+            lastDisplayName = "虚拟副屏",
+            lastSessionOutcome = HomeHostHierarchy.OUTCOME_OFFLINE // stale offline overridden by live mDNS!
+        )
+        val offlineHost = SavedVelaHost(
+            id = "offline",
+            name = "Office PC",
+            lanIp = "192.168.1.50",
+            remoteIp = "",
+            fingerprint = "b".repeat(64),
+            lastSessionOutcome = HomeHostHierarchy.OUTCOME_OFFLINE
+        )
+        val lockedHost = SavedVelaHost(
+            id = "locked",
+            name = "Desk Mac",
+            lanIp = "192.168.1.60",
+            remoteIp = "",
+            fingerprint = "c".repeat(64),
+            lastSessionOutcome = HomeHostHierarchy.OUTCOME_LOCKED
+        )
+        val repairHost = SavedVelaHost(
+            id = "repair",
+            name = "Revoked Mac",
+            lanIp = "192.168.1.70",
+            remoteIp = "",
+            fingerprint = "d".repeat(64),
+            lastSessionOutcome = HomeHostHierarchy.OUTCOME_AUTH_REJECTED
+        )
+        val standbyHost = SavedVelaHost(
+            id = "standby",
+            name = "Remote Mac",
+            lanIp = "",
+            remoteIp = "100.64.0.10",
+            fingerprint = "e".repeat(64),
+            lastSessionOutcome = HomeHostHierarchy.OUTCOME_OK
+        )
+
+        val discovered = listOf(
+            DiscoveredVelaHost(
+                serviceName = "StudioMac",
+                hostName = "Studio Mac",
+                lanIp = "192.168.1.20",
+                tailscaleIp = "",
+                port = 47890,
+                fingerprintPrefix = fpOnline.take(16),
+                fullFingerprint = fpOnline,
+                hostOs = "macos"
+            )
+        )
+
+        // Live mDNS discovery marks host ONLINE_LAN with 1-tap resume CTA
+        val onlineCard = HomeHostHierarchy.resolveHostCard(onlineHost, discovered, hasCachedPreview = true)
+        assertEquals(HomeHostStatus.ONLINE_LAN, onlineCard.status)
+        assertEquals(HomeHostPrimaryAction.RESUME_SESSION, onlineCard.primaryAction)
+        assertEquals("继续到 Studio Mac · 虚拟副屏", onlineCard.primaryButtonLabel)
+        assertTrue(onlineCard.isLiveLanOnline)
+        assertTrue(onlineCard.previewBadgeLabel.contains("历史快照"))
+
+        // Offline host WITH cached preview MUST stay OFFLINE and label historical snapshot honestly
+        val offlineCard = HomeHostHierarchy.resolveHostCard(offlineHost, discovered, hasCachedPreview = true)
+        assertEquals(HomeHostStatus.OFFLINE, offlineCard.status)
+        assertEquals(HomeHostPrimaryAction.RETRY_CONNECT, offlineCard.primaryAction)
+        assertEquals("重试连接", offlineCard.primaryButtonLabel)
+        assertEquals("检查配置", offlineCard.secondaryButtonLabel)
+        assertFalse(offlineCard.isLiveLanOnline)
+        assertTrue(offlineCard.previewBadgeLabel.contains("历史快照"))
+        assertTrue(offlineCard.previewBadgeLabel.contains("非实时在线"))
+
+        // Locked host surfaces distinct unlock action
+        val lockedCard = HomeHostHierarchy.resolveHostCard(lockedHost, discovered, hasCachedPreview = true)
+        assertEquals(HomeHostStatus.HOST_LOCKED, lockedCard.status)
+        assertEquals(HomeHostPrimaryAction.UNLOCK_AND_RESUME, lockedCard.primaryAction)
+        assertEquals("连接并解锁", lockedCard.primaryButtonLabel)
+        assertFalse(lockedCard.isLiveLanOnline)
+
+        // Auth-rejected host surfaces distinct QR re-pair action
+        val repairCard = HomeHostHierarchy.resolveHostCard(repairHost, discovered, hasCachedPreview = true)
+        assertEquals(HomeHostStatus.NEEDS_REPAIR, repairCard.status)
+        assertEquals(HomeHostPrimaryAction.REPAIR_QR_SCAN, repairCard.primaryAction)
+        assertEquals("重新扫码配对", repairCard.primaryButtonLabel)
+        assertFalse(repairCard.isLiveLanOnline)
+
+        // Standby paired host without live mDNS NEVER claims live online even when cached preview exists
+        val standbyCard = HomeHostHierarchy.resolveHostCard(standbyHost, discovered, hasCachedPreview = true)
+        assertEquals(HomeHostStatus.STANDBY_PAIRED, standbyCard.status)
+        assertFalse(standbyCard.isLiveLanOnline)
+        assertTrue(standbyCard.previewBadgeLabel.contains("历史快照"))
+
+        assertEquals("需要扫码配对", HomeHostHierarchy.DISCOVERED_REQUIRES_QR_LABEL)
+    }
+
+    @Test
+    fun persistsLastDisplayNameAndOutcomeAndReloadsSessionMutatedPrefsOnResume() {
+        val hostPrefs = InMemoryPrefs()
+        val (_, saved) = VelaHostStore.upsertHost(
+            prefs = hostPrefs,
+            name = "M4 Max",
+            lanIp = "192.168.1.40",
+            remoteIp = "",
+            port = 47890,
+            fingerprint = "f".repeat(64),
+            p2pEndpointId = "",
+            hostOs = "macos"
+        )
+        VelaHostStore.updateHostMetadata(
+            prefs = hostPrefs,
+            hostId = saved.id,
+            lastDisplayName = "Pro Display XDR",
+            lastSessionOutcome = HomeHostHierarchy.OUTCOME_LOCKED,
+            markConnectedNow = true
+        )
+        val reloadedHost = VelaHostStore.load(hostPrefs).selectedHost!!
+        assertEquals("Pro Display XDR", reloadedHost.lastDisplayName)
+        assertEquals(HomeHostHierarchy.OUTCOME_LOCKED, reloadedHost.lastSessionOutcome)
+        assertTrue(reloadedHost.lastConnectedMs > 0L)
+
+        // Simulate SessionActivity mutating preferences while Home is paused, then Home reloading on refreshNonce
+        val appPrefs = InMemoryPrefs()
+        val beforeSession = VelaAppPrefs.loadHomeSnapshot(appPrefs)
+        assertFalse(beforeSession.swapCtrlCmdEnabled)
+        assertEquals(VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ, beforeSession.preferredRefreshHz)
+        assertEquals(VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE, beforeSession.videoColorMode)
+        assertFalse(beforeSession.telemetryHudEnabled)
+
+        VelaAppPrefs.setSwapCtrlCmdEnabled(appPrefs, true)
+        VelaAppPrefs.setPreferredRefreshHz(appPrefs, 60)
+        VelaAppPrefs.setVideoColorMode(appPrefs, "444")
+        VelaAppPrefs.setTelemetryHudEnabled(appPrefs, true)
+        VelaAppPrefs.setClientCursorEnabled(appPrefs, false)
+        VelaAppPrefs.setRemoteAudioEnabled(appPrefs, false)
+
+        val afterResume = VelaAppPrefs.loadHomeSnapshot(appPrefs)
+        assertTrue(afterResume.swapCtrlCmdEnabled)
+        assertEquals(60, afterResume.preferredRefreshHz)
+        assertEquals("444", afterResume.videoColorMode)
+        assertTrue(afterResume.telemetryHudEnabled)
+        assertFalse(afterResume.clientCursorEnabled)
+        assertFalse(afterResume.remoteAudioEnabled)
+    }
+}

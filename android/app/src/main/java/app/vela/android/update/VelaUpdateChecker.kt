@@ -6,9 +6,19 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import app.vela.android.diagnostics.VelaDiagnosticLog
 import app.vela.android.transport.VelaNativeClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -19,6 +29,11 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Strict SemVer 2.0 version model (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`) with full
@@ -157,6 +172,126 @@ enum class ManifestSignatureResult {
 }
 
 /**
+ * Real-time download telemetry reported to the UI during APK download.
+ * `fraction` is in `0f..1f` when `totalBytes > 0`, or `-1f` while probing/indeterminate.
+ */
+data class VelaDownloadProgress(
+    val fraction: Float,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val bytesPerSecond: Long,
+    val sourceId: String,
+    val sourceLabel: String
+) {
+    fun formatStatusLine(): String {
+        if (sourceLabel.isBlank()) {
+            return "正在测速优选下载节点…"
+        }
+        val parts = mutableListOf(sourceLabel)
+        if (bytesPerSecond > 0L) {
+            parts.add(VelaUpdateChecker.formatTransferSpeed(bytesPerSecond))
+        } else if (downloadedBytes == 0L) {
+            parts.add("连接中…")
+        }
+        if (totalBytes > 0L) {
+            parts.add("${VelaUpdateChecker.formatByteSize(downloadedBytes)} / ${VelaUpdateChecker.formatByteSize(totalBytes)}")
+        } else if (downloadedBytes > 0L) {
+            parts.add(VelaUpdateChecker.formatByteSize(downloadedBytes))
+        }
+        return parts.joinToString(" · ")
+    }
+}
+
+/**
+ * Non-security IOException thrown when a download source stalls or trickles below the
+ * configured throughput floor while untried fallback sources remain available.
+ */
+class SlowDownloadException(message: String) : IOException(message)
+
+/**
+ * Pure, deterministic throughput & stall watchdog for streaming downloads.
+ * Enforces `minThroughputBytesPerSec` ONLY when `enforceMinThroughput == true` (i.e. untried
+ * fallback sources still exist) so users on genuinely slow networks still complete on the last source.
+ */
+internal class DownloadSpeedWatchdog(
+    private val startedAtMs: Long,
+    private val minThroughputBytesPerSec: Long = VelaUpdateChecker.MIN_DOWNLOAD_BYTES_PER_SEC,
+    private val warmupMs: Long = VelaUpdateChecker.SPEED_WARMUP_MS,
+    private val stallTimeoutMs: Long = VelaUpdateChecker.STALL_TIMEOUT_MS,
+    private val windowResetMs: Long = VelaUpdateChecker.SPEED_WINDOW_MS,
+    private val enforceMinThroughput: Boolean = true
+) {
+    private var lastByteAtMs: Long = startedAtMs
+    private var windowStartMs: Long = startedAtMs
+    private var windowBytes: Long = 0L
+    private var totalBytes: Long = 0L
+
+    fun onChunk(nowMs: Long, bytesJustRead: Int): String? {
+        if (bytesJustRead > 0) {
+            lastByteAtMs = nowMs
+            totalBytes += bytesJustRead
+            windowBytes += bytesJustRead
+        }
+        return evaluate(nowMs)
+    }
+
+    fun evaluate(nowMs: Long): String? {
+        val stalledMs = (nowMs - lastByteAtMs).coerceAtLeast(0L)
+        if (stalledMs >= stallTimeoutMs) {
+            return "下载停滞超过 ${stallTimeoutMs / 1000L}s"
+        }
+        if (!enforceMinThroughput) {
+            return null
+        }
+        val elapsedTotalMs = (nowMs - startedAtMs).coerceAtLeast(0L)
+        if (elapsedTotalMs < warmupMs) {
+            return null
+        }
+        val windowElapsedMs = (nowMs - windowStartMs).coerceAtLeast(1L)
+        if (windowElapsedMs >= warmupMs) {
+            val windowRate = (windowBytes * 1000L) / windowElapsedMs
+            if (windowRate < minThroughputBytesPerSec) {
+                return "下载速度过慢 (${VelaUpdateChecker.formatTransferSpeed(windowRate)})"
+            }
+            if (windowElapsedMs >= windowResetMs) {
+                // Slide window forward to catch mid-stream throttling while retaining recent sample
+                windowStartMs = nowMs - (warmupMs / 2L)
+                windowBytes = (windowRate * (warmupMs / 2L)) / 1000L
+            }
+        }
+        return null
+    }
+
+    fun currentBytesPerSecond(nowMs: Long): Long {
+        val windowElapsedMs = (nowMs - windowStartMs).coerceAtLeast(1L)
+        if (windowBytes > 0L && windowElapsedMs >= 300L) {
+            return (windowBytes * 1000L) / windowElapsedMs
+        }
+        val totalElapsedMs = (nowMs - startedAtMs).coerceAtLeast(1L)
+        return if (totalBytes > 0L && totalElapsedMs >= 300L) {
+            (totalBytes * 1000L) / totalElapsedMs
+        } else {
+            0L
+        }
+    }
+}
+
+internal data class DownloadCandidate(
+    val id: String,
+    val label: String,
+    val url: String,
+    val isDirect: Boolean,
+    val mirrorPrefix: String?,
+    val urlValidator: (String) -> Boolean
+)
+
+internal data class ProbeScore(
+    val candidateId: String,
+    val bytesPerSecond: Long,
+    val elapsedMs: Long
+)
+
+/**
  * Self-contained Android update checker & verified APK downloader/installer backed by GitHub Releases.
  * Enforces an explicit HTTPS host allowlist (`github.com`, `objects.githubusercontent.com`) across
  * manifests, APK downloads, and every HTTP redirect hop.
@@ -233,11 +368,77 @@ object VelaUpdateChecker {
     }
 
     private const val MAX_REDIRECT_HOPS = 5
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 20_000
+    private const val DIRECT_CONNECT_TIMEOUT_MS = 4_500
+    private const val DIRECT_READ_TIMEOUT_MS = 6_000
+    private const val CDN_CONNECT_TIMEOUT_MS = 4_500
+    private const val CDN_READ_TIMEOUT_MS = 8_000
+    private const val PROBE_CONNECT_TIMEOUT_MS = 3_000
+    private const val PROBE_READ_TIMEOUT_MS = 4_000
+    private const val PROBE_COLLECT_GRACE_MS = 900L
+    private const val PROBE_OVERALL_TIMEOUT_MS = 4_500L
+    private const val PROBE_RANGE_BYTES = 65_536
+    private const val DOWNLOAD_CONNECT_TIMEOUT_MS = 5_000
+    private const val DOWNLOAD_READ_TIMEOUT_MS = 8_000
+    internal const val MIN_DOWNLOAD_BYTES_PER_SEC = 100L * 1024L
+    internal const val SPEED_WARMUP_MS = 4_500L
+    internal const val STALL_TIMEOUT_MS = 6_500L
+    internal const val SPEED_WINDOW_MS = 8_000L
+    private const val MIRROR_CACHE_TTL_MS = 5L * 60L * 1000L
     private const val MAX_MANIFEST_BYTES = 256 * 1024
     private const val MAX_MIRRORS_BYTES = 64 * 1024
     private const val MAX_SIG_BYTES = 1024
+
+    private val CHINA_TIMEZONE_IDS = setOf(
+        "Asia/Shanghai",
+        "Asia/Chongqing",
+        "Asia/Harbin",
+        "Asia/Urumqi"
+    )
+
+    // Session route memory: avoids hitting a known-unreachable GitHub direct path again on download.
+    @Volatile
+    internal var lastDirectCheckSucceeded: Boolean? = null
+
+    @Volatile
+    internal var lastFastestMirrorPrefix: String? = null
+
+    @Volatile
+    private var cachedMirrors: List<String>? = null
+
+    @Volatile
+    private var cachedMirrorsAtMs: Long = 0L
+
+    internal fun isChinaNetworkHint(
+        countryCode: String = Locale.getDefault().country,
+        timeZoneId: String = TimeZone.getDefault().id
+    ): Boolean {
+        return countryCode.equals("CN", ignoreCase = true) || timeZoneId in CHINA_TIMEZONE_IDS
+    }
+
+    internal fun formatTransferSpeed(bytesPerSecond: Long): String {
+        if (bytesPerSecond <= 0L) return "0 KB/s"
+        return if (bytesPerSecond >= 1024L * 1024L) {
+            String.format(Locale.US, "%.1f MB/s", bytesPerSecond / (1024.0 * 1024.0))
+        } else {
+            "${(bytesPerSecond / 1024L).coerceAtLeast(1L)} KB/s"
+        }
+    }
+
+    internal fun formatByteSize(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return if (safe >= 1024L * 1024L) {
+            String.format(Locale.US, "%.1f MB", safe / (1024.0 * 1024.0))
+        } else {
+            "${(safe / 1024L).coerceAtLeast(1L)} KB"
+        }
+    }
+
+    internal fun resetSessionRouteCacheForTest() {
+        lastDirectCheckSucceeded = null
+        lastFastestMirrorPrefix = null
+        cachedMirrors = null
+        cachedMirrorsAtMs = 0L
+    }
 
     /**
      * Pure JVM-testable allowlist check pinning release downloads strictly to HTTPS on
@@ -749,9 +950,121 @@ object VelaUpdateChecker {
         )
     }
 
+    private fun fetchBytes(
+        fetcher: UpdateHttpBytesFetcher,
+        url: String,
+        userAgent: String,
+        accept: String,
+        allowNotFoundAsNull: Boolean,
+        maxBytes: Int,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        onConnectionOpened: ((HttpURLConnection) -> Unit)?,
+        urlValidator: (String) -> Boolean
+    ): ByteArray? {
+        return if (fetcher === defaultHttpBytesFetcher) {
+            httpGetBytes(
+                url = url,
+                userAgent = userAgent,
+                accept = accept,
+                allowNotFoundAsNull = allowNotFoundAsNull,
+                maxBytes = maxBytes,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+                onConnectionOpened = onConnectionOpened,
+                urlValidator = urlValidator
+            )
+        } else {
+            fetcher.getBytes(
+                url = url,
+                userAgent = userAgent,
+                accept = accept,
+                allowNotFoundAsNull = allowNotFoundAsNull,
+                maxBytes = maxBytes,
+                urlValidator = urlValidator
+            )
+        }
+    }
+
+    private data class ManifestFetchOutcome(
+        val release: VelaAndroidRelease,
+        val viaDirect: Boolean
+    )
+
     /**
-     * Queries GitHub Releases with 3-tier domestic fallback (Direct GitHub -> Ed25519-signed
-     * jsDelivr CDN `@update-feed` -> Ed25519-signed mirror fallback) for a newer Android release.
+     * Runs concurrent manifest fetch tasks and returns the first non-null verified outcome,
+     * cancelling losers immediately (and disconnecting any open sockets). A `SecurityException`
+     * from any task is propagated immediately so cryptographic failures are never bypassed.
+     */
+    internal suspend fun <T> raceFirstVerified(
+        tasks: List<suspend (onConn: (HttpURLConnection) -> Unit) -> T?>
+    ): T? {
+        if (tasks.isEmpty()) return null
+        if (tasks.size == 1) {
+            val conns = CopyOnWriteArrayList<HttpURLConnection>()
+            return try {
+                tasks[0] { conns.add(it) }
+            } finally {
+                conns.forEach { runCatching { it.disconnect() } }
+            }
+        }
+        return kotlinx.coroutines.coroutineScope {
+            val winner = CompletableDeferred<T?>()
+            val remaining = AtomicInteger(tasks.size)
+            val firstError = AtomicReference<Throwable?>(null)
+            val activeConns = CopyOnWriteArrayList<HttpURLConnection>()
+            val jobs = ArrayList<Job>(tasks.size)
+
+            for (task in tasks) {
+                val job = launch(Dispatchers.IO) {
+                    val localConns = CopyOnWriteArrayList<HttpURLConnection>()
+                    try {
+                        val value = task { conn ->
+                            localConns.add(conn)
+                            activeConns.add(conn)
+                        }
+                        if (value != null && winner.complete(value)) {
+                            // Winner picked; disconnect slower siblings immediately.
+                            activeConns.forEach { c ->
+                                if (c !in localConns) runCatching { c.disconnect() }
+                            }
+                        } else if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                            val err = firstError.get()
+                            if (err != null) winner.completeExceptionally(err) else winner.complete(null)
+                        }
+                    } catch (ce: CancellationException) {
+                        localConns.forEach { runCatching { it.disconnect() } }
+                        throw ce
+                    } catch (sec: SecurityException) {
+                        winner.completeExceptionally(sec)
+                    } catch (t: Throwable) {
+                        firstError.compareAndSet(null, t)
+                        if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                            val err = firstError.get()
+                            if (err != null) winner.completeExceptionally(err) else winner.complete(null)
+                        }
+                    } finally {
+                        localConns.forEach { activeConns.remove(it) }
+                    }
+                }
+                jobs.add(job)
+            }
+
+            try {
+                winner.await()
+            } finally {
+                jobs.forEach { it.cancel() }
+                activeConns.forEach { runCatching { it.disconnect() } }
+            }
+        }
+    }
+
+    /**
+     * Queries GitHub Releases with CN-aware concurrent Happy-Eyeballs racing:
+     * - Mainland China / previously failed direct route: races Direct GitHub against Ed25519-signed
+     *   jsDelivr CDN nodes concurrently (typically finishes in ~1.5s without waiting for GitHub timeouts).
+     * - Healthy direct environments: probes Direct GitHub first with tight 4.5s/6s timeouts, then
+     *   concurrently races jsDelivr CDN nodes -> Ed25519-signed mirrors.
      */
     suspend fun checkForUpdate(
         channel: VelaUpdateChannel,
@@ -764,7 +1077,8 @@ object VelaUpdateChecker {
         currentVersionCode = currentVersionCode,
         deviceSdk = deviceSdk,
         fetcher = defaultHttpBytesFetcher,
-        nativeVerifier = { pk, msg, sig -> VelaNativeClient.verifyManifestEd25519(pk, msg, sig) }
+        nativeVerifier = { pk, msg, sig -> VelaNativeClient.verifyManifestEd25519(pk, msg, sig) },
+        preferCdnRace = isChinaNetworkHint() || lastDirectCheckSucceeded == false
     )
 
     internal suspend fun checkForUpdateInternal(
@@ -776,29 +1090,133 @@ object VelaUpdateChecker {
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
             VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
         },
-        publicKeyUtf8: String = pinnedManifestPublicKey
+        publicKeyUtf8: String = pinnedManifestPublicKey,
+        preferCdnRace: Boolean = false
     ): Result<VelaAndroidRelease?> = withContext(Dispatchers.IO) {
         val ua = "Vela-Android/$currentVersion"
         try {
-            // Tier 1: Direct GitHub Releases (zero CDN/mirror traffic when healthy; fail-closed Ed25519).
-            val release = try {
-                fetchDirectGitHubRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)
-            } catch (directErr: Throwable) {
-                // Never bypass a cryptographic signature or redirect security failure via CDN/mirrors.
-                if (directErr is SecurityException) throw directErr
-                // Tier 2: jsDelivr CDN signed `update-feed` branch (strictly fail-closed Ed25519).
-                fetchSignedCdnRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)
-                    // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519).
-                    ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)
-                    ?: throw directErr
+            val outcome: ManifestFetchOutcome? = if (preferCdnRace) {
+                // Race Direct GitHub AND all allowlisted jsDelivr CDN nodes concurrently.
+                // First cryptographically verified response wins; SecurityException fails closed.
+                val tasks = buildList<suspend ((HttpURLConnection) -> Unit) -> ManifestFetchOutcome?> {
+                    add { onConn ->
+                        ManifestFetchOutcome(
+                            release = fetchDirectGitHubRelease(
+                                channel = channel,
+                                userAgent = ua,
+                                fetcher = fetcher,
+                                nativeVerifier = nativeVerifier,
+                                publicKeyUtf8 = publicKeyUtf8,
+                                onConnectionOpened = onConn
+                            ),
+                            viaDirect = true
+                        )
+                    }
+                    for (base in UPDATE_FEED_CDN_BASES) {
+                        add { onConn ->
+                            fetchSignedCdnReleaseFromBase(
+                                base = base,
+                                channel = channel,
+                                userAgent = ua,
+                                fetcher = fetcher,
+                                nativeVerifier = nativeVerifier,
+                                publicKeyUtf8 = publicKeyUtf8,
+                                onConnectionOpened = onConn
+                            )?.let {
+                                ManifestFetchOutcome(it, viaDirect = false)
+                            }
+                        }
+                    }
+                }
+                val raced = try {
+                    raceFirstVerified(tasks)
+                } catch (sec: SecurityException) {
+                    throw sec
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (raceErr: Throwable) {
+                    fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
+                        ManifestFetchOutcome(it, viaDirect = false)
+                    } ?: throw raceErr
+                }
+                raced ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
+                    ManifestFetchOutcome(it, viaDirect = false)
+                }
+            } else {
+                // Non-CN / healthy direct route: try Direct GitHub first with tight timeouts,
+                // never bypassing a SecurityException via CDN/mirrors.
+                try {
+                    ManifestFetchOutcome(
+                        release = fetchDirectGitHubRelease(
+                            channel = channel,
+                            userAgent = ua,
+                            fetcher = fetcher,
+                            nativeVerifier = nativeVerifier,
+                            publicKeyUtf8 = publicKeyUtf8,
+                            onConnectionOpened = null
+                        ),
+                        viaDirect = true
+                    )
+                } catch (directErr: Throwable) {
+                    if (directErr is SecurityException) throw directErr
+                    if (directErr is CancellationException) throw directErr
+                    val cdnOutcome = try {
+                        val cdnTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> ManifestFetchOutcome?> {
+                            for (base in UPDATE_FEED_CDN_BASES) {
+                                add { onConn ->
+                                    fetchSignedCdnReleaseFromBase(
+                                        base = base,
+                                        channel = channel,
+                                        userAgent = ua,
+                                        fetcher = fetcher,
+                                        nativeVerifier = nativeVerifier,
+                                        publicKeyUtf8 = publicKeyUtf8,
+                                        onConnectionOpened = onConn
+                                    )?.let {
+                                        ManifestFetchOutcome(it, viaDirect = false)
+                                    }
+                                }
+                            }
+                        }
+                        raceFirstVerified(cdnTasks)
+                    } catch (sec: SecurityException) {
+                        throw sec
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    cdnOutcome
+                        ?: fetchSignedMirrorRelease(channel, ua, fetcher, nativeVerifier, publicKeyUtf8)?.let {
+                            ManifestFetchOutcome(it, viaDirect = false)
+                        }
+                        ?: throw directErr
+                }
             }
-            val update = if (isUpdateAvailable(currentVersion, currentVersionCode, release, deviceSdk)) {
+
+            if (outcome != null && fetcher === defaultHttpBytesFetcher) {
+                lastDirectCheckSucceeded = outcome.viaDirect
+            }
+            val release = outcome?.release
+            val update = if (release != null &&
+                isUpdateAvailable(currentVersion, currentVersionCode, release, deviceSdk)
+            ) {
                 release
             } else {
                 null
             }
+            VelaDiagnosticLog.i(
+                "Update",
+                "checkForUpdate ok channel=${channel.key} viaDirect=${outcome?.viaDirect} latest=${release?.version ?: "none"} updateAvailable=${update != null}"
+            )
             Result.success(update)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
+            VelaDiagnosticLog.w(
+                "Update",
+                "checkForUpdate failed channel=${channel.key} err=${t.javaClass.simpleName}: ${t.message}"
+            )
             Result.failure(t)
         }
     }
@@ -810,17 +1228,22 @@ object VelaUpdateChecker {
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
             VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
         },
-        publicKeyUtf8: String = pinnedManifestPublicKey
+        publicKeyUtf8: String = pinnedManifestPublicKey,
+        onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
     ): VelaAndroidRelease {
         val manifestUrl = when (channel) {
             VelaUpdateChannel.STABLE -> STABLE_MANIFEST_URL
             VelaUpdateChannel.PRERELEASE -> {
-                val releasesBytes = fetcher.getBytes(
+                val releasesBytes = fetchBytes(
+                    fetcher = fetcher,
                     url = RELEASES_API_URL,
                     userAgent = userAgent,
                     accept = "application/vnd.github+json",
                     allowNotFoundAsNull = true,
                     maxBytes = 1024 * 1024,
+                    connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
+                    onConnectionOpened = onConnectionOpened,
                     urlValidator = ::isAllowedMetadataUrl
                 ) ?: throw IOException("直连 GitHub Releases API 返回 404")
                 val releasesBody = String(releasesBytes, Charsets.UTF_8)
@@ -831,12 +1254,16 @@ object VelaUpdateChecker {
             }
         }
 
-        val manifestBytes = fetcher.getBytes(
+        val manifestBytes = fetchBytes(
+            fetcher = fetcher,
             url = manifestUrl,
             userAgent = userAgent,
             accept = "application/json",
             allowNotFoundAsNull = true,
             maxBytes = MAX_MANIFEST_BYTES,
+            connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
+            onConnectionOpened = onConnectionOpened,
             urlValidator = ::isAllowedDownloadUrl
         ) ?: throw IOException("直连 GitHub 更新清单返回 404")
 
@@ -852,12 +1279,16 @@ object VelaUpdateChecker {
             var detachedSigBytes: ByteArray? = null
             var sigFetchError: Throwable? = null
             try {
-                detachedSigBytes = fetcher.getBytes(
+                detachedSigBytes = fetchBytes(
+                    fetcher = fetcher,
                     url = "$manifestUrl.sig",
                     userAgent = userAgent,
                     accept = "text/plain",
                     allowNotFoundAsNull = true,
                     maxBytes = MAX_SIG_BYTES,
+                    connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = DIRECT_READ_TIMEOUT_MS,
+                    onConnectionOpened = onConnectionOpened,
                     urlValidator = ::isAllowedDownloadUrl
                 )
             } catch (se: SecurityException) {
@@ -885,55 +1316,62 @@ object VelaUpdateChecker {
         return release
     }
 
-    private fun fetchSignedCdnRelease(
+    private fun fetchSignedCdnReleaseFromBase(
+        base: String,
         channel: VelaUpdateChannel,
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
             VelaNativeClient.verifyManifestEd25519(pk, msg, sig)
         },
-        publicKeyUtf8: String = pinnedManifestPublicKey
+        publicKeyUtf8: String = pinnedManifestPublicKey,
+        onConnectionOpened: ((HttpURLConnection) -> Unit)? = null
     ): VelaAndroidRelease? {
         val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isEmpty()) return null
         val fileName = "android-${channel.key}.json"
-        for (base in UPDATE_FEED_CDN_BASES) {
-            val manifestBytes = runCatching {
-                fetcher.getBytes(
-                    url = "$base$fileName",
-                    userAgent = userAgent,
-                    accept = "application/json",
-                    allowNotFoundAsNull = true,
-                    maxBytes = MAX_MANIFEST_BYTES,
-                    urlValidator = ::isAllowedCdnFeedUrl
-                )
-            }.getOrNull() ?: continue
-            val sigBytes = runCatching {
-                fetcher.getBytes(
-                    url = "$base$fileName.sig",
-                    userAgent = userAgent,
-                    accept = "text/plain",
-                    allowNotFoundAsNull = true,
-                    maxBytes = MAX_SIG_BYTES,
-                    urlValidator = ::isAllowedCdnFeedUrl
-                )
-            }.getOrNull() ?: continue
-
-            val sigResult = verifyReleaseManifestSignature(
-                manifestBytes = manifestBytes,
-                signatureUtf8 = String(sigBytes, Charsets.UTF_8),
-                publicKeyUtf8 = pinnedKey,
-                nativeVerifier = nativeVerifier
+        val manifestBytes = runCatching {
+            fetchBytes(
+                fetcher = fetcher,
+                url = "$base$fileName",
+                userAgent = userAgent,
+                accept = "application/json",
+                allowNotFoundAsNull = true,
+                maxBytes = MAX_MANIFEST_BYTES,
+                connectTimeoutMs = CDN_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = CDN_READ_TIMEOUT_MS,
+                onConnectionOpened = onConnectionOpened,
+                urlValidator = ::isAllowedCdnFeedUrl
             )
-            if (!isManifestSignatureAccepted(sigResult, pinnedKey)) continue
-            val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8)) ?: continue
-            if (!isOfficialGitHubReleaseUrl(release.url)) continue
-            return release
-        }
-        return null
+        }.getOrNull() ?: return null
+        val sigBytes = runCatching {
+            fetchBytes(
+                fetcher = fetcher,
+                url = "$base$fileName.sig",
+                userAgent = userAgent,
+                accept = "text/plain",
+                allowNotFoundAsNull = true,
+                maxBytes = MAX_SIG_BYTES,
+                connectTimeoutMs = CDN_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = CDN_READ_TIMEOUT_MS,
+                onConnectionOpened = onConnectionOpened,
+                urlValidator = ::isAllowedCdnFeedUrl
+            )
+        }.getOrNull() ?: return null
+
+        val sigResult = verifyReleaseManifestSignature(
+            manifestBytes = manifestBytes,
+            signatureUtf8 = String(sigBytes, Charsets.UTF_8),
+            publicKeyUtf8 = pinnedKey,
+            nativeVerifier = nativeVerifier
+        )
+        if (!isManifestSignatureAccepted(sigResult, pinnedKey)) return null
+        val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8)) ?: return null
+        if (!isOfficialGitHubReleaseUrl(release.url)) return null
+        return release
     }
 
-    private fun resolveGitHubMirrors(
+    private suspend fun resolveGitHubMirrors(
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
         nativeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean? = { pk, msg, sig ->
@@ -941,45 +1379,84 @@ object VelaUpdateChecker {
         },
         publicKeyUtf8: String = pinnedManifestPublicKey
     ): List<String> {
+        val useCache = fetcher === defaultHttpBytesFetcher
+        val now = System.currentTimeMillis()
+        if (useCache) {
+            val cached = cachedMirrors
+            if (cached != null && now - cachedMirrorsAtMs < MIRROR_CACHE_TTL_MS) {
+                return cached
+            }
+        }
         val pinnedKey = publicKeyUtf8.trim()
         if (pinnedKey.isNotEmpty()) {
-            for (base in UPDATE_FEED_CDN_BASES) {
-                val data = runCatching {
-                    fetcher.getBytes(
-                        url = "${base}mirrors.json",
-                        userAgent = userAgent,
-                        accept = "application/json",
-                        allowNotFoundAsNull = true,
-                        maxBytes = MAX_MIRRORS_BYTES,
-                        urlValidator = ::isAllowedCdnFeedUrl
-                    )
-                }.getOrNull() ?: continue
-                val sig = runCatching {
-                    fetcher.getBytes(
-                        url = "${base}mirrors.json.sig",
-                        userAgent = userAgent,
-                        accept = "text/plain",
-                        allowNotFoundAsNull = true,
-                        maxBytes = MAX_SIG_BYTES,
-                        urlValidator = ::isAllowedCdnFeedUrl
-                    )
-                }.getOrNull() ?: continue
-                val sigResult = verifyReleaseManifestSignature(
-                    manifestBytes = data,
-                    signatureUtf8 = String(sig, Charsets.UTF_8),
-                    publicKeyUtf8 = pinnedKey,
-                    nativeVerifier = nativeVerifier
-                )
-                if (isManifestSignatureAccepted(sigResult, pinnedKey)) {
-                    val parsed = parseMirrorsManifest(String(data, Charsets.UTF_8))
-                    if (!parsed.isNullOrEmpty()) return parsed
+            val fetched = runCatching {
+                val mirrorTasks = buildList<suspend ((HttpURLConnection) -> Unit) -> List<String>?> {
+                    for (base in UPDATE_FEED_CDN_BASES) {
+                        add { onConn ->
+                            val data = runCatching {
+                                fetchBytes(
+                                    fetcher = fetcher,
+                                    url = "${base}mirrors.json",
+                                    userAgent = userAgent,
+                                    accept = "application/json",
+                                    allowNotFoundAsNull = true,
+                                    maxBytes = MAX_MIRRORS_BYTES,
+                                    connectTimeoutMs = CDN_CONNECT_TIMEOUT_MS,
+                                    readTimeoutMs = CDN_READ_TIMEOUT_MS,
+                                    onConnectionOpened = onConn,
+                                    urlValidator = ::isAllowedCdnFeedUrl
+                                )
+                            }.getOrNull()
+                            val sig = if (data != null) {
+                                runCatching {
+                                    fetchBytes(
+                                        fetcher = fetcher,
+                                        url = "${base}mirrors.json.sig",
+                                        userAgent = userAgent,
+                                        accept = "text/plain",
+                                        allowNotFoundAsNull = true,
+                                        maxBytes = MAX_SIG_BYTES,
+                                        connectTimeoutMs = CDN_CONNECT_TIMEOUT_MS,
+                                        readTimeoutMs = CDN_READ_TIMEOUT_MS,
+                                        onConnectionOpened = onConn,
+                                        urlValidator = ::isAllowedCdnFeedUrl
+                                    )
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            if (data != null && sig != null) {
+                                val sigResult = verifyReleaseManifestSignature(
+                                    manifestBytes = data,
+                                    signatureUtf8 = String(sig, Charsets.UTF_8),
+                                    publicKeyUtf8 = pinnedKey,
+                                    nativeVerifier = nativeVerifier
+                                )
+                                if (isManifestSignatureAccepted(sigResult, pinnedKey)) {
+                                    parseMirrorsManifest(String(data, Charsets.UTF_8))
+                                } else {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                        }
+                    }
                 }
+                raceFirstVerified(mirrorTasks)
+            }.getOrNull()
+            if (!fetched.isNullOrEmpty()) {
+                if (useCache) {
+                    cachedMirrors = fetched
+                    cachedMirrorsAtMs = now
+                }
+                return fetched
             }
         }
         return DEFAULT_GITHUB_MIRROR_PREFIXES
     }
 
-    private fun fetchSignedMirrorRelease(
+    private suspend fun fetchSignedMirrorRelease(
         channel: VelaUpdateChannel,
         userAgent: String,
         fetcher: UpdateHttpBytesFetcher = defaultHttpBytesFetcher,
@@ -992,55 +1469,250 @@ object VelaUpdateChecker {
         if (pinnedKey.isEmpty()) return null
         val targetManifestUrl = mirrorManifestUrlForChannel(channel)
         val mirrors = resolveGitHubMirrors(userAgent, fetcher, nativeVerifier, pinnedKey)
-        for (prefix in mirrors) {
-            val mirroredManifest = applyGitHubMirrorPrefix(prefix, targetManifestUrl) ?: continue
-            val mirroredSig = applyGitHubMirrorPrefix(prefix, "$targetManifestUrl.sig") ?: continue
-            val mirrorHost = runCatching { URI(prefix).host?.lowercase() }.getOrNull() ?: continue
-            val validator: (String) -> Boolean = { isAllowedMirrorFeedUrl(it, mirrorHost) }
+        return runCatching {
+            val tasks = buildList<suspend ((HttpURLConnection) -> Unit) -> VelaAndroidRelease?> {
+                for (prefix in mirrors.take(4)) {
+                    val mirroredManifest = applyGitHubMirrorPrefix(prefix, targetManifestUrl) ?: continue
+                    val mirroredSig = applyGitHubMirrorPrefix(prefix, "$targetManifestUrl.sig") ?: continue
+                    val mirrorHost = runCatching { URI(prefix).host?.lowercase() }.getOrNull() ?: continue
+                    val validator: (String) -> Boolean = { isAllowedMirrorFeedUrl(it, mirrorHost) }
+                    add { onConn ->
+                        val manifestBytes = runCatching {
+                            fetchBytes(
+                                fetcher = fetcher,
+                                url = mirroredManifest,
+                                userAgent = userAgent,
+                                accept = "application/json",
+                                allowNotFoundAsNull = true,
+                                maxBytes = MAX_MANIFEST_BYTES,
+                                connectTimeoutMs = CDN_CONNECT_TIMEOUT_MS,
+                                readTimeoutMs = CDN_READ_TIMEOUT_MS,
+                                onConnectionOpened = onConn,
+                                urlValidator = validator
+                            )
+                        }.getOrNull()
+                        val sigBytes = if (manifestBytes != null) {
+                            runCatching {
+                                fetchBytes(
+                                    fetcher = fetcher,
+                                    url = mirroredSig,
+                                    userAgent = userAgent,
+                                    accept = "text/plain",
+                                    allowNotFoundAsNull = true,
+                                    maxBytes = MAX_SIG_BYTES,
+                                    connectTimeoutMs = CDN_CONNECT_TIMEOUT_MS,
+                                    readTimeoutMs = CDN_READ_TIMEOUT_MS,
+                                    onConnectionOpened = onConn,
+                                    urlValidator = validator
+                                )
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        if (manifestBytes != null && sigBytes != null) {
+                            val sigResult = verifyReleaseManifestSignature(
+                                manifestBytes = manifestBytes,
+                                signatureUtf8 = String(sigBytes, Charsets.UTF_8),
+                                publicKeyUtf8 = pinnedKey,
+                                nativeVerifier = nativeVerifier
+                            )
+                            val release = if (isManifestSignatureAccepted(sigResult, pinnedKey)) {
+                                parseReleaseManifest(String(manifestBytes, Charsets.UTF_8))
+                            } else {
+                                null
+                            }
+                            if (release != null && isOfficialGitHubReleaseUrl(release.url)) release else null
+                        } else {
+                            null
+                        }
+                    }
+                }
+            }
+            raceFirstVerified(tasks)
+        }.getOrNull()
+    }
 
-            val manifestBytes = runCatching {
-                fetcher.getBytes(
-                    url = mirroredManifest,
-                    userAgent = userAgent,
-                    accept = "application/json",
-                    allowNotFoundAsNull = true,
-                    maxBytes = MAX_MANIFEST_BYTES,
-                    urlValidator = validator
+    internal fun buildDownloadCandidates(
+        releaseUrl: String,
+        mirrors: List<String>,
+        preferMirrors: Boolean,
+        lastFastestMirror: String? = lastFastestMirrorPrefix,
+        excludeSourceIds: Set<String> = emptySet()
+    ): List<DownloadCandidate> {
+        val direct = DownloadCandidate(
+            id = "direct",
+            label = "GitHub 直连",
+            url = releaseUrl,
+            isDirect = true,
+            mirrorPrefix = null,
+            urlValidator = ::isAllowedDownloadUrl
+        )
+        val mirrorCandidates = if (isOfficialGitHubReleaseUrl(releaseUrl)) {
+            mirrors.mapNotNull { prefix ->
+                val mirrorUrl = applyGitHubMirrorPrefix(prefix, releaseUrl) ?: return@mapNotNull null
+                val mirrorHost = runCatching { URI(prefix).host?.lowercase() }.getOrNull() ?: return@mapNotNull null
+                DownloadCandidate(
+                    id = prefix,
+                    label = mirrorHost,
+                    url = mirrorUrl,
+                    isDirect = false,
+                    mirrorPrefix = prefix,
+                    urlValidator = { isAllowedMirrorUrl(it, mirrorHost) }
                 )
-            }.getOrNull() ?: continue
-            val sigBytes = runCatching {
-                fetcher.getBytes(
-                    url = mirroredSig,
-                    userAgent = userAgent,
-                    accept = "text/plain",
-                    allowNotFoundAsNull = true,
-                    maxBytes = MAX_SIG_BYTES,
-                    urlValidator = validator
-                )
-            }.getOrNull() ?: continue
-
-            val sigResult = verifyReleaseManifestSignature(
-                manifestBytes = manifestBytes,
-                signatureUtf8 = String(sigBytes, Charsets.UTF_8),
-                publicKeyUtf8 = pinnedKey,
-                nativeVerifier = nativeVerifier
-            )
-            if (!isManifestSignatureAccepted(sigResult, pinnedKey)) continue
-            val release = parseReleaseManifest(String(manifestBytes, Charsets.UTF_8)) ?: continue
-            if (!isOfficialGitHubReleaseUrl(release.url)) continue
-            return release
+            }
+        } else {
+            emptyList()
         }
-        return null
+
+        val orderedMirrors = if (lastFastestMirror != null) {
+            val preferred = mirrorCandidates.filter { it.mirrorPrefix == lastFastestMirror }
+            val rest = mirrorCandidates.filter { it.mirrorPrefix != lastFastestMirror }
+            preferred + rest
+        } else {
+            mirrorCandidates
+        }
+
+        val combined = if (preferMirrors && orderedMirrors.isNotEmpty()) {
+            orderedMirrors + direct
+        } else {
+            listOf(direct) + orderedMirrors
+        }
+
+        val filtered = combined.filterNot { it.id in excludeSourceIds }
+        return filtered.ifEmpty { combined }
+    }
+
+    internal fun rankCandidatesWithProbeScores(
+        candidates: List<DownloadCandidate>,
+        scores: Map<String, ProbeScore>,
+        failedProbeIds: Set<String>
+    ): List<DownloadCandidate> {
+        if (scores.isEmpty() && failedProbeIds.isEmpty()) return candidates
+        val passed = candidates
+            .filter { it.id in scores }
+            .sortedByDescending { scores[it.id]!!.bytesPerSecond }
+        val unprobed = candidates.filter { it.id !in scores && it.id !in failedProbeIds }
+        val failed = candidates.filter { it.id in failedProbeIds && it.id !in scores }
+        return passed + unprobed + failed
+    }
+
+    private fun probeSingleCandidate(
+        candidate: DownloadCandidate,
+        userAgent: String,
+        onConnectionOpened: (HttpURLConnection) -> Unit
+    ): ProbeScore? {
+        val startedMs = System.nanoTime() / 1_000_000L
+        val conn = openPinnedHttpsConnection(
+            initialUrl = candidate.url,
+            userAgent = userAgent,
+            accept = null,
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = PROBE_READ_TIMEOUT_MS,
+            extraHeaders = mapOf(
+                "Range" to "bytes=0-${PROBE_RANGE_BYTES - 1}",
+                "Accept-Encoding" to "identity"
+            ),
+            onConnectionOpened = onConnectionOpened,
+            urlValidator = candidate.urlValidator
+        )
+        return try {
+            val code = conn.responseCode
+            if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
+                return null
+            }
+            var received = 0L
+            conn.inputStream.use { input ->
+                val buf = ByteArray(8 * 1024)
+                while (received < PROBE_RANGE_BYTES) {
+                    val toRead = minOf(buf.size.toLong(), PROBE_RANGE_BYTES - received).toInt()
+                    val n = input.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    received += n
+                }
+            }
+            if (received <= 0L) return null
+            val elapsedMs = ((System.nanoTime() / 1_000_000L) - startedMs).coerceAtLeast(1L)
+            val rate = (received * 1000L) / elapsedMs
+            ProbeScore(candidate.id, rate, elapsedMs)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun rankCandidatesByLiveProbe(
+        candidates: List<DownloadCandidate>,
+        userAgent: String
+    ): List<DownloadCandidate> {
+        if (candidates.size <= 1) return candidates
+        val toProbe = candidates.take(4)
+        val scores = java.util.concurrent.ConcurrentHashMap<String, ProbeScore>()
+        val failedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val firstWinnerReady = CompletableDeferred<Unit>()
+        val activeConns = CopyOnWriteArrayList<HttpURLConnection>()
+
+        kotlinx.coroutines.coroutineScope {
+            val probeJobs = toProbe.map { candidate ->
+                launch(Dispatchers.IO) {
+                    val localConns = CopyOnWriteArrayList<HttpURLConnection>()
+                    try {
+                        val score = probeSingleCandidate(candidate, userAgent) { conn ->
+                            localConns.add(conn)
+                            activeConns.add(conn)
+                        }
+                        if (score != null) {
+                            scores[candidate.id] = score
+                            firstWinnerReady.complete(Unit)
+                        } else {
+                            failedIds.add(candidate.id)
+                        }
+                    } catch (ce: CancellationException) {
+                        localConns.forEach { runCatching { it.disconnect() } }
+                        throw ce
+                    } catch (_: Throwable) {
+                        failedIds.add(candidate.id)
+                    } finally {
+                        localConns.forEach { activeConns.remove(it) }
+                    }
+                }
+            }
+
+            try {
+                // Wait up to PROBE_OVERALL_TIMEOUT_MS for the first mirror to deliver 64 KB;
+                // once one succeeds, wait a short 900ms grace window to compare peer fast mirrors.
+                val gotOne = withTimeoutOrNull(PROBE_OVERALL_TIMEOUT_MS) {
+                    firstWinnerReady.await()
+                    true
+                } == true
+                if (gotOne) {
+                    withTimeoutOrNull(PROBE_COLLECT_GRACE_MS) {
+                        probeJobs.forEach { it.join() }
+                    }
+                }
+            } finally {
+                probeJobs.forEach { it.cancel() }
+                activeConns.forEach { runCatching { it.disconnect() } }
+            }
+        }
+        val ranked = rankCandidatesWithProbeScores(candidates, scores, failedIds)
+        val top = ranked.firstOrNull()
+        val topScore = top?.let { scores[it.id] }
+        VelaDiagnosticLog.i(
+            "Update",
+            "mirrorProbe probed=${toProbe.size} passed=${scores.size} failed=${failedIds.size} top=${top?.label ?: "none"} rate=${topScore?.let { formatTransferSpeed(it.bytesPerSecond) } ?: "n/a"}"
+        )
+        return ranked
     }
 
     /**
-     * Streams the APK into `cacheDir/updates/vela-<version>.apk` with Direct -> Signed Mirror
-     * fallback while verifying allowed hosts on every redirect hop and computing streaming SHA-256.
-     * Deletes any tampered/corrupt file immediately and automatically fails over across mirrors.
+     * Streams the APK into `cacheDir/updates/vela-<version>.apk` with CN-aware live mirror probing,
+     * throughput/stall watchdog failover, strict per-hop host pinning, and streaming SHA-256 verification.
+     * Deletes any tampered/corrupt file immediately and automatically fails over across candidates.
      */
     suspend fun downloadAndVerifyApk(
         context: Context,
         release: VelaAndroidRelease,
+        excludeSources: Set<String> = emptySet(),
+        onProgressDetail: ((VelaDownloadProgress) -> Unit)? = null,
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.IO) {
         if (!isAllowedDownloadUrl(release.url)) {
@@ -1063,61 +1735,133 @@ object VelaUpdateChecker {
         val partFile = File(updatesDir, "vela-$safeVersion.apk.part")
         val ua = "Vela-Android/${release.version}"
 
-        // Attempt 1: Direct GitHub Releases download.
-        try {
-            return@withContext streamAndVerifyApkAttempt(
-                downloadUrl = release.url,
-                userAgent = ua,
-                urlValidator = ::isAllowedDownloadUrl,
-                expectedHash = expectedHash,
-                partFile = partFile,
-                targetFile = targetFile,
-                onProgress = onProgress
-            )
-        } catch (directErr: Throwable) {
-            if (directErr is SecurityException) throw directErr
-            if (!isOfficialGitHubReleaseUrl(release.url)) throw directErr
-
-            // Attempt 2: Domestic mirror fallback (strict SHA-256 failover on tampered mirror).
-            val mirrors = resolveGitHubMirrors(ua)
-            var lastErr: Throwable = directErr
-            for (prefix in mirrors) {
-                val mirrorUrl = applyGitHubMirrorPrefix(prefix, release.url) ?: continue
-                val mirrorHost = runCatching { URI(prefix).host?.lowercase() }.getOrNull() ?: continue
-                try {
-                    return@withContext streamAndVerifyApkAttempt(
-                        downloadUrl = mirrorUrl,
-                        userAgent = ua,
-                        urlValidator = { isAllowedMirrorUrl(it, mirrorHost) },
-                        expectedHash = expectedHash,
-                        partFile = partFile,
-                        targetFile = targetFile,
-                        onProgress = onProgress
-                    )
-                } catch (mirrorErr: Throwable) {
-                    lastErr = mirrorErr
-                }
-            }
-            throw lastErr
+        val preferMirrors = isChinaNetworkHint() || lastDirectCheckSucceeded == false
+        val mirrors = if (isOfficialGitHubReleaseUrl(release.url)) {
+            resolveGitHubMirrors(ua)
+        } else {
+            emptyList()
         }
+        val initialCandidates = buildDownloadCandidates(
+            releaseUrl = release.url,
+            mirrors = mirrors,
+            preferMirrors = preferMirrors,
+            excludeSourceIds = excludeSources
+        )
+        val orderedCandidates = if (preferMirrors && initialCandidates.size > 1) {
+            onProgress(-1f)
+            onProgressDetail?.invoke(
+                VelaDownloadProgress(
+                    fraction = -1f,
+                    downloadedBytes = 0L,
+                    totalBytes = -1L,
+                    bytesPerSecond = 0L,
+                    sourceId = "",
+                    sourceLabel = ""
+                )
+            )
+            rankCandidatesByLiveProbe(initialCandidates, ua)
+        } else {
+            initialCandidates
+        }
+
+        var lastErr: Throwable? = null
+        for ((index, candidate) in orderedCandidates.withIndex()) {
+            val hasMoreCandidates = index < orderedCandidates.lastIndex
+            try {
+                val downloadedFile = streamAndVerifyApkAttempt(
+                    downloadUrl = candidate.url,
+                    userAgent = ua,
+                    urlValidator = candidate.urlValidator,
+                    expectedHash = expectedHash,
+                    partFile = partFile,
+                    targetFile = targetFile,
+                    sourceId = candidate.id,
+                    sourceLabel = candidate.label,
+                    enforceMinThroughput = hasMoreCandidates,
+                    onProgressDetail = onProgressDetail,
+                    onProgress = onProgress
+                )
+                lastDirectCheckSucceeded = candidate.isDirect
+                if (candidate.mirrorPrefix != null) {
+                    lastFastestMirrorPrefix = candidate.mirrorPrefix
+                }
+                VelaDiagnosticLog.i(
+                    "Update",
+                    "download complete version=${release.version} source=${candidate.label} bytes=${downloadedFile.length()}"
+                )
+                return@withContext downloadedFile
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (sec: SecurityException) {
+                VelaDiagnosticLog.w(
+                    "Update",
+                    "download security failover source=${candidate.label} isDirect=${candidate.isDirect} err=${sec.message}"
+                )
+                if (candidate.isDirect) throw sec
+                // Tampered/corrupt mirror: delete partial file and fail over to next candidate.
+                lastErr = sec
+            } catch (t: Throwable) {
+                VelaDiagnosticLog.w(
+                    "Update",
+                    "download failover source=${candidate.label} hasMore=$hasMoreCandidates err=${t.javaClass.simpleName}: ${t.message}"
+                )
+                lastErr = t
+            }
+        }
+        throw lastErr ?: IOException("所有更新下载源均不可用，请稍后重试")
     }
 
-    private fun streamAndVerifyApkAttempt(
+    internal suspend fun streamAndVerifyApkAttempt(
         downloadUrl: String,
         userAgent: String,
         urlValidator: (String) -> Boolean,
         expectedHash: String,
         partFile: File,
         targetFile: File,
+        sourceId: String = "direct",
+        sourceLabel: String = "GitHub 直连",
+        enforceMinThroughput: Boolean = false,
+        minThroughputBytesPerSec: Long = MIN_DOWNLOAD_BYTES_PER_SEC,
+        warmupMs: Long = SPEED_WARMUP_MS,
+        stallTimeoutMs: Long = STALL_TIMEOUT_MS,
+        connectTimeoutMs: Int = DOWNLOAD_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DOWNLOAD_READ_TIMEOUT_MS,
+        onProgressDetail: ((VelaDownloadProgress) -> Unit)? = null,
         onProgress: (Float) -> Unit
     ): File {
         if (partFile.exists()) partFile.delete()
-        val conn = openPinnedHttpsConnection(
-            initialUrl = downloadUrl,
-            userAgent = userAgent,
-            accept = null,
-            urlValidator = urlValidator
+        onProgress(-1f)
+        onProgressDetail?.invoke(
+            VelaDownloadProgress(
+                fraction = -1f,
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                bytesPerSecond = 0L,
+                sourceId = sourceId,
+                sourceLabel = sourceLabel
+            )
         )
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { activeConn.get()?.disconnect() }
+            }
+        }
+        val conn = try {
+            openPinnedHttpsConnection(
+                initialUrl = downloadUrl,
+                userAgent = userAgent,
+                accept = null,
+                connectTimeoutMs = connectTimeoutMs,
+                readTimeoutMs = readTimeoutMs,
+                onConnectionOpened = { activeConn.set(it) },
+                urlValidator = urlValidator
+            )
+        } catch (t: Throwable) {
+            cancelHandle?.dispose()
+            throw t
+        }
         return try {
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -1126,20 +1870,51 @@ object VelaUpdateChecker {
             val totalBytes = conn.contentLengthLong
             val digest = MessageDigest.getInstance("SHA-256")
             var downloaded = 0L
+            val startedMs = System.nanoTime() / 1_000_000L
+            val watchdog = DownloadSpeedWatchdog(
+                startedAtMs = startedMs,
+                minThroughputBytesPerSec = minThroughputBytesPerSec,
+                warmupMs = warmupMs,
+                stallTimeoutMs = stallTimeoutMs,
+                enforceMinThroughput = enforceMinThroughput
+            )
+            var lastReportMs = 0L
 
             conn.inputStream.use { input ->
                 FileOutputStream(partFile).use { output ->
                     val buf = ByteArray(16 * 1024)
                     while (true) {
+                        if (!currentCoroutineContext().isActive) {
+                            throw CancellationException("Download cancelled")
+                        }
                         val read = input.read(buf)
                         if (read <= 0) break
                         output.write(buf, 0, read)
                         digest.update(buf, 0, read)
                         downloaded += read
-                        if (totalBytes > 0L) {
-                            onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
-                        } else {
-                            onProgress(-1f)
+                        val nowMs = System.nanoTime() / 1_000_000L
+                        val slowReason = watchdog.onChunk(nowMs, read)
+                        if (slowReason != null) {
+                            throw SlowDownloadException("$sourceLabel $slowReason，自动切换更快的源")
+                        }
+                        if (nowMs - lastReportMs >= 200L || (totalBytes > 0L && downloaded >= totalBytes)) {
+                            lastReportMs = nowMs
+                            val frac = if (totalBytes > 0L) {
+                                (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                -1f
+                            }
+                            onProgress(frac)
+                            onProgressDetail?.invoke(
+                                VelaDownloadProgress(
+                                    fraction = frac,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = totalBytes,
+                                    bytesPerSecond = watchdog.currentBytesPerSecond(nowMs),
+                                    sourceId = sourceId,
+                                    sourceLabel = sourceLabel
+                                )
+                            )
                         }
                     }
                     output.flush()
@@ -1160,12 +1935,23 @@ object VelaUpdateChecker {
                 partFile.delete()
             }
             onProgress(1f)
+            onProgressDetail?.invoke(
+                VelaDownloadProgress(
+                    fraction = 1f,
+                    downloadedBytes = downloaded,
+                    totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                    bytesPerSecond = watchdog.currentBytesPerSecond(System.nanoTime() / 1_000_000L),
+                    sourceId = sourceId,
+                    sourceLabel = sourceLabel
+                )
+            )
             targetFile
         } catch (t: Throwable) {
             partFile.delete()
             targetFile.delete()
             throw t
         } finally {
+            cancelHandle?.dispose()
             conn.disconnect()
         }
     }
@@ -1200,6 +1986,10 @@ object VelaUpdateChecker {
         initialUrl: String,
         userAgent: String,
         accept: String?,
+        connectTimeoutMs: Int = DOWNLOAD_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DOWNLOAD_READ_TIMEOUT_MS,
+        extraHeaders: Map<String, String> = emptyMap(),
+        onConnectionOpened: ((HttpURLConnection) -> Unit)? = null,
         urlValidator: (String) -> Boolean
     ): HttpURLConnection {
         var currentUrl = initialUrl
@@ -1210,13 +2000,17 @@ object VelaUpdateChecker {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", userAgent)
                 if (accept != null) {
                     setRequestProperty("Accept", accept)
                 }
+                for ((k, v) in extraHeaders) {
+                    setRequestProperty(k, v)
+                }
             }
+            onConnectionOpened?.invoke(conn)
             val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                 code == HttpURLConnection.HTTP_MOVED_TEMP ||
@@ -1245,12 +2039,18 @@ object VelaUpdateChecker {
         accept: String,
         allowNotFoundAsNull: Boolean,
         maxBytes: Int,
+        connectTimeoutMs: Int = DIRECT_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DIRECT_READ_TIMEOUT_MS,
+        onConnectionOpened: ((HttpURLConnection) -> Unit)? = null,
         urlValidator: (String) -> Boolean
     ): ByteArray? {
         val conn = openPinnedHttpsConnection(
             initialUrl = url,
             userAgent = userAgent,
             accept = accept,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
+            onConnectionOpened = onConnectionOpened,
             urlValidator = urlValidator
         )
         return try {

@@ -8,6 +8,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod config;
 pub mod cursor;
+pub mod diag_log;
 pub mod display;
 pub mod input;
 pub mod keymap;

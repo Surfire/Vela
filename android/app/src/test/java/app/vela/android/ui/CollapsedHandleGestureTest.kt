@@ -317,6 +317,121 @@ class CollapsedHandleGestureTest {
     }
 
     @Test
+    fun quickSwitcherExpandsWarmStandbyV06HostDisplaysWhenActiveHostIsLegacyOrV06() {
+        val macDisplays = listOf(
+            HostDisplayOption("virtual", "虚拟副屏", 1260, 2800, 3, isPrimary = false, isVirtual = true),
+            HostDisplayOption("primary", "Built-in Display", 3024, 1964, 2, isPrimary = true, isVirtual = false),
+            HostDisplayOption("physical:2", "Studio Display", 5120, 2880, 2, isPrimary = false, isVirtual = false)
+        )
+        val winDisplays = listOf(
+            HostDisplayOption("primary", "主屏", 2560, 1440, 1, isPrimary = true, isVirtual = false),
+            HostDisplayOption("virtual", "虚拟副屏", 1280, 720, 1, isPrimary = false, isVirtual = true)
+        )
+
+        // Case 1: Active host is legacy v0.5 Windows; Mac is WARM_STANDBY v0.6 with 3 displays.
+        // All 3 Mac displays MUST stay directly selectable in 1 step (never collapsed to 1 HostItem!).
+        val winV05ActiveState = SessionUiState(
+            activeHostId = "win-1",
+            hostName = "Windows PC",
+            hostOs = "windows",
+            isConnected = true,
+            hostSupportsDisplaySwitch = false,
+            hostDisplays = emptyList(),
+            connectedHosts = listOf(
+                SessionHostSummary(
+                    hostId = "win-1",
+                    hostName = "Windows PC",
+                    hostOs = "windows",
+                    status = HostSlotStatus.ACTIVE,
+                    isActive = true,
+                    supportsV06Controls = false
+                ),
+                SessionHostSummary(
+                    hostId = "mac-1",
+                    hostName = "MacBook Pro",
+                    hostOs = "macos",
+                    status = HostSlotStatus.WARM_STANDBY,
+                    isActive = false,
+                    activeDisplayId = "primary",
+                    supportsV06Controls = true,
+                    displays = macDisplays
+                ),
+                SessionHostSummary(
+                    hostId = "mac-2",
+                    hostName = "Mac Studio",
+                    hostOs = "macos",
+                    status = HostSlotStatus.SAVED,
+                    isActive = false
+                )
+            )
+        )
+        val itemsWinV05 = buildQuickSwitcherItems(winV05ActiveState)
+        assertEquals(5, itemsWinV05.size)
+        assertTrue(itemsWinV05[0] is QuickSwitcherItem.HostItem && itemsWinV05[0].isActive)
+        assertEquals("host:win-1", itemsWinV05[0].previewKey)
+        assertEquals(0, activeQuickSwitcherIndex(itemsWinV05))
+        assertFalse(itemsWinV05.any { it is QuickSwitcherItem.HostItem && it.hostId == "mac-1" })
+
+        val macCards = itemsWinV05.subList(1, 4).map { it as QuickSwitcherItem.DisplayItem }
+        assertEquals(listOf("virtual", "primary", "physical:2"), macCards.map { it.displayId })
+        assertTrue(macCards.all { it.hostId == "mac-1" && it.showHostPrefix && !it.isActive })
+        assertTrue(macCards.all { it.osShortTag == "Mac" && it.hostStatus == HostSlotStatus.WARM_STANDBY })
+        assertEquals("MacBook Pro · 虚拟副屏", macCards[0].title)
+        assertTrue(macCards[0].subtitle.startsWith("待机秒切"))
+        assertTrue(itemsWinV05[4] is QuickSwitcherItem.HostItem && itemsWinV05[4].previewKey == "host:mac-2")
+
+        // Case 2: Both Windows and Mac are v0.6 -> all 5 screens expanded, zero duplicate HostItems
+        val dualV06State = winV05ActiveState.copy(
+            hostSupportsDisplaySwitch = true,
+            activeDisplayId = "primary",
+            hostDisplays = winDisplays,
+            connectedHosts = listOf(
+                SessionHostSummary(
+                    hostId = "win-1",
+                    hostName = "Windows PC",
+                    hostOs = "windows",
+                    status = HostSlotStatus.ACTIVE,
+                    isActive = true,
+                    activeDisplayId = "primary",
+                    supportsV06Controls = true,
+                    displays = winDisplays
+                ),
+                SessionHostSummary(
+                    hostId = "mac-1",
+                    hostName = "MacBook Pro",
+                    hostOs = "macos",
+                    status = HostSlotStatus.WARM_STANDBY,
+                    isActive = false,
+                    activeDisplayId = "virtual",
+                    supportsV06Controls = true,
+                    displays = macDisplays
+                )
+            )
+        )
+        val itemsDual = buildQuickSwitcherItems(dualV06State)
+        assertEquals(5, itemsDual.size)
+        assertTrue(itemsDual.all { it is QuickSwitcherItem.DisplayItem })
+        val firstWin = itemsDual[0] as QuickSwitcherItem.DisplayItem
+        assertEquals("win-1", firstWin.hostId)
+        assertEquals("primary", firstWin.displayId)
+        assertEquals("Win", firstWin.osShortTag)
+        assertTrue(firstWin.isActive)
+        assertEquals(0, activeQuickSwitcherIndex(itemsDual))
+
+        // Case 3: Disconnected host must NOT expose stale displays
+        val disconnectedStandbyState = winV05ActiveState.copy(
+            connectedHosts = listOf(
+                winV05ActiveState.connectedHosts[0],
+                winV05ActiveState.connectedHosts[1].copy(status = HostSlotStatus.DISCONNECTED)
+            )
+        )
+        val itemsDisconnected = buildQuickSwitcherItems(disconnectedStandbyState)
+        assertEquals(2, itemsDisconnected.size)
+        assertTrue(itemsDisconnected[1] is QuickSwitcherItem.HostItem)
+        assertEquals("host:mac-1", itemsDisconnected[1].previewKey)
+    }
+
+    @Test
     fun expandedDockSupportsSwipeUpQuickSwitcherHorizontalSpaceSwipeAndUnblockedButtonTaps() {
         val sm = ExpandedDockGestureStateMachine(thresholds)
         val portraitStep = thresholds.scrubStepPx(isLandscape = false)

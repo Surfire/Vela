@@ -1865,4 +1865,613 @@ final class VelaDesktopClientTests: XCTestCase {
         try await Task.sleep(nanoseconds: 40_000_000)
         XCTAssertEqual(nilStillCount, 1, "Subsequent live frames must NOT redundantly dispatch onStillImageReady(nil)")
     }
+
+    func testViewerSessionPoolAtomicConnectPongHelloAckGateAndRekeyEpochIsolation() {
+        let pool = VelaViewerSessionPool()
+        let tempHost = VelaSavedHost(
+            id: "temp-slot",
+            name: "Studio Mac",
+            hostOs: "macos",
+            lanIp: "192.168.1.50",
+            preferredRefreshHz: 0, // Auto refresh triggers the former Pong re-entrancy path
+            audioEnabled: true
+        )
+        let open1 = pool.openSlot(for: tempHost)
+        XCTAssertFalse(open1.atCapacity)
+        XCTAssertGreaterThan(open1.connectionEpoch, 0)
+        XCTAssertTrue(pool.isEpochActive(open1.connectionEpoch))
+        XCTAssertFalse(pool.isEpochActiveAndConnected(open1.connectionEpoch))
+
+        // 1. Atomic transport connect + Pong + HelloAck MUST complete without NSLock deadlock
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let transport = pool.markSlotTransportConnected(
+                epoch: open1.connectionEpoch,
+                remote: "192.168.1.50:47890",
+                fingerprint: "ABCDEF01",
+                isLikelyWanRoute: false
+            )
+            XCTAssertNotNil(transport)
+            XCTAssertTrue(transport?.isActive == true)
+
+            // Before HelloAck, slot MUST NOT report isConnected = true or enable audio/cursor gate
+            let preAck = pool.slot(for: "temp-slot")
+            XCTAssertEqual(preAck?.isTransportConnected, true)
+            XCTAssertEqual(preAck?.isConnected, false)
+            XCTAssertEqual(preAck?.isConnecting, true)
+            XCTAssertFalse(pool.isEpochActiveAndConnected(open1.connectionEpoch))
+
+            // HelloAck promotes slot to connected atomically
+            let ack = pool.markSlotHelloAcked(
+                epoch: open1.connectionEpoch,
+                hostName: "Mac Studio",
+                displayWidth: 2560,
+                displayHeight: 1440,
+                scale: 2,
+                codecLabel: "HEVC",
+                screenMaxHz: 120
+            )
+            XCTAssertNotNil(ack)
+            XCTAssertTrue(ack?.isActive == true)
+            XCTAssertEqual(ack?.slot.isConnected, true)
+            XCTAssertEqual(ack?.slot.isConnecting, false)
+            XCTAssertEqual(ack?.slot.isStandby, false)
+            XCTAssertEqual(ack?.slot.statusText, "已连接 · 192.168.1.50:47890")
+            XCTAssertEqual(ack?.targetRefreshHz, 120)
+            XCTAssertTrue(ack?.commands.isEmpty == true)
+            XCTAssertTrue(pool.isEpochActiveAndConnected(open1.connectionEpoch))
+
+            // Rekeying temp-slot -> persisted-id MUST keep epoch routing alive!
+            let persisted = VelaSavedHost(
+                id: "persisted-studio",
+                name: "Mac Studio",
+                hostOs: "macos",
+                lanIp: "192.168.1.50",
+                fingerprint: "abcdef01",
+                preferredRefreshHz: 0,
+                audioEnabled: true
+            )
+            let recon = pool.reconcilePersistedHost(slotId: "temp-slot", savedHost: persisted)
+            XCTAssertEqual(recon.finalSlotId, "persisted-studio")
+            XCTAssertNil(recon.duplicateSlotIdToClose)
+            XCTAssertEqual(pool.slotId(forEpoch: open1.connectionEpoch), "persisted-studio")
+            XCTAssertTrue(pool.isEpochActive(open1.connectionEpoch))
+            XCTAssertTrue(pool.isEpochActiveAndConnected(open1.connectionEpoch))
+
+            // Auto-refresh Pong MUST NOT deadlock and MUST resolve the rekeyed slot ID!
+            let pong = pool.recordPong(
+                epoch: open1.connectionEpoch,
+                measuredRttMs: 42,
+                bitrateKbps: 18_500,
+                screenMaxHz: 120
+            )
+            XCTAssertNotNil(pong)
+            XCTAssertEqual(pong?.slotId, "persisted-studio")
+            XCTAssertEqual(pong?.isActive, true)
+            XCTAssertEqual(pong?.measuredRttMs, 42)
+            XCTAssertEqual(pong?.desiredRefreshHzUpdate, 60)
+
+            finished.signal()
+        }
+        XCTAssertEqual(finished.wait(timeout: .now() + 2.0), .success, "Pool transitions deadlocked!")
+
+        // 2. Background standby slot completing HelloAck while user switched back to host 1
+        let host2 = VelaSavedHost(id: "win-2", name: "Workstation", hostOs: "windows", lanIp: "192.168.1.60")
+        let open2 = pool.openSlot(for: host2)
+        XCTAssertTrue(pool.isEpochActive(open2.connectionEpoch))
+        XCTAssertFalse(pool.isEpochActive(open1.connectionEpoch))
+
+        // Switch back to host 1 BEFORE host 2 finishes HelloAck
+        let swBack = pool.switchToSlot("persisted-studio")
+        XCTAssertTrue(swBack.switched)
+        XCTAssertTrue(pool.isEpochActiveAndConnected(open1.connectionEpoch))
+        XCTAssertFalse(pool.isEpochActive(open2.connectionEpoch))
+
+        // Host 2 finishes transport + HelloAck in background -> stays standby + returns mute command
+        let t2 = pool.markSlotTransportConnected(
+            epoch: open2.connectionEpoch,
+            remote: "192.168.1.60:47890",
+            fingerprint: "11223344",
+            isLikelyWanRoute: false
+        )
+        XCTAssertEqual(t2?.isActive, false)
+        let ack2 = pool.markSlotHelloAcked(
+            epoch: open2.connectionEpoch,
+            hostName: "Workstation",
+            displayWidth: 1920,
+            displayHeight: 1080,
+            scale: 1,
+            codecLabel: "HEVC",
+            screenMaxHz: 120
+        )
+        XCTAssertEqual(ack2?.isActive, false)
+        XCTAssertEqual(ack2?.slot.isStandby, true)
+        XCTAssertEqual(ack2?.slot.isConnected, true)
+        XCTAssertEqual(ack2?.commands, [VelaViewerSlotCommand(slotId: "win-2", kind: .audioEnabled(false))])
+
+        // 3. Stale disconnect / reconnect epoch isolation + pre-HelloAck rejection formatting
+        let host3 = VelaSavedHost(id: "reject-host", name: "Locked Mac", hostOs: "macos", lanIp: "192.168.1.70")
+        let open3 = pool.openSlot(for: host3)
+        _ = pool.markSlotTransportConnected(
+            epoch: open3.connectionEpoch,
+            remote: "192.168.1.70:47890",
+            fingerprint: "99887766",
+            isLikelyWanRoute: false
+        )
+        let rejectedRem = pool.removeSlot(forEpoch: open3.connectionEpoch)
+        XCTAssertNotNil(rejectedRem)
+        XCTAssertEqual(rejectedRem?.wasConnected, false)
+        XCTAssertEqual(rejectedRem?.wasActive, true)
+        XCTAssertEqual(rejectedRem?.nextActiveSlotId, "persisted-studio")
+        let rejectText = VelaViewerSessionPool.formatDisconnectMessage(
+            reason: "unauthorized",
+            wasConnected: rejectedRem?.wasConnected ?? true,
+            hostName: rejectedRem?.hostName ?? "",
+            hasRemainingSlot: true
+        )
+        XCTAssertTrue(rejectText.contains("拒绝"), "Expected rejection message, got: \(rejectText)")
+
+        // Duplicate late disconnect for the already-removed epoch MUST be ignored
+        XCTAssertNil(pool.removeSlot(forEpoch: open3.connectionEpoch))
+        XCTAssertNil(pool.markSlotHelloAcked(
+            epoch: open3.connectionEpoch,
+            hostName: "Stale",
+            displayWidth: 1280,
+            displayHeight: 720,
+            scale: 1,
+            codecLabel: "HEVC",
+            screenMaxHz: 60
+        ))
+    }
+
+    func testViewerSessionPoolRealQuicLoopbackRejectsBadTokenAndConnectsWithoutDeadlock() throws {
+        final class LoopbackServerBox: @unchecked Sendable {
+            var handle: OpaquePointer?
+            let lock = NSLock()
+            var receivedHelloCount = 0
+            var receivedPingCount = 0
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vela-mac-viewer-loopback-\(UUID().uuidString)", isDirectory: true)
+        let serverDir = tmpRoot.appendingPathComponent("server", isDirectory: true)
+        let clientDir = tmpRoot.appendingPathComponent("client", isDirectory: true)
+        try FileManager.default.createDirectory(at: serverDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: clientDir, withIntermediateDirectories: true)
+        defer {
+            _ = VelaClientBridge.setIdentityDirectory(nil)
+            try? FileManager.default.removeItem(at: tmpRoot)
+        }
+        XCTAssertTrue(VelaClientBridge.setIdentityDirectory(clientDir.path))
+
+        let serverBox = LoopbackServerBox()
+        let boxPtr = Unmanaged.passRetained(serverBox).toOpaque()
+
+        let serverCallback: VelaHostEventCallback = { userdata, kind, data, len in
+            guard let userdata else { return }
+            let box = Unmanaged<LoopbackServerBox>.fromOpaque(userdata).takeUnretainedValue()
+            guard kind == UInt32(VELA_EVENT_CONTROL_JSON), let data, len > 0 else { return }
+            let payload = Data(bytes: data, count: len)
+            guard let msg = ProtocolCodec.decodeControl(payload), let h = box.handle else { return }
+            switch msg {
+            case .hello:
+                box.lock.withLock { box.receivedHelloCount += 1 }
+                if let ack = ProtocolCodec.helloAck(
+                    hostName: "Loopback Mac",
+                    width: 1920,
+                    height: 1080,
+                    scale: 2,
+                    orientation: .landscape,
+                    codec: .hevc
+                ) {
+                    ack.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            _ = vela_server_send_control_json(h, base, raw.count)
+                        }
+                    }
+                }
+            case let .ping(tsUs):
+                box.lock.withLock { box.receivedPingCount += 1 }
+                if let pong = ProtocolCodec.pong(tsUs: tsUs, rttUs: 2_000, fps: 120, bitrateKbps: 16_000) {
+                    pong.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            _ = vela_server_send_control_json(h, base, raw.count)
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        let serverHandle: OpaquePointer? = "127.0.0.1:0".withCString { bindPtr in
+            serverDir.path.withCString { dirPtr in
+                vela_server_start(bindPtr, dirPtr, serverCallback, boxPtr)
+            }
+        }
+        guard let serverHandle else {
+            Unmanaged<LoopbackServerBox>.fromOpaque(boxPtr).release()
+            XCTFail("Failed to start real loopback Vela server")
+            return
+        }
+        serverBox.handle = serverHandle
+        defer {
+            vela_server_stop(serverHandle)
+            Unmanaged<LoopbackServerBox>.fromOpaque(boxPtr).release()
+        }
+
+        let port = vela_server_port(serverHandle)
+        XCTAssertGreaterThan(port, 0)
+
+        var fpBuf = [CChar](repeating: 0, count: 128)
+        let fpLen = vela_server_fingerprint(serverHandle, &fpBuf, fpBuf.count)
+        let serverFp = String(decoding: fpBuf.prefix(fpLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertEqual(serverFp.count, 64)
+
+        var tokBuf = [CChar](repeating: 0, count: 128)
+        let tokLen = vela_server_pairing_token(serverHandle, &tokBuf, tokBuf.count)
+        let validToken = String(decoding: tokBuf.prefix(tokLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        XCTAssertFalse(validToken.isEmpty)
+
+        // Phase A: Unauthorized pairing token MUST be rejected without EVER marking slot connected.
+        let pool = VelaViewerSessionPool()
+        let badHost = VelaSavedHost(
+            id: "bad-loopback",
+            name: "Loopback Mac",
+            hostOs: "macos",
+            lanIp: "127.0.0.1",
+            port: port,
+            fingerprint: serverFp,
+            pairingToken: "wrong-token-123"
+        )
+        let openBad = pool.openSlot(for: badHost)
+        let badEpoch = openBad.connectionEpoch
+
+        final class BadAttemptState: @unchecked Sendable {
+            let lock = NSLock()
+            var everConnected = false
+            var sawTransportConnected = false
+            var disconnectReason = ""
+            var wasConnectedAtDisconnect = true
+        }
+        let badState = BadAttemptState()
+        let badDone = DispatchSemaphore(value: 0)
+        let badBridge = VelaClientBridge { event in
+            switch event {
+            case let .connected(remote, fp):
+                let out = pool.markSlotTransportConnected(
+                    epoch: badEpoch,
+                    remote: remote,
+                    fingerprint: fp,
+                    isLikelyWanRoute: false
+                )
+                badState.lock.withLock {
+                    badState.sawTransportConnected = (out != nil)
+                    if pool.slot(for: "bad-loopback")?.isConnected == true {
+                        badState.everConnected = true
+                    }
+                }
+            case let .controlJSON(data):
+                if case .helloAck = ProtocolCodec.decodeHostControl(data) {
+                    badState.lock.withLock { badState.everConnected = true }
+                }
+            case let .disconnected(reason):
+                if let rem = pool.removeSlot(forEpoch: badEpoch) {
+                    badState.lock.withLock {
+                        badState.disconnectReason = reason
+                        badState.wasConnectedAtDisconnect = rem.wasConnected
+                    }
+                    badDone.signal()
+                }
+            default:
+                break
+            }
+        }
+        defer { badBridge.disconnect() }
+
+        XCTAssertTrue(badBridge.connect(candidatesCSV: "127.0.0.1:\(port)", pinnedFingerprintHex: serverFp))
+        let badHello = try XCTUnwrap(ProtocolCodec.hello(
+            clientName: "TestMacViewer",
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: .landscape,
+            preferCodec: .hevc,
+            pairingToken: "wrong-token-123",
+            clientId: "test-mac-viewer"
+        ))
+        XCTAssertTrue(badBridge.sendControlJSON(badHello))
+        XCTAssertEqual(badDone.wait(timeout: .now() + 5.0), .success, "Expected host 401 disconnect on bad token")
+        XCTAssertFalse(badState.everConnected, "Slot MUST NOT become connected before HelloAck")
+        XCTAssertFalse(badState.wasConnectedAtDisconnect)
+        badBridge.disconnect()
+
+        // Phase B: Valid pairing token -> real QUIC Hello -> HelloAck -> Ping/Pong without deadlock!
+        let goodHost = VelaSavedHost(
+            id: "good-loopback",
+            name: "Loopback Mac",
+            hostOs: "macos",
+            lanIp: "127.0.0.1",
+            port: port,
+            fingerprint: serverFp,
+            pairingToken: validToken,
+            preferredRefreshHz: 0
+        )
+        let openGood = pool.openSlot(for: goodHost)
+        let goodEpoch = openGood.connectionEpoch
+
+        final class GoodAttemptState: @unchecked Sendable {
+            let lock = NSLock()
+            var connectedBeforeAck = false
+            var acked = false
+            var ponged = false
+        }
+        let goodState = GoodAttemptState()
+        let ackSem = DispatchSemaphore(value: 0)
+        let pongSem = DispatchSemaphore(value: 0)
+
+        let goodBridge = VelaClientBridge { event in
+            switch event {
+            case let .connected(remote, fp):
+                _ = pool.markSlotTransportConnected(
+                    epoch: goodEpoch,
+                    remote: remote,
+                    fingerprint: fp,
+                    isLikelyWanRoute: false
+                )
+                if pool.slot(for: "good-loopback")?.isConnected == true {
+                    goodState.lock.withLock { goodState.connectedBeforeAck = true }
+                }
+            case let .controlJSON(data):
+                guard let msg = ProtocolCodec.decodeHostControl(data) else { return }
+                switch msg {
+                case let .helloAck(name, w, h, scale, _, codec):
+                    let out = pool.markSlotHelloAcked(
+                        epoch: goodEpoch,
+                        hostName: name,
+                        displayWidth: w,
+                        displayHeight: h,
+                        scale: scale,
+                        codecLabel: codec.rawValue,
+                        screenMaxHz: 120
+                    )
+                    if out?.slot.isConnected == true {
+                        goodState.lock.withLock { goodState.acked = true }
+                        ackSem.signal()
+                    }
+                case let .pong(_, rttUs, _, bitrateKbps):
+                    let out = pool.recordPong(
+                        epoch: goodEpoch,
+                        measuredRttMs: max(1, Int(rttUs / 1_000)),
+                        bitrateKbps: bitrateKbps,
+                        screenMaxHz: 120
+                    )
+                    if out != nil {
+                        goodState.lock.withLock { goodState.ponged = true }
+                        pongSem.signal()
+                    }
+                default:
+                    break
+                }
+            default:
+                break
+            }
+        }
+        defer { goodBridge.disconnect() }
+
+        XCTAssertTrue(goodBridge.connect(candidatesCSV: "127.0.0.1:\(port)", pinnedFingerprintHex: serverFp))
+        let goodHello = try XCTUnwrap(ProtocolCodec.hello(
+            clientName: "TestMacViewer",
+            width: 1920,
+            height: 1080,
+            scale: 2,
+            orientation: .landscape,
+            preferCodec: .hevc,
+            pairingToken: validToken,
+            clientId: "test-mac-viewer"
+        ))
+        XCTAssertTrue(goodBridge.sendControlJSON(goodHello))
+        XCTAssertEqual(ackSem.wait(timeout: .now() + 5.0), .success, "Expected HelloAck without deadlock")
+        XCTAssertFalse(goodState.connectedBeforeAck)
+        XCTAssertTrue(goodState.acked)
+        XCTAssertTrue(pool.isEpochActiveAndConnected(goodEpoch))
+
+        let ping = try XCTUnwrap(ProtocolCodec.ping(tsUs: 123_456))
+        XCTAssertTrue(goodBridge.sendControlJSON(ping))
+        XCTAssertEqual(pongSem.wait(timeout: .now() + 5.0), .success, "Expected Pong handling without Auto-Hz deadlock")
+        XCTAssertTrue(goodState.ponged)
+    }
+
+    func testViewerSessionPoolConnectingTabCancellationBumpsEpochAndRestoresOriginalTab() {
+        let pool = VelaViewerSessionPool()
+        let host1 = VelaSavedHost(id: "host-1", name: "Mac Mini", hostOs: "macos", lanIp: "192.168.1.11", audioEnabled: true)
+        let host2 = VelaSavedHost(id: "host-2", name: "Studio PC", hostOs: "windows", lanIp: "192.168.1.12", audioEnabled: true)
+        let host3 = VelaSavedHost(id: "host-3", name: "Slow Laptop", hostOs: "macos", lanIp: "192.168.1.13", audioEnabled: true)
+
+        // Connect host-1 and host-2 (with v0.6 display target/pause support), leaving host-2 active
+        let open1 = pool.openSlot(for: host1)
+        _ = pool.markSlotHelloAcked(epoch: open1.connectionEpoch, hostName: "Mac Mini", displayWidth: 1920, displayHeight: 1080, scale: 2, codecLabel: "HEVC", screenMaxHz: 60)
+
+        let open2 = pool.openSlot(for: host2)
+        _ = pool.markSlotHelloAcked(epoch: open2.connectionEpoch, hostName: "Studio PC", displayWidth: 2560, displayHeight: 1440, scale: 1, codecLabel: "HEVC", screenMaxHz: 120)
+        _ = pool.handleHostDisplaysUpdate(
+            slotId: "host-2",
+            displays: [VelaHostDisplayInfo(id: "primary", name: "Main", width: 2560, height: 1440, scale: 1, isPrimary: true, isVirtual: false)],
+            activeDisplayId: "primary",
+            virtualSupported: true
+        )
+        XCTAssertEqual(pool.activeSlotId, "host-2")
+
+        // Open host-3 in connecting state (puts host-2 into warm standby)
+        let open3 = pool.openSlot(for: host3)
+        XCTAssertEqual(pool.activeSlotId, "host-3")
+        XCTAssertEqual(pool.slot(for: "host-3")?.isConnecting, true)
+        XCTAssertEqual(open3.commands, [
+            VelaViewerSlotCommand(slotId: "host-2", kind: .videoStreamPaused(true)),
+            VelaViewerSlotCommand(slotId: "host-2", kind: .audioEnabled(false)),
+        ])
+
+        // Cancelling an already-connected slot via cancelConnectingSlot is safely rejected
+        XCTAssertNil(pool.cancelConnectingSlot("host-2"))
+
+        // Immediately cancel connecting tab host-3
+        let epochBeforeCancel = open3.connectionEpoch
+        let cancelRes = pool.cancelConnectingSlot("host-3")
+        XCTAssertNotNil(cancelRes)
+        XCTAssertEqual(cancelRes?.removedSlotId, "host-3")
+        XCTAssertEqual(cancelRes?.wasActive, true)
+        XCTAssertEqual(cancelRes?.wasConnected, false)
+        // Must restore the ORIGINAL tab (host-2), not blindly host-1!
+        XCTAssertEqual(cancelRes?.nextActiveSlotId, "host-2")
+        XCTAssertEqual(pool.activeSlotId, "host-2")
+        XCTAssertEqual(pool.slotOrder, ["host-1", "host-2"])
+        XCTAssertEqual(cancelRes?.commands, [
+            VelaViewerSlotCommand(slotId: "host-2", kind: .videoStreamPaused(false)),
+            VelaViewerSlotCommand(slotId: "host-2", kind: .requestKeyframe),
+            VelaViewerSlotCommand(slotId: "host-2", kind: .audioEnabled(true)),
+        ])
+
+        // Epoch counter MUST have bumped cleanly and reject all late callbacks from cancelled epoch
+        XCTAssertGreaterThan(pool.currentEpochCounter, epochBeforeCancel)
+        XCTAssertNil(pool.slotId(forEpoch: epochBeforeCancel))
+        XCTAssertFalse(pool.isEpochActive(epochBeforeCancel))
+        XCTAssertNil(pool.markSlotTransportConnected(epoch: epochBeforeCancel, remote: "192.168.1.13:47890", fingerprint: "aaaa", isLikelyWanRoute: false))
+        XCTAssertNil(pool.markSlotHelloAcked(epoch: epochBeforeCancel, hostName: "Late", displayWidth: 1280, displayHeight: 720, scale: 1, codecLabel: "HEVC", screenMaxHz: 60))
+        XCTAssertNil(pool.markSlotFailed(forEpoch: epochBeforeCancel, message: "late timeout"))
+
+        // Pre-cancelled VelaClientBridge must immediately refuse to dial without touching network
+        let cancelledBridge = VelaClientBridge { _ in }
+        cancelledBridge.cancel()
+        XCTAssertTrue(cancelledBridge.isCancelled)
+        XCTAssertFalse(cancelledBridge.connect(candidatesCSV: "127.0.0.1:1"))
+    }
+
+    func testViewerSessionPoolFailedConnectionInPlaceRetryEpochAndTabOrder() {
+        let pool = VelaViewerSessionPool()
+        let host1 = VelaSavedHost(id: "host-1", name: "MacBook", hostOs: "macos", lanIp: "192.168.1.21")
+        let host2 = VelaSavedHost(id: "host-2", name: "Render Box", hostOs: "windows", lanIp: "192.168.1.22")
+        let host3 = VelaSavedHost(id: "host-3", name: "Lab Mac", hostOs: "macos", lanIp: "192.168.1.23")
+
+        let open1 = pool.openSlot(for: host1)
+        _ = pool.markSlotHelloAcked(epoch: open1.connectionEpoch, hostName: "MacBook", displayWidth: 1920, displayHeight: 1080, scale: 2, codecLabel: "HEVC", screenMaxHz: 60)
+
+        let open2 = pool.openSlot(for: host2)
+        let epoch2 = open2.connectionEpoch
+
+        let open3 = pool.openSlot(for: host3)
+        _ = pool.markSlotHelloAcked(epoch: open3.connectionEpoch, hostName: "Lab Mac", displayWidth: 1920, displayHeight: 1080, scale: 2, codecLabel: "HEVC", screenMaxHz: 60)
+        _ = pool.handleHostDisplaysUpdate(
+            slotId: "host-3",
+            displays: [VelaHostDisplayInfo(id: "primary", name: "Built-in", width: 1920, height: 1080, scale: 2, isPrimary: true, isVirtual: false)],
+            activeDisplayId: "primary",
+            virtualSupported: true
+        )
+
+        // Background tab host-2 fails while user is actively viewing host-3
+        let failed = pool.markSlotFailed(forEpoch: epoch2, message: "连接超时")
+        XCTAssertNotNil(failed)
+        XCTAssertEqual(failed?.slotId, "host-2")
+        XCTAssertEqual(failed?.wasActive, false)
+        XCTAssertEqual(failed?.slot.isFailed, true)
+        XCTAssertEqual(failed?.slot.isConnecting, false)
+        XCTAssertEqual(failed?.slot.isConnected, false)
+        XCTAssertEqual(failed?.slot.connectionEpoch, 0)
+        XCTAssertEqual(failed?.slot.failureMessage, "连接超时")
+        // Active tab host-3 MUST remain undisturbed and host-2 stays at its exact original tab index (1)
+        XCTAssertEqual(pool.activeSlotId, "host-3")
+        XCTAssertEqual(pool.slotOrder, ["host-1", "host-2", "host-3"])
+        XCTAssertGreaterThan(failed?.bumpedEpoch ?? 0, epoch2)
+        XCTAssertNil(pool.slotId(forEpoch: epoch2))
+
+        // Retrying host-2 in place preserves tab order, pauses host-3, bumps epoch strictly higher, and focuses host-2
+        let retry = pool.retrySlot("host-2")
+        XCTAssertNotNil(retry)
+        XCTAssertEqual(retry?.slotId, "host-2")
+        XCTAssertEqual(pool.slotOrder, ["host-1", "host-2", "host-3"])
+        XCTAssertEqual(pool.activeSlotId, "host-2")
+        XCTAssertEqual(retry?.slot.isConnecting, true)
+        XCTAssertEqual(retry?.slot.isFailed, false)
+        XCTAssertNil(retry?.slot.failureMessage)
+        XCTAssertGreaterThan(retry?.connectionEpoch ?? 0, failed?.bumpedEpoch ?? 0)
+        XCTAssertEqual(retry?.commands, [
+            VelaViewerSlotCommand(slotId: "host-3", kind: .videoStreamPaused(true)),
+            VelaViewerSlotCommand(slotId: "host-3", kind: .audioEnabled(false)),
+        ])
+
+        // Stale epoch2 callbacks MUST still be rejected, while retry epoch connects cleanly
+        XCTAssertNil(pool.markSlotHelloAcked(epoch: epoch2, hostName: "Stale", displayWidth: 1280, displayHeight: 720, scale: 1, codecLabel: "HEVC", screenMaxHz: 60))
+        let retryEpoch = retry!.connectionEpoch
+        XCTAssertTrue(pool.isEpochActive(retryEpoch))
+        let ack = pool.markSlotHelloAcked(epoch: retryEpoch, hostName: "Render Box", displayWidth: 2560, displayHeight: 1440, scale: 1, codecLabel: "HEVC", screenMaxHz: 120)
+        XCTAssertEqual(ack?.slot.isConnected, true)
+        XCTAssertEqual(ack?.slot.isFailed, false)
+        XCTAssertTrue(pool.isEpochActiveAndConnected(retryEpoch))
+
+        // Re-failing host-2 and invoking openSlot(for: host2) also triggers in-place retry rather than stranding it
+        let failedAgain = pool.markSlotFailed(forEpoch: retryEpoch, message: "网络中断")
+        XCTAssertEqual(failedAgain?.slot.isFailed, true)
+        XCTAssertTrue(pool.hasAnyConnectedSlot) // host-1 and host-3 are still connected
+
+        // When the sole remaining connected host drops onto a failed retry card, hasAnyConnectedSlot MUST turn false immediately
+        let soloPool = VelaViewerSessionPool()
+        let soloOpen = soloPool.openSlot(for: host1)
+        XCTAssertFalse(soloPool.hasAnyConnectedSlot)
+        _ = soloPool.markSlotHelloAcked(epoch: soloOpen.connectionEpoch, hostName: "MacBook", displayWidth: 1920, displayHeight: 1080, scale: 2, codecLabel: "HEVC", screenMaxHz: 60)
+        XCTAssertTrue(soloPool.hasAnyConnectedSlot)
+        let soloFailed = soloPool.markSlotFailed(forEpoch: soloOpen.connectionEpoch, message: "网络中断")
+        XCTAssertEqual(soloFailed?.slot.isFailed, true)
+        XCTAssertFalse(soloPool.hasAnyConnectedSlot)
+
+        let reopened = pool.openSlot(for: host2)
+        XCTAssertFalse(reopened.didSwitchExisting)
+        XCTAssertEqual(reopened.slotId, "host-2")
+        XCTAssertGreaterThan(reopened.connectionEpoch, failedAgain?.bumpedEpoch ?? 0)
+        XCTAssertEqual(pool.slotOrder, ["host-1", "host-2", "host-3"])
+    }
+
+    func testViewerKeyboardShortcutFullscreenExitNeverSwallowsEsc() {
+        // Ctrl+Cmd+F toggles/exits fullscreen cleanly (physical keyCode 3, even with Shift or IME nil char)
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 3, charactersIgnoringModifiers: "f", hasControl: true, hasCommand: true, hasOption: false, hasShift: false),
+            .toggleFullScreen
+        )
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 3, charactersIgnoringModifiers: nil, hasControl: true, hasCommand: true, hasOption: false, hasShift: true),
+            .toggleFullScreen
+        )
+        // Remapped layout sending 'f' on a different physical keyCode still works
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 16, charactersIgnoringModifiers: "F", hasControl: true, hasCommand: true, hasOption: false, hasShift: false),
+            .toggleFullScreen
+        )
+        // Option chord does not trigger fullscreen toggle
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 3, charactersIgnoringModifiers: "f", hasControl: true, hasCommand: true, hasOption: true, hasShift: false),
+            .forwardToRemote
+        )
+
+        // Esc (keyCode 53) MUST NEVER be swallowed — always forwarded to remote host (Vim, dialogs, games)
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 53, charactersIgnoringModifiers: "\u{1B}", hasControl: false, hasCommand: false, hasOption: false, hasShift: false),
+            .forwardToRemote
+        )
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 53, charactersIgnoringModifiers: "\u{1B}", hasControl: false, hasCommand: true, hasOption: false, hasShift: false),
+            .forwardToRemote
+        )
+
+        // Host tab shortcuts
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 18, charactersIgnoringModifiers: "1", hasControl: false, hasCommand: true, hasOption: false, hasShift: false),
+            .switchHostTab(1)
+        )
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 48, charactersIgnoringModifiers: "\t", hasControl: true, hasCommand: false, hasOption: false, hasShift: false),
+            .cycleHostTab(forward: true)
+        )
+        XCTAssertEqual(
+            VelaViewerKeyboardShortcut.classify(keyCode: 48, charactersIgnoringModifiers: "\t", hasControl: true, hasCommand: false, hasOption: false, hasShift: true),
+            .cycleHostTab(forward: false)
+        )
+    }
 }

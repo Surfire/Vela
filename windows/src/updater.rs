@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 pub use vela_domain::semver::{PreReleaseId, SemVer};
 pub use vela_domain::updater::{
     DEFAULT_GITHUB_MIRROR_PREFIXES, GITHUB_RELEASES_URL_PREFIX, UPDATE_FEED_CDN_BASES,
@@ -87,6 +89,260 @@ pub const MAX_SIGNATURE_BYTES: usize = 1024;
 pub const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum manual HTTP redirect hops enforced per WinHTTP request.
 pub const MAX_REDIRECT_HOPS: usize = 5;
+/// Minimum sustained throughput (100 KiB/s) enforced when untried fallback sources remain.
+pub const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 100 * 1024;
+/// Warmup grace window (4.5s) before enforcing the throughput floor.
+pub const SPEED_WARMUP_MS: u64 = 4_500;
+/// Maximum no-byte stall duration (6.5s) before aborting the current download source.
+pub const STALL_TIMEOUT_MS: u64 = 6_500;
+/// Sliding window duration (8s) for detecting mid-stream throttling.
+pub const SPEED_WINDOW_MS: u64 = 8_000;
+/// Bytes read per candidate during concurrent mirror speed probing (64 KiB).
+pub const PROBE_SAMPLE_BYTES: usize = 64 * 1024;
+/// Grace window after the first mirror probe succeeds before picking the fastest winner.
+pub const PROBE_COLLECT_GRACE_MS: u64 = 900;
+/// In-memory TTL for Ed25519-verified `mirrors.json` (5 minutes).
+const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HttpTimeouts {
+    resolve_ms: i32,
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+}
+
+const DIRECT_PROBE_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 3_000,
+    connect_ms: 4_500,
+    send_ms: 5_000,
+    receive_ms: 6_000,
+};
+const CDN_PROBE_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 3_000,
+    connect_ms: 4_500,
+    send_ms: 6_000,
+    receive_ms: 8_000,
+};
+const MIRROR_PROBE_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 2_500,
+    connect_ms: 3_000,
+    send_ms: 3_500,
+    receive_ms: 4_000,
+};
+#[cfg(windows)]
+const DOWNLOAD_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 3_000,
+    connect_ms: 5_000,
+    send_ms: 8_000,
+    receive_ms: 8_000,
+};
+
+#[derive(Default)]
+struct UpdaterRouteState {
+    last_direct_succeeded: Option<bool>,
+    last_fastest_mirror: Option<String>,
+    cached_mirrors: Option<(Vec<String>, Instant)>,
+}
+
+fn route_state() -> &'static Mutex<UpdaterRouteState> {
+    static STATE: OnceLock<Mutex<UpdaterRouteState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(UpdaterRouteState::default()))
+}
+
+/// Deterministic streaming throughput & stall watchdog.
+/// Enforces `min_throughput_bytes_per_sec` ONLY when `enforce_min_throughput` is true (i.e. untried
+/// fallback sources still exist), so slow-network users always complete on the final candidate.
+#[derive(Clone, Debug)]
+pub struct DownloadSpeedWatchdog {
+    started_at_ms: u64,
+    last_byte_at_ms: u64,
+    window_start_ms: u64,
+    window_bytes: u64,
+    total_bytes: u64,
+    min_throughput_bytes_per_sec: u64,
+    warmup_ms: u64,
+    stall_timeout_ms: u64,
+    window_reset_ms: u64,
+    enforce_min_throughput: bool,
+}
+
+impl DownloadSpeedWatchdog {
+    pub fn new(started_at_ms: u64, enforce_min_throughput: bool) -> Self {
+        Self::with_params(
+            started_at_ms,
+            MIN_DOWNLOAD_BYTES_PER_SEC,
+            SPEED_WARMUP_MS,
+            STALL_TIMEOUT_MS,
+            SPEED_WINDOW_MS,
+            enforce_min_throughput,
+        )
+    }
+
+    pub fn with_params(
+        started_at_ms: u64,
+        min_throughput_bytes_per_sec: u64,
+        warmup_ms: u64,
+        stall_timeout_ms: u64,
+        window_reset_ms: u64,
+        enforce_min_throughput: bool,
+    ) -> Self {
+        Self {
+            started_at_ms,
+            last_byte_at_ms: started_at_ms,
+            window_start_ms: started_at_ms,
+            window_bytes: 0,
+            total_bytes: 0,
+            min_throughput_bytes_per_sec,
+            warmup_ms,
+            stall_timeout_ms,
+            window_reset_ms,
+            enforce_min_throughput,
+        }
+    }
+
+    pub fn on_chunk(&mut self, now_ms: u64, bytes_read: usize) -> Option<String> {
+        if bytes_read > 0 {
+            self.last_byte_at_ms = now_ms;
+            let n = bytes_read as u64;
+            self.total_bytes = self.total_bytes.saturating_add(n);
+            self.window_bytes = self.window_bytes.saturating_add(n);
+        }
+        self.evaluate(now_ms)
+    }
+
+    pub fn evaluate(&mut self, now_ms: u64) -> Option<String> {
+        let stalled_ms = now_ms.saturating_sub(self.last_byte_at_ms);
+        if stalled_ms >= self.stall_timeout_ms {
+            return Some(format!(
+                "download stalled for {}s",
+                self.stall_timeout_ms / 1000
+            ));
+        }
+        if !self.enforce_min_throughput {
+            return None;
+        }
+        let elapsed_total = now_ms.saturating_sub(self.started_at_ms);
+        if elapsed_total < self.warmup_ms {
+            return None;
+        }
+        let window_elapsed = now_ms.saturating_sub(self.window_start_ms).max(1);
+        if window_elapsed >= self.warmup_ms {
+            let rate = self.window_bytes.saturating_mul(1000) / window_elapsed;
+            if rate < self.min_throughput_bytes_per_sec {
+                return Some(format!("download too slow ({} KB/s)", rate / 1024));
+            }
+            if window_elapsed >= self.window_reset_ms {
+                let half = self.warmup_ms / 2;
+                self.window_start_ms = now_ms.saturating_sub(half);
+                self.window_bytes = rate.saturating_mul(half) / 1000;
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadCandidate {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub is_direct: bool,
+    pub mirror_prefix: Option<String>,
+    pub policy: FetchOriginPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeScore {
+    pub candidate_id: String,
+    pub bytes_per_sec: u64,
+    pub elapsed_ms: u64,
+}
+
+pub fn build_download_candidates(
+    release_url: &str,
+    mirrors: &[String],
+    prefer_mirrors: bool,
+    last_fastest_mirror: Option<&str>,
+) -> Vec<DownloadCandidate> {
+    let direct = DownloadCandidate {
+        id: "direct".to_string(),
+        label: "GitHub".to_string(),
+        url: release_url.to_string(),
+        is_direct: true,
+        mirror_prefix: None,
+        policy: FetchOriginPolicy::DirectDownload,
+    };
+    let mut mirror_candidates = Vec::new();
+    if is_official_github_release_url(release_url) {
+        for prefix in mirrors {
+            let Ok(mirror_url) = apply_github_mirror_prefix(prefix, release_url) else {
+                continue;
+            };
+            let Ok(parsed_prefix) = parse_https_parts(prefix) else {
+                continue;
+            };
+            mirror_candidates.push(DownloadCandidate {
+                id: prefix.clone(),
+                label: parsed_prefix.host.clone(),
+                url: mirror_url,
+                is_direct: false,
+                mirror_prefix: Some(prefix.clone()),
+                policy: FetchOriginPolicy::Mirror {
+                    host: parsed_prefix.host,
+                },
+            });
+        }
+    }
+    if let Some(best) = last_fastest_mirror
+        && let Some(pos) = mirror_candidates
+            .iter()
+            .position(|c| c.mirror_prefix.as_deref() == Some(best))
+    {
+        let favored = mirror_candidates.remove(pos);
+        mirror_candidates.insert(0, favored);
+    }
+    if prefer_mirrors && !mirror_candidates.is_empty() {
+        mirror_candidates.push(direct);
+        mirror_candidates
+    } else {
+        let mut out = Vec::with_capacity(mirror_candidates.len() + 1);
+        out.push(direct);
+        out.extend(mirror_candidates);
+        out
+    }
+}
+
+pub fn rank_candidates_with_probe_scores(
+    candidates: Vec<DownloadCandidate>,
+    scores: &std::collections::HashMap<String, ProbeScore>,
+    failed_ids: &std::collections::HashSet<String>,
+) -> Vec<DownloadCandidate> {
+    if scores.is_empty() && failed_ids.is_empty() {
+        return candidates;
+    }
+    let mut passed: Vec<DownloadCandidate> = candidates
+        .iter()
+        .filter(|c| scores.contains_key(&c.id))
+        .cloned()
+        .collect();
+    passed.sort_by(|a, b| {
+        let sa = scores.get(&a.id).map(|s| s.bytes_per_sec).unwrap_or(0);
+        let sb = scores.get(&b.id).map(|s| s.bytes_per_sec).unwrap_or(0);
+        sb.cmp(&sa)
+    });
+    let unprobed: Vec<DownloadCandidate> = candidates
+        .iter()
+        .filter(|c| !scores.contains_key(&c.id) && !failed_ids.contains(&c.id))
+        .cloned()
+        .collect();
+    let failed: Vec<DownloadCandidate> = candidates
+        .iter()
+        .filter(|c| failed_ids.contains(&c.id) && !scores.contains_key(&c.id))
+        .cloned()
+        .collect();
+    passed.into_iter().chain(unprobed).chain(failed).collect()
+}
 
 /// Origin policy enforced on EVERY initial request and EVERY HTTP redirect hop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -966,14 +1222,80 @@ fn check_for_updates_inner(
     current_version: &str,
     channel: UpdateChannel,
 ) -> Result<UpdateCheckOutcome> {
-    check_for_updates_with_fetcher(
-        current_version,
-        channel,
-        VELA_UPDATE_SIGNING_PUBKEY_HEX,
-        http_get_bytes_with_policy,
-    )
+    // Concurrent Happy-Eyeballs race: Direct GitHub (4.5s/6s) vs Ed25519-signed jsDelivr CDN nodes.
+    // Whichever returns a valid cryptographically verified outcome first wins immediately; any
+    // typed security/policy or Ed25519 signature failure from Direct GitHub fails closed immediately
+    // and is never bypassed by Tier-2/3 fallback.
+    enum RaceMsg {
+        Direct(std::result::Result<UpdateCheckOutcome, DirectCheckFailure>),
+        Cdn(Result<UpdateCheckOutcome>),
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<RaceMsg>();
+    let ver_direct = current_version.to_string();
+    let tx_direct = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_direct.send(RaceMsg::Direct(check_direct_github(&ver_direct, channel)));
+    });
+
+    let mut total_tasks = 1usize;
+    for &base in UPDATE_FEED_CDN_BASES {
+        let ver_cdn = current_version.to_string();
+        let tx_cdn = tx.clone();
+        total_tasks += 1;
+        std::thread::spawn(move || {
+            let _ = tx_cdn.send(RaceMsg::Cdn(check_signed_cdn_feed_from_base(
+                base, &ver_cdn, channel,
+            )));
+        });
+    }
+    drop(tx);
+
+    let mut direct_err: Option<anyhow::Error> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+    for _ in 0..total_tasks {
+        let Ok(msg) = rx.recv_timeout(Duration::from_secs(10)) else {
+            break;
+        };
+        match msg {
+            RaceMsg::Direct(Ok(outcome)) => {
+                if let Ok(mut guard) = route_state().lock() {
+                    guard.last_direct_succeeded = Some(true);
+                }
+                return Ok(outcome);
+            }
+            RaceMsg::Direct(Err(DirectCheckFailure::Security(sec_err))) => {
+                return Err(sec_err);
+            }
+            RaceMsg::Direct(Err(DirectCheckFailure::Transport(err))) => {
+                direct_err = Some(err);
+            }
+            RaceMsg::Cdn(Ok(outcome)) => {
+                if let Ok(mut guard) = route_state().lock() {
+                    guard.last_direct_succeeded = Some(false);
+                }
+                return Ok(outcome);
+            }
+            RaceMsg::Cdn(Err(err)) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    // Tier 3: Signed `mirrors.json` + built-in HTTPS proxies (strictly fail-closed Ed25519,
+    // channel-aware for both Stable and Prerelease `windows-prerelease.json`).
+    if let Ok(outcome) = check_signed_mirrors(current_version, channel) {
+        if let Ok(mut guard) = route_state().lock() {
+            guard.last_direct_succeeded = Some(false);
+        }
+        return Ok(outcome);
+    }
+    Err(direct_err
+        .or(last_err)
+        .unwrap_or_else(|| anyhow::anyhow!("update check timed out across GitHub and CDN feeds")))
 }
 
+#[cfg(test)]
 fn check_for_updates_with_fetcher<F>(
     current_version: &str,
     channel: UpdateChannel,
@@ -1014,6 +1336,21 @@ where
             Err(direct_err)
         }
     }
+}
+
+fn check_direct_github(
+    current_version: &str,
+    channel: UpdateChannel,
+) -> std::result::Result<UpdateCheckOutcome, DirectCheckFailure> {
+    let mut fetcher = |url: &str, max_bytes: usize, policy: &FetchOriginPolicy| {
+        http_get_bytes_with_policy(url, max_bytes, policy, DIRECT_PROBE_TIMEOUTS)
+    };
+    check_direct_github_with_fetcher(
+        current_version,
+        channel,
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+        &mut fetcher,
+    )
 }
 
 fn check_direct_github_with_fetcher<F>(
@@ -1096,6 +1433,42 @@ where
     Ok(evaluate_manifest(current_version, manifest))
 }
 
+fn check_signed_cdn_feed_from_base(
+    base: &str,
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckOutcome> {
+    let file_name = format!("windows-{}.json", channel.as_str());
+    let manifest_url = format!("{base}{file_name}");
+    let sig_url = format!("{base}{file_name}.sig");
+    let manifest_bytes = http_get_bytes_with_policy(
+        &manifest_url,
+        MAX_MANIFEST_BYTES,
+        &FetchOriginPolicy::CdnFeed,
+        CDN_PROBE_TIMEOUTS,
+    )?;
+    let sig_bytes = http_get_bytes_with_policy(
+        &sig_url,
+        MAX_SIGNATURE_BYTES,
+        &FetchOriginPolicy::CdnFeed,
+        CDN_PROBE_TIMEOUTS,
+    )?;
+    let manifest = parse_and_verify_manifest(
+        &manifest_bytes,
+        Some(&sig_bytes),
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+        true,
+        false,
+    )?;
+    if !is_official_github_release_url(&manifest.url) {
+        return Err(security_policy_err(
+            "CDN manifest download URL is not official GitHub",
+        ));
+    }
+    Ok(evaluate_manifest(current_version, manifest))
+}
+
+#[cfg(test)]
 fn check_signed_cdn_feed_with_fetcher<F>(
     current_version: &str,
     channel: UpdateChannel,
@@ -1132,7 +1505,7 @@ where
                 return Ok(evaluate_manifest(current_version, manifest));
             }
             Ok(_) => {
-                last_err = anyhow::anyhow!("CDN manifest download URL is not official GitHub");
+                last_err = security_policy_err("CDN manifest download URL is not official GitHub");
             }
             Err(err) => {
                 last_err = err;
@@ -1142,6 +1515,7 @@ where
     Err(last_err)
 }
 
+#[cfg(test)]
 fn resolve_github_mirrors_with_fetcher<F>(public_key_hex: &str, fetch_bytes: &mut F) -> Vec<String>
 where
     F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
@@ -1168,13 +1542,80 @@ where
         .collect()
 }
 
-/// Resolves validated HTTPS GitHub mirrors: prefers Ed25519-signed `mirrors.json` via jsDelivr CDN,
-/// falling back cleanly to `DEFAULT_GITHUB_MIRROR_PREFIXES`.
+/// Resolves validated HTTPS GitHub mirrors: prefers Ed25519-signed `mirrors.json` via concurrent
+/// jsDelivr CDN fetches (5-min in-memory cache), falling back cleanly to `DEFAULT_GITHUB_MIRROR_PREFIXES`.
 pub fn resolve_github_mirrors() -> Vec<String> {
-    let mut fetcher = http_get_bytes_with_policy;
-    resolve_github_mirrors_with_fetcher(VELA_UPDATE_SIGNING_PUBKEY_HEX, &mut fetcher)
+    if let Ok(guard) = route_state().lock()
+        && let Some((mirrors, ts)) = &guard.cached_mirrors
+        && ts.elapsed() < MIRROR_CACHE_TTL
+    {
+        return mirrors.clone();
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+    for &base in UPDATE_FEED_CDN_BASES {
+        let tx_c = tx.clone();
+        std::thread::spawn(move || {
+            let mirrors_url = format!("{base}mirrors.json");
+            let sig_url = format!("{base}mirrors.json.sig");
+            if let Ok(data) = http_get_bytes_with_policy(
+                &mirrors_url,
+                MAX_MIRRORS_JSON_BYTES,
+                &FetchOriginPolicy::CdnFeed,
+                CDN_PROBE_TIMEOUTS,
+            ) && let Ok(sig_bytes) = http_get_bytes_with_policy(
+                &sig_url,
+                MAX_SIGNATURE_BYTES,
+                &FetchOriginPolicy::CdnFeed,
+                CDN_PROBE_TIMEOUTS,
+            ) && let Ok(sig_text) = std::str::from_utf8(&sig_bytes)
+                && verify_manifest_ed25519_signature(
+                    VELA_UPDATE_SIGNING_PUBKEY_HEX,
+                    &data,
+                    sig_text,
+                )
+                .is_ok()
+                && let Ok(parsed) = parse_mirrors_manifest(&data)
+            {
+                let _ = tx_c.send(parsed);
+            }
+        });
+    }
+    drop(tx);
+
+    if let Ok(parsed) = rx.recv_timeout(Duration::from_secs(6))
+        && !parsed.is_empty()
+    {
+        if let Ok(mut guard) = route_state().lock() {
+            guard.cached_mirrors = Some((parsed.clone(), Instant::now()));
+        }
+        return parsed;
+    }
+
+    DEFAULT_GITHUB_MIRROR_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
+fn check_signed_mirrors(
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckOutcome> {
+    let mirrors = resolve_github_mirrors();
+    let mut fetcher = |url: &str, max_bytes: usize, policy: &FetchOriginPolicy| {
+        http_get_bytes_with_policy(url, max_bytes, policy, CDN_PROBE_TIMEOUTS)
+    };
+    check_signed_mirrors_with_mirrors_and_fetcher(
+        current_version,
+        channel,
+        VELA_UPDATE_SIGNING_PUBKEY_HEX,
+        &mirrors,
+        &mut fetcher,
+    )
+}
+
+#[cfg(test)]
 fn check_signed_mirrors_with_fetcher<F>(
     current_version: &str,
     channel: UpdateChannel,
@@ -1185,6 +1626,25 @@ where
     F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
 {
     let mirrors = resolve_github_mirrors_with_fetcher(public_key_hex, fetch_bytes);
+    check_signed_mirrors_with_mirrors_and_fetcher(
+        current_version,
+        channel,
+        public_key_hex,
+        &mirrors,
+        fetch_bytes,
+    )
+}
+
+fn check_signed_mirrors_with_mirrors_and_fetcher<F>(
+    current_version: &str,
+    channel: UpdateChannel,
+    public_key_hex: &str,
+    mirrors: &[String],
+    fetch_bytes: &mut F,
+) -> Result<UpdateCheckOutcome>
+where
+    F: FnMut(&str, usize, &FetchOriginPolicy) -> Result<Vec<u8>>,
+{
     let target_feed_url = match channel {
         UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL,
         UpdateChannel::Prerelease => PRERELEASE_UPDATE_FEED_RAW_URL,
@@ -1192,14 +1652,14 @@ where
     let target_sig_url = format!("{target_feed_url}.sig");
     let mut last_err = anyhow::anyhow!("all mirror sources failed verification");
     for prefix in mirrors {
-        let Ok(mirrored_manifest) = apply_mirror_prefix_for_update_url(&prefix, target_feed_url)
+        let Ok(mirrored_manifest) = apply_mirror_prefix_for_update_url(prefix, target_feed_url)
         else {
             continue;
         };
-        let Ok(mirrored_sig) = apply_mirror_prefix_for_update_url(&prefix, &target_sig_url) else {
+        let Ok(mirrored_sig) = apply_mirror_prefix_for_update_url(prefix, &target_sig_url) else {
             continue;
         };
-        let Ok(parsed_prefix) = parse_https_parts(&prefix) else {
+        let Ok(parsed_prefix) = parse_https_parts(prefix) else {
             continue;
         };
         let policy = FetchOriginPolicy::Mirror {
@@ -1264,33 +1724,142 @@ pub fn create_hardened_staging_file(final_path: &Path) -> Result<(File, PathBuf)
     bail!("failed to allocate unique installer staging file after 16 attempts")
 }
 
-/// Downloads the Windows installer with Direct -> Signed Mirror fallback, staging into an
-/// unpredictable exclusive file (`create_new` + `FILE_FLAG_OPEN_REPARSE_POINT`), strictly
-/// verifying SHA-256 (+ size + Win32 Authenticode + pinned `signer_thumbprint`), and atomically
-/// replacing `final_path` via `MoveFileExW`.
+fn rank_candidates_by_live_probe(candidates: Vec<DownloadCandidate>) -> Vec<DownloadCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let to_probe: Vec<DownloadCandidate> = candidates.iter().take(4).cloned().collect();
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Option<ProbeScore>)>();
+    for cand in &to_probe {
+        let cand_c = cand.clone();
+        let tx_c = tx.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = http_probe_sample_with_policy(
+                &cand_c.url,
+                PROBE_SAMPLE_BYTES,
+                &cand_c.policy,
+                MIRROR_PROBE_TIMEOUTS,
+            );
+            let score = res.ok().filter(|&n| n > 0).map(|bytes| {
+                let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+                let bps = (bytes as u64).saturating_mul(1000) / elapsed_ms;
+                ProbeScore {
+                    candidate_id: cand_c.id.clone(),
+                    bytes_per_sec: bps,
+                    elapsed_ms,
+                }
+            });
+            let _ = tx_c.send((cand_c.id, score));
+        });
+    }
+    drop(tx);
+
+    let mut scores = std::collections::HashMap::new();
+    let mut failed = std::collections::HashSet::new();
+    let overall_deadline = Instant::now() + Duration::from_millis(4_500);
+    let mut grace_deadline: Option<Instant> = None;
+
+    for _ in 0..to_probe.len() {
+        let now = Instant::now();
+        let deadline = match grace_deadline {
+            Some(g) if g < overall_deadline => g,
+            _ => overall_deadline,
+        };
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+            Ok((id, Some(score))) => {
+                scores.insert(id, score);
+                if grace_deadline.is_none() {
+                    grace_deadline =
+                        Some(Instant::now() + Duration::from_millis(PROBE_COLLECT_GRACE_MS));
+                }
+            }
+            Ok((id, None)) => {
+                failed.insert(id);
+            }
+            Err(_) => break,
+        }
+    }
+    rank_candidates_with_probe_scores(candidates, &scores, &failed)
+}
+
+/// Downloads the Windows installer with route-aware live mirror probing, streaming throughput/stall
+/// watchdog failover, hardened exclusive temp staging (`create_new` + `FILE_FLAG_OPEN_REPARSE_POINT`),
+/// strict SHA-256 (+ size + Win32 Authenticode + pinned `signer_thumbprint`) verification, and
+/// atomic finalization (`replace_file_atomic`) into `dest_dir`.
 pub fn download_and_verify_installer(
     manifest: &WindowsReleaseManifest,
     dest_dir: &Path,
 ) -> Result<(PathBuf, AuthenticodeStatus)> {
-    download_and_verify_installer_with_ops(
+    let (prefer_mirrors, last_fastest) = route_state()
+        .lock()
+        .map(|g| {
+            (
+                g.last_direct_succeeded == Some(false),
+                g.last_fastest_mirror.clone(),
+            )
+        })
+        .unwrap_or((false, None));
+    download_and_verify_installer_inner(
         manifest,
         dest_dir,
+        prefer_mirrors,
+        last_fastest.as_deref(),
+        true,
         http_download_into_file_with_policy,
         resolve_github_mirrors,
+        rank_candidates_by_live_probe,
         |path, m| verify_downloaded_installer(path, m, false),
     )
 }
 
+#[cfg(test)]
 fn download_and_verify_installer_with_ops<D, M, V>(
     manifest: &WindowsReleaseManifest,
     dest_dir: &Path,
     mut downloader: D,
-    mut mirror_resolver: M,
-    mut verifier: V,
+    mirror_resolver: M,
+    verifier: V,
 ) -> Result<(PathBuf, AuthenticodeStatus)>
 where
     D: FnMut(&str, &mut File, u64, &FetchOriginPolicy) -> Result<()>,
     M: FnMut() -> Vec<String>,
+    V: FnMut(&Path, &WindowsReleaseManifest) -> Result<AuthenticodeStatus>,
+{
+    download_and_verify_installer_inner(
+        manifest,
+        dest_dir,
+        false,
+        None,
+        false,
+        |url, file, max_bytes, policy, _enforce_min_throughput| {
+            downloader(url, file, max_bytes, policy)
+        },
+        mirror_resolver,
+        |candidates| candidates,
+        verifier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_and_verify_installer_inner<D, M, P, V>(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    prefer_mirrors: bool,
+    last_fastest_mirror: Option<&str>,
+    update_route_cache: bool,
+    mut downloader: D,
+    mut mirror_resolver: M,
+    mut probe_ranker: P,
+    mut verifier: V,
+) -> Result<(PathBuf, AuthenticodeStatus)>
+where
+    D: FnMut(&str, &mut File, u64, &FetchOriginPolicy, bool) -> Result<()>,
+    M: FnMut() -> Vec<String>,
+    P: FnMut(Vec<DownloadCandidate>) -> Vec<DownloadCandidate>,
     V: FnMut(&Path, &WindowsReleaseManifest) -> Result<AuthenticodeStatus>,
 {
     ensure!(
@@ -1314,75 +1883,78 @@ where
     let final_path = dest_dir.join(format!("Vela-{safe_ver}-win64-setup.exe"));
     crate::config::reject_if_reparse_point(&final_path)?;
 
-    let mut try_download_and_commit =
-        |url: &str, policy: &FetchOriginPolicy| -> Result<AuthenticodeStatus> {
-            let (mut staged_file, part_path) = create_hardened_staging_file(&final_path)?;
-            let dl_res = (|| -> Result<()> {
-                downloader(url, &mut staged_file, MAX_INSTALLER_BYTES, policy)?;
-                staged_file.flush()?;
-                staged_file.sync_all()?;
-                Ok(())
-            })();
-            drop(staged_file);
-            if let Err(err) = dl_res {
-                let _ = fs::remove_file(&part_path);
-                return Err(err);
-            }
-            let status = match verifier(&part_path, manifest) {
-                Ok(s) => s,
-                Err(err) => {
+    let mirrors = if is_official_github_release_url(&manifest.url) {
+        mirror_resolver()
+    } else {
+        Vec::new()
+    };
+    let initial_candidates =
+        build_download_candidates(&manifest.url, &mirrors, prefer_mirrors, last_fastest_mirror);
+    let candidates = if prefer_mirrors && initial_candidates.len() > 1 {
+        probe_ranker(initial_candidates)
+    } else {
+        initial_candidates
+    };
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let has_more = idx + 1 < candidates.len();
+        let (mut staged_file, part_path) = create_hardened_staging_file(&final_path)?;
+        let dl_res = (|| -> Result<()> {
+            downloader(
+                &cand.url,
+                &mut staged_file,
+                MAX_INSTALLER_BYTES,
+                &cand.policy,
+                has_more,
+            )?;
+            staged_file.flush()?;
+            staged_file.sync_all()?;
+            Ok(())
+        })();
+        drop(staged_file);
+        if let Err(err) = dl_res {
+            let _ = fs::remove_file(&part_path);
+            last_err = Some(err);
+            continue;
+        }
+        match verifier(&part_path, manifest) {
+            Ok(status) => {
+                if let Err(err) = crate::config::replace_file_atomic(&part_path, &final_path)
+                    .context("failed to atomically finalize verified installer")
+                {
                     let _ = fs::remove_file(&part_path);
                     return Err(err);
                 }
-            };
-            if let Err(err) = crate::config::replace_file_atomic(&part_path, &final_path)
-                .context("failed to atomically finalize verified installer")
-            {
-                let _ = fs::remove_file(&part_path);
-                return Err(err);
-            }
-            Ok(status)
-        };
-
-    // Attempt 1: Direct GitHub Releases download.
-    match try_download_and_commit(&manifest.url, &FetchOriginPolicy::DirectDownload) {
-        Ok(status) => Ok((final_path, status)),
-        Err(direct_err) => {
-            if !is_official_github_release_url(&manifest.url) {
-                return Err(direct_err);
-            }
-            // Attempt 2: Mirror fallback with strict SHA-256 + Authenticode + thumbprint failover.
-            let mut last_err = direct_err;
-            for prefix in mirror_resolver() {
-                let Ok(mirror_url) = apply_github_mirror_prefix(&prefix, &manifest.url) else {
-                    continue;
-                };
-                let Ok(parsed_prefix) = parse_https_parts(&prefix) else {
-                    continue;
-                };
-                let policy = FetchOriginPolicy::Mirror {
-                    host: parsed_prefix.host,
-                };
-                match try_download_and_commit(&mirror_url, &policy) {
-                    Ok(status) => return Ok((final_path, status)),
-                    Err(err) => {
-                        last_err = err;
+                if update_route_cache && let Ok(mut guard) = route_state().lock() {
+                    guard.last_direct_succeeded = Some(cand.is_direct);
+                    if let Some(prefix) = &cand.mirror_prefix {
+                        guard.last_fastest_mirror = Some(prefix.clone());
                     }
                 }
+                return Ok((final_path, status));
             }
-            Err(last_err)
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                if cand.is_direct {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
         }
     }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all installer download sources failed")))
 }
 
 #[cfg(windows)]
 fn http_fetch_with_policy<F>(
     initial_url: &str,
     policy: &FetchOriginPolicy,
+    timeouts: HttpTimeouts,
     mut on_chunk: F,
 ) -> Result<()>
 where
-    F: FnMut(&[u8]) -> Result<()>,
+    F: FnMut(&[u8]) -> Result<bool>,
 {
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
@@ -1418,8 +1990,16 @@ where
     };
     ensure!(!session_raw.is_null(), "WinHttpOpen failed");
     let session = WinHttpHandle(session_raw);
-    unsafe { WinHttpSetTimeouts(session.0, 5_000, 10_000, 15_000, 30_000) }
-        .context("WinHttpSetTimeouts failed")?;
+    unsafe {
+        WinHttpSetTimeouts(
+            session.0,
+            timeouts.resolve_ms,
+            timeouts.connect_ms,
+            timeouts.send_ms,
+            timeouts.receive_ms,
+        )
+    }
+    .context("WinHttpSetTimeouts failed")?;
 
     let mut current_url = initial_url.to_string();
     for hop in 0..=MAX_REDIRECT_HOPS {
@@ -1552,7 +2132,9 @@ where
             if read == 0 {
                 break;
             }
-            on_chunk(&chunk[..read as usize])?;
+            if !on_chunk(&chunk[..read as usize])? {
+                break;
+            }
         }
         return Ok(());
     }
@@ -1564,17 +2146,33 @@ fn http_get_bytes_with_policy(
     url: &str,
     max_bytes: usize,
     policy: &FetchOriginPolicy,
+    timeouts: HttpTimeouts,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    http_fetch_with_policy(url, policy, |chunk| {
+    http_fetch_with_policy(url, policy, timeouts, |chunk| {
         ensure!(
             out.len().saturating_add(chunk.len()) <= max_bytes,
             "HTTP response exceeded {max_bytes} bytes limit"
         );
         out.extend_from_slice(chunk);
-        Ok(())
+        Ok(true)
     })?;
     Ok(out)
+}
+
+#[cfg(windows)]
+fn http_probe_sample_with_policy(
+    url: &str,
+    sample_bytes: usize,
+    policy: &FetchOriginPolicy,
+    timeouts: HttpTimeouts,
+) -> Result<usize> {
+    let mut received = 0usize;
+    http_fetch_with_policy(url, policy, timeouts, |chunk| {
+        received = received.saturating_add(chunk.len());
+        Ok(received < sample_bytes)
+    })?;
+    Ok(received)
 }
 
 #[cfg(windows)]
@@ -1583,16 +2181,23 @@ fn http_download_into_file_with_policy(
     file: &mut File,
     max_bytes: u64,
     policy: &FetchOriginPolicy,
+    enforce_min_throughput: bool,
 ) -> Result<()> {
     let mut total = 0u64;
-    http_fetch_with_policy(url, policy, |chunk| {
+    let started = Instant::now();
+    let mut watchdog = DownloadSpeedWatchdog::new(0, enforce_min_throughput);
+    http_fetch_with_policy(url, policy, DOWNLOAD_TIMEOUTS, |chunk| {
         total = total.saturating_add(chunk.len() as u64);
         ensure!(
             total <= max_bytes,
             "installer download exceeded {max_bytes} bytes limit"
         );
         file.write_all(chunk)?;
-        Ok(())
+        let now_ms = started.elapsed().as_millis() as u64;
+        if let Some(reason) = watchdog.on_chunk(now_ms, chunk.len()) {
+            bail!("slow update source: {reason}");
+        }
+        Ok(true)
     })?;
     Ok(())
 }
@@ -1602,8 +2207,19 @@ fn http_get_bytes_with_policy(
     _url: &str,
     _max_bytes: usize,
     _policy: &FetchOriginPolicy,
+    _timeouts: HttpTimeouts,
 ) -> Result<Vec<u8>> {
     anyhow::bail!("native WinHTTP update fetch is only available on Windows")
+}
+
+#[cfg(not(windows))]
+fn http_probe_sample_with_policy(
+    _url: &str,
+    _sample_bytes: usize,
+    _policy: &FetchOriginPolicy,
+    _timeouts: HttpTimeouts,
+) -> Result<usize> {
+    anyhow::bail!("native WinHTTP update probe is only available on Windows")
 }
 
 #[cfg(not(windows))]
@@ -1612,6 +2228,7 @@ fn http_download_into_file_with_policy(
     _file: &mut File,
     _max_bytes: u64,
     _policy: &FetchOriginPolicy,
+    _enforce_min_throughput: bool,
 ) -> Result<()> {
     anyhow::bail!("native WinHTTP update download is only available on Windows")
 }
@@ -2287,6 +2904,72 @@ mod tests {
                 .iter()
                 .any(|u| u.contains("vela-update-windows.json")),
             "Tier-3 Prerelease mirror must NEVER query Stable vela-update-windows.json"
+        );
+    }
+
+    #[test]
+    fn watchdog_and_mirror_candidate_ranking_enforces_speed_floor_with_final_candidate_immunity() {
+        let mut wd =
+            DownloadSpeedWatchdog::with_params(1_000, 100 * 1024, 4_000, 6_000, 8_000, true);
+        assert!(wd.on_chunk(3_000, 60 * 1024).is_none());
+        let slow = wd.on_chunk(5_500, 30 * 1024);
+        assert!(slow.is_some());
+        assert!(slow.unwrap().contains("too slow"));
+
+        // Final candidate disables low-speed cutoff; only full stall triggers abort.
+        let mut last =
+            DownloadSpeedWatchdog::with_params(1_000, 100 * 1024, 4_000, 6_000, 8_000, false);
+        assert!(last.on_chunk(6_000, 20 * 1024).is_none());
+        assert!(last.evaluate(11_500).is_none());
+        assert!(last.evaluate(12_100).unwrap().contains("stalled"));
+
+        let url = "https://github.com/Surfire/Vela/releases/download/v0.6.2-rc.1/Vela-0.6.2-rc.1-win64-setup.exe";
+        let mirrors = vec![
+            "https://gh-proxy.org/".to_string(),
+            "https://ghfast.top/".to_string(),
+            "https://hk.gh-proxy.com/".to_string(),
+        ];
+        let ordered = build_download_candidates(url, &mirrors, true, Some("https://ghfast.top/"));
+        let ids: Vec<&str> = ordered.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "https://ghfast.top/",
+                "https://gh-proxy.org/",
+                "https://hk.gh-proxy.com/",
+                "direct"
+            ]
+        );
+
+        let mut scores = std::collections::HashMap::new();
+        scores.insert(
+            "https://gh-proxy.org/".to_string(),
+            ProbeScore {
+                candidate_id: "https://gh-proxy.org/".to_string(),
+                bytes_per_sec: 160_000,
+                elapsed_ms: 400,
+            },
+        );
+        scores.insert(
+            "https://hk.gh-proxy.com/".to_string(),
+            ProbeScore {
+                candidate_id: "https://hk.gh-proxy.com/".to_string(),
+                bytes_per_sec: 320_000,
+                elapsed_ms: 200,
+            },
+        );
+        let mut failed = std::collections::HashSet::new();
+        failed.insert("direct".to_string());
+        let ranked = rank_candidates_with_probe_scores(ordered, &scores, &failed);
+        let ranked_ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ranked_ids,
+            vec![
+                "https://hk.gh-proxy.com/",
+                "https://gh-proxy.org/",
+                "https://ghfast.top/",
+                "direct"
+            ]
         );
     }
 }

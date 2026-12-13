@@ -8,6 +8,9 @@ import UniformTypeIdentifiers
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowId: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+@_silgen_name("CGCursorIsVisible")
+private func _velaInputCGCursorIsVisible() -> Int32
+
 /// Non-intrusive Input, 3-Tier Unicode Injection, Window Pull/Return, and 80ms-Fused On-Demand AX Engine.
 /// Strictly obeys macOS Single-Seat reality via Kernel HID Idle Gate (`secondsSinceLastEventType`).
 public final class InputAndAXEngine: @unchecked Sendable {
@@ -64,6 +67,64 @@ public final class InputAndAXEngine: @unchecked Sendable {
         case transientClipboardPaste(text: String)
     }
 
+    /// Structured outcome returned by `injectUnicodeText(_:bracketedPasteIfMultiline:forceBorrow:)`.
+    public enum TextInjectionResult: Equatable, Sendable {
+        case injected(TextInjectionRoute)
+        case blockedByLocalHid
+        case abortedFocusChanged
+        case ignoredEmpty
+
+        /// Returns `true` strictly when text was injected into the target window.
+        public var didInject: Bool {
+            if case .injected = self { return true }
+            return false
+        }
+
+        /// Returns `true` when injection was refused due to active local Mac HID or focus switch
+        /// and the caller should emit a `FocusRequiredNotice` without recording remote input.
+        public var shouldNotifyFocusRequired: Bool {
+            switch self {
+            case .blockedByLocalHid, .abortedFocusChanged:
+                return true
+            case .injected, .ignoredEmpty:
+                return false
+            }
+        }
+    }
+
+    internal struct AXTextFocusSnapshot: Sendable {
+        let focusedPid: pid_t
+        let focusedBundleId: String
+        let canUseAX: Bool
+        let tryAXInsert: (@Sendable (String) -> Bool)?
+
+        init(
+            focusedPid: pid_t,
+            focusedBundleId: String,
+            canUseAX: Bool,
+            tryAXInsert: (@Sendable (String) -> Bool)? = nil
+        ) {
+            self.focusedPid = focusedPid
+            self.focusedBundleId = focusedBundleId
+            self.canUseAX = canUseAX
+            self.tryAXInsert = tryAXInsert
+        }
+    }
+
+    internal struct TextInjectionDependencies: Sendable {
+        let frontmostApp: @Sendable () -> (pid: pid_t, bundleId: String)
+        let queryFocusedAX: @Sendable () -> AXTextFocusSnapshot
+        let dispatchCGEventUnicode: @Sendable (String, pid_t) -> Void
+        let dispatchTransientClipboardPaste: @Sendable (String, pid_t, Bool, pid_t) -> Void
+    }
+
+    private enum AXPhaseOutcome: Sendable {
+        case insertedViaAX(route: TextInjectionRoute, effectiveBundleId: String)
+        case needsFallback(focusedPid: pid_t, effectiveBundleId: String, route: TextInjectionRoute)
+        case blockedByLocalHid
+        case abortedFocusChanged
+    }
+
     /// Pure state transition describing tablet proximity enter/exit events around a stylus packet.
     public struct StylusProximityTransition: Equatable, Sendable {
         public let emitExitFirst: Bool
@@ -104,6 +165,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private let syntheticEventSource = CGEventSource(stateID: .privateState)
     private let hidIdleProvider: @Sendable () -> TimeInterval
     internal var syntheticEventInterceptorForTest: (@Sendable (PostedSyntheticEvent) -> Void)?
+    private let textInjectionDeps: TextInjectionDependencies?
 
     /// Tracks original display frame of windows pulled onto the phone virtual display so we can restore cleanly.
     private var pulledWindowOriginalFrames: [UInt32: (pid: pid_t, frame: CGRect)] = [:]
@@ -125,11 +187,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
     private var isStylusEraser: Bool = false
     private var isScrollInMomentum: Bool = false
     private var lastPinchZoomUptime: TimeInterval = 0
+    private var lastCursorUnhideUptime: TimeInterval = 0
     private let spaceSwitcher = MacOSSpaceSwitcher()
     public static let pinchZoomDebounceIntervalSec: TimeInterval = 0.12
     /// Cached 48x48 PNG base64 icons keyed by bundleId (capped at 128 entries).
     private var appIconCache: [String: String] = [:]
     private static let maxAppIconCacheEntries = 128
+    /// Main-thread cached system I-Beam cursor signatures used ONLY as an on-demand fallback
+    /// for opaque Electron/Chromium containers where DOM accessibility is intentionally off.
+    private var cachedIBeamTiff: Data?
+    private var cachedIBeamSize: CGSize = .zero
+    private var cachedIBeamHotSpot: CGPoint = .zero
+    private var cachedIBeamShapeHashes: Set<UInt64> = []
 
     /// Bundle IDs known to be terminals where auto-CR is strictly forbidden
     /// and Bracketed Paste is used for multi-line text.
@@ -220,6 +289,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
 
     public init(hidIdleProvider: (@Sendable () -> TimeInterval)? = nil) {
         self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+        self.textInjectionDeps = nil
+    }
+
+    internal init(
+        hidIdleProvider: (@Sendable () -> TimeInterval)? = nil,
+        textInjectionDeps: TextInjectionDependencies
+    ) {
+        self.hidIdleProvider = hidIdleProvider ?? Self.localPhysicalHidIdleSeconds
+        self.textInjectionDeps = textInjectionDeps
     }
 
     /// Computes the minimum idle time in seconds across all physical Mac HID event types.
@@ -401,9 +479,36 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
+    /// Quantizes a fractional pointer delta into a non-zero integer `CGEventField.mouseEventDeltaX/Y`
+    /// whenever movement is non-zero, so macOS WindowServer recognizes synthetic pointer motion and
+    /// cancels `NSCursor.setHiddenUntilMouseMoves(true)` after keyboard input.
+    public static func quantizedMouseEventDelta(_ delta: Double) -> Int64 {
+        guard delta.isFinite, abs(delta) >= 0.01 else { return 0 }
+        let rounded = Int64(delta.rounded())
+        if rounded != 0 { return rounded }
+        return delta > 0 ? 1 : -1
+    }
+
+    /// Un-hides macOS's typing-hidden cursor (`NSCursor.setHiddenUntilMouseMoves(true)`) when remote
+    /// pointer motion arrives while `CGCursorIsVisible() == 0`. Zero overhead on the steady visible path.
+    private func ensureSystemCursorVisibleOnRemoteMotion() {
+        guard _velaInputCGCursorIsVisible() == 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldDispatch: Bool = stateLock.withLock {
+            guard (now - lastCursorUnhideUptime) >= 0.08 else { return false }
+            lastCursorUnhideUptime = now
+            return true
+        }
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async {
+            NSCursor.setHiddenUntilMouseMoves(false)
+        }
+    }
+
     public func movePointerAbsolute(xNorm: Double, yNorm: Double, displayBounds: CGRect) {
         let pt = mapNormalized(xNorm, yNorm, in: displayBounds)
         stateLock.lock()
+        let prev = virtualCursorPos
         virtualCursorPos = pt
         let pressed = primaryHeldMouseButtonLocked()
         stateLock.unlock()
@@ -412,8 +517,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+            let dx = Self.quantizedMouseEventDelta(pt.x - prev.x)
+            let dy = Self.quantizedMouseEventDelta(pt.y - prev.y)
+            if dx != 0 || dy != 0 {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            }
             postSyntheticMouseEvent(ev, button: evBtn)
         }
+        ensureSystemCursorVisibleOnRemoteMotion()
     }
 
     public func movePointerDelta(dx: Double, dy: Double, displayBounds: CGRect) {
@@ -422,6 +534,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         if !displayBounds.contains(pt) {
             pt = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
         }
+        let prev = pt
         pt.x = max(displayBounds.minX, min(displayBounds.maxX - 1, pt.x + dx))
         pt.y = max(displayBounds.minY, min(displayBounds.maxY - 1, pt.y + dy))
         virtualCursorPos = pt
@@ -431,8 +544,15 @@ public final class InputAndAXEngine: @unchecked Sendable {
         guard !isMacPhysicalHidActive() else { return }
         let (evType, evBtn) = Self.motionEventSpec(for: pressed)
         if let ev = CGEvent(mouseEventSource: syntheticEventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: evBtn) {
+            let qdx = Self.quantizedMouseEventDelta(dx != 0 ? dx : (pt.x - prev.x))
+            let qdy = Self.quantizedMouseEventDelta(dy != 0 ? dy : (pt.y - prev.y))
+            if qdx != 0 || qdy != 0 {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: qdx)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: qdy)
+            }
             postSyntheticMouseEvent(ev, button: evBtn)
         }
+        ensureSystemCursorVisibleOnRemoteMotion()
     }
 
     /// Handles a mouse click without ever blocking the caller on `axQueue.sync`.
@@ -1064,29 +1184,83 @@ public final class InputAndAXEngine: @unchecked Sendable {
         currentChangeCount == expectedChangeCount
     }
 
+    /// Pure guard verifying that macOS frontmost application ownership did not switch to a
+    /// different local app while waiting for an AX query or before clipboard/CGEvent fallback.
+    public static func isTargetOwnershipPreserved(
+        initialFrontmostPid: pid_t,
+        currentFrontmostPid: pid_t
+    ) -> Bool {
+        if initialFrontmostPid > 0 && currentFrontmostPid != initialFrontmostPid {
+            return false
+        }
+        return true
+    }
+
+    private func currentFrontmostApp() -> (pid: pid_t, bundleId: String) {
+        if let deps = textInjectionDeps {
+            return deps.frontmostApp()
+        }
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        return (frontApp?.processIdentifier ?? 0, frontApp?.bundleIdentifier ?? "")
+    }
+
     /// Injects arbitrary UTF-8 (Chinese, English, Emoji, symbols) from Android IME or Voice Capsule.
-    /// Enforces the 1.5s Mac physical HID idle gate unless `forceBorrow == true` so remote text never
-    /// injects CGEvents or overwrites `NSPasteboard` while the local Mac user is actively typing.
-    /// Level 1: AXSelectedText on native AppKit/SwiftUI fields (zero clipboard, zero focus steal).
-    /// Level 2: Native `CGEventKeyboardSetUnicodeString` (chunked <=20 UTF-16 units, works in Terminal/VS Code/Chrome with ZERO clipboard pollution!).
-    /// Level 3: Atomic `NSPasteboard` with `org.nspasteboard.TransientType` + `Cmd+V` for multiline terminal pastes or bulk >100-char pastes.
+    /// Respects macOS single-seat HID idle telemetry: when `!forceBorrow && isMacPhysicalHidActive()`,
+    /// refuses injection immediately without touching `NSPasteboard.general` or queuing for replay.
+    /// Also re-verifies HID idle and frontmost app ownership after the 80ms-fused AX query wait
+    /// before performing Tier 1 AX set or falling back to Tier 2 (`CGEventKeyboardSetUnicodeString`)
+    /// or Tier 3 (`TransientType` clipboard + `Cmd+V`).
     @discardableResult
     public func injectUnicodeText(
         _ text: String,
         bracketedPasteIfMultiline: Bool,
         forceBorrow: Bool = false
-    ) -> Bool {
-        guard !text.isEmpty else { return false }
-        guard forceBorrow || !isMacPhysicalHidActive() else { return false }
+    ) -> TextInjectionResult {
+        guard !text.isEmpty else { return .ignoredEmpty }
+        guard forceBorrow || !isMacPhysicalHidActive() else {
+            return .blockedByLocalHid
+        }
 
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let frontmostPid = frontApp?.processIdentifier ?? 0
-        let frontmostBundleId = frontApp?.bundleIdentifier ?? ""
+        let initialFrontmost = currentFrontmostApp()
+        let frontmostPid = initialFrontmost.pid
+        let frontmostBundleId = initialFrontmost.bundleId
 
         // Query the actual focused AX element on the 80ms-fused serial queue so non-activating
         // LSUIElement floating panels (Spotlight, Raycast, Alfred) are identified by their
         // true focused PID rather than the underlying frontmostApplication.
-        let axOutcome: (focusedPid: pid_t, effectiveBundleId: String, route: TextInjectionRoute, insertedViaAX: Bool) = axQueue.sync {
+        let axOutcome: AXPhaseOutcome = axQueue.sync {
+            if let deps = textInjectionDeps {
+                let snap = deps.queryFocusedAX()
+                let effectiveBundleId = !snap.focusedBundleId.isEmpty ? snap.focusedBundleId : frontmostBundleId
+                let planned = Self.planTextInjection(
+                    text: text,
+                    bundleId: effectiveBundleId,
+                    bracketedPasteIfMultiline: bracketedPasteIfMultiline,
+                    canUseAX: snap.canUseAX
+                )
+
+                if !forceBorrow {
+                    if isMacPhysicalHidActive() {
+                        return .blockedByLocalHid
+                    }
+                    let postAxFrontmost = currentFrontmostApp()
+                    if !Self.isTargetOwnershipPreserved(
+                        initialFrontmostPid: frontmostPid,
+                        currentFrontmostPid: postAxFrontmost.pid
+                    ) {
+                        return .abortedFocusChanged
+                    }
+                }
+
+                if case let .axSelectedText(payload) = planned,
+                   let tryInsert = snap.tryAXInsert,
+                   tryInsert(payload) {
+                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
+                }
+
+                return .needsFallback(focusedPid: snap.focusedPid, effectiveBundleId: effectiveBundleId, route: planned)
+            }
+
             var focusedEl: AXUIElement?
             var focusedPid: pid_t = 0
             var focusedBundleId = ""
@@ -1122,49 +1296,117 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 canUseAX: canUseAX
             )
 
-            var insertedViaAX = false
-            if case let .axSelectedText(payload) = planned, let el = focusedEl {
-                if (forceBorrow || !isMacPhysicalHidActive()),
-                   AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
-                    insertedViaAX = true
+            // Re-check local Mac physical HID & target ownership after AX IPC wait before mutating focus.
+            if !forceBorrow {
+                if isMacPhysicalHidActive() {
+                    return .blockedByLocalHid
+                }
+                let postAxFrontmost = currentFrontmostApp()
+                if !Self.isTargetOwnershipPreserved(
+                    initialFrontmostPid: frontmostPid,
+                    currentFrontmostPid: postAxFrontmost.pid
+                ) {
+                    return .abortedFocusChanged
                 }
             }
 
-            return (focusedPid, effectiveBundleId, planned, insertedViaAX)
+            if case let .axSelectedText(payload) = planned, let el = focusedEl {
+                if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, payload as CFTypeRef) == .success {
+                    return .insertedViaAX(route: planned, effectiveBundleId: effectiveBundleId)
+                }
+            }
+
+            return .needsFallback(focusedPid: focusedPid, effectiveBundleId: effectiveBundleId, route: planned)
         }
 
-        let logBundleId = axOutcome.effectiveBundleId.isEmpty ? "unknown" : axOutcome.effectiveBundleId
-
-        if axOutcome.insertedViaAX {
+        switch axOutcome {
+        case .blockedByLocalHid:
+            return .blockedByLocalHid
+        case .abortedFocusChanged:
+            return .abortedFocusChanged
+        case let .insertedViaAX(route, effectiveBundleId):
+            let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
             print("[vela-input] injectUnicodeText tier=AXSelectedText utf16=\(text.utf16.count) bundleId=\(logBundleId)")
-            return true
-        }
+            return .injected(route)
+        case let .needsFallback(focusedPid, effectiveBundleId, route):
+            // Re-check HID & target ownership right before Tier 2 CGEvent or Tier 3 clipboard fallback
+            // (covers elapsed time during AX query or a failed AXSelectedText write).
+            if !forceBorrow {
+                if isMacPhysicalHidActive() {
+                    return .blockedByLocalHid
+                }
+                let postAxFrontmost = currentFrontmostApp()
+                if !Self.isTargetOwnershipPreserved(
+                    initialFrontmostPid: frontmostPid,
+                    currentFrontmostPid: postAxFrontmost.pid
+                ) {
+                    return .abortedFocusChanged
+                }
+            }
 
-        // Re-check Mac physical HID guard right before emitting CGEvents or touching NSPasteboard.
-        guard forceBorrow || !isMacPhysicalHidActive() else { return false }
+            let logBundleId = effectiveBundleId.isEmpty ? "unknown" : effectiveBundleId
+            // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
+            // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
+            let directTargetPid: pid_t = (focusedPid > 0 && focusedPid != frontmostPid) ? focusedPid : 0
 
-        // Non-activating LSUIElement panels (Spotlight, Raycast, Alfred) have focusedPid != frontmostPid;
-        // deliver CGEvents directly to that PID so keystrokes don't leak into the underlying app.
-        let directTargetPid: pid_t = (axOutcome.focusedPid > 0 && axOutcome.focusedPid != frontmostPid) ? axOutcome.focusedPid : 0
-
-        switch axOutcome.route {
-        case let .transientClipboardPaste(payload):
-            print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-            pasteWithTransientClipboard(payload, targetPid: directTargetPid, forceBorrow: forceBorrow)
-        case let .cgEventUnicode(payload):
-            print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-            postUnicodeCGEvents(payload, targetPid: directTargetPid)
-        case let .axSelectedText(payload):
-            // AX set failed after planning; fall back to Tier 2 or Tier 3 cleanly.
-            if payload.utf16.count <= 100 {
-                print("[vela-input] injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                postUnicodeCGEvents(payload, targetPid: directTargetPid)
-            } else {
-                print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
-                pasteWithTransientClipboard(payload, targetPid: directTargetPid, forceBorrow: forceBorrow)
+            switch route {
+            case let .transientClipboardPaste(payload):
+                print("[vela-input] injectUnicodeText tier=TransientClipboard utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                dispatchTransientClipboardPaste(
+                    payload,
+                    targetPid: directTargetPid,
+                    forceBorrow: forceBorrow,
+                    expectedFrontmostPid: frontmostPid
+                )
+                return .injected(.transientClipboardPaste(text: payload))
+            case let .cgEventUnicode(payload):
+                print("[vela-input] injectUnicodeText tier=CGEventUnicode utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                dispatchCGEventUnicode(payload, targetPid: directTargetPid)
+                return .injected(.cgEventUnicode(text: payload))
+            case let .axSelectedText(payload):
+                // AX set failed after planning; fall back to Tier 2 or Tier 3 cleanly.
+                if payload.utf16.count <= 100 {
+                    print("[vela-input] injectUnicodeText tier=CGEventUnicode(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                    dispatchCGEventUnicode(payload, targetPid: directTargetPid)
+                    return .injected(.cgEventUnicode(text: payload))
+                } else {
+                    print("[vela-input] injectUnicodeText tier=TransientClipboard(fallback) utf16=\(payload.utf16.count) bundleId=\(logBundleId) targetPid=\(directTargetPid)")
+                    dispatchTransientClipboardPaste(
+                        payload,
+                        targetPid: directTargetPid,
+                        forceBorrow: forceBorrow,
+                        expectedFrontmostPid: frontmostPid
+                    )
+                    return .injected(.transientClipboardPaste(text: payload))
+                }
             }
         }
-        return true
+    }
+
+    private func dispatchCGEventUnicode(_ text: String, targetPid: pid_t) {
+        if let deps = textInjectionDeps {
+            deps.dispatchCGEventUnicode(text, targetPid)
+            return
+        }
+        postUnicodeCGEvents(text, targetPid: targetPid)
+    }
+
+    private func dispatchTransientClipboardPaste(
+        _ text: String,
+        targetPid: pid_t,
+        forceBorrow: Bool,
+        expectedFrontmostPid: pid_t
+    ) {
+        if let deps = textInjectionDeps {
+            deps.dispatchTransientClipboardPaste(text, targetPid, forceBorrow, expectedFrontmostPid)
+            return
+        }
+        pasteWithTransientClipboard(
+            text,
+            targetPid: targetPid,
+            forceBorrow: forceBorrow,
+            expectedFrontmostPid: expectedFrontmostPid
+        )
     }
 
     private func postUnicodeCGEvents(_ text: String, targetPid: pid_t = 0) {
@@ -1188,9 +1430,24 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func pasteWithTransientClipboard(_ text: String, targetPid: pid_t = 0, forceBorrow: Bool = false) {
+    private func pasteWithTransientClipboard(
+        _ text: String,
+        targetPid: pid_t = 0,
+        forceBorrow: Bool = false,
+        expectedFrontmostPid: pid_t = 0
+    ) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, forceBorrow || !self.isMacPhysicalHidActive() else { return }
+            guard let self else { return }
+            if !forceBorrow {
+                guard !self.isMacPhysicalHidActive() else { return }
+                let liveFrontPid = self.currentFrontmostApp().pid
+                guard Self.isTargetOwnershipPreserved(
+                    initialFrontmostPid: expectedFrontmostPid,
+                    currentFrontmostPid: liveFrontPid
+                ) else {
+                    return
+                }
+            }
             let pb = NSPasteboard.general
             let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
                 var dict: [NSPasteboard.PasteboardType: Data] = [:]
@@ -1304,6 +1561,18 @@ public final class InputAndAXEngine: @unchecked Sendable {
         "AXUnknown",
     ]
 
+    /// Roles returned by opaque Chromium/Electron/WebView/Qt containers when DOM accessibility
+    /// is intentionally left off (never forcing `AXManualAccessibility`).
+    public static let opaqueContainerAXRoles: Set<String> = [
+        "",
+        "AXScrollArea",
+        "AXWebArea",
+        "AXGroup",
+        "AXWindow",
+        "AXApplication",
+        "AXUnknown",
+    ]
+
     /// Pure testable check determining whether an AX element is genuinely an editable input control.
     public static func isEditableAXElement(
         role: String,
@@ -1351,6 +1620,83 @@ public final class InputAndAXEngine: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    /// Pure testable gate determining when an app's AX tree is opaque (e.g. Electron/Chromium apps
+    /// like Antigravity, VS Code, Chrome, Codex, Slack, or Qt WebViews where DOM AX is lazily off)
+    /// so on-demand WindowServer I-Beam cursor detection can recover auto-IME WITHOUT forcing
+    /// `AXManualAccessibility` or breaking stale-focus / read-only AX precision on accessible apps.
+    public static func shouldAllowIBeamFallbackForOpaqueAX(
+        clickPoint: CGPoint,
+        windowBounds: CGRect,
+        focusedPid: pid_t,
+        hitPid: pid_t,
+        focusedRole: String,
+        focusedIsEditable: Bool,
+        directHitRole: String,
+        directHitHasChildren: Bool
+    ) -> Bool {
+        // Never trigger on window titlebar / traffic lights / top drag strip.
+        guard clickPoint.y >= windowBounds.minY + 34 else {
+            return false
+        }
+        // If AX already proved this window has an editable focused field whose rect did NOT contain
+        // the click (e.g. tapping top chat messages while bottom input holds stale focus), never override AX.
+        if focusedPid == hitPid && focusedIsEditable {
+            return false
+        }
+        // If AX focused element belongs to this app and is a concrete semantic role (e.g. AXStaticText,
+        // AXOutline, AXList, AXButton), the app's AX tree is live — trust AX instead of I-Beam.
+        if focusedPid == hitPid && !opaqueContainerAXRoles.contains(focusedRole) {
+            return false
+        }
+        // Direct hit-test must have landed on an opaque container stub with zero exposed AX children
+        // (e.g. Electron's bare `AXScrollArea` where `AXChildren` returns kAXErrorNoValue / empty).
+        guard opaqueContainerAXRoles.contains(directHitRole), !directHitHasChildren else {
+            return false
+        }
+        return true
+    }
+
+    /// Lightweight on-demand WindowServer I-Beam cursor check (zero `AXManualAccessibility` overhead,
+    /// zero hot-path polling). Matches both fast exact TIFF/hotspot and normalized rasterized shape hash
+    /// (covering horizontal & vertical system I-Beam sprites across macOS 15–27+ CoreUI/WindowServer reps).
+    private func checkSystemCursorIsIBeamAsync(completion: @escaping @Sendable (Bool) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, NSApp != nil, let cur = NSCursor.currentSystem else {
+                completion(false)
+                return
+            }
+            if self.cachedIBeamTiff == nil {
+                let ib = NSCursor.iBeam
+                self.cachedIBeamSize = ib.image.size
+                self.cachedIBeamHotSpot = ib.hotSpot
+                self.cachedIBeamTiff = ib.image.tiffRepresentation
+                var hashes: Set<UInt64> = []
+                if let snap = CursorOverlayTracker.rasterizeCursorImage(ib.image, hotSpot: ib.hotSpot) {
+                    hashes.insert(snap.shapeHash)
+                }
+                let verticalIB = NSCursor.iBeamCursorForVerticalLayout
+                if let snapV = CursorOverlayTracker.rasterizeCursorImage(verticalIB.image, hotSpot: verticalIB.hotSpot) {
+                    hashes.insert(snapV.shapeHash)
+                }
+                self.cachedIBeamShapeHashes = hashes
+            }
+            if let ibTiff = self.cachedIBeamTiff,
+               cur.image.size == self.cachedIBeamSize,
+               cur.hotSpot == self.cachedIBeamHotSpot,
+               cur.image.tiffRepresentation == ibTiff {
+                completion(true)
+                return
+            }
+            if !self.cachedIBeamShapeHashes.isEmpty,
+               let curSnap = CursorOverlayTracker.rasterizeCursorImage(cur.image, hotSpot: cur.hotSpot),
+               self.cachedIBeamShapeHashes.contains(curSnap.shapeHash) {
+                completion(true)
+                return
+            }
+            completion(false)
+        }
     }
 
     private static let nonInteractiveWindowBundleIds: Set<String> = [
@@ -1409,7 +1755,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
         }
     }
 
-    private func queryElementEditability(_ el: AXUIElement) -> (isEditable: Bool, rect: CGRect?) {
+    private func queryElementEditability(_ el: AXUIElement) -> (role: String, isEditable: Bool, rect: CGRect?) {
         AXUIElementSetMessagingTimeout(el, 0.08)
 
         var roleRef: CFTypeRef?
@@ -1449,13 +1795,14 @@ public final class InputAndAXEngine: @unchecked Sendable {
             isSelectedTextSettable: selectedSettable.boolValue,
             hasInsertionLine: hasInsertionLine
         )
-        return (isEditable, elRect)
+        return (role, isEditable, elRect)
     }
 
     /// On-demand 80ms-fused AX check run after a left tap (never after a drag) to determine whether
     /// the user specifically tapped an editable text box or terminal body on `displayBounds`.
-    /// Precision-first: never falls back to `NSCursor.iBeam` (which triggers on read-only text in
-    /// Electron/Chrome/Antigravity) and requires spatial containment so stale focus never false-pops.
+    /// Precision-first: trusts live AX trees (preventing stale-focus and read-only `AXStaticText`
+    /// false pops), and uses an on-demand WindowServer I-Beam fallback strictly when an app's AX
+    /// tree is opaque (e.g. Electron/Chromium with `AXManualAccessibility` intentionally off).
     public func detectEditableFocusAfterClick(
         clickPoint: CGPoint,
         fallbackYNorm: Double,
@@ -1485,6 +1832,7 @@ public final class InputAndAXEngine: @unchecked Sendable {
             // 2. Query currently focused AX element (80ms fused).
             let sys = self.makeFusedSystemElement()
             var focusedPid: pid_t = 0
+            var focusedRole = ""
             var focusedIsEditable = false
             var focusedRect: CGRect?
 
@@ -1495,14 +1843,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 AXUIElementGetPid(el, &focusedPid)
                 if focusedPid == hitPid {
                     let info = self.queryElementEditability(el)
+                    focusedRole = info.role
                     focusedIsEditable = info.isEditable
                     focusedRect = info.rect
                 }
             }
 
             // 3. Direct O(1) AX hit-test at clickPoint on the target app if focused element didn't match spatially.
+            var directHitRole = ""
             var directHitIsEditable = false
             var directHitRect: CGRect?
+            var directHitHasChildren = false
             let focusedCoversClick = focusedIsEditable &&
                 focusedPid == hitPid &&
                 (focusedRect.map { $0.width > 4 && $0.height > 4 && $0.insetBy(dx: -18, dy: -18).contains(clickPoint) } ?? false)
@@ -1514,8 +1865,17 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 if AXUIElementCopyElementAtPosition(appEl, Float(clickPoint.x), Float(clickPoint.y), &hitElRef) == .success,
                    let hitEl = hitElRef {
                     let info = self.queryElementEditability(hitEl)
+                    directHitRole = info.role
                     directHitIsEditable = info.isEditable
                     directHitRect = info.rect
+                    if !directHitIsEditable && Self.opaqueContainerAXRoles.contains(directHitRole) {
+                        var childrenRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(hitEl, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                           let children = childrenRef as? [AXUIElement],
+                           !children.isEmpty {
+                            directHitHasChildren = true
+                        }
+                    }
                 }
             }
 
@@ -1530,7 +1890,22 @@ public final class InputAndAXEngine: @unchecked Sendable {
                 directHitIsEditable: directHitIsEditable
             )
             guard shouldPop else {
-                completion(false, clampedFallback)
+                if Self.shouldAllowIBeamFallbackForOpaqueAX(
+                    clickPoint: clickPoint,
+                    windowBounds: windowBounds,
+                    focusedPid: focusedPid,
+                    hitPid: hitPid,
+                    focusedRole: focusedRole,
+                    focusedIsEditable: focusedIsEditable,
+                    directHitRole: directHitRole,
+                    directHitHasChildren: directHitHasChildren
+                ) {
+                    self.checkSystemCursorIsIBeamAsync { isIBeam in
+                        completion(isIBeam, clampedFallback)
+                    }
+                } else {
+                    completion(false, clampedFallback)
+                }
                 return
             }
 

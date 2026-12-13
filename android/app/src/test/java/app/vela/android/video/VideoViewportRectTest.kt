@@ -282,4 +282,50 @@ class VideoViewportRectTest {
             )
         )
     }
+
+    @Test
+    fun remotePointerDeltaSpaceMatchesMacLogicalPointsAndWindowsPhysicalPixels() {
+        // macOS @2x virtual display (1056x2240 px = 528x1120 logical pt) displayed in 1257x2666 phone viewport:
+        // local cursor delta MUST divide by 528x1120 (NOT 1257x2666, which caused 2.38x slowdown/offset!).
+        val (macDnx, macDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+            dx = 52.8f,
+            dy = 112.0f,
+            hostOs = "macos",
+            remoteWidth = 1056,
+            remoteHeight = 2240,
+            remoteScale = 2,
+            viewportWidth = 1257,
+            viewportHeight = 2666
+        )
+        assertEquals(0.10f, macDnx, 1e-4f)
+        assertEquals(0.10f, macDny, 1e-4f)
+
+        // Windows host moves in physical Win32 desktop pixels regardless of DPI scale.
+        val (winDnx, winDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+            dx = 256.0f,
+            dy = 144.0f,
+            hostOs = "windows",
+            remoteWidth = 2560,
+            remoteHeight = 1440,
+            remoteScale = 2,
+            viewportWidth = 1257,
+            viewportHeight = 707
+        )
+        assertEquals(0.10f, winDnx, 1e-4f)
+        assertEquals(0.10f, winDny, 1e-4f)
+
+        // Unknown remote dimensions fall back safely to viewport dimensions.
+        val (fbDnx, fbDny) = RemotePointerDeltaSpace.computeNormalizedDelta(
+            dx = 100f,
+            dy = 200f,
+            hostOs = "macos",
+            remoteWidth = 0,
+            remoteHeight = 0,
+            remoteScale = 2,
+            viewportWidth = 1000,
+            viewportHeight = 2000
+        )
+        assertEquals(0.10f, fbDnx, 1e-4f)
+        assertEquals(0.10f, fbDny, 1e-4f)
+    }
 }

@@ -36,8 +36,8 @@
    * 放弃 `SCContentFilter(desktopIndependentWindow:)` 作为默认交互路径（它会漏抓所有右键菜单、代码补全浮窗、Popover 与跨进程 `openAndSavePanelService`）。
    * 虚拟副屏在首次连接时创建，1px 对角线角点拼接主屏防物理鼠标误滑入，断开后保活 10 分钟懒回收并在回收前归位所有拉入窗口。
    * **本机 macOS 27.0.1 实测结论**：单个 `CGVirtualDisplay` 的初始 EDID 不会同时暴露旋转后的模式，切换横竖屏需保留 `VelaVirtualDisplayShim.m` 中的 `selectDisplayMode` → `applySettings:` 同 `displayID` 原位降级路径（已实测 `same=true` 成功切换 `1248×2800 @2x` ↔ `2800×1248 @2x`）。
-4. **视频传输严禁改回 QUIC Unreliable Datagram**：1% 丢包下会引发 150 包 IDR 关键帧雪崩。必须坚持 **QUIC Stream-per-Frame** + **锁死 `1120B` 最大 UDP payload（关闭 PMTU 探测）** 适配 5G IPv6 + FlClash TUN + Tailscale 1280B 双层封装 + **`gop_id` 纪元护栏**（仅可 `reset` 标记为 `is_disposable` 的非参考帧；参考帧排队 `>120ms` 则触发新 `gop_id` IDR 并统一 reset 旧 GOP）。
-5. **渲染层坚持「零拷贝硬解 + 静止 4:4:4 无损叠图（Hybrid Still-Sharpness）」**：Android 硬件解码器普遍不支持 HEVC 4:4:4，软解必发烫。坚持 `VideoToolbox HEVC 4:2:0 → MediaCodec SurfaceView` 零拷贝直出 + 静止 `250ms` 补发 1 帧无损 PNG/JPEG 叠在 `BitmapOverlay`，**M0~M2 不要引入 FFmpeg 软解或手搓 YUV OpenGL Shader**；M3 RFB 脏矩形直接复用 `BitmapOverlay`。
+4. **视频传输严禁改回 QUIC Unreliable Datagram**：1% 丢包下会引发 150 包 IDR 关键帧雪崩。必须坚持 **QUIC Stream-per-Frame** + **遵守 RFC 9000 `1200B` 最小 QUIC UDP 载荷下限并关闭 PMTU 探测**（早期草案曾尝试 1120B，后于 v0.6.1 严格对齐 RFC 9000 §14 与 `quinn-proto`/`noq-proto` 的 `>=1200B` 地板；若双层 TUN 有效内层载荷低于 1200B 请走 USB / 直连 IPv6 / `iroh` 中继，详见 `docs/ARCHITECTURE.md`）+ **`gop_id` 纪元护栏**（仅可 `reset` 标记为 `is_disposable` 的非参考帧；参考帧排队超时则触发新 `gop_id` IDR 并统一 reset 旧 GOP）。
+5. **渲染层坚持「零拷贝硬解 + 锁屏/兼容 4:4:4 无损叠图」**：Android 硬件解码器普遍不支持 HEVC 4:4:4，软解必发烫。坚持 `VideoToolbox / NVENC HEVC → MediaCodec SurfaceView` 零拷贝直出（早期原型曾探索常规桌面静止 250ms 自动叠图，后于 v0.6.1 调整为解锁态统一高码率硬件 HEVC 零切层闪烁，而在 Winlogon 锁屏、Apple RFB 与非 NDK 兼容路径启用无损 4:4:4 `BitmapOverlay`），**绝不引入 FFmpeg 软解或手搓 YUV OpenGL Shader**。
 6. **输入法坚持「哨兵缓冲 `InputConnection` + Mac 三级 Unicode 直注」**：Android 端绝不用 `TYPE_NULL`；Mac 端按 `AXSelectedText`（原生控件）→ `CGEventKeyboardSetUnicodeString`（每包 `<=20` UTF-16 码元，覆盖终端/Electron/Chrome 且零剪贴板污染）→ `org.nspasteboard.TransientType` 原子剪贴板（>100 字符大段粘贴）顺序执行。
 7. **终端语音安全红线**：识别当前窗口为 Terminal / Ghostty / iTerm2 / IDE 时，物理级禁止自动追加 `\r`/`\n`，强制走 Android 语音预览胶囊由用户显式点 `[仅填入]` 或 `[填入并回车 ↵]`，多行粘贴包裹 Bracketed Paste `\x1b[200~...\x1b[201~`。
 8. **移动端交互零冲突**：禁止左右屏幕边缘划入轮盘（撞 Android 返回手势）和三指滑动（撞 OriginOS/HyperOS/ColorOS 三指截屏）；坚持单一可折叠底部交互坞，不加多余悬浮球。
@@ -192,6 +192,6 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - ✅ **macOS & Android 双端更新系统 + CI/Release 流水线**：移植 Lumen SemVer + Stable/RC 双通道 + SHA-256 校验更新器（macOS 原子替换/跳转 + Android `FileProvider` 原生安装器）；新增 `.github/workflows/{ci,release}.yml`、`scripts/package-{macos,android}-release.sh`、`scripts/check-version-sync.py`、`scripts/privacy-scan.sh` 与 `CHANGELOG.md`。
 
 ### Phase v0.3.0 · 三端全原生正式版与官网发布（✅ 已于 2026-12-08 全部真机验收闭环）
-- ✅ **Windows 11/10 原生宿主 GA（`windows/`）**：`WGC → 零拷贝 DXGI Duplication → GDI` 三级采集 + `NVENC`/MF 8/10-bit HEVC + `MTT VDD`/`SudoVDA` 动态虚拟副屏与旋转秒切 + `250ms` 4:4:4 PNG 静止帧 + WASAPI 音频 + `VelaHostService`（`LocalSystem` `SendSAS` + Winlogon 硬件扫描码解锁）+ 官方 7 尺寸 `vela.ico` + Inno Setup 6 安装包与便携版。
+- ✅ **Windows 11/10 原生宿主 GA（`windows/`）**：`WGC → 零拷贝 DXGI Duplication → GDI` 三级采集 + `NVENC`/MF 8/10-bit HEVC + `MTT VDD`/`SudoVDA` 动态虚拟副屏与旋转秒切 + Winlogon/兼容路径 4:4:4 无损静态帧（早期原型曾含静止 250ms 叠图，后于 v0.6.1 统一解锁态高码率 HEVC 零切层闪烁）+ WASAPI 音频 + `VelaHostService`（`LocalSystem` `SendSAS` + Winlogon 硬件扫描码解锁）+ 官方 7 尺寸 `vela.ico` + Inno Setup 6 安装包与便携版。
 - ✅ **三端真机体验对齐**：Android 多主机库（`VelaHostStore`）、Mac 30s 防休眠唤醒 + RFB 可靠解锁、Windows 自动唤醒与生物识别指纹解锁、跨 OS 新开窗口智能跟随活跃副屏、精准本地光标缩放、以及 `SessionBackGuard` 抽屉优先关闭与双击返回防误触。
 - ✅ **官网与开源治理**：上线双语/浅深色官网（`site/` + `.github/workflows/pages.yml`，内嵌 15 秒折纸概念短片），完善 `README.md` / `README.en.md` / `SECURITY.md` / `CONTRIBUTING.md` / `THIRD_PARTY.md` / `docs/RELEASING.md` 与全平台自动发版流水线。

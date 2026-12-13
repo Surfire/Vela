@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -50,7 +51,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -118,10 +121,13 @@ fun BoxScope.SessionBottomDockBar(
     customShortcuts: List<VelaShortcut>,
     collapsedHandleAnchor: DockHandleAnchor = DockHandleAnchor(),
     previewThumbnails: Map<String, ImageBitmap> = emptyMap(),
+    showTapSwitcher: Boolean = false,
+    onOpenTapSwitcher: () -> Unit = {},
+    onDismissTapSwitcher: () -> Unit = {},
     onQuickSwitcherOpened: () -> Unit = {},
     onCollapsedHandleAnchorCommitted: (DockHandleAnchor) -> Unit = {},
     onQuickSwitchHost: (hostId: String) -> Unit = {},
-    onQuickSwitchDisplay: (displayId: String) -> Unit = {},
+    onQuickSwitchDisplay: (hostId: String, displayId: String) -> Unit = { _, _ -> },
     onToggleDirectTouch: () -> Unit,
     onShowKeyboard: () -> Unit,
     onToggleVoice: () -> Unit,
@@ -156,7 +162,7 @@ fun BoxScope.SessionBottomDockBar(
     val latestOnSelectSwitcherItem by rememberUpdatedState<(QuickSwitcherItem) -> Unit> { picked ->
         when (picked) {
             is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
-            is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.displayId)
+            is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.hostId, picked.displayId)
         }
     }
 
@@ -184,8 +190,12 @@ fun BoxScope.SessionBottomDockBar(
     ) {
         val containerW = with(density) { maxWidth.toPx() }
         val isLandscape = maxWidth > maxHeight
-        val isNarrowCover = maxWidth < 380.dp
-        val isWideTablet = maxWidth >= 600.dp
+        val layoutSpec = remember(maxWidth, quickSwitcherItems.size) {
+            DockBarLayoutPolicy.resolve(
+                availableWidthDp = maxWidth.value,
+                hasMultipleSwitcherTargets = quickSwitcherItems.size > 1
+            )
+        }
         val expandedThresholds = remember(density.density) {
             CollapsedHandleGestureThresholds.forDensity(density.density)
         }
@@ -193,23 +203,20 @@ fun BoxScope.SessionBottomDockBar(
             ExpandedDockGestureStateMachine(expandedThresholds)
         }
         val expandedScrubStepPx = expandedThresholds.scrubStepPx(isLandscape)
-        val dockButtonSize = when {
-            isNarrowCover -> 36.dp
-            isWideTablet -> 42.dp
-            else -> 40.dp
-        }
-        val dockIconSize = if (isNarrowCover) 18.dp else 20.dp
-        val dockSpacing = when {
-            isNarrowCover -> 1.dp
-            isWideTablet -> 6.dp
-            else -> 2.dp
-        }
-        val collapseSize = if (isNarrowCover) 44.dp else 48.dp
+        val dockButtonSize = layoutSpec.visualButtonSizeDp.dp
+        val dockIconSize = layoutSpec.iconSizeDp.dp
+        val dockSpacing = layoutSpec.itemSpacingDp.dp
+        val collapseVisualSize = layoutSpec.collapseVisualSizeDp.dp
+        val minTouchSize = layoutSpec.minTouchTargetDp.dp
 
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 12.dp, start = 10.dp, end = 10.dp),
+                .padding(
+                    bottom = 12.dp,
+                    start = layoutSpec.horizontalEdgeMarginDp.dp,
+                    end = layoutSpec.horizontalEdgeMarginDp.dp
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -292,21 +299,29 @@ fun BoxScope.SessionBottomDockBar(
                                 .height(18.dp)
                                 .background(VelaColors.Divider)
                         )
-                        Surface(
-                            color = VelaColors.AccentCyan.copy(alpha = 0.16f),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f)),
+                        Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onOpenShortcutEditor() }
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics {
+                                    contentDescription = "编辑自定义快捷键"
+                                    role = Role.Button
+                                }
+                                .clickable { onOpenShortcutEditor() },
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "+ 自定义",
-                                color = VelaColors.AccentCyan,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
-                            )
+                            Surface(
+                                color = VelaColors.AccentCyan.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "+ 自定义",
+                                    color = VelaColors.AccentCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -321,7 +336,7 @@ fun BoxScope.SessionBottomDockBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (isNarrowCover) 6.dp else 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (layoutSpec.isNarrow) 4.dp else 8.dp),
                     modifier = Modifier
                         .onGloballyPositioned { coords ->
                             val pos = coords.positionInRoot()
@@ -425,86 +440,106 @@ fun BoxScope.SessionBottomDockBar(
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.padding(
-                                horizontal = if (isNarrowCover) 4.dp else 6.dp,
-                                vertical = 4.dp
+                                horizontal = if (layoutSpec.isNarrow) 2.dp else 4.dp,
+                                vertical = 2.dp
                             )
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(dockSpacing)
                             ) {
-                                SessionCapsuleIconButton(
-                                    icon = if (uiState.directTouchMode) VelaIcons.DirectTouch else VelaIcons.PointerArrow,
-                                    contentDescription = if (uiState.directTouchMode) "直触模式" else "触控板模式",
-                                    active = uiState.directTouchMode,
-                                    buttonSize = dockButtonSize,
-                                    iconSize = dockIconSize,
-                                    onClick = {
-                                        VelaHaptics.tick(composeView)
-                                        onToggleDirectTouch()
+                                layoutSpec.primarySlots.forEach { slot ->
+                                    if (slot == DockActionSlot.MORE) {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(horizontal = if (layoutSpec.isNarrow) 1.dp else 2.dp)
+                                                .width(1.dp)
+                                                .height(20.dp)
+                                                .background(VelaColors.Divider)
+                                        )
                                     }
-                                )
-                                SessionCapsuleIconButton(
-                                    icon = VelaIcons.Keyboard,
-                                    contentDescription = "输入法",
-                                    buttonSize = dockButtonSize,
-                                    iconSize = dockIconSize,
-                                    onClick = {
-                                        VelaHaptics.tick(composeView)
-                                        onShowKeyboard()
+                                    when (slot) {
+                                        DockActionSlot.DIRECT_TOUCH -> SessionCapsuleIconButton(
+                                            icon = if (uiState.directTouchMode) VelaIcons.DirectTouch else VelaIcons.PointerArrow,
+                                            contentDescription = if (uiState.directTouchMode) {
+                                                "当前直触模式，点击切换为触控板"
+                                            } else {
+                                                "当前触控板模式，点击切换为直触"
+                                            },
+                                            active = uiState.directTouchMode,
+                                            buttonSize = dockButtonSize,
+                                            iconSize = dockIconSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onToggleDirectTouch()
+                                            }
+                                        )
+                                        DockActionSlot.KEYBOARD -> SessionCapsuleIconButton(
+                                            icon = VelaIcons.Keyboard,
+                                            contentDescription = "打开输入法键盘",
+                                            buttonSize = dockButtonSize,
+                                            iconSize = dockIconSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onShowKeyboard()
+                                            }
+                                        )
+                                        DockActionSlot.VOICE -> SessionCapsuleIconButton(
+                                            icon = VelaIcons.Waveform,
+                                            contentDescription = if (uiState.isListeningVoice) "停止语音输入" else "开启语音输入",
+                                            active = uiState.isListeningVoice,
+                                            buttonSize = dockButtonSize,
+                                            iconSize = dockIconSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onToggleVoice()
+                                            }
+                                        )
+                                        DockActionSlot.WINDOWS_OVERVIEW -> CapsuleAppSwitcherButton(
+                                            windowsList = windowsList,
+                                            appIcons = appIcons,
+                                            activeAppBundleId = uiState.activeAppBundleId,
+                                            activeAppName = uiState.activeAppName,
+                                            visualSize = dockButtonSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onOpenWindowsOverview()
+                                            }
+                                        )
+                                        DockActionSlot.SCREEN_SWITCHER -> SessionCapsuleIconButton(
+                                            icon = VelaIcons.MacMonitor,
+                                            contentDescription = "切换主机与屏幕",
+                                            active = showTapSwitcher,
+                                            buttonSize = dockButtonSize,
+                                            iconSize = dockIconSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onOpenTapSwitcher()
+                                            }
+                                        )
+                                        DockActionSlot.SHORTCUT_STRIP -> SessionCapsuleIconButton(
+                                            icon = VelaIcons.CommandKey,
+                                            contentDescription = if (uiState.showShortcutStrip) "收起快捷键栏" else "展开快捷键栏",
+                                            active = uiState.showShortcutStrip,
+                                            buttonSize = dockButtonSize,
+                                            iconSize = dockIconSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onToggleShortcutStrip()
+                                            }
+                                        )
+                                        DockActionSlot.MORE -> SessionCapsuleIconButton(
+                                            icon = VelaIcons.MoreHorizontal,
+                                            contentDescription = "更多设置与连接状态",
+                                            buttonSize = dockButtonSize,
+                                            iconSize = dockIconSize,
+                                            onClick = {
+                                                VelaHaptics.tick(composeView)
+                                                onOpenMoreSheet()
+                                            }
+                                        )
                                     }
-                                )
-                                SessionCapsuleIconButton(
-                                    icon = VelaIcons.Waveform,
-                                    contentDescription = "语音输入",
-                                    active = uiState.isListeningVoice,
-                                    buttonSize = dockButtonSize,
-                                    iconSize = dockIconSize,
-                                    onClick = {
-                                        VelaHaptics.tick(composeView)
-                                        onToggleVoice()
-                                    }
-                                )
-                                CapsuleAppSwitcherButton(
-                                    windowsList = windowsList,
-                                    appIcons = appIcons,
-                                    activeAppBundleId = uiState.activeAppBundleId,
-                                    activeAppName = uiState.activeAppName,
-                                    onClick = {
-                                        VelaHaptics.tick(composeView)
-                                        onOpenWindowsOverview()
-                                    }
-                                )
-                                SessionCapsuleIconButton(
-                                    icon = VelaIcons.CommandKey,
-                                    contentDescription = "快捷键",
-                                    active = uiState.showShortcutStrip,
-                                    buttonSize = dockButtonSize,
-                                    iconSize = dockIconSize,
-                                    onClick = {
-                                        VelaHaptics.tick(composeView)
-                                        onToggleShortcutStrip()
-                                    }
-                                )
-
-                                Box(
-                                    modifier = Modifier
-                                        .padding(horizontal = if (isNarrowCover) 2.dp else 4.dp)
-                                        .width(1.dp)
-                                        .height(20.dp)
-                                        .background(VelaColors.Divider)
-                                )
-
-                                SessionCapsuleIconButton(
-                                    icon = VelaIcons.MoreHorizontal,
-                                    contentDescription = "更多与连接状态",
-                                    buttonSize = dockButtonSize,
-                                    iconSize = dockIconSize,
-                                    onClick = {
-                                        VelaHaptics.tick(composeView)
-                                        onOpenMoreSheet()
-                                    }
-                                )
+                                }
                             }
 
                             // Subtle Space-swipe discovery micro-cue (horizontal drag switches desktop Spaces)
@@ -533,45 +568,62 @@ fun BoxScope.SessionBottomDockBar(
                         }
                     }
 
-                    // Detached circular collapse handle
-                    Surface(
-                        color = VelaColors.GlassPill,
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, VelaColors.Hairline),
+                    // Detached circular collapse handle: >= 48dp hit target with compact visual chrome
+                    Box(
                         modifier = Modifier
-                            .size(collapseSize)
-                            .clip(CircleShape)
-                            .semantics { contentDescription = "收起工具栏" }
+                            .sizeIn(minWidth = minTouchSize, minHeight = minTouchSize)
+                            .semantics {
+                                contentDescription = "收起底部工具栏"
+                                role = Role.Button
+                            }
                             .clickable {
                                 VelaHaptics.tick(composeView)
                                 onCollapseDock()
-                            }
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = VelaIcons.ChevronDown,
-                                contentDescription = "收起工具栏",
-                                tint = VelaColors.TextPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        Surface(
+                            color = VelaColors.GlassPill,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, VelaColors.Hairline),
+                            modifier = Modifier.size(collapseVisualSize)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = VelaIcons.ChevronDown,
+                                    contentDescription = null,
+                                    tint = VelaColors.TextPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-        // Full-Screen Mission Control CoverFlow Preview Carousel triggered from the expanded dock
+        // Full-Screen Mission Control CoverFlow Preview Carousel triggered via swipe-up gesture
+        // OR 1-tap Screen/Host Switcher button.
+        val activeTapMode = showTapSwitcher && !showExpandedSwitcher
         AnimatedVisibility(
-            visible = showExpandedSwitcher && quickSwitcherItems.isNotEmpty(),
+            visible = (showExpandedSwitcher || showTapSwitcher) && quickSwitcherItems.isNotEmpty(),
             enter = fadeIn(tween(130)),
             exit = fadeOut(tween(150)),
             modifier = Modifier.fillMaxSize()
         ) {
+            val tapInitialIdx = activeQuickSwitcherIndex(quickSwitcherItems)
             QuickSwitcherOverlay(
                 items = quickSwitcherItems,
-                continuousIndex = expandedScrubState.continuousIndex,
-                selectedIndex = expandedScrubState.selectedIndex,
-                inCancelZone = expandedScrubState.inCancelZone,
+                continuousIndex = if (activeTapMode) tapInitialIdx.toFloat() else expandedScrubState.continuousIndex,
+                selectedIndex = if (activeTapMode) tapInitialIdx else expandedScrubState.selectedIndex,
+                inCancelZone = if (activeTapMode) false else expandedScrubState.inCancelZone,
                 previewThumbnails = previewThumbnails,
+                interactiveTapMode = activeTapMode,
+                onTapSelectItem = { picked ->
+                    VelaHaptics.confirm(composeView)
+                    latestOnSelectSwitcherItem(picked)
+                    onDismissTapSwitcher()
+                },
+                onDismissTapMode = onDismissTapSwitcher,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -590,7 +642,7 @@ fun BoxScope.SessionBottomDockBar(
         onSelectSwitcherItem = { picked ->
             when (picked) {
                 is QuickSwitcherItem.HostItem -> onQuickSwitchHost(picked.hostId)
-                is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.displayId)
+                is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.hostId, picked.displayId)
             }
         },
         modifier = Modifier.fillMaxSize()
@@ -608,19 +660,28 @@ internal fun SessionCapsuleIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(buttonSize)
-            .clip(CircleShape)
-            .background(if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else Color.Transparent)
-            .semantics { this.contentDescription = contentDescription }
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics {
+                this.contentDescription = contentDescription
+                role = Role.Button
+            }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
-            modifier = Modifier.size(iconSize)
-        )
+        Box(
+            modifier = Modifier
+                .size(buttonSize)
+                .clip(CircleShape)
+                .background(if (active) VelaColors.AccentCyan.copy(alpha = 0.24f) else Color.Transparent),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) VelaColors.AccentCyan else VelaColors.TextPrimary,
+                modifier = Modifier.size(iconSize)
+            )
+        }
     }
 }
 
@@ -630,36 +691,44 @@ internal fun SessionKeycapChip(
     smartIndicator: Boolean = false,
     onClick: () -> Unit
 ) {
-    Surface(
-        color = VelaColors.ElevatedSurface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-            1.dp,
-            if (smartIndicator) VelaColors.AccentCyan.copy(alpha = 0.45f) else VelaColors.Hairline
-        ),
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .semantics {
+                contentDescription = "发送快捷键 $label"
+                role = Role.Button
+            }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        Surface(
+            color = VelaColors.ElevatedSurface,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(
+                1.dp,
+                if (smartIndicator) VelaColors.AccentCyan.copy(alpha = 0.45f) else VelaColors.Hairline
+            )
         ) {
-            if (smartIndicator) {
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(VelaColors.AccentCyan)
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (smartIndicator) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(VelaColors.AccentCyan)
+                    )
+                }
+                Text(
+                    text = label,
+                    color = VelaColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
-            Text(
-                text = label,
-                color = VelaColors.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
         }
     }
 }

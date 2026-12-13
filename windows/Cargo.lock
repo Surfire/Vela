@@ -3346,7 +3346,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vela-domain"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "vela-protocol"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "postcard",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "vela-transport"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "getrandom 0.2.17",
@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "vela-win"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
