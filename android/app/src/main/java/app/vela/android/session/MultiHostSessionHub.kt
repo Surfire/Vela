@@ -178,6 +178,8 @@ class HostSessionSlot<S : Any>(
     @Volatile
     var rttMs: Float = 0f
     @Volatile
+    var lastPongAtMs: Long = 0L
+    @Volatile
     var remoteVideoWidth: Int = 0
     @Volatile
     var remoteVideoHeight: Int = 0
@@ -444,6 +446,7 @@ class MultiHostSessionHub<S : Any>(
             slot.preferredDisplayTargetApplied = false
             slot.lastSyncedVirtualSpec = null
             slot.lastDisplayThumbnailRequestMs = -1L
+            slot.lastPongAtMs = 0L
             slot.status = HostSlotStatus.HANDSHAKING
 
             isActive = (hostId == activeHostId)
@@ -627,9 +630,14 @@ class MultiHostSessionHub<S : Any>(
      * Handles `ControlMessage::HostDisplaysUpdate` (which also advertises v0.6 capability).
      *
      * - On initial connect (strictly after `HelloAck`), automatically sends
-     *   `DisplayTargetControl(preferred)` when the host's saved `preferredDisplayTarget`
-     *   (defaulting to `"virtual"` on mobile) differs from [HostDisplaysUpdatePayload.activeDisplayId]
-     *   AND exists in [HostDisplaysUpdatePayload.displays].
+     *   `DisplayTargetControl(preferred)` ONLY when the host's saved `preferredDisplayTarget`
+     *   is an explicit physical display (`"primary"` / `"physical:..."`) that differs from
+     *   [HostDisplaysUpdatePayload.activeDisplayId] AND exists in [HostDisplaysUpdatePayload.displays].
+     *   NEVER auto-bounces back to `"virtual"` right after `Hello`: both macOS and Windows hosts
+     *   already request virtual display creation on `Hello`, so an initial `activeDisplayId != "virtual"`
+     *   means the host already fell back (e.g. Windows VDD attach failure or lock screen) and
+     *   auto-sending `DisplayTargetControl("virtual")` would kill the fallback stream and repeat
+     *   the exact same failure storm.
      * - If the slot is currently in Warm Standby (`helloAcked == true`) and was not yet paused,
      *   immediately sends `VideoStreamControl(paused = true)`.
      */
@@ -653,7 +661,12 @@ class MultiHostSessionHub<S : Any>(
                 slot.preferredDisplayTargetApplied = true
                 val preferred = slot.spec.effectivePreferredDisplayTarget
                 val targetAvailable = payload.displays.any { it.id == preferred }
-                if (preferred != payload.activeDisplayId && targetAvailable) preferred else null
+                val isExplicitPhysicalPreference = preferred != "virtual"
+                if (isExplicitPhysicalPreference && preferred != payload.activeDisplayId && targetAvailable) {
+                    preferred
+                } else {
+                    null
+                }
             } else {
                 null
             }
@@ -1074,6 +1087,7 @@ class MultiHostSessionHub<S : Any>(
             slot.negotiatedColorTransfer = null
             slot.lastSyncedVirtualSpec = null
             slot.lastDisplayThumbnailRequestMs = -1L
+            slot.lastPongAtMs = 0L
             hadSurface = slot.surfaceAttached
             slot.surfaceAttached = false
             slot.authRejected = authRejected

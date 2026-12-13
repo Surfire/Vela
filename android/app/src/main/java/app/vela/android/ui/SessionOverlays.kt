@@ -1,6 +1,7 @@
 package app.vela.android.ui
 
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -50,7 +51,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -83,6 +86,7 @@ import app.vela.android.session.StreamHealthKind
 import app.vela.android.session.WindowsLockUnlockPolicy
 import app.vela.android.transport.ConnectionPathClassifier
 import app.vela.android.transport.VelaFileTransferUtils
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 /**
@@ -361,7 +365,7 @@ fun BoxScope.SessionStatusAndNoticesOverlay(
         }
     }
 
-    // Opt-in Glass-to-Glass Telemetry HUD (Zero Hot-Path Tax: hidden & zero Ping traffic when off)
+    // Opt-in Glass-to-Glass Telemetry HUD (hidden with zero 1Hz HUD recomposition when off)
     SessionTelemetryHudOverlay(
         visible = uiState.telemetryHudEnabled && uiState.isConnected && !effectiveRfbUnlockUi,
         uiState = uiState,
@@ -424,6 +428,13 @@ fun BoxScope.SessionTelemetryHudOverlay(
     val pathKind = remember(uiState.connectedAddr) {
         ConnectionPathClassifier.classify(uiState.connectedAddr)
     }
+    var healthNowMs by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
+    LaunchedEffect(visible) {
+        while (visible) {
+            healthNowMs = SystemClock.uptimeMillis()
+            delay(1_000L)
+        }
+    }
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(180)),
@@ -443,14 +454,27 @@ fun BoxScope.SessionTelemetryHudOverlay(
         } else {
             null
         }
+        val actualFps = if (uiState.hasReceivedFpsSample) uiState.liveFps else t.effectiveFps
+        val evalNowMs = maxOf(healthNowMs, uiState.lastPongAtMs, uiState.lastRemoteInputAtMs)
+        val staticIdle = SessionStreamHealthClassifier.computeStaticIdleSignal(
+            isConnected = uiState.isConnected,
+            hasFirstFrame = uiState.hasFirstFrame,
+            waitingForFrameRecovery = uiState.waitingForFrameRecovery,
+            thermalThrottled = t.thermalThrottled || uiState.thermalThrottled,
+            actualFps = actualFps,
+            rttMs = t.rttMs,
+            lastPongAtMs = uiState.lastPongAtMs,
+            lastRemoteInputAtMs = uiState.lastRemoteInputAtMs,
+            nowMs = evalNowMs
+        )
         val health = SessionStreamHealthClassifier.classify(
             isConnected = uiState.isConnected,
             hasFirstFrame = uiState.hasFirstFrame,
             waitingForFrameRecovery = uiState.waitingForFrameRecovery,
-            actualFps = t.effectiveFps,
+            actualFps = actualFps,
             targetRefreshHz = targetRefreshHz,
             stillActive = t.stillActive || uiState.liveStillActive,
-            staticIdleSignal = false,
+            staticIdleSignal = staticIdle,
             thermalThrottled = t.thermalThrottled || uiState.thermalThrottled,
             hasReceivedFpsSample = uiState.hasReceivedFpsSample,
             disconnectedStatusText = uiState.statusText
@@ -932,6 +956,25 @@ fun SessionMoreSheetContent(
         if (uiState.thermalThrottled) minOf(it, 60) else it
     }
     val pathKind = remember(uiState.connectedAddr) { ConnectionPathClassifier.classify(uiState.connectedAddr) }
+    var healthNowMs by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            healthNowMs = SystemClock.uptimeMillis()
+            delay(1_000L)
+        }
+    }
+    val evalNowMs = maxOf(healthNowMs, uiState.lastPongAtMs, uiState.lastRemoteInputAtMs)
+    val staticIdle = SessionStreamHealthClassifier.computeStaticIdleSignal(
+        isConnected = uiState.isConnected,
+        hasFirstFrame = uiState.hasFirstFrame,
+        waitingForFrameRecovery = uiState.waitingForFrameRecovery,
+        thermalThrottled = uiState.thermalThrottled,
+        actualFps = uiState.liveFps,
+        rttMs = uiState.telemetry.rttMs,
+        lastPongAtMs = uiState.lastPongAtMs,
+        lastRemoteInputAtMs = uiState.lastRemoteInputAtMs,
+        nowMs = evalNowMs
+    )
     val streamHealth = SessionStreamHealthClassifier.classify(
         isConnected = uiState.isConnected,
         hasFirstFrame = uiState.hasFirstFrame,
@@ -939,7 +982,7 @@ fun SessionMoreSheetContent(
         actualFps = uiState.liveFps,
         targetRefreshHz = resolvedTargetHz,
         stillActive = uiState.liveStillActive,
-        staticIdleSignal = false,
+        staticIdleSignal = staticIdle,
         thermalThrottled = uiState.thermalThrottled,
         hasReceivedFpsSample = uiState.hasReceivedFpsSample,
         disconnectedStatusText = uiState.statusText

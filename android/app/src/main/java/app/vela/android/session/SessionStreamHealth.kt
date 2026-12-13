@@ -38,6 +38,52 @@ data class StreamHealthStatus(
  */
 object SessionStreamHealthClassifier {
     const val LOW_FPS_THRESHOLD = 10
+    const val HEARTBEAT_FRESH_WINDOW_MS = 8_000L
+    const val STATIC_IDLE_INPUT_QUIET_MS = 1_500L
+
+    /**
+     * Computes a truthful static-idle signal for event-driven dirty-frame desktops without
+     * guessing from low FPS alone.
+     *
+     * Returns `true` strictly when:
+     * - The session is connected, has rendered its first frame, is not recovering, and is not
+     *   thermally throttled.
+     * - Decoded FPS is below [LOW_FPS_THRESHOLD].
+     * - A valid heartbeat `Pong` (`rttMs > 0f`) was received within [heartbeatFreshWindowMs].
+     * - No remote user input (touch/mouse/keyboard/scroll/stylus/text) occurred within
+     *   [inputQuietMs].
+     */
+    fun computeStaticIdleSignal(
+        isConnected: Boolean,
+        hasFirstFrame: Boolean,
+        waitingForFrameRecovery: Boolean,
+        thermalThrottled: Boolean,
+        actualFps: Int,
+        rttMs: Float,
+        lastPongAtMs: Long,
+        lastRemoteInputAtMs: Long,
+        nowMs: Long,
+        heartbeatFreshWindowMs: Long = HEARTBEAT_FRESH_WINDOW_MS,
+        inputQuietMs: Long = STATIC_IDLE_INPUT_QUIET_MS
+    ): Boolean {
+        if (!isConnected || !hasFirstFrame || waitingForFrameRecovery || thermalThrottled) {
+            return false
+        }
+        val safeFps = actualFps.coerceAtLeast(0)
+        if (safeFps >= LOW_FPS_THRESHOLD) {
+            return false
+        }
+        val recentHeartbeatHealthy = rttMs.isFinite() &&
+            rttMs > 0f &&
+            lastPongAtMs > 0L &&
+            nowMs >= lastPongAtMs &&
+            (nowMs - lastPongAtMs) <= heartbeatFreshWindowMs
+        if (!recentHeartbeatHealthy) {
+            return false
+        }
+        return lastRemoteInputAtMs <= 0L ||
+            (nowMs >= lastRemoteInputAtMs && (nowMs - lastRemoteInputAtMs) >= inputQuietMs)
+    }
 
     fun classify(
         isConnected: Boolean,

@@ -236,6 +236,8 @@ data class SessionUiState(
     val activeAppBundleId: String = "",
     val activeAppName: String = "",
     val activeAppIsTerminal: Boolean = false,
+    val lastPongAtMs: Long = 0L,
+    val lastRemoteInputAtMs: Long = 0L,
     val telemetry: SessionTelemetrySnapshot = SessionTelemetrySnapshot()
 )
 

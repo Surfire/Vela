@@ -122,6 +122,7 @@ import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
 import app.vela.android.session.BoundedThumbnailCache
 import app.vela.android.session.ControlMessageRouter
+import app.vela.android.session.DisplaySwitchConfirmation
 import app.vela.android.session.FocusBorrowNotice
 import app.vela.android.session.HeavyControlMessageKind
 import app.vela.android.session.HeavyControlPayloadParser
@@ -130,6 +131,9 @@ import app.vela.android.session.HostSessionSpec
 import app.vela.android.session.HostSlotStatus
 import app.vela.android.session.LockScreenDecision
 import app.vela.android.session.MultiHostSessionHub
+import app.vela.android.session.OrientationChangeVerifier
+import app.vela.android.session.OrientationVerifyOutcomeKind
+import app.vela.android.session.PendingDisplaySwitchTracker
 import app.vela.android.session.PendingIncomingFileOffer
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
@@ -870,6 +874,9 @@ class SessionActivity : FragmentActivity() {
         internal const val SWITCH_SPINNER_DELAY_MS = 280L
         internal const val FIRST_FRAME_WATCHDOG_TIMEOUT_MS = 4_500L
         internal const val DISPLAY_THUMBNAIL_WARMUP_DELAY_MS = 1_200L
+        internal const val ORIENTATION_VERIFY_DELAY_MS = 400L
+        internal const val ACTIVE_HEARTBEAT_PING_INTERVAL_MS = 3_000L
+        internal const val REMOTE_INPUT_UI_SYNC_MIN_INTERVAL_MS = 250L
 
         /**
          * Serial teardown coordinator preventing unawaited `onDestroy()` socket/handle teardown
@@ -1050,6 +1057,14 @@ class SessionActivity : FragmentActivity() {
     private var activeWindowThumbnailBudget: ThumbnailRequestBudget? = null
     private var previewThumbnails by mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
     private val switchTransitionCoordinator = SwitchTransitionCoordinator()
+    private val pendingDisplaySwitchTracker = PendingDisplaySwitchTracker()
+    private var pendingDisplaySwitchTimeoutRunnable: Runnable? = null
+    private val orientationChangeVerifier = OrientationChangeVerifier()
+    private var orientationVerifyRunnable: Runnable? = null
+    @Volatile
+    private var lastRemoteInputAtMs: Long = 0L
+    @Volatile
+    private var lastPublishedRemoteInputAtMs: Long = 0L
     private var switchTransitionPreview by mutableStateOf<ImageBitmap?>(null)
     private var switchTransitionLabel by mutableStateOf("正在切换…")
     private var switchTransitionBlockingInput by mutableStateOf(false)
@@ -1800,6 +1815,7 @@ class SessionActivity : FragmentActivity() {
             negotiatedColorTransfer = slot.negotiatedColorTransfer,
             remoteAudioEnabled = slot.audioEnabled,
             rttMs = slot.rttMs,
+            lastPongAtMs = slot.lastPongAtMs,
             pendingIncomingFileOffer = fileTransferRegistry.getPendingIncomingOffer(slot.hostId),
             fileTransferBanner = fileTransferRegistry.getBanner(slot.hostId)
         )
@@ -1874,6 +1890,7 @@ class SessionActivity : FragmentActivity() {
         stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         stopTelemetryPingLoop()
         stopNdkTelemetryPolling()
+        resetRemoteInputActivity()
         cancelActiveBiometricPrompt()
         if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
             stopRfbUnlock(hideUi = true)
@@ -1964,10 +1981,17 @@ class SessionActivity : FragmentActivity() {
             return
         }
         val incoming = result.activeSlot
+        clearPendingDisplaySwitch()
         syncActiveHostFieldsFromSlot(incoming)
         projectSlotToSessionStore(incoming)
         reconcileLockScreenUiForSlot(incoming)
         if (result.switchedDisplayTarget != null) {
+            armPendingDisplaySwitch(
+                hostId = incoming.hostId,
+                targetId = result.switchedDisplayTarget,
+                label = targetDisplayLabel ?: result.switchedDisplayTarget,
+                switchToken = switchToken
+            )
             VelaDiagnosticLog.i(
                 "Display",
                 "DisplayTargetControl host=${incoming.hostId} target=${result.switchedDisplayTarget} locked=$locked virtualSpec=${desiredVirtual.pixelWidth}x${desiredVirtual.pixelHeight}@${desiredVirtual.scale}x portrait=${desiredVirtual.isPortrait}"
@@ -2027,11 +2051,11 @@ class SessionActivity : FragmentActivity() {
         updateForegroundServiceNotification()
         ensureStandbyKeepaliveLoop()
         val ambientLabel = if (result.switchedDisplayTarget != null && !targetDisplayLabel.isNullOrBlank()) {
-            "已切换 · ${incoming.spec.hostName} · $targetDisplayLabel"
+            "正在切换 · ${incoming.spec.hostName} · $targetDisplayLabel"
         } else {
             "已切换 · ${incoming.spec.hostName}"
         }
-        showAmbientBadge(ambientLabel, 1200L)
+        showAmbientBadge(ambientLabel, if (result.switchedDisplayTarget != null) 1800L else 1200L)
     }
 
     private fun connectAdditionalHost(savedHost: SavedVelaHost) {
@@ -2050,6 +2074,7 @@ class SessionActivity : FragmentActivity() {
         }
         captureActiveSurfacePreviewAsync(outgoingId, outgoingDisplay)
         prepareOutgoingActiveHostForSwitch()
+        clearPendingDisplaySwitch()
         clipboardBridge?.stop()
         val newSlot = sessionHub.openOrGetSlot(
             spec = HostSessionSpec.fromSavedHost(savedHost),
@@ -2097,6 +2122,7 @@ class SessionActivity : FragmentActivity() {
 
     private fun disconnectSingleHost(hostId: String) {
         val closingSlot = sessionHub.getSlot(hostId) ?: return
+        clearPendingDisplaySwitch(hostId)
         thumbnailBudgeter.invalidateHost(hostId)
         activeDisplayThumbnailBudgets.remove(hostId)
         slotReconnectRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
@@ -2268,11 +2294,88 @@ class SessionActivity : FragmentActivity() {
             )
             refreshHostSummaries()
             val label = active.displays.firstOrNull { it.id == targetId }?.displayLabel ?: targetId
-            showAmbientBadge("显示目标 · $label", 1400L)
+            armPendingDisplaySwitch(
+                hostId = active.hostId,
+                targetId = targetId,
+                label = label,
+                switchToken = switchToken
+            )
+            showAmbientBadge("正在切换 · $label", 1800L)
         } else {
             VelaDiagnosticLog.w("Display", "DisplayTargetControl rejected host=${active.hostId} target=$targetId")
             clearSwitchTransitionPreview(expectedToken = switchToken)
         }
+    }
+
+    private fun armPendingDisplaySwitch(
+        hostId: String,
+        targetId: String,
+        label: String,
+        switchToken: Long?
+    ) {
+        pendingDisplaySwitchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDisplaySwitchTracker.arm(
+            hostId = hostId,
+            targetId = targetId,
+            requestedLabel = label,
+            nowMs = SystemClock.uptimeMillis(),
+            switchToken = switchToken
+        )
+        val timeoutTask = Runnable {
+            pendingDisplaySwitchTimeoutRunnable = null
+            pendingDisplaySwitchTracker.clear(hostId)
+        }
+        pendingDisplaySwitchTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, PendingDisplaySwitchTracker.DEFAULT_TIMEOUT_MS)
+    }
+
+    private fun clearPendingDisplaySwitch(hostId: String? = null) {
+        val current = pendingDisplaySwitchTracker.current
+        if (hostId == null || current?.hostId == hostId) {
+            pendingDisplaySwitchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingDisplaySwitchTimeoutRunnable = null
+        }
+        pendingDisplaySwitchTracker.clear(hostId)
+    }
+
+    private fun cancelPendingOrientationVerification() {
+        orientationVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+        orientationVerifyRunnable = null
+        orientationChangeVerifier.cancel()
+    }
+
+    private fun showConfirmedOrientationToast(isPortrait: Boolean) {
+        val targetLabel = if (isPortrait) "竖屏" else "横屏"
+        val cur = sessionStore.current
+        if (cur.hostSupportsDisplaySwitch && cur.activeDisplayId != "virtual") {
+            showToast("已切换$targetLabel（当前为实体屏，切到虚拟副屏可全屏适配）", 2200L)
+        } else {
+            showToast("已切换$targetLabel", 1500L)
+        }
+    }
+
+    private fun handleOrientationVerifyRollback(actualPortrait: Boolean) {
+        sessionStore.rollbackBlockedOrientation(actualPortrait)
+        applySessionOrientationMode(SessionOrientationMode.AUTO)
+        VelaDiagnosticLog.w(
+            "Orientation",
+            "Orientation change blocked by OS/keyboard; rolled back to AUTO actualPortrait=$actualPortrait"
+        )
+        showToast("当前系统或键盘模式锁定了方向，请直接旋转平板机身", 2600L)
+    }
+
+    private fun markRemoteInputActivity() {
+        val nowMs = SystemClock.uptimeMillis()
+        lastRemoteInputAtMs = nowMs
+        if (nowMs - lastPublishedRemoteInputAtMs >= REMOTE_INPUT_UI_SYNC_MIN_INTERVAL_MS) {
+            lastPublishedRemoteInputAtMs = nowMs
+            sessionStore.onRemoteInputSent(nowMs)
+        }
+    }
+
+    private fun resetRemoteInputActivity() {
+        lastRemoteInputAtMs = 0L
+        lastPublishedRemoteInputAtMs = 0L
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -3021,12 +3124,24 @@ class SessionActivity : FragmentActivity() {
         super.onConfigurationChanged(newConfig)
         applyVelaImmersiveFullscreen()
         val (cw, ch) = currentContainerSize()
-        val portraitNow = if (cw > 0 && ch > 0) ch >= cw else newConfig.orientation == Configuration.ORIENTATION_PORTRAIT
+        val portraitNow = when {
+            newConfig.screenWidthDp > 0 && newConfig.screenHeightDp > 0 ->
+                newConfig.screenHeightDp >= newConfig.screenWidthDp
+            newConfig.orientation == Configuration.ORIENTATION_PORTRAIT -> true
+            newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE -> false
+            else -> ch >= cw
+        }
         VelaDiagnosticLog.i(
             "Orientation",
-            "onConfigurationChanged cfgOrientation=${newConfig.orientation} container=${cw}x${ch} portrait=$portraitNow"
+            "onConfigurationChanged cfgOrientation=${newConfig.orientation} cfgDp=${newConfig.screenWidthDp}x${newConfig.screenHeightDp} container=${cw}x${ch} portrait=$portraitNow"
         )
         sessionStore.setPortrait(portraitNow)
+        val verifyOutcome = orientationChangeVerifier.onConfigurationChanged(portraitNow)
+        if (verifyOutcome.kind == OrientationVerifyOutcomeKind.CONFIRMED) {
+            orientationVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+            orientationVerifyRunnable = null
+            showConfirmedOrientationToast(verifyOutcome.expectedPortrait)
+        }
         scheduleGeometryResizeCheck(cw, ch)
     }
 
@@ -3389,18 +3504,21 @@ class SessionActivity : FragmentActivity() {
 
     private fun startTelemetryPingLoopIfNeeded() {
         stopTelemetryPingLoop()
-        if (!sessionStore.current.telemetryHudEnabled || !sessionStore.current.isConnected || intentionalDisconnect) {
+        if (!sessionStore.current.isConnected || intentionalDisconnect) {
             return
         }
         telemetryPingJob = lifecycleScope.launch(Dispatchers.IO) {
-            while (isActive && sessionStore.current.telemetryHudEnabled && sessionStore.current.isConnected && !intentionalDisconnect) {
+            while (isActive && sessionStore.current.isConnected && !intentionalDisconnect) {
                 val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
                 client.sendPing(nowUs)
-                val livePath = client.getCurrentPathLabel()
-                if (!livePath.isNullOrBlank()) {
-                    sessionStore.onPathLabelRefreshed(livePath)
+                val hudEnabled = sessionStore.current.telemetryHudEnabled
+                if (hudEnabled) {
+                    val livePath = client.getCurrentPathLabel()
+                    if (!livePath.isNullOrBlank()) {
+                        sessionStore.onPathLabelRefreshed(livePath)
+                    }
                 }
-                delay(1_000L)
+                delay(if (hudEnabled) 1_000L else ACTIVE_HEARTBEAT_PING_INTERVAL_MS)
             }
         }
     }
@@ -3519,6 +3637,7 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun dispatchCoalescedInput(ev: CoalescedInputEvent) {
+        markRemoteInputActivity()
         when (ev) {
             is CoalescedInputEvent.PointerMove -> client.sendFastPointerMove(ev.xNorm, ev.yNorm)
             is CoalescedInputEvent.PointerDelta -> client.sendFastPointerDelta(ev.dx, ev.dy)
@@ -3993,10 +4112,12 @@ class SessionActivity : FragmentActivity() {
             imeVisible = uiState.imeVisible,
             onVoiceTextChange = { sessionStore.setVoiceCapsuleText(it) },
             onCommitVoiceOnly = { text ->
+                markRemoteInputActivity()
                 client.sendTextCommit(text, bracketedPasteIfMultiline = true)
                 sessionStore.setVoiceCapsuleText(null)
             },
             onCommitVoiceAndEnter = { text ->
+                markRemoteInputActivity()
                 client.sendTextCommit(text, bracketedPasteIfMultiline = true)
                 client.sendKeyTap(36 /* Return */)
                 sessionStore.setVoiceCapsuleText(null)
@@ -4241,6 +4362,7 @@ class SessionActivity : FragmentActivity() {
                 showRfbUnlockUi = true
             },
             onConfirmFocusBorrow = { nx, ny ->
+                markRemoteInputActivity()
                 client.sendConfirmFocusBorrow(nx, ny, "Left")
                 sessionStore.setFocusNotice(null)
             },
@@ -4340,17 +4462,25 @@ class SessionActivity : FragmentActivity() {
             },
             onOpenMoreSheet = {
                 releaseMousePointerCapture()
+                val cur = sessionStore.current
+                if (cur.isConnected && (cur.lastPongAtMs <= 0L || SystemClock.uptimeMillis() - cur.lastPongAtMs > 2_000L)) {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        client.sendPing(SystemClock.elapsedRealtimeNanos() / 1000L)
+                    }
+                }
                 sessionStore.setShowMoreSheet(true)
             },
             onCollapseDock = { sessionStore.setDockExpanded(false) },
             onExpandDock = { sessionStore.setDockExpanded(true) },
             onSendKeyTap = { keycode, modifiers ->
                 if (!isSwitchTransitionBlockingInput()) {
+                    markRemoteInputActivity()
                     client.sendKeyTap(keycode, modifiers)
                 }
             },
             onSwitchSpace = { direction ->
                 if (!isSwitchTransitionBlockingInput()) {
+                    markRemoteInputActivity()
                     inputDispatcher?.flushNow()
                     client.sendSwitchSpace(direction)
                 }
@@ -4475,11 +4605,10 @@ class SessionActivity : FragmentActivity() {
                 onToggleTelemetryHud = { enabled ->
                     sessionStore.setTelemetryHudEnabled(enabled)
                     VelaAppPrefs.setTelemetryHudEnabled(this@SessionActivity, enabled)
+                    startTelemetryPingLoopIfNeeded()
                     if (enabled) {
-                        startTelemetryPingLoopIfNeeded()
                         showToast("已开启性能遥测浮层", 1400L)
                     } else {
-                        stopTelemetryPingLoop()
                         showToast("已关闭性能遥测浮层", 1400L)
                     }
                 },
@@ -4500,18 +4629,45 @@ class SessionActivity : FragmentActivity() {
                     }
                 },
                 onRotateOrientation = {
-                    val nextMode = sessionStore.rotateToOppositeOrientation()
-                    sessionStore.setShowMoreSheet(false)
-                    applySessionOrientationMode(nextMode)
-                    val targetLabel = if (nextMode == SessionOrientationMode.FORCE_PORTRAIT) "竖屏" else "横屏"
-                    val cur = sessionStore.current
-                    if (cur.hostSupportsDisplaySwitch && cur.activeDisplayId != "virtual") {
-                        showToast("已切换$targetLabel（当前为实体屏，切到虚拟副屏可全屏适配）", 2200L)
+                    val (beforeW, beforeH) = currentContainerSize()
+                    val beforePortrait = if (beforeW > 0 && beforeH > 0) {
+                        beforeH >= beforeW
                     } else {
-                        showToast("已切换$targetLabel", 1500L)
+                        sessionStore.current.isPortrait
                     }
+                    sessionStore.setPortrait(beforePortrait)
+                    val nextMode = sessionStore.rotateToOppositeOrientation()
+                    val expectPortrait = nextMode == SessionOrientationMode.FORCE_PORTRAIT
+                    sessionStore.setShowMoreSheet(false)
+                    orientationVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val verifyToken = orientationChangeVerifier.begin(expectPortrait)
+                    applySessionOrientationMode(nextMode)
+                    val verifyTask = Runnable {
+                        orientationVerifyRunnable = null
+                        if (isDestroyed || isFinishing) return@Runnable
+                        val (cw, ch) = currentContainerSize()
+                        val actualPortrait = if (cw > 0 && ch > 0) {
+                            ch >= cw
+                        } else {
+                            resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+                        }
+                        val outcome = orientationChangeVerifier.onVerifyTimeout(verifyToken, actualPortrait)
+                        when (outcome.kind) {
+                            OrientationVerifyOutcomeKind.CONFIRMED -> {
+                                sessionStore.setPortrait(actualPortrait)
+                                showConfirmedOrientationToast(outcome.expectedPortrait)
+                            }
+                            OrientationVerifyOutcomeKind.BLOCKED_ROLLBACK -> {
+                                handleOrientationVerifyRollback(outcome.actualPortrait)
+                            }
+                            OrientationVerifyOutcomeKind.NONE -> Unit
+                        }
+                    }
+                    orientationVerifyRunnable = verifyTask
+                    mainHandler.postDelayed(verifyTask, ORIENTATION_VERIFY_DELAY_MS)
                 },
                 onToggleOrientationLock = {
+                    cancelPendingOrientationVerification()
                     val wasManual = sessionStore.current.orientationMode == SessionOrientationMode.FORCE_PORTRAIT ||
                         sessionStore.current.orientationMode == SessionOrientationMode.FORCE_LANDSCAPE
                     val locked = sessionStore.toggleOrientationLocked()
@@ -5138,6 +5294,7 @@ class SessionActivity : FragmentActivity() {
                 if (rfbConnected && showRfbUnlockUi) {
                     rfbClient.sendText(text)
                 } else if (isRemoteCanvasInputAllowed()) {
+                    markRemoteInputActivity()
                     client.sendTextCommit(text, bracketedPasteIfMultiline = true)
                 }
             },
@@ -5145,6 +5302,7 @@ class SessionActivity : FragmentActivity() {
                 if (rfbConnected && showRfbUnlockUi) {
                     repeat(count) { rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_BACKSPACE) }
                 } else if (isRemoteCanvasInputAllowed()) {
+                    markRemoteInputActivity()
                     repeat(count) { client.sendKeyTap(51 /* Mac Delete/Backspace */) }
                 }
             },
@@ -5152,6 +5310,7 @@ class SessionActivity : FragmentActivity() {
                 if (rfbConnected && showRfbUnlockUi) {
                     rfbClient.sendKeyTap(VelaRfbClient.KEYSYM_RETURN)
                 } else if (isRemoteCanvasInputAllowed()) {
+                    markRemoteInputActivity()
                     client.sendKeyTap(36 /* Mac Return */)
                 }
             }
@@ -5165,6 +5324,11 @@ class SessionActivity : FragmentActivity() {
             onStatsUpdate = { fps, _, _, still ->
                 val prev = sessionStore.current
                 val wasStill = prev.liveStillActive
+                val latestInputAtMs = lastRemoteInputAtMs
+                if (latestInputAtMs > lastPublishedRemoteInputAtMs) {
+                    lastPublishedRemoteInputAtMs = latestInputAtMs
+                    sessionStore.onRemoteInputSent(latestInputAtMs)
+                }
                 sessionStore.onVideoStatsUpdated(fps = fps, stillActive = still)
                 if (still && !wasStill && prev.isConnected && prev.hasFirstFrame) {
                     showAmbientBadge("4:4:4 锐化", 1800L)
@@ -5234,17 +5398,24 @@ class SessionActivity : FragmentActivity() {
                     trackedCursorYNorm = (trackedCursorYNorm + dny).coerceIn(0f, 1f)
                     videoCursorOverlay?.applyLocalDelta(dnx, dny)
                 }
-                inputDispatcher?.enqueuePointerDelta(dx, dy) ?: client.sendFastPointerDelta(dx, dy)
+                inputDispatcher?.enqueuePointerDelta(dx, dy) ?: run {
+                    markRemoteInputActivity()
+                    client.sendFastPointerDelta(dx, dy)
+                }
             },
             onMoveAbsolute = { x, y ->
                 trackedCursorXNorm = x.coerceIn(0f, 1f)
                 trackedCursorYNorm = y.coerceIn(0f, 1f)
                 lastFocusYNorm = trackedCursorYNorm
                 videoCursorOverlay?.applyLocalPosition(x, y)
-                inputDispatcher?.enqueuePointerMove(x, y) ?: client.sendFastPointerMove(x, y)
+                inputDispatcher?.enqueuePointerMove(x, y) ?: run {
+                    markRemoteInputActivity()
+                    client.sendFastPointerMove(x, y)
+                }
             },
             onButton = { x, y, btn, down, cur ->
                 inputDispatcher?.flushNow()
+                markRemoteInputActivity()
                 if (down) {
                     if (!cur) {
                         trackedCursorXNorm = x.coerceIn(0f, 1f)
@@ -5268,24 +5439,32 @@ class SessionActivity : FragmentActivity() {
                 val scrollX = if (sessionStore.current.directTouchMode) x else trackedCursorXNorm
                 val scrollY = if (sessionStore.current.directTouchMode) y else trackedCursorYNorm
                 inputDispatcher?.enqueueScroll(scrollX, scrollY, dx, dy, ph)
-                    ?: client.sendFastScroll(scrollX, scrollY, dx, dy, ph)
+                    ?: run {
+                        markRemoteInputActivity()
+                        client.sendFastScroll(scrollX, scrollY, dx, dy, ph)
+                    }
             },
             onHapticFeedback = { VelaHaptics.longPress(root) },
             density = ctx.resources.displayMetrics.density,
             onSwitchSpace = { direction ->
                 inputDispatcher?.flushNow()
+                markRemoteInputActivity()
                 client.sendSwitchSpace(direction)
                 VelaHaptics.gestureEnd(root)
             },
             onPinchZoom = { scaleDelta, xNorm, yNorm ->
                 inputDispatcher?.flushNow()
+                markRemoteInputActivity()
                 client.sendPinchZoom(scaleDelta, xNorm, yNorm)
             },
             onStylus = { xNorm, yNorm, pressure, tiltX, tiltY, flags, immediate ->
                 lastFocusYNorm = yNorm
                 videoCursorOverlay?.applyLocalPosition(xNorm, yNorm)
                 inputDispatcher?.enqueueStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags, immediate)
-                    ?: client.sendFastStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags)
+                    ?: run {
+                        markRemoteInputActivity()
+                        client.sendFastStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags)
+                    }
             }
         )
         this.gestureEngine = engine
@@ -5386,6 +5565,7 @@ class SessionActivity : FragmentActivity() {
                 }
                 lastUncapturedMouseButtons = btnState
                 heldHardwareInput.onMouseButtonEvent(btn, down = true, useCurrentPos = false)
+                markRemoteInputActivity()
                 client.sendPointerButton(nx, ny, btn, true, false)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -5393,7 +5573,10 @@ class SessionActivity : FragmentActivity() {
                 trackedCursorYNorm = ny.coerceIn(0f, 1f)
                 lastFocusYNorm = trackedCursorYNorm
                 videoCursorOverlay?.applyLocalPosition(nx, ny)
-                inputDispatcher?.enqueuePointerMove(nx, ny) ?: client.sendFastPointerMove(nx, ny)
+                inputDispatcher?.enqueuePointerMove(nx, ny) ?: run {
+                    markRemoteInputActivity()
+                    client.sendFastPointerMove(nx, ny)
+                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 inputDispatcher?.flushNow()
@@ -5404,6 +5587,7 @@ class SessionActivity : FragmentActivity() {
                 }
                 lastUncapturedMouseButtons = 0
                 heldHardwareInput.onMouseButtonEvent(btn, down = false, useCurrentPos = false)
+                markRemoteInputActivity()
                 client.sendPointerButton(nx, ny, btn, false, false)
             }
         }
@@ -5429,7 +5613,10 @@ class SessionActivity : FragmentActivity() {
                         lastFocusYNorm = trackedCursorYNorm
                         videoCursorOverlay?.applyLocalDelta(dnx, dny)
                     }
-                    inputDispatcher?.enqueuePointerDelta(dx, dy) ?: client.sendFastPointerDelta(dx, dy)
+                    inputDispatcher?.enqueuePointerDelta(dx, dy) ?: run {
+                        markRemoteInputActivity()
+                        client.sendFastPointerDelta(dx, dy)
+                    }
                 }
                 return true
             }
@@ -5440,6 +5627,7 @@ class SessionActivity : FragmentActivity() {
                 ) ?: return true
                 inputDispatcher?.flushNow()
                 heldHardwareInput.onMouseButtonEvent(action.button, down = action.down, useCurrentPos = true)
+                markRemoteInputActivity()
                 client.sendPointerButton(0.5f, 0.5f, action.button, action.down, true)
                 return true
             }
@@ -5455,7 +5643,10 @@ class SessionActivity : FragmentActivity() {
                     val sx = trackedCursorXNorm
                     val sy = trackedCursorYNorm
                     inputDispatcher?.enqueueScroll(sx, sy, -hScroll * 48f, vScroll * 48f, "Changed")
-                        ?: client.sendFastScroll(sx, sy, -hScroll * 48f, vScroll * 48f, "Changed")
+                        ?: run {
+                            markRemoteInputActivity()
+                            client.sendFastScroll(sx, sy, -hScroll * 48f, vScroll * 48f, "Changed")
+                        }
                 }
                 return true
             }
@@ -5525,6 +5716,7 @@ class SessionActivity : FragmentActivity() {
                         inputDispatcher?.flushNow()
                         val isDown = action == KeyEvent.ACTION_DOWN
                         heldHardwareInput.onKeyEvent(mapped.macKeycode, down = isDown)
+                        markRemoteInputActivity()
                         client.sendKey(mapped.macKeycode, mapped.modifiers, isDown)
                         return true
                     }
@@ -5573,7 +5765,10 @@ class SessionActivity : FragmentActivity() {
                             lastFocusYNorm = trackedCursorYNorm
                             videoCursorOverlay?.applyLocalPosition(nx, ny)
                             inputDispatcher?.enqueueStylus(nx, ny, 0f, tiltX, tiltY, flags, immediate)
-                                ?: client.sendFastStylus(nx, ny, 0f, tiltX, tiltY, flags)
+                                ?: run {
+                                    markRemoteInputActivity()
+                                    client.sendFastStylus(nx, ny, 0f, tiltX, tiltY, flags)
+                                }
                             return true
                         }
                     }
@@ -5588,7 +5783,10 @@ class SessionActivity : FragmentActivity() {
                             trackedCursorYNorm = ny.coerceIn(0f, 1f)
                             lastFocusYNorm = trackedCursorYNorm
                             videoCursorOverlay?.applyLocalPosition(nx, ny)
-                            inputDispatcher?.enqueuePointerMove(nx, ny) ?: client.sendFastPointerMove(nx, ny)
+                            inputDispatcher?.enqueuePointerMove(nx, ny) ?: run {
+                                markRemoteInputActivity()
+                                client.sendFastPointerMove(nx, ny)
+                            }
                             return true
                         }
                         MotionEvent.ACTION_SCROLL -> {
@@ -5596,7 +5794,10 @@ class SessionActivity : FragmentActivity() {
                             val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
                             if (vScroll != 0f || hScroll != 0f) {
                                 inputDispatcher?.enqueueScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
-                                    ?: client.sendFastScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
+                                    ?: run {
+                                        markRemoteInputActivity()
+                                        client.sendFastScroll(nx, ny, -hScroll * 48f, vScroll * 48f, "Changed")
+                                    }
                             }
                             return true
                         }
@@ -5615,6 +5816,7 @@ class SessionActivity : FragmentActivity() {
                                     }
                                 }
                                 heldHardwareInput.onMouseButtonEvent(button, down = down, useCurrentPos = false)
+                                markRemoteInputActivity()
                                 client.sendPointerButton(nx, ny, button, down, false)
                                 return true
                             }
@@ -5877,11 +6079,13 @@ class SessionActivity : FragmentActivity() {
                 connectGeneration = generation
             )
             thumbnailBudgeter.invalidateHost(hostId)
+            clearPendingDisplaySwitch(hostId)
             displayThumbnailWarmupRunnables.remove(hostId)?.let { mainHandler.removeCallbacks(it) }
             fileTransferRegistry.cleanupHost(hostId)
 
             if (isActive) {
                 helloAckedForCurrentConn = false
+                resetRemoteInputActivity()
                 cancelFirstFrameWatchdog()
                 clearSwitchTransitionPreview()
                 clearLockStateForActiveHost()
@@ -5943,6 +6147,7 @@ class SessionActivity : FragmentActivity() {
             }
             val isActive = sessionHub.isActive(hostId)
             thumbnailBudgeter.invalidateHost(hostId)
+            clearPendingDisplaySwitch(hostId)
             slot.isTransportConnected = false
             slot.helloAcked = false
             slot.lastError = error
@@ -5960,6 +6165,7 @@ class SessionActivity : FragmentActivity() {
             }
             if (isActive) {
                 helloAckedForCurrentConn = false
+                resetRemoteInputActivity()
                 cancelFirstFrameWatchdog()
                 clearSwitchTransitionPreview()
                 clearLockStateForActiveHost()
@@ -6246,6 +6452,7 @@ class SessionActivity : FragmentActivity() {
                         if (ackResult.isActiveSlot) {
                             helloAckedForCurrentConn = true
                             hasConnectedOnce = true
+                            resetRemoteInputActivity()
                             sessionStore.onConnected(
                                 remoteAddr = slot.connectedAddr,
                                 connectedLabel = ackResult.connectedLabel
@@ -6363,6 +6570,44 @@ class SessionActivity : FragmentActivity() {
                                 virtualSupported = slot.virtualDisplaySupported
                             )
                         }
+                        val switchConfirmation = pendingDisplaySwitchTracker.onHostDisplaysUpdate(
+                            hostId = hostId,
+                            activeDisplayId = payload.activeDisplayId,
+                            displays = payload.displays,
+                            nowMs = SystemClock.uptimeMillis()
+                        )
+                        if (switchConfirmation != null) {
+                            pendingDisplaySwitchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                            pendingDisplaySwitchTimeoutRunnable = null
+                            if (isActive) {
+                                when (switchConfirmation) {
+                                    is DisplaySwitchConfirmation.Confirmed -> {
+                                        showAmbientBadge("已切换 · ${switchConfirmation.resolvedLabel}", 1400L)
+                                    }
+                                    is DisplaySwitchConfirmation.Fallback -> {
+                                        ambientBadgeHideRunnable?.let { mainHandler.removeCallbacks(it) }
+                                        ambientBadgeHideRunnable = null
+                                        sessionStore.setAmbientBadge(null)
+                                        clearSwitchTransitionPreview(expectedToken = switchConfirmation.switchToken)
+                                        VelaDiagnosticLog.w(
+                                            "Display",
+                                            "DisplayTargetControl fallback host=$hostId requested=${switchConfirmation.requestedTargetId} active=${switchConfirmation.activeDisplayId} label=${switchConfirmation.resolvedLabel}"
+                                        )
+                                        if (switchConfirmation.isVirtualDisplayFailure) {
+                                            showToast(
+                                                "虚拟副屏未能启用，已保持 ${switchConfirmation.resolvedLabel}（请检查电脑端虚拟屏驱动）",
+                                                3200L
+                                            )
+                                        } else {
+                                            showToast(
+                                                "目标屏幕不可用，已保持 ${switchConfirmation.resolvedLabel}",
+                                                2600L
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         refreshHostSummaries()
                         // Restrict automatic HostDisplaysUpdate thumbnail warmup strictly to active
                         // connected slots lacking fresh previews (coalesced per host) with conservative budget.
@@ -6417,6 +6662,7 @@ class SessionActivity : FragmentActivity() {
                         val o = root.getJSONObject("Pong")
                         val sample = SessionControlParser.parsePong(o)
                         val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                        val nowMs = SystemClock.uptimeMillis()
                         val measuredUs = when {
                             sample.tsUs > 0L && nowUs >= sample.tsUs && (nowUs - sample.tsUs) <= 60_000_000L ->
                                 nowUs - sample.tsUs
@@ -6425,9 +6671,14 @@ class SessionActivity : FragmentActivity() {
                         }
                         if (measuredUs > 0L) {
                             slot.rttMs = measuredUs / 1000f
+                            slot.lastPongAtMs = nowMs
                         }
                         if (isActive) {
-                            sessionStore.onPongReceived(sample = sample, nowUs = nowUs)
+                            sessionStore.onPongReceived(
+                                sample = sample,
+                                nowUs = nowUs,
+                                receivedAtMs = nowMs
+                            )
                         }
                     }
                     root.has("AxInspectResponse") -> {
@@ -8200,6 +8451,8 @@ class SessionActivity : FragmentActivity() {
         cancelActiveBiometricPrompt()
         ambientBadgeHideRunnable?.let { mainHandler.removeCallbacks(it) }
         ambientBadgeHideRunnable = null
+        clearPendingDisplaySwitch()
+        cancelPendingOrientationVerification()
         cancelFirstFrameWatchdog()
         clearSwitchTransitionPreview()
         thumbnailBudgeter.clear()
