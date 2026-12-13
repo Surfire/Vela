@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.Surface
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 interface VelaNativeCallback {
@@ -121,16 +122,18 @@ internal interface VelaNativeBridge {
  *
  * Handle safety:
  * - Every `native*` invocation holds the shared `handleLock.readLock()` while checking `handle != 0L`.
- * - `disconnect()` sets `closing = true` (preventing Tokio JNI callback re-entry deadlocks) and
- *   acquires the exclusive `handleLock.writeLock()` to zero `handle = 0L` and tear down native state.
+ * - `disconnect()` increments `closingCount` (preventing Tokio JNI callback re-entry deadlocks),
+ *   acquires the exclusive `handleLock.writeLock()` ONLY to capture & zero `handle = 0L` and bump
+ *   `disconnectEpoch`, then releases `handleLock.writeLock()` BEFORE calling `bridge.disconnect(h)`
+ *   (which blocks in Rust `CallbackBarrier::drain()` waiting for in-flight JNI callbacks).
  */
 class VelaNativeClient internal constructor(
     private val bridge: VelaNativeBridge
 ) {
     constructor() : this(JniNativeBridge)
 
-    private val handleLock = ReentrantReadWriteLock()
-    private val closing = AtomicBoolean(false)
+    internal val handleLock = ReentrantReadWriteLock()
+    private val closingCount = AtomicInteger(0)
     private val permanentlyClosed = AtomicBoolean(false)
 
     @Volatile
@@ -160,12 +163,12 @@ class VelaNativeClient internal constructor(
     }
 
     private inline fun <T> withHandleReadLock(defaultValue: T, block: (Long) -> T): T {
-        if (closing.get() || handle == 0L) return defaultValue
+        if (closingCount.get() > 0 || handle == 0L) return defaultValue
         val readLock = handleLock.readLock()
         readLock.lock()
         return try {
             val h = handle
-            if (h == 0L || closing.get()) defaultValue else block(h)
+            if (h == 0L || closingCount.get() > 0) defaultValue else block(h)
         } finally {
             readLock.unlock()
         }
@@ -338,7 +341,7 @@ class VelaNativeClient internal constructor(
             val shouldDrop = handleLock.readLock().let { rl ->
                 rl.lock()
                 try {
-                    permanentlyClosed.get() || disconnectEpoch != epochBeforeConnect || closing.get()
+                    permanentlyClosed.get() || disconnectEpoch != epochBeforeConnect || closingCount.get() > 0
                 } finally {
                     rl.unlock()
                 }
@@ -360,7 +363,7 @@ class VelaNativeClient internal constructor(
         val writeLock = handleLock.writeLock()
         writeLock.lock()
         try {
-            if (permanentlyClosed.get() || disconnectEpoch != epochBeforeConnect || closing.get()) {
+            if (permanentlyClosed.get() || disconnectEpoch != epochBeforeConnect || closingCount.get() > 0) {
                 // `disconnect()` or `closePermanently()` was invoked while `connect()` was in flight.
                 staleDisconnectHandle = h
             } else {
@@ -546,19 +549,25 @@ class VelaNativeClient internal constructor(
     }
 
     fun disconnect() {
-        closing.set(true)
-        val writeLock = handleLock.writeLock()
-        writeLock.lock()
+        closingCount.incrementAndGet()
         try {
-            disconnectEpoch += 1L
-            val h = handle
-            handle = 0L
-            if (h != 0L) {
-                bridge.disconnect(h)
+            val hToDisconnect: Long
+            val writeLock = handleLock.writeLock()
+            writeLock.lock()
+            try {
+                disconnectEpoch += 1L
+                hToDisconnect = handle
+                handle = 0L
+            } finally {
+                writeLock.unlock()
+            }
+            if (hToDisconnect != 0L) {
+                // Invoked strictly OUTSIDE `handleLock.writeLock()` so in-flight JNI callbacks
+                // running under Rust `CallbackBarrier::run()` never ABBA-deadlock on `readLock`.
+                bridge.disconnect(hToDisconnect)
             }
         } finally {
-            closing.set(false)
-            writeLock.unlock()
+            closingCount.decrementAndGet()
         }
     }
 
@@ -795,6 +804,24 @@ class VelaNativeClient internal constructor(
                     .put("reason", reason)
             ).toString()
         )
+
+    fun sendFileProgress(
+        transferId: Long,
+        bytesDone: Long,
+        totalBytes: Long,
+        done: Boolean,
+        error: String = ""
+    ): Boolean = sendControlJson(
+        JSONObject().put(
+            "FileProgress",
+            JSONObject()
+                .put("transfer_id", transferId)
+                .put("bytes_done", bytesDone.coerceAtLeast(0L))
+                .put("total_bytes", totalBytes.coerceAtLeast(0L))
+                .put("done", done)
+                .put("error", error)
+        ).toString()
+    )
 
     fun sendClientCapabilities(
         maxRefreshHz: Int,

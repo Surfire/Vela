@@ -5243,6 +5243,8 @@ class SessionActivity : FragmentActivity() {
                         val audioSupported = o.optBoolean("audio_supported", false)
                         val p2pEndpointId = o.optString("p2p_endpoint_id", "").trim()
                         val fileTransferSupported = o.optBoolean("file_transfer_supported", false)
+                        val previousOs = slot.spec.hostOs.trim().lowercase()
+                        val normalizedOs = resolvedOs.trim().lowercase()
                         val previousP2p = slot.spec.p2pEndpointId
                         sessionHub.onHostCapabilities(
                             hostId = hostId,
@@ -5251,6 +5253,7 @@ class SessionActivity : FragmentActivity() {
                             p2pEndpointId = p2pEndpointId,
                             fileTransferSupported = fileTransferSupported
                         )
+                        val osChanged = normalizedOs.isNotEmpty() && normalizedOs != previousOs
                         val p2pChanged = p2pEndpointId.isNotEmpty() && p2pEndpointId != previousP2p
                         if (isActive) {
                             sessionStore.onHostCapabilities(
@@ -5269,12 +5272,19 @@ class SessionActivity : FragmentActivity() {
                                 audioPlayer?.setMuted(!slot.audioEnabled)
                             }
                         }
-                        VelaHostStore.updateHostMetadata(
-                            context = this@SessionActivity,
-                            hostId = hostId.ifBlank { null },
-                            p2pEndpointId = if (p2pChanged) p2pEndpointId else null,
-                            hostOs = resolvedOs
-                        )
+                        if (osChanged || p2pChanged) {
+                            val persistHostId = hostId.ifBlank { null }
+                            val persistP2p = if (p2pChanged) p2pEndpointId else null
+                            val persistOs = if (osChanged) normalizedOs else null
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                VelaHostStore.updateHostMetadata(
+                                    context = this@SessionActivity,
+                                    hostId = persistHostId,
+                                    p2pEndpointId = persistP2p,
+                                    hostOs = persistOs
+                                )
+                            }
+                        }
                         refreshHostSummaries()
                     }
                     root.has("HostDisplaysUpdate") -> {
@@ -6159,12 +6169,24 @@ class SessionActivity : FragmentActivity() {
             return
         }
         // Persist username only for this host (NEVER persist plaintext password!)
-        rfbSuggestedUsername = username
-        VelaHostStore.updateHostMetadata(
-            context = this@SessionActivity,
-            hostId = connectHostId.ifBlank { null },
-            rfbUsername = username
-        )
+        val cleanUsername = username.trim()
+        val activeSlot = sessionHub.activeSlot
+        val previousSavedUsername = activeSlot?.spec?.rfbUsername?.trim().orEmpty()
+        rfbSuggestedUsername = cleanUsername
+        activeSlot?.rfbSuggestedUsername = cleanUsername
+        if (cleanUsername.isNotEmpty() && cleanUsername != previousSavedUsername) {
+            if (activeSlot != null) {
+                activeSlot.spec = activeSlot.spec.copy(rfbUsername = cleanUsername)
+            }
+            val persistHostId = (activeSlot?.hostId ?: connectHostId).ifBlank { null }
+            lifecycleScope.launch(Dispatchers.IO) {
+                VelaHostStore.updateHostMetadata(
+                    context = this@SessionActivity,
+                    hostId = persistHostId,
+                    rfbUsername = cleanUsername
+                )
+            }
+        }
 
         rfbConnecting = true
         rfbError = ""
@@ -7125,15 +7147,28 @@ class SessionActivity : FragmentActivity() {
         sizeBytes: Long,
         sha256Hex: String
     ) {
-        if (!SlotGenerationGate.isCurrent(sessionHub.getSlot(hostId), generation)) {
+        val slot = sessionHub.getSlot(hostId)
+        if (!SlotGenerationGate.isCurrent(slot, generation)) {
             runCatching { File(path).delete() }
             return
         }
+        val slotClient = slot?.nativeClient
         val file = File(path)
         val offer = fileTransferRegistry.removeAcceptedIncoming(hostId, transferId)
         if (offer == null) {
             runCatching { file.delete() }
             fileTransferRegistry.setBanner(hostId, null)
+            if (slotClient != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    slotClient.sendFileProgress(
+                        transferId = transferId,
+                        bytesDone = 0L,
+                        totalBytes = sizeBytes.coerceAtLeast(0L),
+                        done = true,
+                        error = "unexpected file transfer (no accepted FileOffer)"
+                    )
+                }
+            }
             if (sessionHub.isActive(hostId)) {
                 mainHandler.post { sessionStore.setFileTransferBanner(null) }
             }
@@ -7143,6 +7178,17 @@ class SessionActivity : FragmentActivity() {
         if (!VelaFileTransferUtils.verifyIncomingFileSha256(offer.sha256Hex, sha256Hex)) {
             runCatching { file.delete() }
             fileTransferRegistry.setBanner(hostId, null)
+            if (slotClient != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    slotClient.sendFileProgress(
+                        transferId = transferId,
+                        bytesDone = sizeBytes.coerceAtLeast(0L),
+                        totalBytes = offer.sizeBytes.coerceAtLeast(sizeBytes).coerceAtLeast(0L),
+                        done = true,
+                        error = "SHA-256 verification failed"
+                    )
+                }
+            }
             mainHandler.post {
                 if (sessionHub.isActive(hostId)) {
                     sessionStore.setFileTransferBanner(null)

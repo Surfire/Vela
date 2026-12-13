@@ -51,6 +51,35 @@ class VelaUpdateCheckerTest {
         assertNull(VelaSemVer.parse("0.1.0-rc..1"))
         assertNull(VelaSemVer.parse("-1.0.0"))
         assertNull(VelaSemVer.parse("1.0.0.1"))
+        assertNull(VelaSemVer.parse("0.6.1+.."))
+        assertNull(VelaSemVer.parse("0.6.1+$"))
+        assertNull(VelaSemVer.parse("0.6.1+a+b"))
+        assertNull(VelaSemVer.parse("vv0.6.1"))
+    }
+
+    @Test
+    fun semVerSupports64BitComponentsStrictBuildMetaAndAlphanumericDashOrdering() {
+        // SemVer 2.0 §11.4.3: "-1" contains a hyphen so it is alphanumeric (NOT negative numeric),
+        // and non-numeric identifiers MUST sort strictly GREATER than numeric identifiers.
+        val preZero = VelaSemVer.parse("0.6.1-0")!!
+        val preDashOne = VelaSemVer.parse("0.6.1--1")!!
+        assertTrue("Alphanumeric '-1' must sort > numeric '0'", preDashOne > preZero)
+
+        // Strict +build metadata validation & whitespace + single v/V stripping
+        val withBuild = VelaSemVer.parse("  v0.6.1+build.42-sha-abc  ")
+        assertNotNull(withBuild)
+        assertEquals(0, withBuild!!.compareTo(VelaSemVer.parse("0.6.1")!!))
+        assertNull(VelaSemVer.parse("0.6.1+.."))
+        assertNull(VelaSemVer.parse("0.6.1+build..1"))
+        assertNull(VelaSemVer.parse("0.6.1+build_1"))
+
+        // 64-bit Long components (exceeding 31-bit signed Int.MAX_VALUE)
+        val bigA = VelaSemVer.parse("2147483647.99.99")!!
+        val bigB = VelaSemVer.parse("2147483648.0.0")!!
+        assertTrue(bigB > bigA)
+        val bigPreA = VelaSemVer.parse("0.6.1-2147483648")!!
+        val bigPreB = VelaSemVer.parse("0.6.1-9223372036854775807")!!
+        assertTrue(bigPreB > bigPreA)
     }
 
     @Test
@@ -72,12 +101,28 @@ class VelaUpdateCheckerTest {
         assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com@evil.com/vela.apk"))
         assertFalse(VelaUpdateChecker.isAllowedDownloadUrl("https://github.com:8443/vela.apk"))
 
-        // Redirect validation respects the caller's allowedHosts (metadata allows api.github.com -> api.github.com; downloads allow only github.com / objects.githubusercontent.com)
+        // Redirect validation pins api.github.com to /repos/surfire/vela/ and github.com to /surfire/vela/releases/
         assertEquals(
-            "https://api.github.com/repositories/12345/releases?per_page=10",
+            "https://api.github.com/repos/Surfire/Vela/releases?per_page=10&page=2",
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = VelaUpdateChecker.RELEASES_API_URL,
+                locationHeader = "https://api.github.com/repos/Surfire/Vela/releases?per_page=10&page=2",
+                allowedHosts = VelaUpdateChecker.ALLOWED_METADATA_HOSTS
+            )
+        )
+        assertNull(
+            "api.github.com redirect outside /repos/surfire/vela/ must be rejected",
             VelaUpdateChecker.resolveValidatedRedirectUrl(
                 currentUrl = VelaUpdateChecker.RELEASES_API_URL,
                 locationHeader = "https://api.github.com/repositories/12345/releases?per_page=10",
+                allowedHosts = VelaUpdateChecker.ALLOWED_METADATA_HOSTS
+            )
+        )
+        assertNull(
+            "api.github.com redirect to another repo must be rejected",
+            VelaUpdateChecker.resolveValidatedRedirectUrl(
+                currentUrl = VelaUpdateChecker.RELEASES_API_URL,
+                locationHeader = "https://api.github.com/repos/EvilOrg/Vela/releases",
                 allowedHosts = VelaUpdateChecker.ALLOWED_METADATA_HOSTS
             )
         )
@@ -252,51 +297,72 @@ class VelaUpdateCheckerTest {
     }
 
     @Test
-    fun parsesReleaseManifestEd25519SignatureAndEnforcesVerificationResult() {
-        val manifest = """
+    fun verifiesDetachedEd25519ManifestSignatureAndIgnoresLegacyEmbeddedSignatureField() {
+        val manifestBytes = """
             {
-              "version": "0.5.0",
-              "version_code": 6,
+              "version": "0.6.1",
+              "version_code": 8,
               "url": "https://release-assets.githubusercontent.com/github-production-release-asset/1234/Vela-android-arm64.apk",
               "sha256": "${"d".repeat(64)}",
-              "notes": "Wave 3",
+              "notes": "Detached sig only",
               "min_sdk": 29,
-              "signature": "sig-ed25519-hex"
+              "signature": "unused-legacy-embedded-field"
             }
-        """.trimIndent()
-        val parsed = VelaUpdateChecker.parseReleaseManifest(manifest)
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val parsed = VelaUpdateChecker.parseReleaseManifest(String(manifestBytes, Charsets.UTF_8))
         assertNotNull(parsed)
-        assertEquals("sig-ed25519-hex", parsed!!.signature)
+        assertEquals("0.6.1", parsed!!.version)
         assertTrue(VelaUpdateChecker.isAllowedDownloadUrl(parsed.url))
 
-        // Canonical signing payload must exclude the embedded `signature` field itself
-        val payloadA = VelaUpdateChecker.canonicalManifestSigningPayload(parsed)
-        val payloadB = VelaUpdateChecker.canonicalManifestSigningPayload(parsed.copy(signature = "different-sig"))
-        val payloadNoSig = VelaUpdateChecker.canonicalManifestSigningPayload(parsed.copy(signature = ""))
-        assertEquals(String(payloadA, Charsets.UTF_8), String(payloadB, Charsets.UTF_8))
-        assertEquals(String(payloadA, Charsets.UTF_8), String(payloadNoSig, Charsets.UTF_8))
-        assertFalse(String(payloadA, Charsets.UTF_8).contains("sig-ed25519-hex"))
-
-        val noKeyRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "")
+        val detachedSig = "detached-ed25519-sig-b64"
+        val noKeyRes = VelaUpdateChecker.verifyReleaseManifestSignature(manifestBytes, detachedSig, publicKeyUtf8 = "")
         assertEquals(ManifestSignatureResult.SKIPPED_NO_KEY_OR_SIGNATURE, noKeyRes)
         assertTrue(VelaUpdateChecker.isManifestSignatureAccepted(noKeyRes, publicKeyUtf8 = ""))
 
-        val missingRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, "", publicKeyUtf8 = "pk-hex")
+        val missingRes = VelaUpdateChecker.verifyReleaseManifestSignature(manifestBytes, "", publicKeyUtf8 = "pk-hex")
         assertEquals(ManifestSignatureResult.MISSING_SIGNATURE, missingRes)
         assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(missingRes, publicKeyUtf8 = "pk-hex"))
 
-        val verifiedRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> true }
+        val verifiedRes = VelaUpdateChecker.verifyReleaseManifestSignature(manifestBytes, detachedSig, publicKeyUtf8 = "pk-hex") { _, msg, sig ->
+            msg.contentEquals(manifestBytes) && String(sig, Charsets.UTF_8) == detachedSig
+        }
         assertEquals(ManifestSignatureResult.VERIFIED, verifiedRes)
         assertTrue(VelaUpdateChecker.isManifestSignatureAccepted(verifiedRes, publicKeyUtf8 = "pk-hex"))
 
-        val invalidRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> false }
+        val invalidRes = VelaUpdateChecker.verifyReleaseManifestSignature(manifestBytes, detachedSig, publicKeyUtf8 = "pk-hex") { _, _, _ -> false }
         assertEquals(ManifestSignatureResult.INVALID, invalidRes)
         assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(invalidRes, publicKeyUtf8 = "pk-hex"))
 
         // Fail-closed: when a pinned public key is configured, unavailable native verifier MUST NOT pass!
-        val unavailRes = VelaUpdateChecker.verifyReleaseManifestSignature(payloadA, parsed.signature, publicKeyUtf8 = "pk-hex") { _, _, _ -> null }
+        val unavailRes = VelaUpdateChecker.verifyReleaseManifestSignature(manifestBytes, detachedSig, publicKeyUtf8 = "pk-hex") { _, _, _ -> null }
         assertEquals(ManifestSignatureResult.SKIPPED_NATIVE_UNAVAILABLE, unavailRes)
         assertFalse(VelaUpdateChecker.isManifestSignatureAccepted(unavailRes, publicKeyUtf8 = "pk-hex"))
+
+        // Embedded `"signature"` inside manifest JSON MUST NOT bypass a missing detached `.sig` file!
+        val embeddedOnlyManifest = """
+            {
+              "version": "0.9.0",
+              "version_code": 99,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.9.0/Vela-android-arm64.apk",
+              "sha256": "${"e".repeat(64)}",
+              "notes": "Has embedded sig only",
+              "min_sdk": 29,
+              "signature": "forged-embedded-sig"
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val embeddedOnlyRes = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, _ ->
+                    if (url == VelaUpdateChecker.STABLE_MANIFEST_URL) embeddedOnlyManifest else null
+                },
+                nativeVerifier = { _, _, _ -> true }
+            )
+        }
+        assertTrue("Manifest without detached .sig must fail closed even if embedded signature field exists", embeddedOnlyRes.isFailure)
     }
 
     @Test
@@ -415,11 +481,92 @@ class VelaUpdateCheckerTest {
             "https://0177.0.0.1/",
             "https://2130706433/",
             "https://gh-proxy.org/%2e%2e/",
-            "https://gh-proxy.org./"
+            "https://gh-proxy.org./",
+            "https://evil.123/",
+            "https://foo.0x7f/",
+            "https://-bad.example.com/",
+            "https://bad-.example.com/",
+            "https://bad_host.example.com/",
+            "https://${"a".repeat(64)}.example.com/",
+            "https://host.local/",
+            "https://host.internal/"
         )
         for (mirror in badMirrors) {
             assertNull("validateMirrorPrefix must reject $mirror", VelaUpdateChecker.validateMirrorPrefix(mirror))
         }
+
+        // api.github.com & mirror hop path pinning
+        assertTrue(VelaUpdateChecker.isAllowedMetadataUrl(VelaUpdateChecker.RELEASES_API_URL))
+        assertFalse(VelaUpdateChecker.isAllowedMetadataUrl("https://api.github.com/repos/EvilOrg/Vela/releases"))
+        assertFalse(VelaUpdateChecker.isAllowedMetadataUrl("https://api.github.com/repositories/12345/releases"))
+        assertFalse(VelaUpdateChecker.isAllowedMetadataUrl("https://github.com/EvilOrg/Vela/releases/download/v1/x.apk"))
+
+        assertTrue(
+            VelaUpdateChecker.isAllowedMirrorUrl(
+                "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-android-arm64.apk",
+                "ghfast.top"
+            )
+        )
+        assertFalse(
+            "Mirror download hop must reject spoofed GitHub repo path",
+            VelaUpdateChecker.isAllowedMirrorUrl(
+                "https://github.com/EvilOrg/Repo/releases/download/v1.0.0/bad.apk",
+                "ghfast.top"
+            )
+        )
+        assertFalse(
+            "Mirror download hop must reject raw.githubusercontent.com",
+            VelaUpdateChecker.isAllowedMirrorUrl(VelaUpdateChecker.PRERELEASE_FEED_RAW_URL, "ghfast.top")
+        )
+        assertFalse(
+            "Mirror download hop must reject embedded raw feed URL",
+            VelaUpdateChecker.isAllowedMirrorUrl("https://ghfast.top/${VelaUpdateChecker.PRERELEASE_FEED_RAW_URL}", "ghfast.top")
+        )
+        assertFalse(
+            "Mirror download hop must reject embedded spoofed GitHub repo URL",
+            VelaUpdateChecker.isAllowedMirrorUrl("https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v1.0.0/x.apk", "ghfast.top")
+        )
+        assertFalse(
+            "Mirror feed hop must reject embedded spoofed GitHub repo or non-HTTPS loopback URL",
+            VelaUpdateChecker.isAllowedMirrorFeedUrl("https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v1.0.0/x.apk", "ghfast.top")
+        )
+        assertFalse(
+            VelaUpdateChecker.isAllowedMirrorFeedUrl("https://ghfast.top/http://127.0.0.1/secret", "ghfast.top")
+        )
+        assertFalse(
+            "Bare CDN or raw feed prefix without filename must be rejected",
+            VelaUpdateChecker.isAllowedCdnFeedUrl("https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/")
+        )
+        assertFalse(
+            VelaUpdateChecker.isOfficialGitHubRawFeedUrl("https://raw.githubusercontent.com/Surfire/Vela/update-feed/")
+        )
+        assertFalse(
+            "Mirror hop must reject invalid mirror host (numeric TLD)",
+            VelaUpdateChecker.isAllowedMirrorUrl("https://evil.123/a.apk", "evil.123")
+        )
+
+        assertTrue(
+            VelaUpdateChecker.isAllowedMirrorFeedUrl(VelaUpdateChecker.PRERELEASE_FEED_RAW_URL, "ghfast.top")
+        )
+        assertFalse(
+            "Mirror feed hop must reject non-update-feed raw.githubusercontent.com path",
+            VelaUpdateChecker.isAllowedMirrorFeedUrl(
+                "https://raw.githubusercontent.com/EvilOrg/Vela/update-feed/android-prerelease.json",
+                "ghfast.top"
+            )
+        )
+        assertFalse(
+            VelaUpdateChecker.isAllowedMirrorFeedUrl(
+                "https://raw.githubusercontent.com/Surfire/Vela/main/README.md",
+                "ghfast.top"
+            )
+        )
+        assertFalse(
+            VelaUpdateChecker.isAllowedMirrorFeedUrl(
+                "https://github.com/EvilOrg/Vela/releases/download/v1.0.0/bad.json",
+                "ghfast.top"
+            )
+        )
     }
 
     @Test
@@ -569,5 +716,283 @@ class VelaUpdateCheckerTest {
         assertTrue(invalidSigResult.isFailure)
         assertTrue(invalidSigResult.exceptionOrNull() is SecurityException)
         assertFalse(cdnCalledAfterSecErr)
+    }
+
+    @Test
+    fun tier1Http404AndMissingPrereleaseAssetFailOverToSignedCdnAndMirrors() {
+        val sha = "f".repeat(64)
+        val stableManifestBytes = """
+            {
+              "version": "0.7.0",
+              "version_code": 10,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.7.0/Vela-android-arm64.apk",
+              "sha256": "$sha",
+              "notes": "Stable CDN failover",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val prereleaseManifestBytes = """
+            {
+              "version": "0.7.0-rc.1",
+              "version_code": 11,
+              "url": "https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.1/Vela-android-arm64.apk",
+              "sha256": "$sha",
+              "notes": "Prerelease failover",
+              "min_sdk": 29
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val cdnBase = VelaUpdateChecker.UPDATE_FEED_CDN_BASES.first()
+
+        // 1. Stable Tier-1 HTTP 404 (fetcher returns null) MUST fail over to signed Tier-2 CDN
+        var stableCdnHit = false
+        val stable404Result = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.STABLE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                    assertTrue("Validator must accept requested URL $url", validator(url))
+                    when (url) {
+                        VelaUpdateChecker.STABLE_MANIFEST_URL -> null // HTTP 404
+                        "${cdnBase}android-stable.json" -> {
+                            stableCdnHit = true
+                            stableManifestBytes
+                        }
+                        "${cdnBase}android-stable.json.sig" -> "cdn-stable-sig".toByteArray(Charsets.UTF_8)
+                        else -> null
+                    }
+                },
+                nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "cdn-stable-sig" }
+            )
+        }
+        assertTrue("Tier-1 404 must fail over to signed Tier-2 CDN", stableCdnHit)
+        assertTrue(stable404Result.isSuccess)
+        assertEquals("0.7.0", stable404Result.getOrNull()?.version)
+
+        // 2. Prerelease Tier-1 Releases API returns valid JSON WITHOUT an Android asset -> MUST fail over to signed Tier-2 CDN
+        val releasesWithoutAndroidAsset = """
+            [
+              {
+                "tag_name": "v0.7.0-rc.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  {"name": "vela-update-macos.json", "browser_download_url": "https://github.com/Surfire/Vela/releases/download/v0.7.0-rc.1/vela-update-macos.json"}
+                ]
+              }
+            ]
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        var prereleaseCdnHit = false
+        val missingAssetResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.PRERELEASE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                    assertTrue("Validator must accept requested URL $url", validator(url))
+                    when (url) {
+                        VelaUpdateChecker.RELEASES_API_URL -> releasesWithoutAndroidAsset
+                        "${cdnBase}android-prerelease.json" -> {
+                            prereleaseCdnHit = true
+                            prereleaseManifestBytes
+                        }
+                        "${cdnBase}android-prerelease.json.sig" -> "cdn-pre-sig".toByteArray(Charsets.UTF_8)
+                        else -> null
+                    }
+                },
+                nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "cdn-pre-sig" }
+            )
+        }
+        assertTrue("Missing prerelease Android asset on Tier-1 must fail over to signed Tier-2 CDN", prereleaseCdnHit)
+        assertTrue(missingAssetResult.isSuccess)
+        assertEquals("0.7.0-rc.1", missingAssetResult.getOrNull()?.version)
+
+        // 3. Prerelease Tier-1 API 404 + Tier-2 CDN unavailable -> MUST fail over to signed Tier-3 mirror raw feed
+        val firstMirror = VelaUpdateChecker.DEFAULT_GITHUB_MIRROR_PREFIXES.first()
+        val mirroredPreUrl = "${firstMirror}${VelaUpdateChecker.PRERELEASE_FEED_RAW_URL}"
+        var mirrorPreHit = false
+        val mirrorFailoverResult = kotlinx.coroutines.runBlocking {
+            VelaUpdateChecker.checkForUpdateInternal(
+                channel = VelaUpdateChannel.PRERELEASE,
+                currentVersion = "0.6.1",
+                currentVersionCode = 8,
+                deviceSdk = 34,
+                fetcher = VelaUpdateChecker.UpdateHttpBytesFetcher { url, _, _, _, _, validator ->
+                    assertTrue("Validator must accept requested URL $url", validator(url))
+                    when (url) {
+                        mirroredPreUrl -> {
+                            mirrorPreHit = true
+                            prereleaseManifestBytes
+                        }
+                        "$mirroredPreUrl.sig" -> "mirror-pre-sig".toByteArray(Charsets.UTF_8)
+                        else -> null
+                    }
+                },
+                nativeVerifier = { _, _, sig -> String(sig, Charsets.UTF_8) == "mirror-pre-sig" },
+                publicKeyUtf8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+        }
+        assertTrue("Prerelease Tier-1 404 + CDN miss must fail over to signed Tier-3 mirror", mirrorPreHit)
+        assertTrue(mirrorFailoverResult.isSuccess)
+        assertEquals("0.7.0-rc.1", mirrorFailoverResult.getOrNull()?.version)
+    }
+
+    @Test
+    fun fileTransferSanitizerMatchesVelaDomainParityAndNativeFallback() {
+        val utils = app.vela.android.transport.VelaFileTransferUtils
+        // RTLO & bidi overrides stripped
+        assertEquals("reportgpj.exe", utils.sanitizeFilename("report\u202Egpj.exe"))
+        assertEquals("abc.txt", utils.sanitizeFilename("\u2066abc\u2069.txt"))
+
+        // Windows reserved device stems neutralized
+        assertEquals("_CON", utils.sanitizeFilename("CON"))
+        assertEquals("_CON.txt", utils.sanitizeFilename("CON.txt"))
+        assertEquals("_nul.txt", utils.sanitizeFilename("nul.txt"))
+        assertEquals("_COM1.log", utils.sanitizeFilename("COM1.log"))
+        assertEquals("_lpt9", utils.sanitizeFilename("lpt9"))
+
+        // OS-illegal chars, control chars, traversal, and normal Unicode
+        assertEquals("hello.pdf", utils.sanitizeFilename("hello<>.pdf"))
+        assertEquals("helloworld.pdf", utils.sanitizeFilename("hello\u0000world\n.pdf"))
+        assertEquals("passwd", utils.sanitizeFilename("../../etc/passwd"))
+        assertEquals("secret.txt", utils.sanitizeFilename("C:\\Users\\bob\\..\\..\\secret.txt"))
+        assertEquals("设计稿 2026.png", utils.sanitizeFilename("设计稿 2026.png"))
+        assertEquals("vela_file", utils.sanitizeFilename("  ...  ", fallback = "vela_file"))
+
+        // 120-char CJK + ".webp" truncated strictly <= 200 UTF-8 bytes preserving extension
+        val hugeCjk = "${"中".repeat(120)}.webp"
+        val clippedCjk = utils.sanitizeFilename(hugeCjk)
+        val clippedBytes = clippedCjk.toByteArray(Charsets.UTF_8)
+        assertTrue("Expected <=200 UTF-8 bytes, got ${clippedBytes.size}", clippedBytes.size <= 200)
+        assertTrue(clippedCjk.endsWith(".webp"))
+        assertEquals("${"中".repeat(65)}.webp", clippedCjk)
+
+        // Astral-plane 4-byte emoji truncation never splits UTF-16 surrogate pairs
+        val hugeEmoji = "${"🚀".repeat(60)}.png"
+        val clippedEmoji = utils.sanitizeFilename(hugeEmoji)
+        assertTrue(clippedEmoji.toByteArray(Charsets.UTF_8).size <= 200)
+        assertTrue(clippedEmoji.endsWith(".png"))
+        assertFalse(clippedEmoji.any { Character.isHighSurrogate(it) && clippedEmoji.indexOf(it) == clippedEmoji.lastIndex })
+
+        // Native-first delegation & graceful UnsatisfiedLinkError fallback
+        assertEquals(
+            "from_native.txt",
+            utils.sanitizeFilenameWithNative("CON.txt") { "from_native.txt" }
+        )
+        assertEquals(
+            "_CON.txt",
+            utils.sanitizeFilenameWithNative("CON.txt") { throw UnsatisfiedLinkError("jvm unit test") }
+        )
+    }
+
+    @Test
+    fun matchesSharedGoldenDomainVectorsWhenPresent() {
+        val candidates = listOf(
+            File("../../core/vela-domain/tests/golden_domain_vectors.json"),
+            File("../core/vela-domain/tests/golden_domain_vectors.json"),
+            File("core/vela-domain/tests/golden_domain_vectors.json")
+        )
+        val file = candidates.firstOrNull { it.isFile } ?: return
+        val doc = org.json.JSONObject(file.readText(Charsets.UTF_8))
+
+        val semverParse = doc.getJSONArray("semver_parse")
+        for (i in 0 until semverParse.length()) {
+            val row = semverParse.getJSONObject(i)
+            val parsed = VelaSemVer.parse(row.getString("input"))
+            assertEquals("semver_parse '${row.getString("input")}'", row.getBoolean("valid"), parsed != null)
+        }
+
+        val semverCmp = doc.getJSONArray("semver_compare")
+        for (i in 0 until semverCmp.length()) {
+            val row = semverCmp.getJSONObject(i)
+            val cur = VelaSemVer.parse(row.getString("current"))!!
+            val cand = VelaSemVer.parse(row.getString("candidate"))!!
+            val cmp = cand.compareTo(cur)
+            when (row.getString("expected_cmp")) {
+                "greater" -> assertTrue("expected ${row.getString("candidate")} > ${row.getString("current")}", cmp > 0)
+                "less" -> assertTrue("expected ${row.getString("candidate")} < ${row.getString("current")}", cmp < 0)
+                "equal" -> assertEquals(0, cmp)
+            }
+        }
+
+        val releaseUrls = doc.getJSONArray("release_urls")
+        for (i in 0 until releaseUrls.length()) {
+            val row = releaseUrls.getJSONObject(i)
+            val url = row.getString("url")
+            val ok = when (row.getString("kind")) {
+                "api" -> VelaUpdateChecker.isAllowedMetadataUrl(url)
+                "download" -> VelaUpdateChecker.isAllowedDownloadUrl(url)
+                else -> error("Unknown release_urls kind")
+            }
+            assertEquals("release_urls $url", row.getBoolean("valid"), ok)
+        }
+
+        val cdnUrls = doc.getJSONArray("cdn_feed_urls")
+        for (i in 0 until cdnUrls.length()) {
+            val row = cdnUrls.getJSONObject(i)
+            assertEquals("cdn_feed_urls ${row.getString("url")}", row.getBoolean("valid"), VelaUpdateChecker.isAllowedCdnFeedUrl(row.getString("url")))
+        }
+
+        val rawUrls = doc.getJSONArray("raw_feed_urls")
+        for (i in 0 until rawUrls.length()) {
+            val row = rawUrls.getJSONObject(i)
+            assertEquals("raw_feed_urls ${row.getString("url")}", row.getBoolean("valid"), VelaUpdateChecker.isOfficialGitHubRawFeedUrl(row.getString("url")))
+        }
+
+        val mirrorPrefixes = doc.getJSONArray("mirror_prefixes")
+        for (i in 0 until mirrorPrefixes.length()) {
+            val row = mirrorPrefixes.getJSONObject(i)
+            val normalized = VelaUpdateChecker.validateMirrorPrefix(row.getString("input"))
+            assertEquals("mirror_prefixes ${row.getString("input")}", row.getBoolean("valid"), normalized != null)
+            if (row.getBoolean("valid")) {
+                assertEquals(row.getString("normalized"), normalized)
+            }
+        }
+
+        val applyMirror = doc.getJSONArray("apply_mirror_prefix")
+        for (i in 0 until applyMirror.length()) {
+            val row = applyMirror.getJSONObject(i)
+            val res = VelaUpdateChecker.applyGitHubMirrorPrefix(row.getString("mirror_prefix"), row.getString("target_url"))
+            assertEquals("apply_mirror_prefix ${row.getString("target_url")}", row.getBoolean("valid"), res != null)
+            if (row.getBoolean("valid")) {
+                assertEquals(row.getString("expected"), res)
+            }
+        }
+
+        val mirrorReqs = doc.getJSONArray("mirror_request_urls")
+        for (i in 0 until mirrorReqs.length()) {
+            val row = mirrorReqs.getJSONObject(i)
+            val url = row.getString("url")
+            val host = row.getString("mirror_host")
+            val ok = if (row.getBoolean("allow_raw_feed")) {
+                VelaUpdateChecker.isAllowedMirrorFeedUrl(url, host)
+            } else {
+                VelaUpdateChecker.isAllowedMirrorUrl(url, host)
+            }
+            assertEquals("mirror_request_urls $url (allow_raw_feed=${row.getBoolean("allow_raw_feed")})", row.getBoolean("valid"), ok)
+        }
+
+        val sanitizeRows = doc.getJSONArray("filename_sanitization")
+        for (i in 0 until sanitizeRows.length()) {
+            val row = sanitizeRows.getJSONObject(i)
+            val clean = app.vela.android.transport.VelaFileTransferUtils.sanitizeFilename(row.getString("input"), fallback = "vela_file")
+            assertEquals("filename_sanitization ${row.getString("input")}", row.getString("expected"), clean)
+        }
+
+        val pairingRows = doc.getJSONArray("pairing_payloads")
+        for (i in 0 until pairingRows.length()) {
+            val row = pairingRows.getJSONObject(i)
+            val parsed = app.vela.android.transport.VelaPairingPayload.parse(row.getString("json"))
+            assertEquals("pairing_payloads ${row.getString("name")}", row.getBoolean("valid"), parsed != null)
+            if (row.getBoolean("valid")) {
+                assertEquals(row.getString("expected_host"), parsed!!.name)
+                assertEquals(row.getInt("expected_port"), parsed.port)
+                assertEquals(row.getString("expected_fp"), parsed.fingerprint)
+            }
+        }
     }
 }
