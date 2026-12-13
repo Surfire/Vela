@@ -298,8 +298,8 @@ class MultiHostSessionHub<S : Any>(
             !slot.intentionalDisconnect && (
                 slot.status == HostSlotStatus.ACTIVE ||
                     slot.status == HostSlotStatus.WARM_STANDBY ||
-                    slot.status == HostSlotStatus.CONNECTING ||
-                    slot.status == HostSlotStatus.RECONNECTING
+                    slot.status == HostSlotStatus.RECONNECTING ||
+                    (slot.status == HostSlotStatus.CONNECTING && slot.hasConnectedOnce)
                 )
         }
     }

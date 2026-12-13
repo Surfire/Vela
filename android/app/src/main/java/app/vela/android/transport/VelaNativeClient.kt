@@ -385,29 +385,34 @@ class VelaNativeClient internal constructor(
             bridge.disconnect(staleDisconnectHandle)
         }
 
-        val initialConnected = synchronized(callbackGateLock) {
-            if (callbacksDropped.get()) return false
-            val c = bufferedConnected
-            bufferedConnected = null
-            c
-        }
-        if (initialConnected != null) {
-            callback.onConnected(initialConnected.first, initialConnected.second)
-        }
-
         while (true) {
-            val batch = synchronized(callbackGateLock) {
+            var nextConnected: Pair<String, String>? = null
+            var batch: List<() -> Unit> = emptyList()
+            val done = synchronized(callbackGateLock) {
                 if (callbacksDropped.get()) {
+                    bufferedConnected = null
                     bufferedEvents.clear()
                     return false
                 }
-                if (bufferedEvents.isEmpty()) {
+                val c = bufferedConnected
+                if (c != null) {
+                    bufferedConnected = null
+                    nextConnected = c
+                    false
+                } else if (bufferedEvents.isEmpty()) {
                     callbacksReady.set(true)
-                    return true
+                    true
+                } else {
+                    batch = ArrayList(bufferedEvents)
+                    bufferedEvents.clear()
+                    false
                 }
-                val copy = ArrayList(bufferedEvents)
-                bufferedEvents.clear()
-                copy
+            }
+            if (done) return true
+            val conn = nextConnected
+            if (conn != null) {
+                callback.onConnected(conn.first, conn.second)
+                continue
             }
             for (ev in batch) {
                 ev()

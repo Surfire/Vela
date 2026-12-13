@@ -264,6 +264,35 @@ internal fun extractVerifiedLanIpForPersistence(remoteAddr: String, currentLanIp
 }
 
 /**
+ * Pure JVM-testable helper computing the pre-TOFU vault key migration pair `(oldKey, newKey)`
+ * from the slot's *pre-mutation* LAN IP so post-mTLS LAN IP updates never clobber migrating an
+ * existing `lan:<oldIp>` credential to the newly pinned 64-hex TLS fingerprint.
+ */
+internal fun resolveTofuVaultMigrationKeys(
+    previousFingerprint: String,
+    previousLanIp: String,
+    remoteIp: String,
+    hostName: String,
+    newFingerprintHex: String,
+    updatedLanIp: String
+): Pair<String, String>? {
+    if (previousFingerprint.isNotBlank() || newFingerprintHex.length != 64) return null
+    val previousKey = VelaCredentialVault.resolveHostKey(
+        fingerprint = previousFingerprint,
+        lanIp = previousLanIp,
+        remoteIp = remoteIp,
+        hostName = hostName
+    )
+    val newKey = VelaCredentialVault.resolveHostKey(
+        fingerprint = newFingerprintHex,
+        lanIp = updatedLanIp,
+        remoteIp = remoteIp,
+        hostName = hostName
+    )
+    return previousKey to newKey
+}
+
+/**
  * Pure JVM-testable lock-screen UI reconciler when switching to an existing warm-standby host.
  */
 internal fun shouldShowRfbUnlockUiForSlot(
@@ -4234,9 +4263,15 @@ class SessionActivity : FragmentActivity() {
                 slotClient.setDownloadDir(resolveDownloadDir().absolutePath)
             }
 
+            // Snapshot pre-update LAN IP & fingerprint BEFORE mutating `slot.spec` so TOFU vault
+            // migration migrates the original `lan:<oldIp>` key even when an ephemeral mDNS hint
+            // resolves to a new LAN IP on first connect.
+            val previousLanIp = slot.spec.lanIp
+            val previousFingerprint = slot.spec.fingerprint
+
             // Persist mTLS-verified direct LAN IP ONLY after QUIC certificate pinning succeeded
             // (never from unauthenticated mDNS) and refresh RFB candidates prioritizing verified IP.
-            val verifiedLanIp = extractVerifiedLanIpForPersistence(remoteAddr, slot.spec.lanIp)
+            val verifiedLanIp = extractVerifiedLanIpForPersistence(remoteAddr, previousLanIp)
             if (verifiedLanIp != null) {
                 slot.spec = slot.spec.copy(lanIp = verifiedLanIp, ephemeralLanHints = emptyList())
                 if (isActive) {
@@ -4259,24 +4294,21 @@ class SessionActivity : FragmentActivity() {
                 )
             }
 
-            // Persist TOFU fingerprint & migrate any pre-TOFU `lan:<ip>` biometric vault entry cleanly
-            if (slot.spec.fingerprint.isBlank() && fingerprintHex.length == 64) {
-                val previousVaultKey = VelaCredentialVault.resolveHostKey(
-                    fingerprint = slot.spec.fingerprint,
-                    lanIp = slot.spec.lanIp,
-                    remoteIp = slot.spec.remoteIp,
-                    hostName = slot.spec.hostName
-                )
+            // Persist TOFU fingerprint & migrate any pre-TOFU `lan:<oldIp>` biometric vault entry cleanly
+            val migrationKeys = resolveTofuVaultMigrationKeys(
+                previousFingerprint = previousFingerprint,
+                previousLanIp = previousLanIp,
+                remoteIp = slot.spec.remoteIp,
+                hostName = slot.spec.hostName,
+                newFingerprintHex = fingerprintHex,
+                updatedLanIp = slot.spec.lanIp
+            )
+            if (migrationKeys != null) {
+                val (previousVaultKey, newVaultKey) = migrationKeys
                 slot.spec = slot.spec.copy(fingerprint = fingerprintHex)
                 if (isActive) {
                     connectPinnedFp = fingerprintHex
                 }
-                val newVaultKey = VelaCredentialVault.resolveHostKey(
-                    fingerprint = fingerprintHex,
-                    lanIp = slot.spec.lanIp,
-                    remoteIp = slot.spec.remoteIp,
-                    hostName = slot.spec.hostName
-                )
                 lifecycleScope.launch(Dispatchers.IO) {
                     VelaHostStore.updateHostMetadata(
                         context = this@SessionActivity,

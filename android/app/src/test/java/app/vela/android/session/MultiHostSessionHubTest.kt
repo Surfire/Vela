@@ -590,8 +590,28 @@ class MultiHostSessionHubTest {
     @Test
     fun foregroundServiceLifecycleStopsOnAuthRejectionOrReconnectExhaustionAndSkipsBackgroundStart() {
         val (hub, _) = createHub()
-        hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)
+        val initialSlot = hub.openOrGetSlot(HostSessionSpec("mac-1", "MacBook Pro", "macos"), makeActive = true)!!
+        // Initial launch CONNECTING (before first connection succeeds) must NOT trigger FGS start
+        assertEquals(HostSlotStatus.CONNECTING, initialSlot.status)
+        assertFalse(initialSlot.hasConnectedOnce)
+        assertFalse(
+            "Initial CONNECTING before first connect must not count as active/reconnecting FGS slot",
+            hub.hasAnyConnectedOrReconnectingSlot()
+        )
+        assertEquals(
+            VelaSessionService.ForegroundServiceAction.STOP,
+            VelaSessionService.decideForegroundServiceAction(
+                hasConnectedOrReconnectingSlot = hub.hasAnyConnectedOrReconnectingSlot(),
+                intentionalDisconnect = false,
+                activityDestroyedOrFinishing = false,
+                isForegroundEligible = true,
+                serviceAlreadyRunning = false
+            )
+        )
+
+        // Once connected, hasAnyConnectedOrReconnectingSlot becomes true
         hub.onSlotConnected("mac-1", "192.168.1.10:47890", "已连接")
+        initialSlot.hasConnectedOnce = true
         assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
 
         // Backgrounded Activity without running FGS MUST skip startForegroundService
@@ -633,8 +653,10 @@ class MultiHostSessionHubTest {
             )
         )
 
-        // Reconnect exhaustion also leaves zero connected/reconnecting -> MUST stop FGS
+        // Reconnecting (or CONNECTING after prior connect) keeps FGS eligible, exhaustion stops it
         hub.getSlot("mac-1")!!.status = HostSlotStatus.RECONNECTING
+        assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
+        hub.getSlot("mac-1")!!.status = HostSlotStatus.CONNECTING
         assertTrue(hub.hasAnyConnectedOrReconnectingSlot())
         hub.getSlot("mac-1")!!.status = HostSlotStatus.DISCONNECTED
         hub.getSlot("mac-1")!!.reconnectExhausted = true
@@ -649,6 +671,24 @@ class MultiHostSessionHubTest {
                 serviceAlreadyRunning = true
             )
         )
+
+        // start() followed by stop() before AMS delivers onStartCommand must detect stale start and self-stop
+        val gen1 = VelaSessionService.recordStartGenerationForTest()
+        assertFalse("Active start generation must stay running", VelaSessionService.shouldStopAfterStartCommand(gen1))
+        VelaSessionService.recordStopGenerationForTest()
+        assertTrue(
+            "stop() racing before onStartCommand(gen1) must trigger immediate foreground stop",
+            VelaSessionService.shouldStopAfterStartCommand(gen1)
+        )
+        // Subsequent fresh start(gen3) stays running while pre-stop stale gen1 still stops itself
+        val gen3 = VelaSessionService.recordStartGenerationForTest()
+        assertTrue("Pre-stop stale intent must still be rejected", VelaSessionService.shouldStopAfterStartCommand(gen1))
+        assertFalse("Fresh post-stop start must stay running", VelaSessionService.shouldStopAfterStartCommand(gen3))
+        // Normal update start(gen4) without stop must not tear down gen3
+        val gen4 = VelaSessionService.recordStartGenerationForTest()
+        assertFalse(VelaSessionService.shouldStopAfterStartCommand(gen3))
+        assertFalse(VelaSessionService.shouldStopAfterStartCommand(gen4))
+        VelaSessionService.recordStopGenerationForTest()
 
         // Locked warm-standby Mac reconciles showRfbUnlockUi = true on switch
         assertTrue(app.vela.android.shouldShowRfbUnlockUiForSlot("macos", remoteLocked = true, screenSharingAvailable = true))

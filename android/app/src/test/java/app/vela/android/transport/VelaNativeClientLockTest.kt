@@ -35,6 +35,9 @@ class VelaNativeClientLockTest {
         @Volatile
         var afterConnectedHook: ((Long, VelaNativeCallback) -> Unit)? = null
 
+        @Volatile
+        var emitConnectedSynchronously: Boolean = true
+
         override fun connect(
             endpoints: Array<String>,
             pinnedFingerprint: String,
@@ -46,7 +49,9 @@ class VelaNativeClientLockTest {
             connectHook?.invoke()
             val h = nextHandle.incrementAndGet()
             liveHandles.add(h)
-            callback.onConnected("192.168.1.10:47890", "a".repeat(64))
+            if (emitConnectedSynchronously) {
+                callback.onConnected("192.168.1.10:47890", "a".repeat(64))
+            }
             afterConnectedHook?.invoke(h, callback)
             return h
         }
@@ -474,6 +479,54 @@ class VelaNativeClientLockTest {
         assertEquals("Stale handle must be immediately freed", 0, bridge.liveCount())
         assertEquals("All buffered callbacks on stale connect must be dropped", 0, deliveredEvents.get())
         assertFalse("Subsequent connectEx after closePermanently must abort immediately", client.connect(listOf("192.168.1.10:47890"), "", recordingCallback))
+        assertEquals(0, bridge.liveCount())
+    }
+
+    @Test
+    fun backgroundOnConnectedRacingDrainLoopIsNeverLost() {
+        val bridge = FakeNativeBridge()
+        bridge.emitConnectedSynchronously = false
+        val client = VelaNativeClient(bridge)
+        val events = java.util.Collections.synchronizedList(ArrayList<String>())
+        val controlFlushStarted = CountDownLatch(1)
+        val lateConnectedPosted = CountDownLatch(1)
+        var capturedWrapped: VelaNativeCallback? = null
+
+        bridge.afterConnectedHook = { _, wrappedCb ->
+            capturedWrapped = wrappedCb
+            // Buffer an event BEFORE onConnected has arrived so the drain loop enters `for (ev in batch)`.
+            wrappedCb.onControlJson("""{"EarlyControl":true}""")
+        }
+
+        val recordingCallback = object : VelaNativeCallback {
+            override fun onConnected(remoteAddr: String, fingerprintHex: String) {
+                events.add("connected:$remoteAddr")
+            }
+            override fun onDisconnected(reason: String) {}
+            override fun onError(error: String) {}
+            override fun onControlJson(json: String) {
+                events.add("control:$json")
+                // While connectEx is inside the drain loop (BEFORE callbacksReady becomes true),
+                // fire wrapped.onConnected from a background thread to verify it is NEVER lost.
+                val bg = Thread {
+                    capturedWrapped!!.onConnected("192.168.1.55:47890", "b".repeat(64))
+                    lateConnectedPosted.countDown()
+                }
+                bg.start()
+                controlFlushStarted.countDown()
+                assertTrue(lateConnectedPosted.await(2, TimeUnit.SECONDS))
+            }
+            override fun onVideoFrame(gopId: Int, frameId: Int, ptsUs: Long, width: Int, height: Int, codec: Int, flags: Int, payload: ByteArray) {}
+            override fun onStillFrame(gopId: Int, frameId: Int, width: Int, height: Int, format: Int, payload: ByteArray) {}
+        }
+
+        assertTrue(client.connect(listOf("192.168.1.55:47890"), "", recordingCallback))
+        assertTrue(controlFlushStarted.await(2, TimeUnit.SECONDS))
+        assertTrue(
+            "Late background onConnected arriving during drain loop must never be dropped, got: $events",
+            events.contains("connected:192.168.1.55:47890")
+        )
+        client.disconnect()
         assertEquals(0, bridge.liveCount())
     }
 }

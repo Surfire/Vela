@@ -280,4 +280,33 @@ class SessionLifecycleAndSecurityTest {
         assertTrue("Current form vault key must also be cleared", mutatedFormKey in keysToClear)
         assertEquals(2, keysToClear.size)
     }
+
+    @Test
+    fun tofuVaultMigrationPreservesOldLanIpKeyWhenMtlsVerifiesNewLanIp() {
+        val newFp = "cd".repeat(32)
+        val oldLanIp = "192.168.1.10"
+        val verifiedNewLanIp = extractVerifiedLanIpForPersistence("192.168.1.88:47890", oldLanIp)
+        assertEquals("192.168.1.88", verifiedNewLanIp)
+
+        val migration = resolveTofuVaultMigrationKeys(
+            previousFingerprint = "",
+            previousLanIp = oldLanIp,
+            remoteIp = "100.64.0.10",
+            hostName = "Studio Mac",
+            newFingerprintHex = newFp,
+            updatedLanIp = verifiedNewLanIp!!
+        )
+        assertEquals("lan:192.168.1.10" to newFp, migration)
+
+        // Already-pinned host does not trigger TOFU migration
+        val alreadyPinned = resolveTofuVaultMigrationKeys(
+            previousFingerprint = newFp,
+            previousLanIp = oldLanIp,
+            remoteIp = "100.64.0.10",
+            hostName = "Studio Mac",
+            newFingerprintHex = newFp,
+            updatedLanIp = verifiedNewLanIp
+        )
+        assertEquals(null, alreadyPinned)
+    }
 }
