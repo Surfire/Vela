@@ -63,6 +63,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -82,12 +83,14 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -102,9 +105,14 @@ import app.vela.android.audio.VelaAudioPlayer
 import app.vela.android.audio.VelaMicCapture
 import app.vela.android.clipboard.VelaClipboardBridge
 import app.vela.android.input.CoalescedInputEvent
+import app.vela.android.input.GesturePreset
 import app.vela.android.input.HardwareInputMapper
+import app.vela.android.input.MappedRemoteAction
+import app.vela.android.input.RemoteDesktopGestureAction
+import app.vela.android.input.RemoteGestureActionMapper
 import app.vela.android.input.StylusTiltConverter
 import app.vela.android.input.TouchpadGestureEngine
+import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.input.VelaImeProxyView
 import app.vela.android.input.VelaShortcut
 import app.vela.android.input.VelaShortcutCodec
@@ -120,6 +128,9 @@ import app.vela.android.prefs.VelaHardwareCapabilities
 import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
 import app.vela.android.service.VelaSessionService
+import app.vela.android.session.BackgroundResumeProbeTracker
+import app.vela.android.session.BiometricAutoUnlockCoordinator
+import app.vela.android.session.BiometricTriggerDecision
 import app.vela.android.session.BoundedThumbnailCache
 import app.vela.android.session.ControlMessageRouter
 import app.vela.android.session.DisplaySwitchConfirmation
@@ -135,6 +146,9 @@ import app.vela.android.session.OrientationChangeVerifier
 import app.vela.android.session.OrientationVerifyOutcomeKind
 import app.vela.android.session.PendingDisplaySwitchTracker
 import app.vela.android.session.PendingIncomingFileOffer
+import app.vela.android.session.ResumeProbeDecision
+import app.vela.android.session.RfbSocketLivenessTracker
+import app.vela.android.session.RfbUnlockStrategy
 import app.vela.android.session.SessionBackGuard
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionOrientationMode
@@ -156,6 +170,7 @@ import app.vela.android.transport.VelaNativeClient
 import app.vela.android.transport.VelaRfbCallback
 import app.vela.android.transport.VelaRfbClient
 import app.vela.android.ui.DockHandleAnchor
+import app.vela.android.ui.GestureSettingsSheetContent
 import app.vela.android.ui.ImmersiveOledSheet
 import app.vela.android.ui.SessionBottomDockBar
 import app.vela.android.ui.SessionImeAndVoiceOverlay
@@ -187,7 +202,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -1174,18 +1192,27 @@ class SessionActivity : FragmentActivity() {
     private var windowsUnlockError by mutableStateOf("")
     private var rfbConnecting by mutableStateOf(false)
     private var rfbConnected by mutableStateOf(false)
+    private var rfbPaused: Boolean = false
     private var rfbError by mutableStateOf("")
     private var rfbFrameBitmap by mutableStateOf<ImageBitmap?>(null)
     private var biometricAvailable by mutableStateOf(false)
     private var hasSavedBiometricCredential by mutableStateOf(false)
-    private var biometricAttemptedThisLock = false
     private var biometricPromptInFlight = false
     private var activeBiometricPrompt: BiometricPrompt? = null
-    private var pendingAutoBiometricUnlock = false
     private var rfbSessionGeneration: Long = 0L
     private var pendingUnlockRetryChars: CharArray? = null
     private var unlockRetryRunnable: Runnable? = null
     private var autoBiometricRunnable: Runnable? = null
+
+    // v0.7.0 Background keepalive probe, RFB socket liveness, biometric unlock coordinator & chorded anchor UI
+    private val backgroundResumeProbe = BackgroundResumeProbeTracker()
+    private var resumeProbeTimeoutRunnable: Runnable? = null
+    private val rfbSocketLiveness = RfbSocketLivenessTracker()
+    private val rfbOpMutex = Mutex()
+    private val biometricAutoUnlock = BiometricAutoUnlockCoordinator()
+    private var modifierAnchorActive by mutableStateOf(false)
+    private var modifierAnchorXPx by mutableFloatStateOf(0f)
+    private var modifierAnchorYPx by mutableFloatStateOf(0f)
 
     private var lastSentContainerW: Int = 0
     private var lastSentContainerH: Int = 0
@@ -1215,6 +1242,13 @@ class SessionActivity : FragmentActivity() {
             sessionStore.setVoiceCapsuleText("")
             showToast("未授予麦克风权限，可手动输入预览")
         }
+    }
+
+    private val postNotificationsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        refreshKeepaliveHealth()
+        updateForegroundServiceNotification()
     }
 
     private val openDocumentLauncher = registerForActivityResult(
@@ -1249,6 +1283,9 @@ class SessionActivity : FragmentActivity() {
         val initialSwapCtrlCmd = VelaAppPrefs.isSwapCtrlCmdEnabled(this)
         val initialAutoAcceptFiles = VelaAppPrefs.isAutoAcceptFilesEnabled(this)
         val initialTelemetryHud = VelaAppPrefs.isTelemetryHudEnabled(this)
+        val initialTouchpadConfig = VelaAppPrefs.loadTouchpadTuningConfig(this)
+        val initialAutoImeLocked = !VelaAppPrefs.loadAutoShowKeyboard(this)
+        val initialKeepaliveHealth = VelaSessionService.inspectKeepaliveHealth(this)
         val initialPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         connectHostId = intent.getStringExtra("host_id").orEmpty().trim()
@@ -1316,7 +1353,10 @@ class SessionActivity : FragmentActivity() {
             swapCtrlAndCmd = initialSwapCtrlCmd,
             sessionAutoAcceptFiles = initialAutoAcceptFiles,
             telemetryHudEnabled = initialTelemetryHud,
-            isPortrait = initialPortrait
+            isPortrait = initialPortrait,
+            touchpadConfig = initialTouchpadConfig,
+            autoImeLocked = initialAutoImeLocked,
+            keepaliveHealth = initialKeepaliveHealth
         )
         refreshHostSummaries()
 
@@ -1385,18 +1425,52 @@ class SessionActivity : FragmentActivity() {
         super.onResume()
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         updateForegroundServiceNotification()
-        if (pendingAutoBiometricUnlock) {
-            pendingAutoBiometricUnlock = false
-            val decision = currentLockDecision()
-            if (decision.useMacRfb) {
-                scheduleAutoBiometricUnlock()
-            } else if (decision.canSendSas) {
-                scheduleAutoWindowsBiometricUnlock()
+        refreshKeepaliveHealth()
+
+        val activeSlot = sessionHub.activeSlot
+        val nowMs = SystemClock.uptimeMillis()
+        val activeConnected = activeSlot?.isConnected == true && activeSlot.helloAcked
+        val lastPongMs = activeSlot?.lastPongAtMs ?: sessionStore.current.lastPongAtMs
+        val slotGen = activeSlot?.connectGeneration?.toLong() ?: connectGeneration.toLong()
+        when (val probe = backgroundResumeProbe.onResume(nowMs, activeConnected, lastPongMs, slotGen)) {
+            is ResumeProbeDecision.ProbeNow -> {
+                cancelResumeProbeTimeout()
+                val probeId = probe.probeId
+                val targetClient = activeSlot?.nativeClient ?: client
+                lifecycleScope.launch(Dispatchers.IO) {
+                    targetClient.sendPing(SystemClock.elapsedRealtimeNanos() / 1000L)
+                }
+                val timeoutTask = Runnable {
+                    resumeProbeTimeoutRunnable = null
+                    if (intentionalDisconnect || isDestroyed || isFinishing) return@Runnable
+                    val currentSlot = sessionHub.activeSlot ?: return@Runnable
+                    val currentGen = currentSlot.connectGeneration.toLong()
+                    if (backgroundResumeProbe.onProbeTimeout(probeId, currentGen)) {
+                        VelaDiagnosticLog.w(
+                            "Session",
+                            "Resume QUIC probe #$probeId timed out; reconnecting active host ${currentSlot.hostId}"
+                        )
+                        rfbSocketLiveness.markSuspectStale()
+                        sessionStore.onNetworkRoamingReconnect("后台返回", clearError = true)
+                        initiateConnectForSlot(currentSlot.hostId, isAutoReconnect = true)
+                    }
+                }
+                resumeProbeTimeoutRunnable = timeoutTask
+                mainHandler.postDelayed(timeoutTask, probe.timeoutMs)
+            }
+            ResumeProbeDecision.NotConnected,
+            ResumeProbeDecision.HealthyNoProbe -> {
+                cancelResumeProbeTimeout()
             }
         }
+        maybeTriggerAutoBiometricUnlock()
     }
 
     override fun onStop() {
+        val nowMs = SystemClock.uptimeMillis()
+        cancelResumeProbeTimeout()
+        backgroundResumeProbe.onEnterBackground(nowMs)
+        rfbSocketLiveness.onActivityStoppedWhileRfbOpen(rfbConnected, rfbPaused)
         flushActiveHostInputBeforeTransition()
         stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         releaseMousePointerCapture()
@@ -1426,6 +1500,7 @@ class SessionActivity : FragmentActivity() {
             state = SessionBackGuard.State(
                 showWindowsPasswordDialog = showWindowsPasswordDialog,
                 showShortcutEditorSheet = snap.showShortcutEditorSheet,
+                showGestureSettingsSheet = snap.showGestureSettingsSheet,
                 showMoreSheet = snap.showMoreSheet,
                 showWindowsSheet = snap.showWindowsSheet,
                 hasVoiceCapsule = snap.voiceCapsuleText != null,
@@ -1443,6 +1518,10 @@ class SessionActivity : FragmentActivity() {
             }
             SessionBackGuard.Action.DISMISS_SHORTCUT_EDITOR -> {
                 sessionStore.setShowShortcutEditorSheet(false)
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_GESTURE_SETTINGS_SHEET -> {
+                sessionStore.setShowGestureSettingsSheet(false)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_MORE_DRAWER -> {
@@ -1718,6 +1797,124 @@ class SessionActivity : FragmentActivity() {
                 )
             }
         }
+        refreshKeepaliveHealth()
+    }
+
+    private fun refreshKeepaliveHealth() {
+        sessionStore.setKeepaliveHealth(VelaSessionService.inspectKeepaliveHealth(this))
+    }
+
+    private fun maybeRequestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (VelaSessionService.needsRuntimeNotificationPermission(Build.VERSION.SDK_INT, granted) &&
+            !VelaAppPrefs.hasPromptedNotifications(this)
+        ) {
+            VelaAppPrefs.setHasPromptedNotifications(this, true)
+            runCatching {
+                postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun handleFixKeepaliveHealthAction() {
+        val health = VelaSessionService.inspectKeepaliveHealth(this)
+        sessionStore.setKeepaliveHealth(health)
+        if (!health.notificationsGranted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val runtimeGranted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (VelaSessionService.needsRuntimeNotificationPermission(Build.VERSION.SDK_INT, runtimeGranted) &&
+                    !VelaAppPrefs.hasPromptedNotifications(this)
+                ) {
+                    VelaAppPrefs.setHasPromptedNotifications(this, true)
+                    runCatching {
+                        postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    return
+                }
+            }
+            runCatching {
+                startActivity(VelaSessionService.buildNotificationSettingsIntent(this))
+            }
+            return
+        }
+        runCatching {
+            startActivity(VelaSessionService.buildBatteryOptimizationIntent(this))
+        }
+    }
+
+    private fun cancelResumeProbeTimeout() {
+        resumeProbeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        resumeProbeTimeoutRunnable = null
+    }
+
+    private fun toggleAutoImeLock() {
+        val newLocked = !sessionStore.current.autoImeLocked
+        sessionStore.setAutoImeLocked(newLocked)
+        VelaAppPrefs.saveAutoShowKeyboard(this, !newLocked)
+        showToast(
+            if (newLocked) {
+                "已锁定键盘：禁止自动弹出（短按仍可手动打开）"
+            } else {
+                "已解除锁定：恢复自动弹出键盘"
+            },
+            2000L
+        )
+    }
+
+    private fun updateTouchpadConfig(newConfig: TouchpadTuningConfig) {
+        val clean = newConfig.sanitized()
+        sessionStore.setTouchpadConfig(clean)
+        gestureEngine?.updateConfig(clean)
+        VelaAppPrefs.saveTouchpadTuningConfig(this, clean)
+    }
+
+    private fun dispatchRemoteGestureAction(action: RemoteDesktopGestureAction) {
+        if (!sessionStore.current.isConnected || isSwitchTransitionBlockingInput()) return
+        inputDispatcher?.flushNow()
+        markRemoteInputActivity()
+        when (val mapped = RemoteGestureActionMapper.map(action, sessionStore.current.hostOs)) {
+            is MappedRemoteAction.SwitchSpace -> {
+                client.sendSwitchSpace(mapped.direction)
+            }
+            MappedRemoteAction.MiddleClick -> {
+                val direct = sessionStore.current.directTouchMode
+                client.sendPointerButton(trackedCursorXNorm, trackedCursorYNorm, "Middle", true, !direct)
+                client.sendPointerButton(trackedCursorXNorm, trackedCursorYNorm, "Middle", false, !direct)
+            }
+            is MappedRemoteAction.KeySequence -> {
+                mapped.steps.forEach { step ->
+                    client.sendKey(step.macKeycode, step.modifiers, step.down)
+                }
+            }
+        }
+    }
+
+    private fun updateCanvasSystemGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val root = videoRootContainer ?: return
+        val w = root.width
+        val h = root.height
+        if (!sessionStore.current.isConnected || w <= 0 || h <= 0) {
+            root.systemGestureExclusionRects = emptyList()
+            return
+        }
+        val density = root.resources.displayMetrics.density
+        val bandWidthPx = (28f * density).roundToInt().coerceIn(1, (w / 4).coerceAtLeast(1))
+        val maxBandHeightPx = (200f * density).roundToInt()
+        val bandHeightPx = minOf(maxBandHeightPx, (h / 2).coerceAtLeast(1))
+        val top = ((h - bandHeightPx) / 2).coerceAtLeast(0)
+        val bottom = (top + bandHeightPx).coerceAtMost(h)
+        root.systemGestureExclusionRects = listOf(
+            android.graphics.Rect(0, top, bandWidthPx, bottom),
+            android.graphics.Rect((w - bandWidthPx).coerceAtLeast(0), top, w, bottom)
+        )
     }
 
     private fun refreshHostSummaries() {
@@ -1828,7 +2025,7 @@ class SessionActivity : FragmentActivity() {
         manualRfbUnlockRequested = false
         showWindowsPasswordDialog = false
         windowsUnlockError = ""
-        biometricAttemptedThisLock = false
+        biometricAutoUnlock.onLockExited()
         cancelActiveBiometricPrompt()
         clearPendingUnlockRetry()
         if (rfbConnected || rfbConnecting) {
@@ -1862,10 +2059,17 @@ class SessionActivity : FragmentActivity() {
             showRfbUnlockUi = false
             manualRfbUnlockRequested = false
         }
+        if (slot.remoteLocked) {
+            biometricAutoUnlock.ensureLockEpoch(currentVaultHostKey())
+            maybeTriggerAutoBiometricUnlock()
+        } else {
+            biometricAutoUnlock.onLockExited()
+        }
     }
 
     private fun flushActiveHostInputBeforeTransition(targetClient: VelaNativeClient = client) {
         gestureEngine?.cancelActiveGestures()
+        modifierAnchorActive = false
         heldHardwareInput.flushAll(
             cursorXNorm = trackedCursorXNorm,
             cursorYNorm = trackedCursorYNorm,
@@ -1891,6 +2095,9 @@ class SessionActivity : FragmentActivity() {
         stopTelemetryPingLoop()
         stopNdkTelemetryPolling()
         resetRemoteInputActivity()
+        cancelResumeProbeTimeout()
+        backgroundResumeProbe.reset()
+        biometricAutoUnlock.reset()
         cancelActiveBiometricPrompt()
         if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
             stopRfbUnlock(hideUi = true)
@@ -2382,6 +2589,7 @@ class SessionActivity : FragmentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyVelaImmersiveFullscreen()
+            maybeTriggerAutoBiometricUnlock()
         } else {
             flushActiveHostInputBeforeTransition()
             releaseMousePointerCapture()
@@ -4379,6 +4587,8 @@ class SessionActivity : FragmentActivity() {
             onStopClientMic = { toggleClientMic(false) }
         )
 
+        SessionOverlayLayerModifierAnchor()
+
         SessionIncomingFileOfferOverlay(
             hostName = uiState.hostName,
             offer = uiState.pendingIncomingFileOffer,
@@ -4462,6 +4672,7 @@ class SessionActivity : FragmentActivity() {
             },
             onOpenMoreSheet = {
                 releaseMousePointerCapture()
+                refreshKeepaliveHealth()
                 val cur = sessionStore.current
                 if (cur.isConnected && (cur.lastPongAtMs <= 0L || SystemClock.uptimeMillis() - cur.lastPongAtMs > 2_000L)) {
                     lifecycleScope.launch(Dispatchers.IO) {
@@ -4484,6 +4695,12 @@ class SessionActivity : FragmentActivity() {
                     inputDispatcher?.flushNow()
                     client.sendSwitchSpace(direction)
                 }
+            },
+            autoImeLocked = uiState.autoImeLocked,
+            onToggleAutoImeLock = { toggleAutoImeLock() },
+            oneHandedCapsulePreset = uiState.touchpadConfig.preset == GesturePreset.ONE_HANDED_CAPSULE,
+            onMissionControlTrigger = {
+                dispatchRemoteGestureAction(RemoteDesktopGestureAction.MISSION_CONTROL)
             }
         )
 
@@ -4691,6 +4908,13 @@ class SessionActivity : FragmentActivity() {
                     showToast("已将副屏窗口全部归位", 1600L)
                     mainHandler.postDelayed({ client.requestWindows() }, 350L)
                 },
+                onOpenGestureSettings = {
+                    sessionStore.setShowMoreSheet(false)
+                    sessionStore.setShowGestureSettingsSheet(true)
+                },
+                onFixKeepaliveHealth = {
+                    handleFixKeepaliveHealthAction()
+                },
                 onDisconnect = {
                     sessionStore.setShowMoreSheet(false)
                     val activeId = sessionHub.activeHostId
@@ -4793,7 +5017,48 @@ class SessionActivity : FragmentActivity() {
             )
         }
 
+        // Trackpad & Gestures 2.0 Settings In-Window OLED Sheet (zero system bar flash)
+        ImmersiveOledSheet(
+            visible = uiState.showGestureSettingsSheet,
+            maxWidth = 540.dp,
+            onDismiss = { sessionStore.setShowGestureSettingsSheet(false) }
+        ) {
+            GestureSettingsSheetContent(
+                config = uiState.touchpadConfig,
+                hostOs = uiState.hostOs,
+                threeFingerRomConflictDetected = uiState.threeFingerRomConflictDetected,
+                onConfigChange = { updated -> updateTouchpadConfig(updated) },
+                onSwitchToChordedPreset = {
+                    updateTouchpadConfig(uiState.touchpadConfig.copy(preset = GesturePreset.CHORDED_MODIFIER))
+                    sessionStore.setThreeFingerRomConflictDetected(false)
+                    showToast("已切换为「双手修饰锚点」模式", 1800L)
+                },
+                onResetDefaults = {
+                    updateTouchpadConfig(TouchpadTuningConfig.DEFAULT)
+                    showToast("已恢复默认触控板与手势设置", 1600L)
+                }
+            )
+        }
+
         SessionLockAndUnlockOverlay(uiState = uiState)
+    }
+
+    @Composable
+    private fun SessionOverlayLayerModifierAnchor() {
+        if (!modifierAnchorActive) return
+        val ringRadiusPx = with(LocalDensity.current) { 26.dp.toPx() }
+        Box(
+            modifier = Modifier
+                .offset {
+                    IntOffset(
+                        x = (modifierAnchorXPx - ringRadiusPx).roundToInt(),
+                        y = (modifierAnchorYPx - ringRadiusPx).roundToInt()
+                    )
+                }
+                .size(52.dp)
+                .background(VelaColors.AccentSoft, CircleShape)
+                .border(1.5.dp, VelaColors.AccentCyan.copy(alpha = 0.72f), CircleShape)
+        )
     }
 
     @Composable
@@ -4837,7 +5102,25 @@ class SessionActivity : FragmentActivity() {
                         showToast("已清除已保存的解锁密码", 1600L)
                     },
                     onRetryTypePassword = { pass ->
-                        rfbClient.typePasswordUnlock(pass)
+                        val strategy = rfbSocketLiveness.decideUnlockStrategy(
+                            rfbConnected = rfbConnected,
+                            showRfbUnlockUi = showRfbUnlockUi,
+                            nowMs = SystemClock.uptimeMillis()
+                        )
+                        if (strategy == RfbUnlockStrategy.RECONNECT_FRESH && rfbSuggestedUsername.isNotBlank()) {
+                            rfbConnected = false
+                            rfbPaused = false
+                            clearPooledRfbBitmaps()
+                            rfbSocketLiveness.onRfbDisconnected()
+                            startRfbUnlock(rfbSuggestedUsername, pass, autoType = true)
+                        } else {
+                            rfbPaused = false
+                            rfbSocketLiveness.onReuseUnlockStarted(rfbSessionGeneration, SystemClock.uptimeMillis())
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                rfbClient.setPaused(false)
+                                rfbClient.typePasswordUnlock(pass)
+                            }
+                        }
                     },
                     onTapLiveScreen = { nx, ny ->
                         rfbClient.sendClick(nx, ny)
@@ -5284,6 +5567,7 @@ class SessionActivity : FragmentActivity() {
                 relayoutVideoViews()
                 updateImeViewportShift(animate = false)
                 scheduleGeometryResizeCheck(newW, newH)
+                updateCanvasSystemGestureExclusion()
             }
         }
 
@@ -5465,7 +5749,45 @@ class SessionActivity : FragmentActivity() {
                         markRemoteInputActivity()
                         client.sendFastStylus(xNorm, yNorm, pressure, tiltX, tiltY, flags)
                     }
-            }
+            },
+            onGestureAction = { action ->
+                dispatchRemoteGestureAction(action)
+            },
+            onHapticEvent = { kind ->
+                VelaHaptics.touchpad(root, kind)
+            },
+            onModifierAnchorChanged = { active, xPx, yPx ->
+                val applyAnchor = {
+                    modifierAnchorActive = active
+                    if (active) {
+                        modifierAnchorXPx = xPx
+                        modifierAnchorYPx = yPx
+                    }
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    applyAnchor()
+                } else {
+                    mainHandler.post(applyAnchor)
+                }
+            },
+            onThreeFingerRomConflict = {
+                val applyConflict = {
+                    val alreadyDetected = sessionStore.current.threeFingerRomConflictDetected
+                    sessionStore.setThreeFingerRomConflictDetected(true)
+                    if (!alreadyDetected) {
+                        showToast(
+                            "检测到系统拦截了三指手势，可在「更多 → 触控板与手势」切换为双手修饰锚点模式",
+                            3200L
+                        )
+                    }
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    applyConflict()
+                } else {
+                    mainHandler.post(applyConflict)
+                }
+            },
+            config = sessionStore.current.touchpadConfig
         )
         this.gestureEngine = engine
 
@@ -5526,7 +5848,8 @@ class SessionActivity : FragmentActivity() {
             snap.voiceCapsuleText == null &&
             !snap.showWindowsSheet &&
             !snap.showMoreSheet &&
-            !snap.showShortcutEditorSheet
+            !snap.showShortcutEditorSheet &&
+            !snap.showGestureSettingsSheet
     }
 
     private fun isHardwareKeyboardEvent(event: KeyEvent): Boolean {
@@ -6091,6 +6414,9 @@ class SessionActivity : FragmentActivity() {
                 clearLockStateForActiveHost()
                 heldHardwareInput.clear()
                 gestureEngine?.cancelActiveGestures()
+                modifierAnchorActive = false
+                cancelResumeProbeTimeout()
+                backgroundResumeProbe.reset()
                 audioPlayer?.resetStream()
                 focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
                 focusNoticeDismissRunnable = null
@@ -6126,6 +6452,7 @@ class SessionActivity : FragmentActivity() {
 
             if (isActive) {
                 sessionStore.onDisconnected()
+                updateCanvasSystemGestureExclusion()
             }
             if (slot.status != HostSlotStatus.RECONNECTING) {
                 scheduleAutoReconnectForSlot(hostId)
@@ -6171,6 +6498,9 @@ class SessionActivity : FragmentActivity() {
                 clearLockStateForActiveHost()
                 heldHardwareInput.clear()
                 gestureEngine?.cancelActiveGestures()
+                modifierAnchorActive = false
+                cancelResumeProbeTimeout()
+                backgroundResumeProbe.reset()
                 audioPlayer?.resetStream()
                 focusNoticeDismissRunnable?.let { mainHandler.removeCallbacks(it) }
                 focusNoticeDismissRunnable = null
@@ -6181,6 +6511,7 @@ class SessionActivity : FragmentActivity() {
                 presenter?.resetFirstFrameNotification()
                 presenter?.clearStillOverlay()
                 sessionStore.onConnectionError(error)
+                updateCanvasSystemGestureExclusion()
                 if (launchPreviewBitmap == null) {
                     launchPreviewBitmap = previewThumbnails["host:$hostId"]
                     if (launchPreviewBitmap == null) {
@@ -6495,6 +6826,9 @@ class SessionActivity : FragmentActivity() {
                             if (!slot.hasFirstFrame) {
                                 scheduleFirstFrameWatchdog(hostId, generation)
                             }
+                            updateCanvasSystemGestureExclusion()
+                            maybeRequestNotificationPermissionOnce()
+                            maybeTriggerAutoBiometricUnlock()
                         }
                         refreshHostSummaries()
                         updateForegroundServiceNotification(fallbackAddr = slot.connectedAddr)
@@ -6679,6 +7013,9 @@ class SessionActivity : FragmentActivity() {
                                 nowUs = nowUs,
                                 receivedAtMs = nowMs
                             )
+                            backgroundResumeProbe.onPongReceived(nowMs)
+                            cancelResumeProbeTimeout()
+                            maybeTriggerAutoBiometricUnlock()
                         }
                     }
                     root.has("AxInspectResponse") -> {
@@ -6910,7 +7247,7 @@ class SessionActivity : FragmentActivity() {
                         lastFocusYNorm = o.optDouble("y_norm", lastFocusYNorm.toDouble()).toFloat().coerceIn(0f, 1f)
                         lastHostTextFocusMs = SystemClock.uptimeMillis()
                         if (active) {
-                            if (VelaAppPrefs.loadAutoShowKeyboard(this@SessionActivity)) {
+                            if (!sessionStore.current.autoImeLocked) {
                                 updateImeViewportShift(animate = true)
                                 imeProxyView?.showKeyboard()
                             } else if (currentImeBottomPx > 0) {
@@ -6949,24 +7286,34 @@ class SessionActivity : FragmentActivity() {
                             isMacLocked = true
                             remoteLockedFlag.set(true)
                             windowsUnlockError = ""
+                            biometricAutoUnlock.ensureLockEpoch(currentVaultHostKey())
                             refreshBiometricVaultState()
                             if (decision.useMacRfb) {
                                 sessionStore.resetFirstFrame()
                                 showRfbUnlockUi = true
                                 if (rfbConnected) {
-                                    // Resume RFB live lock-screen view if the idle keepalive socket is already open
-                                    rfbClient.setPaused(false)
+                                    val strategy = rfbSocketLiveness.decideUnlockStrategy(
+                                        rfbConnected = true,
+                                        showRfbUnlockUi = true,
+                                        nowMs = SystemClock.uptimeMillis()
+                                    )
+                                    if (strategy == RfbUnlockStrategy.REUSE_EXISTING) {
+                                        // Resume RFB live lock-screen view if the idle keepalive socket is healthy
+                                        rfbPaused = false
+                                        rfbClient.setPaused(false)
+                                    } else {
+                                        // Stale paused socket after backgrounding: drop cleanly before biometric/manual unlock
+                                        rfbSessionGeneration++
+                                        rfbConnected = false
+                                        rfbPaused = false
+                                        clearPooledRfbBitmaps()
+                                        rfbSocketLiveness.onRfbDisconnected()
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            rfbOpMutex.withLock { rfbClient.disconnect() }
+                                        }
+                                    }
                                 }
-                                if (
-                                    hasSavedBiometricCredential &&
-                                    biometricAvailable &&
-                                    !biometricAttemptedThisLock &&
-                                    !rfbConnecting &&
-                                    !biometricPromptInFlight
-                                ) {
-                                    biometricAttemptedThisLock = true
-                                    scheduleAutoBiometricUnlock()
-                                }
+                                maybeTriggerAutoBiometricUnlock()
                             } else {
                                 // Windows host: NEVER start Apple RFB :5900!
                                 if (showRfbUnlockUi || rfbConnected || rfbConnecting) {
@@ -6979,23 +7326,13 @@ class SessionActivity : FragmentActivity() {
                                     if (slot.helloAcked) {
                                         slotClient.requestKeyframe()
                                     }
-                                    if (
-                                        decision.canSendSas &&
-                                        hasSavedBiometricCredential &&
-                                        biometricAvailable &&
-                                        !biometricAttemptedThisLock &&
-                                        !biometricPromptInFlight
-                                    ) {
-                                        biometricAttemptedThisLock = true
-                                        scheduleAutoWindowsBiometricUnlock()
-                                    }
+                                    maybeTriggerAutoBiometricUnlock()
                                 } else {
                                     // Case B: Windows user/portable mode — show clean non-RFB informational card.
                                     sessionStore.resetFirstFrame()
                                     showWindowsPasswordDialog = false
                                     autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
                                     autoBiometricRunnable = null
-                                    pendingAutoBiometricUnlock = false
                                     clearPendingUnlockRetry()
                                 }
                             }
@@ -7005,7 +7342,7 @@ class SessionActivity : FragmentActivity() {
                             remoteLockedFlag.set(false)
                             showWindowsPasswordDialog = false
                             windowsUnlockError = ""
-                            biometricAttemptedThisLock = false
+                            biometricAutoUnlock.onLockExited()
                             cancelActiveBiometricPrompt()
                             clearPendingUnlockRetry()
                             if (wasLocked) {
@@ -7017,6 +7354,8 @@ class SessionActivity : FragmentActivity() {
                                 // when the user disconnects Vela (re-locking the unattended Mac safely).
                                 if (rfbConnected) {
                                     rfbClient.setPaused(true)
+                                    rfbPaused = true
+                                    rfbSocketLiveness.onRfbPaused(SystemClock.uptimeMillis())
                                 }
                                 rfbFrameBitmap = null
                                 rfbError = ""
@@ -7055,11 +7394,48 @@ class SessionActivity : FragmentActivity() {
             }
             withContext(Dispatchers.Main) {
                 if (isDestroyed || isFinishing) return@withContext
+                if (hostKey != currentVaultHostKey()) return@withContext
                 biometricAvailable = strongAvail
                 hasSavedBiometricCredential = hasCred
                 if (!savedUser.isNullOrBlank() && rfbSuggestedUsername.isBlank()) {
                     rfbSuggestedUsername = savedUser
                 }
+                biometricAutoUnlock.onVaultStateLoaded(hostKey)
+                if (isMacLocked) {
+                    biometricAutoUnlock.ensureLockEpoch(hostKey)
+                }
+                maybeTriggerAutoBiometricUnlock()
+            }
+        }
+    }
+
+    private fun maybeTriggerAutoBiometricUnlock() {
+        if (isFinishing || isDestroyed || intentionalDisconnect) return
+        val decision = currentLockDecision()
+        if (!decision.useMacRfb && !decision.canSendSas) return
+        val hostKey = currentVaultHostKey()
+        val slot = sessionHub.activeSlot
+        val isResumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        val hasFocus = hasWindowFocus()
+        val transportReady = !backgroundResumeProbe.probeInFlight &&
+            (decision.useMacRfb || (slot?.isConnected == true && slot.helloAcked))
+        val connectingOrInFlight = rfbConnecting || biometricPromptInFlight || autoBiometricRunnable != null
+        val trigger = biometricAutoUnlock.evaluate(
+            hostKey = hostKey,
+            isLocked = isMacLocked,
+            hasSavedCredential = hasSavedBiometricCredential,
+            biometricAvailable = biometricAvailable,
+            isResumed = isResumed,
+            hasWindowFocus = hasFocus,
+            transportReady = transportReady,
+            connectingOrInFlight = connectingOrInFlight
+        )
+        if (trigger == BiometricTriggerDecision.TRIGGER_NOW) {
+            biometricAutoUnlock.markTriggered()
+            if (decision.useMacRfb) {
+                scheduleAutoBiometricUnlock()
+            } else if (decision.canSendSas) {
+                scheduleAutoWindowsBiometricUnlock()
             }
         }
     }
@@ -7067,7 +7443,6 @@ class SessionActivity : FragmentActivity() {
     private fun cancelActiveBiometricPrompt() {
         autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
         autoBiometricRunnable = null
-        pendingAutoBiometricUnlock = false
         val prompt = activeBiometricPrompt
         activeBiometricPrompt = null
         biometricPromptInFlight = false
@@ -7095,6 +7470,7 @@ class SessionActivity : FragmentActivity() {
                 showToast("正在重试输入锁屏密码…", 1800L)
                 lifecycleScope.launch(Dispatchers.IO) {
                     try {
+                        rfbPaused = false
                         rfbClient.setPaused(false)
                         rfbClient.typePasswordUnlock(String(retryChars))
                     } finally {
@@ -7111,10 +7487,6 @@ class SessionActivity : FragmentActivity() {
 
     private fun scheduleAutoBiometricUnlock() {
         autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            pendingAutoBiometricUnlock = true
-            return
-        }
         val r = Runnable {
             autoBiometricRunnable = null
             if (
@@ -7127,6 +7499,10 @@ class SessionActivity : FragmentActivity() {
                 !isFinishing &&
                 !isDestroyed
             ) {
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !hasWindowFocus()) {
+                    biometricAutoUnlock.onLockEntered(currentVaultHostKey())
+                    return@Runnable
+                }
                 triggerBiometricDecryptUnlock()
             }
         }
@@ -7138,10 +7514,6 @@ class SessionActivity : FragmentActivity() {
 
     private fun scheduleAutoWindowsBiometricUnlock() {
         autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            pendingAutoBiometricUnlock = true
-            return
-        }
         val r = Runnable {
             autoBiometricRunnable = null
             val decision = currentLockDecision()
@@ -7155,6 +7527,10 @@ class SessionActivity : FragmentActivity() {
                 !isFinishing &&
                 !isDestroyed
             ) {
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !hasWindowFocus()) {
+                    biometricAutoUnlock.onLockEntered(currentVaultHostKey())
+                    return@Runnable
+                }
                 triggerWindowsBiometricDecryptUnlock()
             }
         }
@@ -7222,10 +7598,18 @@ class SessionActivity : FragmentActivity() {
                             rfbError = "请先填写 Mac 用户名"
                             return@deliverOrWipe
                         }
-                        if (rfbConnected && showRfbUnlockUi) {
-                            // Reuse the already-open RFB socket immediately; keep password in CharArray until JNI call.
+                        val nowMs = SystemClock.uptimeMillis()
+                        val unlockStrategy = rfbSocketLiveness.decideUnlockStrategy(
+                            rfbConnected = rfbConnected,
+                            showRfbUnlockUi = showRfbUnlockUi,
+                            nowMs = nowMs
+                        )
+                        if (unlockStrategy == RfbUnlockStrategy.REUSE_EXISTING) {
+                            // Reuse the verified healthy RFB socket immediately; keep password in CharArray until JNI call.
                             val gen = rfbSessionGeneration
                             val retryCopy = chars.copyOf()
+                            rfbPaused = false
+                            rfbSocketLiveness.onReuseUnlockStarted(gen, nowMs)
                             showToast("正在填入密码解锁…", 1600L)
                             lifecycleScope.launch(Dispatchers.IO) {
                                 try {
@@ -7237,6 +7621,13 @@ class SessionActivity : FragmentActivity() {
                             }
                             scheduleUnlockRetryWatchdog(gen, retryCopy)
                         } else {
+                            // Reconnect fresh (:5900) so the first fingerprint unlock after backgrounding succeeds reliably.
+                            if (rfbConnected) {
+                                rfbConnected = false
+                                rfbPaused = false
+                                clearPooledRfbBitmaps()
+                                rfbSocketLiveness.onRfbDisconnected()
+                            }
                             startRfbUnlockWithChars(user, chars, autoType = true)
                         }
                     }
@@ -7413,6 +7804,8 @@ class SessionActivity : FragmentActivity() {
         }
 
         rfbConnecting = true
+        rfbConnected = false
+        rfbPaused = false
         rfbError = ""
         rfbFrameBitmap = null
         clearPendingUnlockRetry()
@@ -7426,6 +7819,8 @@ class SessionActivity : FragmentActivity() {
                         if (gen != rfbSessionGeneration) return@post
                         rfbConnecting = false
                         rfbConnected = true
+                        rfbPaused = false
+                        rfbSocketLiveness.onRfbConnectedFresh()
                         rfbError = ""
                         if (retryCopy != null && isMacLocked && showRfbUnlockUi) {
                             scheduleUnlockRetryWatchdog(gen, retryCopy)
@@ -7469,12 +7864,31 @@ class SessionActivity : FragmentActivity() {
                     android.util.Log.w("VelaRfb", "error: $message")
                     mainHandler.post {
                         if (gen != rfbSessionGeneration) return@post
+                        val nowMs = SystemClock.uptimeMillis()
+                        val shouldFallback = rfbSocketLiveness.consumeFallbackToFreshReconnect(gen, nowMs)
+                        val fallbackChars = if (shouldFallback) pendingUnlockRetryChars?.copyOf() else null
                         clearPendingUnlockRetry()
                         VelaCredentialVault.wipeChars(retryCopy)
                         rfbConnecting = false
                         rfbConnected = false
+                        rfbPaused = false
                         rfbFrameBitmap = null
-                        rfbError = message
+                        rfbSocketLiveness.onRfbDisconnected()
+                        if (shouldFallback && isMacLocked && showRfbUnlockUi && !isFinishing && !isDestroyed) {
+                            if (fallbackChars != null && fallbackChars.isNotEmpty() && rfbSuggestedUsername.isNotBlank()) {
+                                rfbError = ""
+                                showToast("正在重建锁屏连接并重试解锁…", 1800L)
+                                startRfbUnlockWithChars(rfbSuggestedUsername, fallbackChars, autoType = true)
+                            } else {
+                                VelaCredentialVault.wipeChars(fallbackChars)
+                                rfbError = "旧锁屏连接已断开，请重新验证解锁"
+                                biometricAutoUnlock.onLockEntered(currentVaultHostKey())
+                                maybeTriggerAutoBiometricUnlock()
+                            }
+                        } else {
+                            VelaCredentialVault.wipeChars(fallbackChars)
+                            rfbError = message
+                        }
                     }
                 }
 
@@ -7482,17 +7896,38 @@ class SessionActivity : FragmentActivity() {
                     android.util.Log.w("VelaRfb", "disconnected: $reason")
                     mainHandler.post {
                         if (gen != rfbSessionGeneration) return@post
+                        val nowMs = SystemClock.uptimeMillis()
+                        val shouldFallback = rfbSocketLiveness.consumeFallbackToFreshReconnect(gen, nowMs)
+                        val fallbackChars = if (shouldFallback) pendingUnlockRetryChars?.copyOf() else null
                         clearPendingUnlockRetry()
                         VelaCredentialVault.wipeChars(retryCopy)
                         rfbConnecting = false
                         rfbConnected = false
+                        rfbPaused = false
                         rfbFrameBitmap = null
+                        rfbSocketLiveness.onRfbDisconnected()
+                        if (shouldFallback && isMacLocked && showRfbUnlockUi && !isFinishing && !isDestroyed) {
+                            if (fallbackChars != null && fallbackChars.isNotEmpty() && rfbSuggestedUsername.isNotBlank()) {
+                                rfbError = ""
+                                showToast("正在重建锁屏连接并重试解锁…", 1800L)
+                                startRfbUnlockWithChars(rfbSuggestedUsername, fallbackChars, autoType = true)
+                            } else {
+                                VelaCredentialVault.wipeChars(fallbackChars)
+                                rfbError = "旧锁屏连接已断开，请重新验证解锁"
+                                biometricAutoUnlock.onLockEntered(currentVaultHostKey())
+                                maybeTriggerAutoBiometricUnlock()
+                            }
+                        } else {
+                            VelaCredentialVault.wipeChars(fallbackChars)
+                        }
                     }
                 }
             }
             val ok = try {
-                val ephemeralPass = String(passwordChars)
-                rfbClient.connect(rfbCandidates, username, ephemeralPass, autoType, cb)
+                rfbOpMutex.withLock {
+                    val ephemeralPass = String(passwordChars)
+                    rfbClient.connect(rfbCandidates, username, ephemeralPass, autoType, cb)
+                }
             } finally {
                 VelaCredentialVault.wipeChars(passwordChars)
             }
@@ -7503,6 +7938,8 @@ class SessionActivity : FragmentActivity() {
                     VelaCredentialVault.wipeChars(retryCopy)
                     rfbConnecting = false
                     rfbConnected = false
+                    rfbPaused = false
+                    rfbSocketLiveness.onRfbDisconnected()
                     if (rfbError.isBlank()) {
                         rfbError = "无法连接到 Mac 屏幕共享 (:5900)"
                     }
@@ -7915,10 +8352,11 @@ class SessionActivity : FragmentActivity() {
         } else {
             autoBiometricRunnable?.let { mainHandler.removeCallbacks(it) }
             autoBiometricRunnable = null
-            pendingAutoBiometricUnlock = false
         }
         rfbConnecting = false
         rfbConnected = false
+        rfbPaused = false
+        rfbSocketLiveness.onRfbDisconnected()
         clearPooledRfbBitmaps()
         rfbError = ""
         if (hideUi) {
@@ -8449,6 +8887,10 @@ class SessionActivity : FragmentActivity() {
         releaseLowLatencyWifiLock()
         clearPendingUnlockRetry()
         cancelActiveBiometricPrompt()
+        cancelResumeProbeTimeout()
+        backgroundResumeProbe.reset()
+        rfbSocketLiveness.onRfbDisconnected()
+        biometricAutoUnlock.reset()
         ambientBadgeHideRunnable?.let { mainHandler.removeCallbacks(it) }
         ambientBadgeHideRunnable = null
         clearPendingDisplaySwitch()

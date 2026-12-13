@@ -1,6 +1,8 @@
 package app.vela.android.session
 
+import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.prefs.VelaAppPrefs
+import app.vela.android.service.KeepaliveHealthStatus
 import org.json.JSONObject
 
 /**
@@ -238,7 +240,16 @@ data class SessionUiState(
     val activeAppIsTerminal: Boolean = false,
     val lastPongAtMs: Long = 0L,
     val lastRemoteInputAtMs: Long = 0L,
-    val telemetry: SessionTelemetrySnapshot = SessionTelemetrySnapshot()
+    val telemetry: SessionTelemetrySnapshot = SessionTelemetrySnapshot(),
+    val touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig(),
+    val autoImeLocked: Boolean = false,
+    val showGestureSettingsSheet: Boolean = false,
+    val threeFingerRomConflictDetected: Boolean = false,
+    val keepaliveHealth: KeepaliveHealthStatus = KeepaliveHealthStatus(
+        notificationsGranted = true,
+        ignoringBatteryOptimizations = true,
+        fgsRunning = false
+    )
 )
 
 /**

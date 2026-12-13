@@ -75,6 +75,8 @@ fun CollapsedDockHandleLayer(
     onExpandDock: () -> Unit,
     onSwitchSpace: (direction: Int) -> Unit,
     onSelectSwitcherItem: (QuickSwitcherItem) -> Unit,
+    oneHandedCapsulePreset: Boolean = false,
+    onMissionControlTrigger: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!visible) return
@@ -90,6 +92,7 @@ fun CollapsedDockHandleLayer(
     val latestOnExpandDock by rememberUpdatedState(onExpandDock)
     val latestOnSwitchSpace by rememberUpdatedState(onSwitchSpace)
     val latestOnSelectSwitcherItem by rememberUpdatedState(onSelectSwitcherItem)
+    val latestOnMissionControlTrigger by rememberUpdatedState(onMissionControlTrigger)
 
     var interactionToken by remember { mutableIntStateOf(0) }
     var isDimmed by remember { mutableStateOf(false) }
@@ -186,8 +189,12 @@ fun CollapsedDockHandleLayer(
         val thresholds = remember(density.density) {
             CollapsedHandleGestureThresholds.forDensity(density.density)
         }
-        val gestureStateMachine = remember(thresholds) {
-            CollapsedHandleGestureStateMachine(thresholds)
+        val gestureStateMachine = remember(thresholds, oneHandedCapsulePreset) {
+            CollapsedHandleGestureStateMachine(
+                thresholds = thresholds,
+                allowMissionControlFallback = oneHandedCapsulePreset,
+                quickFlickMissionControlEnabled = oneHandedCapsulePreset
+            )
         }
         val scrubStepPx = thresholds.scrubStepPx(isLandscape)
 
@@ -215,7 +222,7 @@ fun CollapsedDockHandleLayer(
                 .alpha(handleAlpha)
                 .scale(handleScale)
                 .semantics { contentDescription = "展开工具栏或快速切换" }
-                .pointerInput(containerW, containerH, thresholds, scrubStepPx) {
+                .pointerInput(containerW, containerH, thresholds, scrubStepPx, gestureStateMachine) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
@@ -285,6 +292,10 @@ fun CollapsedDockHandleLayer(
                                             latestOnSelectSwitcherItem(picked)
                                         }
                                     }
+                                    is CollapsedHandleGestureEvent.TriggerMissionControl -> {
+                                        VelaHaptics.gestureTrigger(composeView)
+                                        latestOnMissionControlTrigger()
+                                    }
                                     else -> Unit
                                 }
                                 pointerUpHandled = true
@@ -314,6 +325,11 @@ fun CollapsedDockHandleLayer(
                                     longPressJob?.cancel()
                                     VelaHaptics.gestureEnd(composeView)
                                     latestOnSwitchSpace(moveEvent.direction)
+                                }
+                                is CollapsedHandleGestureEvent.TriggerMissionControl -> {
+                                    longPressJob?.cancel()
+                                    VelaHaptics.gestureTrigger(composeView)
+                                    latestOnMissionControlTrigger()
                                 }
                                 is CollapsedHandleGestureEvent.SwitcherScrubUpdated -> {
                                     longPressJob?.cancel()

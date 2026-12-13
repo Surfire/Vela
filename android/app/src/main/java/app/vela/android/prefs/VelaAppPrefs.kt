@@ -2,6 +2,10 @@ package app.vela.android.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GesturePreset
+import app.vela.android.input.ThreeFingerRole
+import app.vela.android.input.TouchpadTuningConfig
 
 /**
  * Immutable snapshot of all Home-visible preferences loaded in a single off-main-thread read
@@ -22,7 +26,8 @@ data class HomePreferencesSnapshot(
     val preferredRefreshHz: Int = VelaAppPrefs.DEFAULT_PREFERRED_REFRESH_HZ,
     val videoColorMode: String = VelaAppPrefs.DEFAULT_VIDEO_COLOR_MODE,
     val clientCursorEnabled: Boolean = VelaAppPrefs.DEFAULT_CLIENT_CURSOR_ENABLED,
-    val telemetryHudEnabled: Boolean = VelaAppPrefs.DEFAULT_TELEMETRY_HUD_ENABLED
+    val telemetryHudEnabled: Boolean = VelaAppPrefs.DEFAULT_TELEMETRY_HUD_ENABLED,
+    val touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig()
 )
 
 /**
@@ -50,6 +55,16 @@ object VelaAppPrefs {
     private const val KEY_DOCK_HANDLE_PORTRAIT_RATIO = "dock_handle_portrait_ratio"
     private const val KEY_DOCK_HANDLE_LANDSCAPE_EDGE = "dock_handle_landscape_edge"
     private const val KEY_DOCK_HANDLE_LANDSCAPE_RATIO = "dock_handle_landscape_ratio"
+    private const val KEY_TOUCHPAD_PRESET = "touchpad_preset"
+    private const val KEY_TOUCHPAD_POINTER_SPEED = "touchpad_pointer_speed"
+    private const val KEY_TOUCHPAD_SCROLL_SPEED = "touchpad_scroll_speed"
+    private const val KEY_TOUCHPAD_NATURAL_SCROLL = "touchpad_natural_scroll"
+    private const val KEY_TOUCHPAD_SCROLL_INERTIA = "touchpad_scroll_inertia"
+    private const val KEY_TOUCHPAD_DRAG_LOCK = "touchpad_drag_lock"
+    private const val KEY_TOUCHPAD_TWO_FINGER_BACK_FORWARD = "touchpad_two_finger_back_forward"
+    private const val KEY_TOUCHPAD_THREE_FINGER_ROLE = "touchpad_three_finger_role"
+    private const val KEY_TOUCHPAD_CHORDED_SECONDARY_ROLE = "touchpad_chorded_secondary_role"
+    private const val KEY_HAS_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -88,17 +103,74 @@ object VelaAppPrefs {
             .apply()
     }
 
-    fun loadAutoShowKeyboard(context: Context): Boolean {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_AUTO_SHOW_KEYBOARD, true)
+    internal fun loadAutoShowKeyboard(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_AUTO_SHOW_KEYBOARD, true)
+
+    internal fun saveAutoShowKeyboard(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SHOW_KEYBOARD, enabled).apply()
     }
 
-    fun saveAutoShowKeyboard(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_AUTO_SHOW_KEYBOARD, enabled)
+    fun loadAutoShowKeyboard(context: Context): Boolean =
+        loadAutoShowKeyboard(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun saveAutoShowKeyboard(context: Context, enabled: Boolean) =
+        saveAutoShowKeyboard(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun loadTouchpadTuningConfig(prefs: SharedPreferences): TouchpadTuningConfig {
+        val defaults = TouchpadTuningConfig.DEFAULT
+        return TouchpadTuningConfig(
+            preset = GesturePreset.fromPrefKey(prefs.getString(KEY_TOUCHPAD_PRESET, defaults.preset.prefKey)),
+            pointerSpeed = prefs.getFloat(KEY_TOUCHPAD_POINTER_SPEED, defaults.pointerSpeed),
+            scrollSpeed = prefs.getFloat(KEY_TOUCHPAD_SCROLL_SPEED, defaults.scrollSpeed),
+            naturalScroll = prefs.getBoolean(KEY_TOUCHPAD_NATURAL_SCROLL, defaults.naturalScroll),
+            scrollInertiaEnabled = prefs.getBoolean(KEY_TOUCHPAD_SCROLL_INERTIA, defaults.scrollInertiaEnabled),
+            dragLockEnabled = prefs.getBoolean(KEY_TOUCHPAD_DRAG_LOCK, defaults.dragLockEnabled),
+            twoFingerBackForwardEnabled = prefs.getBoolean(
+                KEY_TOUCHPAD_TWO_FINGER_BACK_FORWARD,
+                defaults.twoFingerBackForwardEnabled
+            ),
+            threeFingerRole = ThreeFingerRole.fromPrefKey(
+                prefs.getString(KEY_TOUCHPAD_THREE_FINGER_ROLE, defaults.threeFingerRole.prefKey)
+            ),
+            chordedSecondaryRole = ChordedSecondaryRole.fromPrefKey(
+                prefs.getString(KEY_TOUCHPAD_CHORDED_SECONDARY_ROLE, defaults.chordedSecondaryRole.prefKey)
+            )
+        ).sanitized()
+    }
+
+    internal fun saveTouchpadTuningConfig(prefs: SharedPreferences, config: TouchpadTuningConfig) {
+        val clean = config.sanitized()
+        prefs.edit()
+            .putString(KEY_TOUCHPAD_PRESET, clean.preset.prefKey)
+            .putFloat(KEY_TOUCHPAD_POINTER_SPEED, clean.pointerSpeed)
+            .putFloat(KEY_TOUCHPAD_SCROLL_SPEED, clean.scrollSpeed)
+            .putBoolean(KEY_TOUCHPAD_NATURAL_SCROLL, clean.naturalScroll)
+            .putBoolean(KEY_TOUCHPAD_SCROLL_INERTIA, clean.scrollInertiaEnabled)
+            .putBoolean(KEY_TOUCHPAD_DRAG_LOCK, clean.dragLockEnabled)
+            .putBoolean(KEY_TOUCHPAD_TWO_FINGER_BACK_FORWARD, clean.twoFingerBackForwardEnabled)
+            .putString(KEY_TOUCHPAD_THREE_FINGER_ROLE, clean.threeFingerRole.prefKey)
+            .putString(KEY_TOUCHPAD_CHORDED_SECONDARY_ROLE, clean.chordedSecondaryRole.prefKey)
             .apply()
     }
+
+    fun loadTouchpadTuningConfig(context: Context): TouchpadTuningConfig =
+        loadTouchpadTuningConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun saveTouchpadTuningConfig(context: Context, config: TouchpadTuningConfig) =
+        saveTouchpadTuningConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), config)
+
+    internal fun hasPromptedNotifications(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_HAS_PROMPTED_NOTIFICATIONS, false)
+
+    internal fun setHasPromptedNotifications(prefs: SharedPreferences, prompted: Boolean) {
+        prefs.edit().putBoolean(KEY_HAS_PROMPTED_NOTIFICATIONS, prompted).apply()
+    }
+
+    fun hasPromptedNotifications(context: Context): Boolean =
+        hasPromptedNotifications(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setHasPromptedNotifications(context: Context, prompted: Boolean) =
+        setHasPromptedNotifications(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), prompted)
 
     internal fun isRemoteAudioEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_REMOTE_AUDIO_ENABLED, DEFAULT_REMOTE_AUDIO_ENABLED)
@@ -354,7 +426,8 @@ object VelaAppPrefs {
             preferredRefreshHz = getPreferredRefreshHz(prefs),
             videoColorMode = getVideoColorMode(prefs),
             clientCursorEnabled = isClientCursorEnabled(prefs),
-            telemetryHudEnabled = isTelemetryHudEnabled(prefs)
+            telemetryHudEnabled = isTelemetryHudEnabled(prefs),
+            touchpadConfig = loadTouchpadTuningConfig(prefs)
         )
 
     fun loadHomeSnapshot(context: Context): HomePreferencesSnapshot =

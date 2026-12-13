@@ -703,6 +703,8 @@ fun BoxScope.SessionBottomDockBar(
                 is QuickSwitcherItem.DisplayItem -> onQuickSwitchDisplay(picked.hostId, picked.displayId)
             }
         },
+        oneHandedCapsulePreset = oneHandedCapsulePreset,
+        onMissionControlTrigger = onMissionControlTrigger,
         modifier = Modifier.fillMaxSize()
     )
 }

@@ -35,6 +35,22 @@ class SessionBackGuardTest {
             )
         )
         assertEquals(
+            Action.DISMISS_GESTURE_SETTINGS_SHEET,
+            SessionBackGuard.decide(
+                State(showGestureSettingsSheet = true, showMoreSheet = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        assertEquals(
+            Action.DISMISS_SHORTCUT_EDITOR,
+            SessionBackGuard.decide(
+                State(showShortcutEditorSheet = true, showGestureSettingsSheet = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        assertEquals(
             Action.DISMISS_WINDOWS_PASSWORD_DIALOG,
             SessionBackGuard.decide(
                 State(showWindowsPasswordDialog = true, isConnected = true),

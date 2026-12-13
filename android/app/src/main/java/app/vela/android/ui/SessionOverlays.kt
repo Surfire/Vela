@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.vela.android.MacWindowItem
+import app.vela.android.input.GesturePreset
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.session.AxInspectSnapshot
 import app.vela.android.session.HostSlotStatus
@@ -945,6 +946,8 @@ fun SessionMoreSheetContent(
     onRotateOrientation: () -> Unit = {},
     onToggleOrientationLock: () -> Unit,
     onReturnAllWindows: () -> Unit,
+    onOpenGestureSettings: () -> Unit = {},
+    onFixKeepaliveHealth: () -> Unit = {},
     onDisconnect: () -> Unit
 ) {
     val hasPulledWindows = windowsList.any { it.onVirtual }
@@ -1274,13 +1277,23 @@ fun SessionMoreSheetContent(
                         onClick = onToggleVoice,
                         modifier = Modifier.weight(1f)
                     )
-                    SessionQuickActionTile(
-                        icon = VelaIcons.WindowStack,
-                        label = "窗口全览",
-                        active = false,
-                        onClick = onOpenWindowsOverview,
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (hasSwitcherTargets) {
+                        SessionQuickActionTile(
+                            icon = VelaIcons.MacMonitor,
+                            label = "切换屏幕",
+                            active = false,
+                            onClick = onOpenQuickSwitcher,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        SessionQuickActionTile(
+                            icon = VelaIcons.WindowStack,
+                            label = "窗口全览",
+                            active = false,
+                            onClick = onOpenWindowsOverview,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
                 if (hasPulledWindows) {
                     SessionQuickActionTile(
@@ -1298,6 +1311,141 @@ fun SessionMoreSheetContent(
                         active = uiState.showShortcutStrip,
                         onClick = onToggleShortcutStrip,
                         modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // 4b. Trackpad & Gestures 2.0 entry card
+        val showRomConflictPill = uiState.threeFingerRomConflictDetected &&
+            uiState.touchpadConfig.preset == GesturePreset.MAC_NATIVE
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(
+                1.dp,
+                if (showRomConflictPill) VelaColors.WarningAmber.copy(alpha = 0.45f) else VelaColors.Hairline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(onClick = onOpenGestureSettings)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = VelaIcons.PointerArrow,
+                    contentDescription = null,
+                    tint = VelaColors.AccentCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "触控板与手势",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextPrimary
+                        )
+                        if (showRomConflictPill) {
+                            Surface(
+                                color = VelaColors.WarningAmber.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "三指冲突",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.WarningAmber,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = gesturePresetTitle(uiState.touchpadConfig.preset),
+                        fontSize = 11.5.sp,
+                        color = VelaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = VelaIcons.ChevronRight,
+                    contentDescription = "打开触控板与手势设置",
+                    tint = VelaColors.TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // 4c. Background Keepalive Health status row
+        val keepalive = uiState.keepaliveHealth
+        val keepaliveDotColor = if (keepalive.isOptimal) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(
+                1.dp,
+                if (keepalive.isOptimal) VelaColors.Hairline else VelaColors.WarningAmber.copy(alpha = 0.42f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(onClick = onFixKeepaliveHealth)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.5.dp)
+                        .background(keepaliveDotColor, CircleShape)
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "后台保活状态",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextPrimary
+                    )
+                    Text(
+                        text = keepalive.summaryLabel,
+                        fontSize = 11.5.sp,
+                        color = if (keepalive.isOptimal) VelaColors.TextSecondary else VelaColors.WarningAmber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!keepalive.isOptimal) {
+                    Surface(
+                        color = VelaColors.AccentSoft,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = if (!keepalive.notificationsGranted) "开启通知" else "去优化",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VelaColors.AccentCyan,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = VelaIcons.ChevronRight,
+                        contentDescription = "查看后台保活设置",
+                        tint = VelaColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }

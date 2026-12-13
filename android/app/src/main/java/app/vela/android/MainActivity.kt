@@ -45,6 +45,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import app.vela.android.diagnostics.VelaDiagnosticLog
+import app.vela.android.input.GesturePreset
 import app.vela.android.prefs.DisplayZoomPreset
 import app.vela.android.prefs.HomeHostCardModel
 import app.vela.android.prefs.HomeHostHierarchy
@@ -55,6 +56,8 @@ import app.vela.android.prefs.SavedVelaHost
 import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.prefs.VelaHostStore
 import app.vela.android.security.VelaCredentialVault
+import app.vela.android.service.KeepaliveHealthStatus
+import app.vela.android.service.VelaSessionService
 import app.vela.android.transport.DiscoveredVelaHost
 import app.vela.android.transport.VelaMdnsBrowser
 import app.vela.android.transport.VelaPairingPayload
@@ -67,6 +70,8 @@ import app.vela.android.ui.VelaLoveGeminiColophon
 import app.vela.android.ui.VelaQrScannerOverlay
 import app.vela.android.ui.VelaTheme
 import app.vela.android.ui.applyVelaEdgeToEdge
+import app.vela.android.ui.gesturePresetShortLabel
+import app.vela.android.ui.gesturePresetSubtitle
 import app.vela.android.update.VelaAndroidRelease
 import app.vela.android.update.VelaDownloadProgress
 import app.vela.android.update.VelaUpdateChannel
@@ -216,11 +221,21 @@ private fun VelaHomeScreen(
     var homePrefs by remember { mutableStateOf(HomePreferencesSnapshot()) }
     var zoomPreset by remember { mutableStateOf(homePrefs.zoomPreset) }
     var defaultDirectTouch by remember { mutableStateOf(homePrefs.defaultDirectTouch) }
+    var touchpadConfig by remember { mutableStateOf(homePrefs.touchpadConfig) }
     var autoShowKeyboard by remember { mutableStateOf(homePrefs.autoShowKeyboard) }
     var remoteAudioEnabled by remember { mutableStateOf(homePrefs.remoteAudioEnabled) }
     var clipboardSyncEnabled by remember { mutableStateOf(homePrefs.clipboardSyncEnabled) }
     var swapCtrlCmdEnabled by remember { mutableStateOf(homePrefs.swapCtrlCmdEnabled) }
     var autoAcceptFilesEnabled by remember { mutableStateOf(homePrefs.autoAcceptFilesEnabled) }
+    var keepaliveHealth by remember {
+        mutableStateOf(
+            KeepaliveHealthStatus(
+                notificationsGranted = true,
+                ignoringBatteryOptimizations = true,
+                fgsRunning = false
+            )
+        )
+    }
     var p2pEnabled by remember { mutableStateOf(homePrefs.p2pEnabled) }
     var customRelayUrl by remember { mutableStateOf(homePrefs.customRelayUrl) }
     var updateChannel by remember { mutableStateOf(VelaUpdateChannel.fromKey(homePrefs.updateChannelKey)) }
@@ -228,20 +243,26 @@ private fun VelaHomeScreen(
     var showManualHostForm by remember { mutableStateOf(false) }
 
     // Off-main-thread load & resume reload: zero synchronous SharedPreferences / JSON I/O in composition.
-    // Reloads both saved hosts AND session-mutated preferences (including swapCtrlCmdEnabled) on every resume!
+    // Reloads saved hosts, session-mutated preferences, and keepalive health on every resume!
     LaunchedEffect(refreshNonce) {
-        val (loadedHosts, loadedPrefs) = withContext(Dispatchers.IO) {
-            VelaHostStore.load(context) to VelaAppPrefs.loadHomeSnapshot(context)
+        val (loadedHosts, loadedPrefs, loadedKeepalive) = withContext(Dispatchers.IO) {
+            Triple(
+                VelaHostStore.load(context),
+                VelaAppPrefs.loadHomeSnapshot(context),
+                VelaSessionService.inspectKeepaliveHealth(context)
+            )
         }
         hostSnapshot = loadedHosts
         homePrefs = loadedPrefs
         zoomPreset = loadedPrefs.zoomPreset
         defaultDirectTouch = loadedPrefs.defaultDirectTouch
+        touchpadConfig = loadedPrefs.touchpadConfig
         autoShowKeyboard = loadedPrefs.autoShowKeyboard
         remoteAudioEnabled = loadedPrefs.remoteAudioEnabled
         clipboardSyncEnabled = loadedPrefs.clipboardSyncEnabled
         swapCtrlCmdEnabled = loadedPrefs.swapCtrlCmdEnabled
         autoAcceptFilesEnabled = loadedPrefs.autoAcceptFilesEnabled
+        keepaliveHealth = loadedKeepalive
         p2pEnabled = loadedPrefs.p2pEnabled
         customRelayUrl = loadedPrefs.customRelayUrl
         updateChannel = VelaUpdateChannel.fromKey(loadedPrefs.updateChannelKey)
@@ -1314,6 +1335,31 @@ private fun VelaHomeScreen(
                     )
                 }
 
+                // 2b. 触控板手势预设 — 3-pill selector
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "触控板手势预设",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VelaColors.TextSecondary
+                    )
+                    SegmentedPillSelector(
+                        options = GesturePreset.entries,
+                        selected = touchpadConfig.preset,
+                        labelOf = { gesturePresetShortLabel(it) },
+                        onSelect = { preset ->
+                            val updated = touchpadConfig.copy(preset = preset)
+                            touchpadConfig = updated
+                            VelaAppPrefs.saveTouchpadTuningConfig(context, updated)
+                        }
+                    )
+                    Text(
+                        text = gesturePresetSubtitle(touchpadConfig.preset),
+                        fontSize = 12.sp,
+                        color = VelaColors.TextSecondary
+                    )
+                }
+
                 // 3. 点击输入框自动弹键盘 — Material 3 Switch
                 Surface(
                     color = VelaColors.CardSurface,
@@ -1540,6 +1586,80 @@ private fun VelaHomeScreen(
                                 uncheckedBorderColor = VelaColors.HairlineStrong
                             )
                         )
+                    }
+                }
+
+                // 5d. 后台保活（通知与电池无限制）
+                val keepaliveDot = if (keepaliveHealth.isOptimal) VelaColors.ConnectedGreen else VelaColors.WarningAmber
+                Surface(
+                    color = VelaColors.CardSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (keepaliveHealth.isOptimal) VelaColors.Hairline else VelaColors.WarningAmber.copy(alpha = 0.42f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            val targetIntent = if (!keepaliveHealth.notificationsGranted) {
+                                VelaSessionService.buildNotificationSettingsIntent(context)
+                            } else {
+                                VelaSessionService.buildBatteryOptimizationIntent(context)
+                            }
+                            runCatching { context.startActivity(targetIntent) }
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .background(keepaliveDot, CircleShape)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "后台保活（通知与电池无限制）",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = VelaColors.TextPrimary
+                            )
+                            Text(
+                                text = keepaliveHealth.summaryLabel,
+                                fontSize = 12.sp,
+                                color = if (keepaliveHealth.isOptimal) VelaColors.TextSecondary else VelaColors.WarningAmber
+                            )
+                        }
+                        if (!keepaliveHealth.isOptimal) {
+                            Surface(
+                                color = VelaColors.AccentSoft,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, VelaColors.AccentCyan.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = if (!keepaliveHealth.notificationsGranted) "开启通知" else "去设置",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.AccentCyan,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = VelaIcons.ChevronRight,
+                                contentDescription = "打开电池优化设置",
+                                tint = VelaColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 

@@ -1,6 +1,10 @@
 package app.vela.android.prefs
 
 import android.content.SharedPreferences
+import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GesturePreset
+import app.vela.android.input.ThreeFingerRole
+import app.vela.android.input.TouchpadTuningConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -121,6 +125,73 @@ class VelaAppPrefsTest {
         )
         assertTrue(tenBitAnd444)
         assertTrue(has444)
+    }
+
+    @Test
+    fun touchpadTuningConfigAndNotificationPromptRoundtripAndSanitize() {
+        val prefs = InMemorySharedPreferences()
+
+        // Fresh install defaults
+        assertEquals(TouchpadTuningConfig.DEFAULT, VelaAppPrefs.loadTouchpadTuningConfig(prefs))
+        assertEquals(TouchpadTuningConfig.DEFAULT, VelaAppPrefs.loadHomeSnapshot(prefs).touchpadConfig)
+        assertFalse(VelaAppPrefs.hasPromptedNotifications(prefs))
+
+        // Persist custom values across all 9 fields
+        val custom = TouchpadTuningConfig(
+            preset = GesturePreset.CHORDED_MODIFIER,
+            pointerSpeed = 1.6f,
+            scrollSpeed = 0.7f,
+            naturalScroll = false,
+            scrollInertiaEnabled = false,
+            dragLockEnabled = false,
+            twoFingerBackForwardEnabled = false,
+            threeFingerRole = ThreeFingerRole.THREE_FINGER_DRAG,
+            chordedSecondaryRole = ChordedSecondaryRole.PRECISION_DRAG
+        )
+        VelaAppPrefs.saveTouchpadTuningConfig(prefs, custom)
+        assertEquals(custom, VelaAppPrefs.loadTouchpadTuningConfig(prefs))
+        assertEquals(custom, VelaAppPrefs.loadHomeSnapshot(prefs).touchpadConfig)
+
+        // Out-of-bounds and NaN speeds sanitize cleanly into 0.5..2.0
+        VelaAppPrefs.saveTouchpadTuningConfig(
+            prefs,
+            custom.copy(
+                preset = GesturePreset.ONE_HANDED_CAPSULE,
+                pointerSpeed = 9.9f,
+                scrollSpeed = Float.NaN
+            )
+        )
+        val sanitized = VelaAppPrefs.loadTouchpadTuningConfig(prefs)
+        assertEquals(GesturePreset.ONE_HANDED_CAPSULE, sanitized.preset)
+        assertEquals(TouchpadTuningConfig.MAX_SPEED, sanitized.pointerSpeed, 0.001f)
+        assertEquals(TouchpadTuningConfig.DEFAULT_SPEED, sanitized.scrollSpeed, 0.001f)
+
+        // Notification permission prompt flag persists
+        VelaAppPrefs.setHasPromptedNotifications(prefs, true)
+        assertTrue(VelaAppPrefs.hasPromptedNotifications(prefs))
+        VelaAppPrefs.setHasPromptedNotifications(prefs, false)
+        assertFalse(VelaAppPrefs.hasPromptedNotifications(prefs))
+    }
+
+    @Test
+    fun autoImeLockedSharesSingleSourceOfTruthWithAutoShowKeyboard() {
+        val prefs = InMemorySharedPreferences()
+
+        // Default autoShowKeyboard = true -> autoImeLocked = false
+        assertTrue(VelaAppPrefs.loadAutoShowKeyboard(prefs))
+        assertFalse(!VelaAppPrefs.loadAutoShowKeyboard(prefs))
+        assertTrue(VelaAppPrefs.loadHomeSnapshot(prefs).autoShowKeyboard)
+
+        // Locking keyboard from Session Dock persists autoShowKeyboard = false
+        val locked = true
+        VelaAppPrefs.saveAutoShowKeyboard(prefs, !locked)
+        assertFalse(VelaAppPrefs.loadAutoShowKeyboard(prefs))
+        assertFalse(VelaAppPrefs.loadHomeSnapshot(prefs).autoShowKeyboard)
+
+        // Unlocking keyboard restores autoShowKeyboard = true
+        VelaAppPrefs.saveAutoShowKeyboard(prefs, true)
+        assertTrue(VelaAppPrefs.loadAutoShowKeyboard(prefs))
+        assertTrue(VelaAppPrefs.loadHomeSnapshot(prefs).autoShowKeyboard)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

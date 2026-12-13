@@ -1,5 +1,7 @@
 package app.vela.android.session
 
+import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.service.KeepaliveHealthStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,7 +75,14 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         swapCtrlAndCmd: Boolean,
         sessionAutoAcceptFiles: Boolean,
         telemetryHudEnabled: Boolean,
-        isPortrait: Boolean
+        isPortrait: Boolean,
+        touchpadConfig: TouchpadTuningConfig = TouchpadTuningConfig(),
+        autoImeLocked: Boolean = false,
+        keepaliveHealth: KeepaliveHealthStatus = KeepaliveHealthStatus(
+            notificationsGranted = true,
+            ignoringBatteryOptimizations = true,
+            fgsRunning = false
+        )
     ) {
         rttWindow.reset()
         _state.update {
@@ -90,7 +99,10 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 swapCtrlAndCmd = swapCtrlAndCmd,
                 sessionAutoAcceptFiles = sessionAutoAcceptFiles,
                 telemetryHudEnabled = telemetryHudEnabled,
-                isPortrait = isPortrait
+                isPortrait = isPortrait,
+                touchpadConfig = touchpadConfig.sanitized(),
+                autoImeLocked = autoImeLocked,
+                keepaliveHealth = keepaliveHealth
             )
         }
     }
@@ -642,6 +654,37 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
 
     fun setShowShortcutEditorSheet(show: Boolean) {
         _state.update { it.copy(showShortcutEditorSheet = show) }
+    }
+
+    fun setTouchpadConfig(config: TouchpadTuningConfig) {
+        val clean = config.sanitized()
+        _state.update {
+            if (it.touchpadConfig == clean) it else it.copy(touchpadConfig = clean)
+        }
+    }
+
+    fun setAutoImeLocked(locked: Boolean) {
+        _state.update {
+            if (it.autoImeLocked == locked) it else it.copy(autoImeLocked = locked)
+        }
+    }
+
+    fun setShowGestureSettingsSheet(show: Boolean) {
+        _state.update {
+            if (it.showGestureSettingsSheet == show) it else it.copy(showGestureSettingsSheet = show)
+        }
+    }
+
+    fun setThreeFingerRomConflictDetected(detected: Boolean) {
+        _state.update {
+            if (it.threeFingerRomConflictDetected == detected) it else it.copy(threeFingerRomConflictDetected = detected)
+        }
+    }
+
+    fun setKeepaliveHealth(health: KeepaliveHealthStatus) {
+        _state.update {
+            if (it.keepaliveHealth == health) it else it.copy(keepaliveHealth = health)
+        }
     }
 
     fun setVoiceCapsuleText(text: String?) {

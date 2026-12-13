@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import app.vela.android.input.TouchpadHapticKind
 
 object VelaColors {
     // Synced 1:1 with docs/brand/design-tokens.json v2.0.0 (`themes.sessionOled`)
@@ -117,6 +118,83 @@ object VelaHaptics {
         try {
             view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         } catch (_: Throwable) {
+        }
+    }
+
+    fun lightTap(view: View?) {
+        if (view == null) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        }
+        try {
+            view.performHapticFeedback(constant)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun rightClick(view: View?) {
+        if (view == null) return
+        try {
+            view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun dragLockEngage(view: View?) {
+        if (view == null) return
+        val constant = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                HapticFeedbackConstants.DRAG_START
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                HapticFeedbackConstants.GESTURE_START
+            else -> HapticFeedbackConstants.LONG_PRESS
+        }
+        try {
+            view.performHapticFeedback(constant)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun modifierArmed(view: View?) {
+        if (view == null) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.LONG_PRESS
+        }
+        try {
+            view.performHapticFeedback(constant)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun gestureTrigger(view: View?) {
+        gestureEnd(view)
+    }
+
+    fun backForwardDetent(view: View?) {
+        if (view == null) return
+        val constant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            HapticFeedbackConstants.SEGMENT_TICK
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        }
+        try {
+            view.performHapticFeedback(constant)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun touchpad(view: View?, kind: TouchpadHapticKind) {
+        when (kind) {
+            TouchpadHapticKind.LIGHT_TAP -> lightTap(view)
+            TouchpadHapticKind.RIGHT_CLICK -> rightClick(view)
+            TouchpadHapticKind.DRAG_LOCK_ENGAGE -> dragLockEngage(view)
+            TouchpadHapticKind.MODIFIER_ARMED -> modifierArmed(view)
+            TouchpadHapticKind.GESTURE_TRIGGER -> gestureTrigger(view)
+            TouchpadHapticKind.BACK_FORWARD_DETENT -> backForwardDetent(view)
         }
     }
 }
