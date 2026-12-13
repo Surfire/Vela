@@ -693,8 +693,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
             };
             let mut rast_opt = None;
             unsafe { device.CreateRasterizerState(&rast_desc, Some(&mut rast_opt)) }?;
-            let rasterizer = rast_opt
-                .ok_or_else(|| anyhow!("Rotation CreateRasterizerState returned null"))?;
+            let rasterizer =
+                rast_opt.ok_or_else(|| anyhow!("Rotation CreateRasterizerState returned null"))?;
 
             Ok(Self {
                 device: device.clone(),
@@ -778,8 +778,8 @@ float4 ps_rot270(VsOut i) : SV_Target {
                     Some(&mut srv_opt),
                 )
             }?;
-            let src_srv =
-                srv_opt.ok_or_else(|| anyhow!("Rotation CreateShaderResourceView returned null"))?;
+            let src_srv = srv_opt
+                .ok_or_else(|| anyhow!("Rotation CreateShaderResourceView returned null"))?;
 
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,

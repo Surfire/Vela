@@ -318,12 +318,14 @@ pub(crate) mod win32 {
                                                         device, context,
                                                     )?);
                                                 }
-                                                let rtv = last_frame_rtv.as_ref().ok_or_else(
-                                                    || anyhow!("DXGI rotation RTV missing"),
-                                                )?;
-                                                let blitter = rotator.as_mut().ok_or_else(
-                                                    || anyhow!("DXGI rotation blitter missing"),
-                                                )?;
+                                                let rtv =
+                                                    last_frame_rtv.as_ref().ok_or_else(|| {
+                                                        anyhow!("DXGI rotation RTV missing")
+                                                    })?;
+                                                let blitter =
+                                                    rotator.as_mut().ok_or_else(|| {
+                                                        anyhow!("DXGI rotation blitter missing")
+                                                    })?;
                                                 blitter.rotate_into(
                                                     &src_tex, rtv, dst_w, dst_h, rot,
                                                 )?;

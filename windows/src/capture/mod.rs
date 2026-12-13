@@ -731,7 +731,8 @@ pub fn fallback_mft_encode_dimensions(enc_w: u16, enc_h: u16) -> Option<(u16, u1
     if enc_h <= SAFE_MAX_LONG_EDGE && enc_w <= 2560 {
         return None;
     }
-    let (fb_w, fb_h) = compute_encode_dimensions(enc_w, enc_h, SAFE_MAX_LONG_EDGE, SAFE_MAX_LONG_EDGE);
+    let (fb_w, fb_h) =
+        compute_encode_dimensions(enc_w, enc_h, SAFE_MAX_LONG_EDGE, SAFE_MAX_LONG_EDGE);
     if fb_w == enc_w && fb_h == enc_h {
         None
     } else {
@@ -1319,7 +1320,8 @@ mod windows_pipeline {
             ) {
                 Ok(enc) => enc,
                 Err(first_err) => {
-                    if let Some((fb_w, fb_h)) = fallback_mft_encode_dimensions(enc_width, enc_height)
+                    if let Some((fb_w, fb_h)) =
+                        fallback_mft_encode_dimensions(enc_width, enc_height)
                     {
                         tracing::warn!(
                             "[vela-win-capture] MfEncoderSession::open rejected {}x{} ({first_err:#}); retrying aspect-preserving fallback {}x{}",

@@ -1086,7 +1086,10 @@ pub fn choose_safe_reattach_dimensions(modes: &[DisplayModeCandidate]) -> (u16, 
         .iter()
         .copied()
         .filter(|m| {
-            m.orientation_raw == DMDO_DEFAULT_RAW && m.width >= m.height && m.width >= 640 && m.height >= 480
+            m.orientation_raw == DMDO_DEFAULT_RAW
+                && m.width >= m.height
+                && m.width >= 640
+                && m.height >= 480
         })
         .min_by_key(|m| {
             let exact_1080p: u64 = if m.width == 1920 && m.height == 1080 {
@@ -1982,7 +1985,9 @@ impl VirtualDisplayManager {
                             enumerate_monitors,
                         );
                         if virtual_mon.is_some() {
-                            info!("CCD SetDisplayConfig successfully re-attached Windows virtual display");
+                            info!(
+                                "CCD SetDisplayConfig successfully re-attached Windows virtual display"
+                            );
                         } else {
                             warn!(
                                 "CCD SetDisplayConfig succeeded but virtual display still did not enumerate within 1500ms"
@@ -1990,12 +1995,12 @@ impl VirtualDisplayManager {
                         }
                     }
                     Ok(false) => {
-                        info!("CCD SetDisplayConfig found no inactive virtual display paths to activate");
+                        info!(
+                            "CCD SetDisplayConfig found no inactive virtual display paths to activate"
+                        );
                     }
                     Err(code) => {
-                        warn!(
-                            "CCD SetDisplayConfig re-attach failed with Win32 status {code}"
-                        );
+                        warn!("CCD SetDisplayConfig re-attach failed with Win32 status {code}");
                     }
                 }
             }
@@ -2006,7 +2011,11 @@ impl VirtualDisplayManager {
                 }
                 monitors = enumerate_monitors();
                 primary = find_primary_monitor(&monitors);
-                virtual_mon = monitors.iter().find(|m| m.is_virtual).cloned().or(virtual_mon);
+                virtual_mon = monitors
+                    .iter()
+                    .find(|m| m.is_virtual)
+                    .cloned()
+                    .or(virtual_mon);
             }
         }
 
@@ -2870,9 +2879,8 @@ mod windows_impl {
         let pref = preferred_device.map(str::trim).filter(|s| !s.is_empty());
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
-        let sz_err = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
-        };
+        let sz_err =
+            unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count) };
         if sz_err != ERROR_SUCCESS || path_count == 0 {
             return Err(sz_err.0 as i32);
         }
@@ -3003,9 +3011,7 @@ mod windows_impl {
             let next_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
                 .iter()
                 .enumerate()
-                .filter(|&(idx, p)| {
-                    (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || idx == target_idx
-                })
+                .filter(|&(idx, p)| (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 || idx == target_idx)
                 .map(|(idx, p)| {
                     let mut out = *p;
                     if idx == target_idx {
@@ -4454,22 +4460,12 @@ mod tests {
         assert!(mgr.restore_and_release_with_detach(false));
         assert!(mgr.active_device_name().is_none());
         assert_eq!(
-            mgr.state
-                .lock()
-                .unwrap()
-                .detach_candidate_device
-                .as_deref(),
+            mgr.state.lock().unwrap().detach_candidate_device.as_deref(),
             Some(r"\\.\DISPLAY2")
         );
 
         // Final session disconnect: allow_detach = true consumes `detach_candidate_device`.
         let _ = mgr.restore_and_release_with_detach(true);
-        assert!(
-            mgr.state
-                .lock()
-                .unwrap()
-                .detach_candidate_device
-                .is_none()
-        );
+        assert!(mgr.state.lock().unwrap().detach_candidate_device.is_none());
     }
 }
