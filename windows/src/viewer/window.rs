@@ -1303,16 +1303,19 @@ mod win32 {
                 .unwrap_or(1)
         }
 
-        fn reapply_active_cursor_for_scale(&self) {
-            let dpi = self.dpi();
+        fn reapply_active_cursor_for_dpi(&self, dpi: u32) {
             let remote_scale = self.active_remote_scale();
             let cur = self
                 .cursor_cache
                 .borrow_mut()
-                .reapply_for_scale(dpi, remote_scale);
+                .reapply_for_scale(dpi.max(96), remote_scale);
             unsafe {
                 SetCursor(cur);
             }
+        }
+
+        fn reapply_active_cursor_for_scale(&self) {
+            self.reapply_active_cursor_for_dpi(self.dpi());
         }
 
         /// Shows the D3D11 video canvas only when the active slot has both completed `HelloAck`
@@ -3760,7 +3763,13 @@ mod win32 {
             }
             WM_SIZE | WM_DPICHANGED => {
                 if msg == WM_DPICHANGED {
-                    state.reapply_active_cursor_for_scale();
+                    let wparam_dpi = (wparam.0 & 0xFFFF) as u32;
+                    let new_dpi = if wparam_dpi >= 96 {
+                        wparam_dpi
+                    } else {
+                        state.dpi()
+                    };
+                    state.reapply_active_cursor_for_dpi(new_dpi);
                 }
                 state.layout_children();
                 unsafe {

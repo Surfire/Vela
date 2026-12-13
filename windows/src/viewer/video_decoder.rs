@@ -154,29 +154,31 @@ struct CachedSample<S, B> {
 
 /// O(1) persistent sample + memory-buffer cache for Media Foundation video decoding.
 ///
-/// Reuses one grow-only input `(sample, buffer)` and a 2-slot ping-pong output pair for
-/// `!mft_provides_samples` decoders so `drain_outputs` never performs 3-25 MB per-iteration
-/// `VirtualAlloc` churn (including on `MF_E_TRANSFORM_NEED_MORE_INPUT`) and never clobbers the
-/// previously produced `latest` output sample during subsequent drain probes.
+/// Reuses a small pool of grow-only input `(sample, buffer)` slots (checking exclusivity so an
+/// in-flight `IMFSample` retained by a pipelined/lookahead DXVA MFT on
+/// `MF_E_TRANSFORM_NEED_MORE_INPUT` is never overwritten in place) and a 2-slot ping-pong output
+/// pair for `!mft_provides_samples` decoders so `drain_outputs` never performs 3-25 MB
+/// per-iteration `VirtualAlloc` churn or clobbers the previously produced `latest` output sample.
 #[cfg_attr(not(windows), allow(dead_code))]
 struct PersistentDecodeBuffers<S, B> {
-    input: Option<CachedSample<S, B>>,
+    inputs: Vec<CachedSample<S, B>>,
     outputs: [Option<CachedSample<S, B>>; 2],
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl<S, B> PersistentDecodeBuffers<S, B> {
     const MIN_INPUT_CAPACITY: u32 = 64 * 1024;
+    const MAX_INPUT_SLOTS: usize = 16;
 
     fn new() -> Self {
         Self {
-            input: None,
+            inputs: Vec::new(),
             outputs: [None, None],
         }
     }
 
     fn clear(&mut self) {
-        self.input = None;
+        self.inputs.clear();
         self.outputs = [None, None];
     }
 
@@ -188,25 +190,61 @@ impl<S, B> PersistentDecodeBuffers<S, B> {
         }
     }
 
-    fn acquire_input<E, F>(&mut self, required_bytes: u32, alloc: F) -> Result<(&S, &B), E>
+    fn acquire_input<E, FAvail, FAlloc>(
+        &mut self,
+        required_bytes: u32,
+        mut is_exclusive: FAvail,
+        alloc: FAlloc,
+    ) -> Result<(&S, &B), E>
     where
-        F: FnOnce(u32) -> Result<(S, B), E>,
+        FAvail: FnMut(&S, &B) -> bool,
+        FAlloc: FnOnce(u32) -> Result<(S, B), E>,
     {
         let need = required_bytes.max(1);
-        let reuse = self.input.as_ref().is_some_and(|c| c.capacity >= need);
-        if !reuse {
-            let cap = need
-                .max(Self::MIN_INPUT_CAPACITY)
-                .checked_next_power_of_two()
-                .unwrap_or(need);
+
+        // 1. Prefer an exclusive cached slot whose capacity already fits (zero allocation).
+        if let Some(idx) = self
+            .inputs
+            .iter()
+            .position(|c| c.capacity >= need && is_exclusive(&c.sample, &c.buffer))
+        {
+            let cached = &self.inputs[idx];
+            return Ok((&cached.sample, &cached.buffer));
+        }
+
+        let cap = need
+            .max(Self::MIN_INPUT_CAPACITY)
+            .checked_next_power_of_two()
+            .unwrap_or(need);
+
+        // 2. Otherwise grow an exclusive undersized slot in place so steady-state pool size stays O(1).
+        if let Some(idx) = self
+            .inputs
+            .iter()
+            .position(|c| is_exclusive(&c.sample, &c.buffer))
+        {
             let (sample, buffer) = alloc(cap)?;
-            self.input = Some(CachedSample {
+            self.inputs[idx] = CachedSample {
                 sample,
                 buffer,
                 capacity: cap,
-            });
+            };
+            let cached = &self.inputs[idx];
+            return Ok((&cached.sample, &cached.buffer));
         }
-        let cached = self.input.as_ref().expect("cached input sample");
+
+        // 3. All cached slots are currently retained in-flight by the MFT: allocate a new slot
+        //    (evicting only our cache reference if bounded cap is reached, never mutating in-flight data).
+        let (sample, buffer) = alloc(cap)?;
+        if self.inputs.len() >= Self::MAX_INPUT_SLOTS {
+            self.inputs.remove(0);
+        }
+        self.inputs.push(CachedSample {
+            sample,
+            buffer,
+            capacity: cap,
+        });
+        let cached = self.inputs.last().expect("pushed cached input sample");
         Ok((&cached.sample, &cached.buffer))
     }
 
@@ -720,6 +758,23 @@ pub(crate) mod win32 {
             Ok((sample, buffer))
         }
 
+        fn com_refcount<T: Interface>(obj: &T) -> u32 {
+            unsafe {
+                let vt = obj.assume_vtable::<windows::core::IUnknown>();
+                let raw = obj.as_raw();
+                let _ = (vt.AddRef)(raw);
+                (vt.Release)(raw)
+            }
+        }
+
+        /// Returns `true` only when no external consumer (such as a pipelined DXVA MFT holding
+        /// lookahead frames across `MF_E_TRANSFORM_NEED_MORE_INPUT`) retains a COM reference to
+        /// `sample` (owned solely by our cache -> refcount 1) or `buf` (owned solely by our cache
+        /// plus `sample.AddBuffer` -> refcount 2).
+        fn is_mf_input_exclusive(sample: &IMFSample, buf: &IMFMediaBuffer) -> bool {
+            Self::com_refcount(sample) == 1 && Self::com_refcount(buf) == 2
+        }
+
         fn process_annexb_frame(
             &mut self,
             header: &VideoFrameHeader,
@@ -738,9 +793,11 @@ pub(crate) mod win32 {
                     .as_ref()
                     .ok_or_else(|| anyhow!("MF video decoder not initialized"))?
                     .clone();
-                let (sample, buf) = res
-                    .decode_buffers
-                    .acquire_input(payload_len, Self::alloc_mf_sample_buffer)?;
+                let (sample, buf) = res.decode_buffers.acquire_input(
+                    payload_len,
+                    Self::is_mf_input_exclusive,
+                    Self::alloc_mf_sample_buffer,
+                )?;
                 (mft, sample.clone(), buf.clone())
             };
 
@@ -1131,7 +1188,9 @@ mod tests {
         let p010_4k_bytes: u32 = 3840 * 2160 * 3;
         for frame_idx in 0u32..300 {
             let payload_len = if frame_idx % 60 == 0 { 48_000 } else { 12_000 };
-            let (in_s, in_b) = pool.acquire_input(payload_len, alloc_input).unwrap();
+            let (in_s, in_b) = pool
+                .acquire_input(payload_len, |_, _| true, alloc_input)
+                .unwrap();
             assert_eq!(in_s.0, 1);
             assert!(in_b.0.lock().unwrap().len() >= payload_len as usize);
 
@@ -1169,13 +1228,81 @@ mod tests {
         assert_eq!(output_allocs.load(Ordering::Relaxed), 2);
 
         // Larger IDR grows input buffer once and reuses it thereafter.
-        let _ = pool.acquire_input(200_000, alloc_input).unwrap();
-        let _ = pool.acquire_input(180_000, alloc_input).unwrap();
+        let _ = pool
+            .acquire_input(200_000, |_, _| true, alloc_input)
+            .unwrap();
+        let _ = pool
+            .acquire_input(180_000, |_, _| true, alloc_input)
+            .unwrap();
         assert_eq!(input_allocs.load(Ordering::Relaxed), 2);
 
         // Hard reset releases all cached handles.
         pool.clear();
-        let _ = pool.acquire_input(8_000, alloc_input).unwrap();
+        let _ = pool.acquire_input(8_000, |_, _| true, alloc_input).unwrap();
         assert_eq!(input_allocs.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn persistent_input_pool_never_overwrites_in_flight_mft_sample_and_reuses_released_slots_o1() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct RefSample(Arc<Mutex<Vec<u8>>>);
+        #[derive(Clone)]
+        struct RefBuf(Arc<Mutex<Vec<u8>>>);
+
+        let mut pool = PersistentDecodeBuffers::<RefSample, RefBuf>::new();
+        let allocs = AtomicUsize::new(0);
+        let alloc_fn = |cap: u32| -> Result<(RefSample, RefBuf), ()> {
+            allocs.fetch_add(1, Ordering::Relaxed);
+            let storage = Arc::new(Mutex::new(vec![0u8; cap as usize]));
+            Ok((RefSample(Arc::clone(&storage)), RefBuf(storage)))
+        };
+        // Exclusive iff only cache's sample + buf hold references (strong_count == 2).
+        let is_exclusive = |s: &RefSample, _b: &RefBuf| Arc::strong_count(&s.0) == 2;
+
+        // Frame 0: acquired and retained in-flight by MFT (simulating MF_E_TRANSFORM_NEED_MORE_INPUT).
+        let mft_held_frame0 = {
+            let (s0, b0) = pool.acquire_input(16_000, is_exclusive, alloc_fn).unwrap();
+            b0.0.lock().unwrap()[0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+            s0.clone()
+        };
+        assert_eq!(allocs.load(Ordering::Relaxed), 1);
+
+        // Frame 1 while Frame 0 is STILL in-flight: must allocate slot 1, leaving Frame 0 untouched!
+        let mft_held_frame1 = {
+            let (s1, b1) = pool.acquire_input(16_000, is_exclusive, alloc_fn).unwrap();
+            b1.0.lock().unwrap()[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+            s1.clone()
+        };
+        assert_eq!(allocs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            &mft_held_frame0.0.lock().unwrap()[0..4],
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+            "in-flight Frame 0 bitstream must never be overwritten by Frame 1"
+        );
+
+        // MFT finishes consuming Frame 0 & releases its COM ref; Frame 1 remains in-flight.
+        drop(mft_held_frame0);
+
+        // Frames 2..=100 while Frame 1 stays held: slot 0 is exclusive and reused O(1)!
+        for i in 2u8..=100 {
+            let (_s, b) = pool.acquire_input(16_000, is_exclusive, alloc_fn).unwrap();
+            b.0.lock().unwrap()[0] = i;
+        }
+        assert_eq!(
+            allocs.load(Ordering::Relaxed),
+            2,
+            "released input slot must be reused O(1) without further allocations"
+        );
+        assert_eq!(
+            &mft_held_frame1.0.lock().unwrap()[0..4],
+            &[0x11, 0x22, 0x33, 0x44],
+            "still-in-flight Frame 1 bitstream must remain intact"
+        );
+        drop(mft_held_frame1);
     }
 }

@@ -256,6 +256,7 @@ impl<H: Copy + PartialEq> RemoteCursorCacheCore<H> {
         }
 
         if let Some(raw) = self.raw_shapes.get(&shape_hash).cloned() {
+            self.touch_raw_shape(shape_hash);
             let (target_w, target_h, _, _) = compute_scaled_cursor_geometry(
                 raw.src_w,
                 raw.src_h,
@@ -310,6 +311,7 @@ impl<H: Copy + PartialEq> RemoteCursorCacheCore<H> {
         let Some(raw) = self.raw_shapes.get(&self.current_hash).cloned() else {
             return Some(self.current_cursor);
         };
+        self.touch_raw_shape(self.current_hash);
         let (target_w, target_h, _, _) = compute_scaled_cursor_geometry(
             raw.src_w,
             raw.src_h,
@@ -348,7 +350,19 @@ impl<H: Copy + PartialEq> RemoteCursorCacheCore<H> {
         }
     }
 
+    fn touch_raw_shape(&mut self, hash: u64) {
+        if let Some(pos) = self.raw_order.iter().position(|h| *h == hash) {
+            self.raw_order.remove(pos);
+            self.raw_order.push(hash);
+        }
+    }
+
     fn insert_raw_shape(&mut self, hash: u64, shape: RetainedCursorShape) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.raw_shapes.entry(hash) {
+            e.insert(shape);
+            self.touch_raw_shape(hash);
+            return;
+        }
         if self.raw_shapes.len() >= Self::MAX_ENTRIES
             && let Some(evict) = self.raw_order.first().copied()
         {
@@ -1324,5 +1338,112 @@ mod tests {
         destroyed.sort_unstable();
         assert_eq!(destroyed, vec![1, 2]);
         assert_eq!(cache.current_cursor(), Some(0));
+    }
+
+    #[test]
+    fn remote_cursor_cache_raw_shapes_use_true_lru_across_65_transient_shapes() {
+        let mut cache = RemoteCursorCacheCore::<u32>::new(0);
+        let mut next_handle = 1u32;
+        let bgra_32 = vec![255u8; 32 * 32 * 4];
+
+        // Seed hot cursor shape 0x1111 at 96 DPI (@1x).
+        let hot_h = cache
+            .apply_with_ops::<()>(
+                0x1111,
+                true,
+                2,
+                3,
+                b"hot",
+                96,
+                1,
+                |_| Ok((32, 32, bgra_32.clone())),
+                |_| {
+                    let h = next_handle;
+                    next_handle += 1;
+                    Ok(h)
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(hot_h, 1);
+
+        // Churn 70 transient shapes while touching hot shape 0x1111 via hash-only updates every
+        // 30 shapes so true LRU keeps 0x1111 resident while evicting cold transient shapes.
+        for i in 1u64..=70 {
+            let transient_hash = 0x2000 + i;
+            let _ = cache.apply_with_ops::<()>(
+                transient_hash,
+                true,
+                1,
+                1,
+                b"transient",
+                96,
+                1,
+                |_| Ok((32, 32, bgra_32.clone())),
+                |_| {
+                    let h = next_handle;
+                    next_handle += 1;
+                    Ok(h)
+                },
+                |_| {},
+            );
+            if i % 30 == 0 {
+                // Hash-only reuse of hot shape (empty PNG) must hit raw_shapes and refresh LRU!
+                let reused = cache.apply_with_ops::<()>(
+                    0x1111,
+                    true,
+                    2,
+                    3,
+                    &[],
+                    96,
+                    1,
+                    |_| panic!("should not decode empty PNG"),
+                    |_| {
+                        let h = next_handle;
+                        next_handle += 1;
+                        Ok(h)
+                    },
+                    |_| {},
+                );
+                assert_eq!(reused, Some(hot_h));
+            }
+        }
+
+        // After 70 transient shapes (> MAX_ENTRIES = 64), hot shape 0x1111 must STILL be in
+        // raw_shapes so hash-only apply + WM_DPICHANGED rescale to 192 DPI succeeds!
+        let _ = cache.apply_with_ops::<()>(
+            0x1111,
+            true,
+            2,
+            3,
+            &[],
+            96,
+            1,
+            |_| panic!("should not decode empty PNG"),
+            |_| {
+                let h = next_handle;
+                next_handle += 1;
+                Ok(h)
+            },
+            |_| {},
+        );
+        let mut rescaled_dim = None;
+        let scaled_192 = cache.reapply_for_scale::<()>(
+            192,
+            1,
+            |scaled| {
+                rescaled_dim = Some((scaled.width, scaled.height, scaled.hot_x, scaled.hot_y));
+                let h = next_handle;
+                next_handle += 1;
+                Ok(h)
+            },
+            |_| {},
+        );
+        assert!(scaled_192.is_some());
+        assert_eq!(
+            rescaled_dim,
+            Some((64, 64, 4, 6)),
+            "hot shape must survive >64 transient shapes under true LRU and rescale on WM_DPICHANGED"
+        );
     }
 }
