@@ -225,20 +225,84 @@ pub fn classify_p2p_path(conn: &Connection) -> String {
     }
 }
 
-/// Extracts cumulative `(lost_packets, sent_packets, congestion_events)` for an `iroh` connection.
-pub fn p2p_path_stats(conn: &Connection) -> (u64, u64, u64) {
+/// Accumulates strictly monotonic `congestion_events` across `iroh` Relay <-> Direct
+/// selected-path switches and path counter resets so downstream ABR `saturating_sub`
+/// deltas never mask congestion after handoffs.
+#[derive(Debug, Default)]
+pub struct MonotonicCongestionAccumulator {
+    total: u64,
+    last_anon_raw: u64,
+    per_path_last: std::collections::HashMap<TransportAddr, u64>,
+}
+
+impl MonotonicCongestionAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a raw counter without a path identity, accumulating a baseline offset whenever
+    /// `raw` regresses below the previous observation.
+    pub fn observe_raw(&mut self, raw: u64) -> u64 {
+        let delta = if raw >= self.last_anon_raw {
+            raw - self.last_anon_raw
+        } else {
+            raw
+        };
+        self.last_anon_raw = raw;
+        self.total = self.total.saturating_add(delta);
+        self.total
+    }
+
+    /// Records a selected-path counter keyed by its `TransportAddr`.
+    /// - Switching to a fresh path starting at `0` preserves `total` (`delta = 0`), and the
+    ///   very first congestion event (`raw = 1`) immediately yields `+1`.
+    /// - Switching back to a previously observed path continues from its last known count
+    ///   without phantom spikes, while any counter regression resets that path's baseline.
+    pub fn observe_path(&mut self, path_key: Option<TransportAddr>, raw: u64) -> u64 {
+        let Some(addr) = path_key else {
+            return self.observe_raw(raw);
+        };
+        let delta = match self.per_path_last.get(&addr).copied() {
+            Some(prev) if raw >= prev => raw - prev,
+            _ => raw,
+        };
+        if self.per_path_last.len() >= 32 && !self.per_path_last.contains_key(&addr) {
+            self.per_path_last.clear();
+        }
+        self.per_path_last.insert(addr, raw);
+        self.total = self.total.saturating_add(delta);
+        self.total
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
+/// Extracts `(lost_packets, sent_packets, selected_path_addr, raw_congestion_events)` for an
+/// `iroh` connection so `VelaSession` can feed `MonotonicCongestionAccumulator`.
+pub(crate) fn p2p_selected_path_stats(conn: &Connection) -> (u64, u64, Option<TransportAddr>, u64) {
     let conn_stats = conn.stats();
     let paths = conn.paths();
     let chosen = paths
         .iter()
         .find(|p| p.is_selected())
         .or_else(|| paths.iter().next());
-    let congestion_events = chosen.map(|p| p.stats().congestion_events).unwrap_or(0);
+    let (selected_addr, congestion_events) = chosen
+        .map(|p| (Some(p.remote_addr().clone()), p.stats().congestion_events))
+        .unwrap_or((None, 0));
     (
         conn_stats.lost_packets,
         conn_stats.sent_packets,
+        selected_addr,
         congestion_events,
     )
+}
+
+/// Extracts cumulative `(lost_packets, sent_packets, congestion_events)` for an `iroh` connection.
+pub fn p2p_path_stats(conn: &Connection) -> (u64, u64, u64) {
+    let (lost, sent, _, congestion_events) = p2p_selected_path_stats(conn);
+    (lost, sent, congestion_events)
 }
 
 /// Dials a remote Vela Host by its `EndpointId` over `iroh` P2P (with optional custom relay URL),
@@ -325,4 +389,97 @@ pub async fn dial_p2p_with_key(
     let path_label = classify_p2p_path(&conn);
     let owned_ep = guard.take().unwrap_or(endpoint);
     Ok((owned_ep, conn, path_label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::time::Instant;
+
+    use crate::abr::{AbrController, TransportStatsSample};
+
+    #[test]
+    fn monotonic_congestion_accumulator_detects_first_event_after_path_switch_reset() {
+        let relay_url: RelayUrl = "https://relay.vela.test".parse().unwrap();
+        let relay_path = TransportAddr::Relay(relay_url);
+        let direct_path = TransportAddr::Ip(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(198, 51, 100, 42),
+            4433,
+        )));
+
+        let mut acc = MonotonicCongestionAccumulator::new();
+        let mut prev_total = acc.observe_path(Some(relay_path.clone()), 0);
+        assert_eq!(prev_total, 0);
+
+        // Relay path accrues 10 congestion events.
+        let t1 = acc.observe_path(Some(relay_path.clone()), 10);
+        assert_eq!(t1, 10);
+        assert_eq!(t1.saturating_sub(prev_total), 10);
+        prev_total = t1;
+
+        // Selected path switches Relay -> Direct whose fresh path counter starts at 0.
+        let t2 = acc.observe_path(Some(direct_path.clone()), 0);
+        assert_eq!(t2, 10);
+        assert_eq!(t2.saturating_sub(prev_total), 0);
+        prev_total = t2;
+
+        // Immediately after the handoff, 1 new congestion event on Direct MUST produce delta = 1!
+        let t3 = acc.observe_path(Some(direct_path.clone()), 1);
+        assert_eq!(t3, 11);
+        let delta_after_switch = t3.saturating_sub(prev_total);
+        assert_eq!(
+            delta_after_switch, 1,
+            "1 new congestion event after Relay->Direct counter reset must not be masked"
+        );
+        prev_total = t3;
+
+        // Verify ABR reacts immediately to that 1 post-handoff congestion event (0.85x mild backoff).
+        let mut abr = AbrController::new(20_000);
+        let now = Instant::now();
+        let _ = abr.on_network_sample_at(
+            now,
+            TransportStatsSample {
+                rtt: Duration::from_millis(12),
+                sent_packets_delta: 50,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+            },
+            false,
+        );
+        let after = abr.on_network_sample_at(
+            now + Duration::from_millis(250),
+            TransportStatsSample {
+                rtt: Duration::from_millis(12),
+                sent_packets_delta: 50,
+                lost_packets_delta: 0,
+                congestion_events_delta: delta_after_switch,
+            },
+            false,
+        );
+        assert_eq!(after.target_bitrate_kbps, 17_000);
+
+        // Switching back to Relay with unchanged count (10) produces 0 phantom events,
+        // then 1 more event on Relay (11) produces delta = 1.
+        let t4 = acc.observe_path(Some(relay_path.clone()), 10);
+        assert_eq!(t4.saturating_sub(prev_total), 0);
+        prev_total = t4;
+        let t5 = acc.observe_path(Some(relay_path), 11);
+        assert_eq!(t5.saturating_sub(prev_total), 1);
+        prev_total = t5;
+
+        // Same-tick switch to a brand new path that already recorded 1 event yields delta = 1.
+        let direct_path_2 = TransportAddr::Ip(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(198, 51, 100, 99),
+            5544,
+        )));
+        let t6 = acc.observe_path(Some(direct_path_2), 1);
+        assert_eq!(t6.saturating_sub(prev_total), 1);
+
+        // Anonymous raw counter regression (e.g., direct QUIC path migration) stays strictly monotonic.
+        let mut raw_acc = MonotonicCongestionAccumulator::new();
+        assert_eq!(raw_acc.observe_raw(8), 8);
+        assert_eq!(raw_acc.observe_raw(0), 8);
+        assert_eq!(raw_acc.observe_raw(1), 9);
+    }
 }

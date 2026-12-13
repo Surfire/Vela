@@ -939,7 +939,22 @@ pub extern "system" fn Java_app_vela_android_transport_VelaNativeClient_nativeSe
             };
             let _ = control_tx.send(start_msg).await;
 
-            let final_msg = match sess.send_file_stream(xfer_id, &path).await {
+            let final_msg = match sess
+                .send_file_stream_with_progress(xfer_id, &path, |bytes_done, total| {
+                    let progress_msg = ControlMessage::FileProgress {
+                        transfer_id: xfer_id,
+                        bytes_done,
+                        total_bytes: total,
+                        done: false,
+                        error: String::new(),
+                    };
+                    let _ = control_tx.try_send(progress_msg.clone());
+                    if let Ok(json) = serde_json::to_string(&progress_msg) {
+                        emit_control(&vm, &local_cb, cb_ids, &barrier, &json);
+                    }
+                })
+                .await
+            {
                 Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
                     transfer_id: xfer_id,
                     bytes_done: sent_bytes,

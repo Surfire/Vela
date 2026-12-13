@@ -567,8 +567,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
                         }
                     });
 
+                    let remote_is_usb = is_usb_or_loopback_remote(&remote);
                     // Fresh per-session ABR 2.0 controller (never carries stale RTT across clients).
-                    let session_abr = Arc::new(Mutex::new(AbrController::new(20_000)));
+                    let mut initial_abr = AbrController::new(20_000);
+                    if remote_is_usb {
+                        initial_abr.set_ultra_low_rtt_floor_kbps(45_000);
+                    }
+                    let session_abr = Arc::new(Mutex::new(initial_abr));
                     let last_abr_emitted = Arc::new(Mutex::new(None::<AbrAction>));
                     {
                         let mut guard = sess_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -697,11 +702,10 @@ pub unsafe extern "C" fn vela_server_start_ex(
                     let abr_ctrl = session_abr.clone();
                     let abr_last = last_abr_emitted.clone();
                     let abr_cb = cb.clone();
-                    let remote_is_usb = is_usb_or_loopback_remote(&remote);
                     let mut last_path = remote.clone();
                     let abr_handle = tokio::spawn(async move {
                         let mut tick = tokio::time::interval(Duration::from_millis(250));
-                        let mut ultra_low_rtt_boosted = false;
+                        let mut ultra_low_rtt_boosted = remote_is_usb;
                         let mut prev_stats = abr_sess.connection_stats_snapshot();
                         loop {
                             tick.tick().await;
@@ -721,9 +725,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
                                     && (remote_is_usb || rtt < Duration::from_micros(2_500))
                                 {
                                     ultra_low_rtt_boosted = true;
-                                    let boosted_kbps = ctrl.max_kbps().max(45_000);
-                                    let current_max_fps = ctrl.max_fps();
-                                    ctrl.set_caps(boosted_kbps, current_max_fps);
+                                    ctrl.set_ultra_low_rtt_floor_kbps(45_000);
                                 }
                                 ctrl.on_network_sample(sample, false)
                             };
@@ -1205,7 +1207,19 @@ pub unsafe extern "C" fn vela_server_send_file(
                 })
                 .await;
 
-            let done_msg = match sess.send_file_stream(transfer_id, &path).await {
+            let progress_tx = control_tx.clone();
+            let done_msg = match sess
+                .send_file_stream_with_progress(transfer_id, &path, move |bytes_done, total| {
+                    let _ = progress_tx.try_send(ControlMessage::FileProgress {
+                        transfer_id,
+                        bytes_done,
+                        total_bytes: total,
+                        done: false,
+                        error: String::new(),
+                    });
+                })
+                .await
+            {
                 Ok((sent_bytes, _sha)) => ControlMessage::FileProgress {
                     transfer_id,
                     bytes_done: sent_bytes,
@@ -4505,5 +4519,196 @@ mod tests {
         barrier.drain();
         assert_eq!(barrier.active_count(), 0);
         assert_eq!(executed.load(Ordering::SeqCst), 2_500);
+    }
+
+    #[test]
+    fn ffi_late_set_target_fps_cap_60hz_25mbps_preserves_usb_45mbps_ceiling_and_file_progress() {
+        struct UsbAbrState {
+            connected: AtomicBool,
+            abr_updates: Mutex<Vec<(u32, u8)>>,
+        }
+
+        extern "C" fn usb_abr_cb(
+            userdata: *mut c_void,
+            event_kind: u32,
+            data: *const u8,
+            len: usize,
+        ) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const UsbAbrState) };
+            match event_kind {
+                VELA_EVENT_CLIENT_CONNECTED => {
+                    st.connected.store(true, Ordering::SeqCst);
+                }
+                VELA_EVENT_ABR_UPDATE if !data.is_null() && len > 0 => {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes)
+                        && let (Some(kbps), Some(fps)) =
+                            (v["target_bitrate_kbps"].as_u64(), v["target_fps"].as_u64())
+                    {
+                        st.abr_updates
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((kbps as u32, fps as u8));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let state = Box::new(UsbAbrState {
+            connected: AtomicBool::new(false),
+            abr_updates: Mutex::new(Vec::new()),
+        });
+        let state_ptr = &*state as *const UsbAbrState as *mut c_void;
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle = unsafe {
+            vela_server_start(bind.as_ptr(), std::ptr::null(), Some(usb_abr_cb), state_ptr)
+        };
+        assert!(!handle.is_null());
+
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let temp_root =
+            std::env::temp_dir().join(format!("vela_ffi_progress_test_{}", std::process::id()));
+        let client_dl = temp_root.join("client_dl");
+        std::fs::create_dir_all(&client_dl).unwrap();
+        let large_src = temp_root.join("large_host_file.bin");
+        let large_len = 1_600 * 1024; // ~1.6 MiB -> >= 3 throttled intermediate FileProgress events
+        std::fs::write(&large_src, vec![0xABu8; large_len]).unwrap();
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect loopback/USB");
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .unwrap();
+
+            for _ in 0..100 {
+                if state.connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.connected.load(Ordering::SeqCst));
+
+            // Wait for at least one ABR tick so the ultra-low-RTT / USB-C 45 Mbps boost is active.
+            for _ in 0..100 {
+                if !state
+                    .abr_updates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Simulate a late 60Hz ClientCapabilities/RefreshRateControl cap (60 fps, 25 Mbps).
+            assert!(unsafe { vela_server_set_target_fps_cap(handle, 60, 25_000) });
+
+            // Verify internal ABR controller preserved its 45 Mbps ceiling floor while applying 60 fps.
+            let inner = lookup_server_handle(handle).expect("live server handle");
+            let (max_kbps, max_fps) = {
+                let guard = inner.active_session.lock().unwrap_or_else(|e| e.into_inner());
+                let abr = guard.as_ref().expect("active session").abr.lock().unwrap();
+                (abr.max_kbps(), abr.max_fps())
+            };
+            assert_eq!(
+                max_kbps, 45_000,
+                "late vela_server_set_target_fps_cap(60, 25_000) must preserve active 45 Mbps USB ceiling"
+            );
+            assert_eq!(max_fps, 60);
+
+            // Also verify ABR ticks actually ramp above 25 Mbps all the way to 45 Mbps @ 60 fps.
+            for _ in 0..150 {
+                let hit_45m = state
+                    .abr_updates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|&(kbps, fps)| kbps >= 45_000 && fps == 60);
+                if hit_45m {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let updates = state
+                .abr_updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            assert!(
+                updates.iter().any(|&(kbps, fps)| kbps >= 45_000 && fps == 60),
+                "expected ABR to climb to 45_000 kbps @ 60 fps after late 25_000 cap, got {updates:?}"
+            );
+
+            // Verify vela_server_send_file emits throttled intermediate done=false FileProgress
+            // updates followed by final done=true.
+            let src_c = CString::new(large_src.to_str().unwrap()).unwrap();
+            assert!(unsafe { vela_server_send_file(handle, 707, src_c.as_ptr()) });
+            let (xfer_id, _recv_path, recv_bytes, _sha) =
+                client.accept_file_stream(&client_dl).await.unwrap();
+            assert_eq!(xfer_id, 707);
+            assert_eq!(recv_bytes, large_len as u64);
+
+            let mut intermediate_bytes = Vec::new();
+            let mut saw_done = false;
+            for _ in 0..32 {
+                let msg = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+                    .await
+                    .expect("FileProgress")
+                    .unwrap();
+                if let ControlMessage::FileProgress {
+                    transfer_id: 707,
+                    bytes_done,
+                    total_bytes,
+                    done,
+                    error,
+                } = msg
+                {
+                    assert!(error.is_empty());
+                    assert_eq!(total_bytes, large_len as u64);
+                    if done {
+                        assert_eq!(bytes_done, large_len as u64);
+                        saw_done = true;
+                        break;
+                    } else if bytes_done > 0 {
+                        intermediate_bytes.push(bytes_done);
+                    }
+                }
+            }
+            assert!(saw_done, "must receive final done=true FileProgress");
+            assert!(
+                intermediate_bytes.len() >= 2,
+                "expected >= 2 intermediate done=false FileProgress events, got {intermediate_bytes:?}"
+            );
+            assert!(
+                intermediate_bytes.windows(2).all(|w| w[0] < w[1]),
+                "intermediate bytes_done must be strictly monotonic: {intermediate_bytes:?}"
+            );
+
+            client.close();
+        });
+
+        unsafe { vela_server_stop(handle) };
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

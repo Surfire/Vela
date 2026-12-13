@@ -20,6 +20,10 @@ const PCM16_RING_MASK: usize = PCM16_RING_CAPACITY - 1;
 const MAX_CHANNELS: usize = 2;
 /// Short linear ramp (~0.67ms @ 48kHz) applied on underrun/mute to avoid audible step clicks.
 const UNDERRUN_FADE_FRAMES: usize = 32;
+/// Short linear crossfade ramp (~0.67ms @ 48kHz) applied across `>120ms` burst-trim skips.
+const TRIM_CROSSFADE_FRAMES: usize = 32;
+/// Bounded stack chunk size used by lock-free hardware callbacks (zero heap allocations).
+const CALLBACK_CHUNK_SAMPLES: usize = 512;
 /// Target AAudio pre-roll watermark (40ms) so hardware callbacks never chatter on normal Wi-Fi jitter.
 const AAUDIO_PREROLL_MS: usize = 40;
 /// Consumer-side latency ceiling (120ms): if a Wi-Fi stall dumps a burst of reliable QUIC packets
@@ -60,25 +64,28 @@ impl Pcm16SpscRing {
     }
 
     /// Producer-only batch push (non-blocking), aligned down to whole frames of `frame_stride` samples
-    /// so stereo L/R channel phase can never drift even on malformed odd counts or partial ring space.
+    /// so stereo L/R channel phase can never drift. Rejects the entire write cleanly (returning `0`)
+    /// when free ring space is smaller than the aligned frame size so 20ms PCM frames are never
+    /// truncated mid-waveform.
     pub(crate) fn push_aligned(&self, src: &[i16], frame_stride: usize) -> usize {
         let stride = frame_stride.max(1);
-        if src.len() < stride {
+        let aligned_len = (src.len() / stride) * stride;
+        if aligned_len == 0 {
             return 0;
         }
         let w = self.write_pos.load(Ordering::Relaxed);
         let r = self.read_pos.load(Ordering::Acquire);
         let used = w.wrapping_sub(r);
         let free = PCM16_RING_CAPACITY.saturating_sub(used);
-        let to_write = (src.len().min(free) / stride) * stride;
-        for (i, &sample) in src.iter().take(to_write).enumerate() {
+        if free < aligned_len {
+            return 0;
+        }
+        for (i, &sample) in src.iter().take(aligned_len).enumerate() {
             self.buf[w.wrapping_add(i) & PCM16_RING_MASK].store(sample, Ordering::Relaxed);
         }
-        if to_write > 0 {
-            self.write_pos
-                .store(w.wrapping_add(to_write), Ordering::Release);
-        }
-        to_write
+        self.write_pos
+            .store(w.wrapping_add(aligned_len), Ordering::Release);
+        aligned_len
     }
 
     #[cfg(test)]
@@ -207,19 +214,58 @@ impl AaudioSharedState {
         self.disconnected.store(true, Ordering::Release);
     }
 
-    /// Pure real-time callback renderer (lock-free, allocation-free, panic-free).
-    /// Returns `true` to continue streaming, `false` to stop.
+    /// Pure real-time callback renderer for `AAUDIO_FORMAT_PCM_I16` (lock-free, allocation-free,
+    /// panic-free). Returns `true` to continue streaming, `false` to stop.
     pub(crate) fn render_callback_buffer(&self, dst: &mut [i16]) -> bool {
+        self.render_callback_chunked(dst.len(), |offset, chunk| {
+            dst[offset..offset + chunk.len()].copy_from_slice(chunk);
+        })
+    }
+
+    /// Pure real-time callback renderer for `AAUDIO_FORMAT_PCM_FLOAT` (lock-free, allocation-free,
+    /// panic-free). Hoists stopped/muted/primed/trim/underrun decisions ONCE per hardware callback
+    /// across bounded stack chunks so concurrent producer writes cannot split callback state.
+    pub(crate) fn render_callback_buffer_f32(&self, dst_f32: &mut [f32]) -> bool {
+        self.render_callback_chunked(dst_f32.len(), |offset, chunk| {
+            for (i, &sample) in chunk.iter().enumerate() {
+                dst_f32[offset + i] = f32::from(sample) * (1.0 / 32768.0);
+            }
+        })
+    }
+
+    /// Single-decision lock-free, stack-chunked callback state machine shared by both PCM_I16 and
+    /// PCM_FLOAT AAudio callbacks.
+    fn render_callback_chunked<F>(&self, total_samples: usize, mut emit_chunk: F) -> bool
+    where
+        F: FnMut(usize, &[i16]),
+    {
+        let emit_silence = |emit: &mut F, start: usize, len: usize| {
+            let zeros = [0i16; CALLBACK_CHUNK_SAMPLES];
+            let mut off = 0usize;
+            while off < len {
+                let take = (len - off).min(CALLBACK_CHUNK_SAMPLES);
+                emit(start + off, &zeros[..take]);
+                off += take;
+            }
+        };
+
         if self.stopped.load(Ordering::Acquire) {
-            dst.fill(0);
+            emit_silence(&mut emit_chunk, 0, total_samples);
             return false;
         }
         let ch = self.channels.clamp(1, MAX_CHANNELS);
-        let total_frames = dst.len() / ch;
+        let total_frames = total_samples / ch;
         let usable_samples = total_frames * ch;
         if usable_samples == 0 {
-            dst.fill(0);
+            emit_silence(&mut emit_chunk, 0, total_samples);
             return true;
+        }
+
+        let aligned_chunk_frames = (CALLBACK_CHUNK_SAMPLES / ch).max(1);
+        let mut tmp = [0i16; CALLBACK_CHUNK_SAMPLES];
+        let mut prev_last = [0i16; MAX_CHANNELS];
+        for (c, slot) in prev_last.iter_mut().take(ch).enumerate() {
+            *slot = self.last_samples[c].load(Ordering::Relaxed);
         }
 
         if self.muted.load(Ordering::Acquire) {
@@ -228,16 +274,52 @@ impl AaudioSharedState {
             if self.preroll_samples > 0 {
                 self.primed.store(false, Ordering::Relaxed);
             }
-            self.fade_to_silence(&mut dst[..usable_samples], ch);
-            for slot in &mut dst[usable_samples..] {
-                *slot = 0;
+            let any_nonzero = prev_last.iter().take(ch).any(|&v| v != 0);
+            let fade_frames = if any_nonzero {
+                total_frames.min(UNDERRUN_FADE_FRAMES)
+            } else {
+                0
+            };
+            let mut frame_off = 0usize;
+            while frame_off < total_frames {
+                let chunk_frames = (total_frames - frame_off).min(aligned_chunk_frames);
+                let chunk_samples = chunk_frames * ch;
+                if frame_off >= fade_frames {
+                    tmp[..chunk_samples].fill(0);
+                } else {
+                    for lf in 0..chunk_frames {
+                        let f = frame_off + lf;
+                        let base = lf * ch;
+                        if f < fade_frames {
+                            let rem = (fade_frames - 1 - f) as i32;
+                            let denom = fade_frames as i32;
+                            for c in 0..ch {
+                                tmp[base + c] = ((prev_last[c] as i32 * rem) / denom) as i16;
+                            }
+                        } else {
+                            tmp[base..base + ch].fill(0);
+                        }
+                    }
+                }
+                emit_chunk(frame_off * ch, &tmp[..chunk_samples]);
+                frame_off += chunk_frames;
+            }
+            if usable_samples < total_samples {
+                emit_silence(
+                    &mut emit_chunk,
+                    usable_samples,
+                    total_samples - usable_samples,
+                );
+            }
+            for slot in self.last_samples.iter().take(ch) {
+                slot.store(0, Ordering::Relaxed);
             }
             return true;
         }
 
         if self.preroll_samples > 0 && !self.primed.load(Ordering::Relaxed) {
             if self.ring.available_read() < self.preroll_samples {
-                dst.fill(0);
+                emit_silence(&mut emit_chunk, 0, total_samples);
                 return true;
             }
             self.primed.store(true, Ordering::Relaxed);
@@ -245,79 +327,115 @@ impl AaudioSharedState {
 
         // Lock-free consumer-side latency ceiling: if a Wi-Fi stall flushed a large burst into
         // the ring (>120ms), drop oldest whole stereo frames down to ~60ms on the consumer thread
-        // (preserving strict SPSC single-writer ownership of `read_pos`).
+        // (preserving strict SPSC single-writer ownership of `read_pos`) and apply a short linear
+        // crossfade ramp from `prev_last` across the splice to avoid hard-cut clicks.
+        let mut did_trim = false;
         if self.max_latency_samples > 0 {
             let avail = self.ring.available_read();
             if avail > self.max_latency_samples {
                 let excess = avail.saturating_sub(self.trim_target_samples);
                 let aligned_excess = (excess / ch) * ch;
-                if aligned_excess > 0 {
-                    let _ = self.ring.skip(aligned_excess);
+                if aligned_excess > 0 && self.ring.skip(aligned_excess) > 0 {
+                    did_trim = true;
                 }
             }
         }
 
-        let got = self.ring.pop_slice(&mut dst[..usable_samples]);
-        let full_frames = got / ch;
-        let valid_samples = full_frames * ch;
+        // Freeze the pop budget & underrun decision ONCE for this entire hardware callback so a
+        // concurrent JNI `write_pcm16` between chunks cannot resume loud PCM after a fade-out tail
+        // or double-count `underrun_callbacks`.
+        let avail_frames = self.ring.available_read() / ch;
+        let frames_to_pop = total_frames.min(avail_frames);
+        let trim_fade_frames = if did_trim {
+            frames_to_pop.min(TRIM_CROSSFADE_FRAMES)
+        } else {
+            0
+        };
+        let underran = frames_to_pop < total_frames;
+        let underrun_frames = total_frames - frames_to_pop;
+        let underrun_fade_frames = if underran {
+            underrun_frames.min(UNDERRUN_FADE_FRAMES)
+        } else {
+            0
+        };
 
-        if valid_samples >= ch {
-            let last_frame_base = valid_samples - ch;
-            for c in 0..ch {
-                self.last_samples[c].store(dst[last_frame_base + c], Ordering::Relaxed);
+        let mut last_emitted = prev_last;
+        let mut frame_off = 0usize;
+        while frame_off < total_frames {
+            let chunk_frames = (total_frames - frame_off).min(aligned_chunk_frames);
+            let chunk_samples = chunk_frames * ch;
+
+            let pop_frames = frames_to_pop.saturating_sub(frame_off).min(chunk_frames);
+            let pop_samples = pop_frames * ch;
+            if pop_samples > 0 {
+                let got = self.ring.pop_slice(&mut tmp[..pop_samples]);
+                if got < pop_samples {
+                    tmp[got..pop_samples].fill(0);
+                }
+                if frame_off < trim_fade_frames {
+                    let ramp_end = (trim_fade_frames - frame_off).min(pop_frames);
+                    let denom = (trim_fade_frames + 1) as i32;
+                    for lf in 0..ramp_end {
+                        let f = frame_off + lf;
+                        let num = (f + 1) as i32;
+                        let base = lf * ch;
+                        for c in 0..ch {
+                            let old_v = prev_last[c] as i32;
+                            let new_v = tmp[base + c] as i32;
+                            tmp[base + c] = ((old_v * (denom - num) + new_v * num) / denom) as i16;
+                        }
+                    }
+                }
+                let last_base = pop_samples - ch;
+                last_emitted[..ch].copy_from_slice(&tmp[last_base..last_base + ch]);
             }
+
+            if pop_frames < chunk_frames {
+                let any_nonzero = last_emitted.iter().take(ch).any(|&v| v != 0);
+                for lf in pop_frames..chunk_frames {
+                    let f = frame_off + lf;
+                    let uf = f - frames_to_pop;
+                    let base = lf * ch;
+                    if any_nonzero && uf < underrun_fade_frames {
+                        let rem = (underrun_fade_frames - 1 - uf) as i32;
+                        let denom = underrun_fade_frames as i32;
+                        for c in 0..ch {
+                            tmp[base + c] = ((last_emitted[c] as i32 * rem) / denom) as i16;
+                        }
+                    } else {
+                        tmp[base..base + ch].fill(0);
+                    }
+                }
+            }
+
+            emit_chunk(frame_off * ch, &tmp[..chunk_samples]);
+            frame_off += chunk_frames;
         }
 
-        if valid_samples < usable_samples {
+        if usable_samples < total_samples {
+            emit_silence(
+                &mut emit_chunk,
+                usable_samples,
+                total_samples - usable_samples,
+            );
+        }
+
+        if underran {
             self.underrun_callbacks.fetch_add(1, Ordering::Relaxed);
-            if self.preroll_samples > 0 && valid_samples == 0 {
+            if self.preroll_samples > 0 && frames_to_pop == 0 {
                 // Re-arm pre-roll after complete ring exhaustion so recovery builds a smooth
                 // cushion instead of chattering 1-burst-on / 1-burst-off.
                 self.primed.store(false, Ordering::Relaxed);
             }
-            self.fade_to_silence(&mut dst[valid_samples..usable_samples], ch);
-        }
-        for slot in &mut dst[usable_samples..] {
-            *slot = 0;
+            for slot in self.last_samples.iter().take(ch) {
+                slot.store(0, Ordering::Relaxed);
+            }
+        } else {
+            for (slot, &val) in self.last_samples.iter().zip(last_emitted.iter()).take(ch) {
+                slot.store(val, Ordering::Relaxed);
+            }
         }
         true
-    }
-
-    fn fade_to_silence(&self, tail: &mut [i16], ch: usize) {
-        let frames = tail.len() / ch;
-        if frames == 0 {
-            tail.fill(0);
-            return;
-        }
-        let mut starts = [0i32; MAX_CHANNELS];
-        let mut any_nonzero = false;
-        for (c, start) in starts.iter_mut().take(ch).enumerate() {
-            let v = self.last_samples[c].load(Ordering::Relaxed) as i32;
-            *start = v;
-            if v != 0 {
-                any_nonzero = true;
-            }
-        }
-        if !any_nonzero {
-            tail.fill(0);
-            return;
-        }
-        let fade_frames = frames.min(UNDERRUN_FADE_FRAMES);
-        for f in 0..fade_frames {
-            // Strictly decays toward 0; last ramp frame approaches 0 smoothly.
-            let rem = (fade_frames - 1 - f) as i32;
-            let denom = fade_frames as i32;
-            let base = f * ch;
-            for (c, &start) in starts.iter().take(ch).enumerate() {
-                tail[base + c] = ((start * rem) / denom) as i16;
-            }
-        }
-        for slot in &mut tail[fade_frames * ch..] {
-            *slot = 0;
-        }
-        for slot in self.last_samples.iter().take(ch) {
-            slot.store(0, Ordering::Relaxed);
-        }
     }
 }
 
@@ -502,24 +620,7 @@ mod imp {
         };
         let dst_f32 =
             unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), total_samples) };
-        // Process in bounded stack chunks (zero heap allocs on real-time audio callback thread).
-        const CHUNK: usize = 512;
-        let mut tmp = [0i16; CHUNK];
-        let ch = shared.channels.max(1);
-        let aligned_chunk = (CHUNK / ch) * ch;
-        let mut offset = 0usize;
-        let mut keep_going = true;
-        while offset < total_samples {
-            let take = (total_samples - offset).min(aligned_chunk);
-            if !shared.render_callback_buffer(&mut tmp[..take]) {
-                keep_going = false;
-            }
-            for i in 0..take {
-                dst_f32[offset + i] = f32::from(tmp[i]) * (1.0 / 32768.0);
-            }
-            offset += take;
-        }
-        if keep_going {
+        if shared.render_callback_buffer_f32(dst_f32) {
             AAUDIO_CALLBACK_RESULT_CONTINUE
         } else {
             AAUDIO_CALLBACK_RESULT_STOP
@@ -760,9 +861,13 @@ mod tests {
         }
         assert_eq!(ring.available_read(), 0);
 
-        // Overflow write is cleanly clamped to capacity without overwriting unread data
+        // Whole-frame overflow rejection: oversized writes larger than free space return 0
+        // without partial truncation or overwriting unread data.
         let huge = vec![42i16; PCM16_RING_CAPACITY + 128];
-        assert_eq!(ring.push_slice(&huge), PCM16_RING_CAPACITY);
+        assert_eq!(ring.push_slice(&huge), 0);
+        assert_eq!(ring.available_read(), 0);
+        let full = vec![42i16; PCM16_RING_CAPACITY];
+        assert_eq!(ring.push_slice(&full), PCM16_RING_CAPACITY);
         assert_eq!(ring.push_slice(&[99i16; 16]), 0);
         assert_eq!(ring.available_read(), PCM16_RING_CAPACITY);
     }
@@ -917,7 +1022,159 @@ mod tests {
         assert!(state.ring.available_read() > state.max_latency_samples);
         assert!(state.render_callback_buffer(&mut out));
         assert!(state.ring.available_read() <= state.trim_target_samples);
-        assert_eq!(out[0], 1234);
-        assert_eq!(out[1], -5678);
+        // First TRIM_CROSSFADE_FRAMES ramp smoothly from prev_last (4_000) toward [1234, -5678]
+        assert!(out[0] < 4_000 && out[0] > 1234);
+        assert!(out[1] < 4_000 && out[1] > -5678);
+        // Immediately after the short crossfade ramp, exact stereo L/R phase alignment holds!
+        let steady_base = super::TRIM_CROSSFADE_FRAMES * 2;
+        assert_eq!(out[steady_base], 1234);
+        assert_eq!(out[steady_base + 1], -5678);
+    }
+
+    #[test]
+    fn burst_trim_applies_smooth_linear_crossfade_ramp_without_hard_step_click() {
+        let state = AaudioSharedState::with_preroll(2, 48_000);
+        // Prime and play positive/negative stereo signal so last_samples = [+20_000, -20_000].
+        let warm: Vec<i16> = (0..1_920).flat_map(|_| [20_000i16, -20_000i16]).collect();
+        assert_eq!(state.write_pcm16(&warm), 3_840);
+        let mut init_out = vec![0i16; 384];
+        assert!(state.render_callback_buffer(&mut init_out));
+        assert_eq!((init_out[382], init_out[383]), (20_000, -20_000));
+
+        // Push 240ms burst of inverted polarity [-20_000, +20_000] to force >120ms burst trim.
+        let inverted_20ms: Vec<i16> = (0..960).flat_map(|_| [-20_000i16, 20_000i16]).collect();
+        for _ in 0..12 {
+            let _ = state.write_pcm16(&inverted_20ms);
+        }
+        assert!(state.ring.available_read() > state.max_latency_samples);
+
+        let mut trimmed_out = vec![0i16; 384];
+        assert!(state.render_callback_buffer(&mut trimmed_out));
+        assert!(state.ring.available_read() <= state.trim_target_samples);
+
+        // Verify linear ramp with bounded single-sample step across the entire crossfade window.
+        let max_allowed_step = (40_000 / (super::TRIM_CROSSFADE_FRAMES as i32 + 1)) + 2;
+        let mut prev_l = 20_000i32;
+        let mut prev_r = -20_000i32;
+        for f in 0..super::TRIM_CROSSFADE_FRAMES {
+            let l = trimmed_out[f * 2] as i32;
+            let r = trimmed_out[f * 2 + 1] as i32;
+            assert!(
+                l < prev_l && (prev_l - l) <= max_allowed_step,
+                "frame {f} left channel step too sharp: prev={prev_l}, cur={l}"
+            );
+            assert!(
+                r > prev_r && (r - prev_r) <= max_allowed_step,
+                "frame {f} right channel step too sharp: prev={prev_r}, cur={r}"
+            );
+            prev_l = l;
+            prev_r = r;
+        }
+        let steady = super::TRIM_CROSSFADE_FRAMES * 2;
+        assert!((prev_l - trimmed_out[steady] as i32).abs() <= max_allowed_step);
+        assert!((trimmed_out[steady + 1] as i32 - prev_r).abs() <= max_allowed_step);
+        assert_eq!(trimmed_out[steady], -20_000);
+        assert_eq!(trimmed_out[steady + 1], 20_000);
+    }
+
+    #[test]
+    fn f32_callback_hoists_state_once_across_chunks_under_concurrent_write_pcm16() {
+        // Part 1: Deterministic mid-callback concurrent write_pcm16 injection between chunk 0
+        // (0..512) and chunk 1 (512..1024) must NOT leak loud audio into chunk 1 or double-count underruns!
+        let state = AaudioSharedState::new(2);
+        let initial_100_frames: Vec<i16> = (0..100).flat_map(|_| [16_000i16, -16_000i16]).collect();
+        assert_eq!(state.write_pcm16(&initial_100_frames), 200);
+
+        let loud_20ms: Vec<i16> = (0..960).flat_map(|_| [24_000i16, -24_000i16]).collect();
+        let mut collected = vec![0i16; 1_024];
+        let mut injected = false;
+        let cont = state.render_callback_chunked(1_024, |offset, chunk| {
+            collected[offset..offset + chunk.len()].copy_from_slice(chunk);
+            if offset == 0 && !injected {
+                injected = true;
+                // Simulate JNI producer pushing a fresh 20ms frame right between chunk 0 & chunk 1!
+                assert_eq!(state.write_pcm16(&loud_20ms), 1_920);
+            }
+        });
+        assert!(cont);
+        assert!(injected);
+        assert_eq!(
+            state.underrun_callbacks.load(Ordering::Relaxed),
+            1,
+            "single multi-chunk callback must count at most ONE underrun"
+        );
+        // Chunk 1 (512..1024) must stay exact silence rather than jumping to newly written 24_000 PCM.
+        assert!(
+            collected[512..1_024].iter().all(|&s| s == 0),
+            "concurrent write_pcm16 between chunks must not leak PCM into same callback's tail"
+        );
+        // Newly written 20ms frame must remain completely intact for the NEXT callback!
+        assert_eq!(state.ring.available_read(), 1_920);
+
+        // Part 2: Real PCM_FLOAT callback (`render_callback_buffer_f32`) spanning >512 samples
+        // with fade-to-silence straddling the 512-sample chunk boundary (frame 250..282).
+        let state_f32 = AaudioSharedState::new(2);
+        let pre_250_frames: Vec<i16> = (0..250).flat_map(|_| [16_384i16, -16_384i16]).collect();
+        assert_eq!(state_f32.write_pcm16(&pre_250_frames), 500);
+        let mut out_f32 = vec![99.0f32; 1_920];
+        assert!(state_f32.render_callback_buffer_f32(&mut out_f32));
+        assert_eq!(state_f32.underrun_callbacks.load(Ordering::Relaxed), 1);
+
+        // Verify exact 0.5 / -0.5 for frames 0..250, monotonic cross-chunk fade for 250..282, then 0.0.
+        assert!((out_f32[0] - 0.5).abs() < 1e-6);
+        assert!((out_f32[1] + 0.5).abs() < 1e-6);
+        let mut prev_l = 0.5f32;
+        for f in 250..(250 + UNDERRUN_FADE_FRAMES) {
+            let l = out_f32[f * 2];
+            let r = out_f32[f * 2 + 1];
+            assert!(
+                l >= 0.0 && l <= prev_l,
+                "fade across 512-sample boundary must decay monotonically at frame {f}: {l} vs {prev_l}"
+            );
+            assert!(r <= 0.0 && (-r - l).abs() < 1e-5);
+            prev_l = l;
+        }
+        assert!(
+            out_f32[(250 + UNDERRUN_FADE_FRAMES) * 2..]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+    }
+
+    #[test]
+    fn whole_frame_drop_returns_zero_never_negative_when_ring_free_space_below_frame_size() {
+        let state = AaudioSharedState::new(2);
+        let frame_20ms: Vec<i16> = (0..960).flat_map(|i| [i as i16, -(i as i16)]).collect();
+        assert_eq!(frame_20ms.len(), 1_920);
+
+        // 17 full 20ms stereo frames = 32_640 samples, leaving only 128 samples free (< 1_920).
+        for _ in 0..17 {
+            assert_eq!(state.write_pcm16(&frame_20ms), 1_920);
+        }
+        assert_eq!(state.ring.available_read(), 32_640);
+        assert_eq!(PCM16_RING_CAPACITY - state.ring.available_read(), 128);
+
+        // CRITICAL CONTRACT: when free < frame size, reject the WHOLE frame cleanly (no partial
+        // 128-sample truncation) and return 0 (NEVER negative / -1, which Kotlin treats as fatal disconnect!).
+        let dropped = state.write_pcm16(&frame_20ms);
+        assert_eq!(
+            dropped, 0,
+            "ring full below frame size must return 0 (never -1 or partial write)"
+        );
+        assert_eq!(
+            state.ring.available_read(),
+            32_640,
+            "partial frame must never be written into the ring"
+        );
+
+        // Once 1 full 20ms frame drains, the next 20ms frame fits whole with intact L/R phase.
+        let mut drain = vec![0i16; 1_920];
+        assert!(state.render_callback_buffer(&mut drain));
+        assert_eq!(drain, frame_20ms);
+        assert_eq!(state.write_pcm16(&frame_20ms), 1_920);
+
+        // Contrast: genuine stream disconnect still returns -1.
+        state.mark_disconnected();
+        assert_eq!(state.write_pcm16(&frame_20ms), -1);
     }
 }
