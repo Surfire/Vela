@@ -4,12 +4,14 @@
 //! bidirectional Win32 clipboard sync.
 
 use crate::viewer::saved_hosts::{SavedHost, SavedHostsStore};
+use crate::viewer::session_pool::ViewerHostSlotState;
 use bytes::Bytes;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 #[cfg(any(windows, test))]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
-use vela_protocol::{StillFrameHeader, VideoFrameHeader};
+use std::time::{Duration, Instant};
+use vela_protocol::{InputEvent, MouseButton, StillFrameHeader, VideoCodec, VideoFrameHeader};
 
 /// Maximum queued video/still frames held by [`ViewerMediaQueue`] before non-blocking backpressure
 /// drops stale/excess frames rather than blocking Tokio network worker threads.
@@ -35,6 +37,9 @@ pub enum ViewerMediaCmd {
         header: StillFrameHeader,
         payload: Bytes,
     },
+    SetColorSpace {
+        is_hdr_pq: bool,
+    },
     Resize(u32, u32),
     Reset,
     Shutdown,
@@ -55,6 +60,7 @@ enum QueuedMediaItem {
 struct MediaQueueState {
     frames: VecDeque<QueuedMediaItem>,
     pending_resize: Option<(u32, u32)>,
+    pending_color_space: Option<bool>,
     pending_reset: bool,
     shutdown: bool,
     shutdown_delivered: bool,
@@ -144,11 +150,21 @@ impl ViewerMediaQueue {
         }
     }
 
+    pub fn send_color_space(&self, is_hdr_pq: bool) {
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.shutdown {
+            g.pending_color_space = Some(is_hdr_pq);
+            cvar.notify_one();
+        }
+    }
+
     pub fn send_reset(&self) {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !g.shutdown {
             g.frames.clear();
+            g.pending_color_space = None;
             g.pending_reset = true;
             cvar.notify_one();
         }
@@ -189,6 +205,9 @@ impl ViewerMediaQueue {
             if let Some((w, h)) = g.pending_resize.take() {
                 return Some(ViewerMediaCmd::Resize(w, h));
             }
+            if let Some(is_hdr_pq) = g.pending_color_space.take() {
+                return Some(ViewerMediaCmd::SetColorSpace { is_hdr_pq });
+            }
             if let Some(item) = g.frames.pop_front() {
                 return Some(match item {
                     QueuedMediaItem::Video { header, payload } => {
@@ -202,6 +221,283 @@ impl ViewerMediaQueue {
             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+/// Telemetry emitted from the media worker to the GUI thread via `WM_VIEWER_MEDIA_STATS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MediaStatsMsg {
+    fps: u32,
+    width: u32,
+    height: u32,
+    codec_label: &'static str,
+    hw_accel: bool,
+}
+
+/// Pure-Rust state tracked by the media worker thread (negotiated HDR PQ flag, anchor fencing,
+/// and first-frame reporting for both live VideoFrames and lock-screen StillFrames).
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MediaWorkerState {
+    is_hdr_pq: bool,
+    frame_count: u32,
+    first_frame_reported: bool,
+    last_stats: Instant,
+    latest_anchor: (u32, u32),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl MediaWorkerState {
+    fn new(now: Instant) -> Self {
+        Self {
+            is_hdr_pq: false,
+            frame_count: 0,
+            first_frame_reported: false,
+            last_stats: now,
+            latest_anchor: (0, 0),
+        }
+    }
+
+    fn on_reset(&mut self, now: Instant) {
+        self.is_hdr_pq = false;
+        self.frame_count = 0;
+        self.first_frame_reported = false;
+        self.last_stats = now;
+        self.latest_anchor = (0, 0);
+    }
+
+    fn on_set_color_space(&mut self, is_hdr_pq: bool) {
+        self.is_hdr_pq = is_hdr_pq;
+    }
+
+    fn is_hdr_pq(&self) -> bool {
+        self.is_hdr_pq
+    }
+
+    fn should_accept_still(&self, gop_id: u32, frame_id: u32) -> bool {
+        !(self.latest_anchor.0 > gop_id
+            || (self.latest_anchor.0 == gop_id && self.latest_anchor.1 > frame_id))
+    }
+
+    fn on_still_presented(
+        &mut self,
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) -> Option<MediaStatsMsg> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_stats);
+        if !self.first_frame_reported || elapsed >= Duration::from_millis(500) {
+            self.first_frame_reported = true;
+            self.last_stats = now;
+            return Some(MediaStatsMsg {
+                fps: self.frame_count,
+                width,
+                height,
+                codec_label: "Still",
+                hw_accel: false,
+            });
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_video_presented(
+        &mut self,
+        gop_id: u32,
+        frame_id: u32,
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        hw_accel: bool,
+        now: Instant,
+    ) -> Option<MediaStatsMsg> {
+        self.latest_anchor = (gop_id, frame_id);
+        self.frame_count += 1;
+        let elapsed = now.saturating_duration_since(self.last_stats);
+        if !self.first_frame_reported || elapsed >= Duration::from_millis(500) {
+            let fps = if !self.first_frame_reported {
+                self.first_frame_reported = true;
+                self.frame_count.max(1)
+            } else {
+                let secs = elapsed.as_secs_f64().max(0.001);
+                ((f64::from(self.frame_count) / secs).round() as u32).clamp(1, 240)
+            };
+            self.frame_count = 0;
+            self.last_stats = now;
+            let codec_label = match codec {
+                VideoCodec::Hevc => "HEVC",
+                VideoCodec::H264 => "H.264",
+            };
+            return Some(MediaStatsMsg {
+                fps,
+                width,
+                height,
+                codec_label,
+                hw_accel,
+            });
+        }
+        None
+    }
+}
+
+/// Predicate governing whether `canvas_hwnd` is visible (`SW_SHOW`) vs hidden behind status UI.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_show_viewer_canvas(slot: Option<&ViewerHostSlotState>) -> bool {
+    slot.is_some_and(|s| s.is_connected && s.has_received_first_frame)
+}
+
+/// Tracks locally held remote keys and mouse buttons for the currently active host slot, ensuring
+/// `ReleaseCapture` runs ONLY when zero buttons remain held and every held key/button can be
+/// flushed strictly to the outgoing slot handle BEFORE active-slot mutations.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct HeldRemoteInputState {
+    keys: HashSet<u16>,
+    buttons: [bool; 3],
+    capture_active: bool,
+    last_pointer_norm: (f32, f32),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Default for HeldRemoteInputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl HeldRemoteInputState {
+    fn new() -> Self {
+        Self {
+            keys: HashSet::new(),
+            buttons: [false; 3],
+            capture_active: false,
+            last_pointer_norm: (0.5, 0.5),
+        }
+    }
+
+    fn button_index(button: MouseButton) -> usize {
+        match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+        }
+    }
+
+    fn index_button(idx: usize) -> MouseButton {
+        match idx {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            _ => MouseButton::Middle,
+        }
+    }
+
+    fn is_modifier_mac_keycode(code: u16) -> bool {
+        matches!(code, 54..=63)
+    }
+
+    fn on_pointer_move(&mut self, x_norm: f32, y_norm: f32) {
+        self.last_pointer_norm = (x_norm, y_norm);
+    }
+
+    fn on_key_down(&mut self, mac_keycode: u16) {
+        self.keys.insert(mac_keycode);
+    }
+
+    fn on_key_up(&mut self, mac_keycode: u16) {
+        self.keys.remove(&mac_keycode);
+    }
+
+    fn on_button_down(&mut self, button: MouseButton, x_norm: f32, y_norm: f32) {
+        self.last_pointer_norm = (x_norm, y_norm);
+        self.buttons[Self::button_index(button)] = true;
+        self.capture_active = true;
+    }
+
+    /// Records a mouse button release and returns `true` ONLY when mouse capture was active and
+    /// zero mouse buttons remain held (so `ReleaseCapture` is never called while another button is
+    /// still pressed).
+    fn on_button_up(&mut self, button: MouseButton, x_norm: f32, y_norm: f32) -> bool {
+        self.last_pointer_norm = (x_norm, y_norm);
+        self.buttons[Self::button_index(button)] = false;
+        if self.capture_active && !self.any_button_held() {
+            self.capture_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn any_button_held(&self) -> bool {
+        self.buttons.iter().any(|&b| b)
+    }
+
+    fn clear_without_emitting(&mut self) {
+        self.keys.clear();
+        self.buttons = [false; 3];
+        self.capture_active = false;
+    }
+
+    /// Drains all held mouse buttons and keys into synthetic release events (mouse buttons first,
+    /// then non-modifier keys, then modifier keys) and returns `(events, had_capture)`.
+    fn drain_release_events(&mut self) -> (Vec<InputEvent>, bool) {
+        let mut events = Vec::new();
+        let (x_norm, y_norm) = self.last_pointer_norm;
+        for idx in 0..3 {
+            if self.buttons[idx] {
+                self.buttons[idx] = false;
+                events.push(InputEvent::PointerButton {
+                    x_norm,
+                    y_norm,
+                    button: Self::index_button(idx),
+                    down: false,
+                    use_current_pos: true,
+                });
+            }
+        }
+        let mut regular = Vec::new();
+        let mut modifiers = Vec::new();
+        for code in self.keys.drain() {
+            if Self::is_modifier_mac_keycode(code) {
+                modifiers.push(code);
+            } else {
+                regular.push(code);
+            }
+        }
+        regular.sort_unstable();
+        modifiers.sort_unstable();
+        for mac_keycode in regular.into_iter().chain(modifiers) {
+            events.push(InputEvent::Key {
+                mac_keycode,
+                modifiers: 0,
+                down: false,
+            });
+        }
+        let had_capture = self.capture_active;
+        self.capture_active = false;
+        (events, had_capture)
+    }
+}
+
+/// Flushes held input strictly to the outgoing slot handle BEFORE any pool active-slot mutation.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn flush_held_input_to_outgoing_slot<F>(
+    held: &mut HeldRemoteInputState,
+    outgoing_slot_id: Option<&str>,
+    mut send_to_slot: F,
+) -> bool
+where
+    F: FnMut(&str, InputEvent),
+{
+    let (events, had_capture) = held.drain_release_events();
+    if let Some(slot_id) = outgoing_slot_id {
+        for ev in events {
+            send_to_slot(slot_id, ev);
+        }
+    }
+    had_capture
 }
 
 /// Generation-fenced coordinator tracking the active Viewer GUI thread so a timed-out or exiting
@@ -542,8 +838,9 @@ impl ViewerWindowController {
 #[cfg(windows)]
 mod win32 {
     use super::{
-        MediaPushOutcome, ViewerActiveSlotSummary, ViewerControlMsg, ViewerMediaCmd,
-        ViewerMediaQueue,
+        HeldRemoteInputState, MediaPushOutcome, MediaStatsMsg, MediaWorkerState,
+        ViewerActiveSlotSummary, ViewerControlMsg, ViewerMediaCmd, ViewerMediaQueue,
+        flush_held_input_to_outgoing_slot, should_show_viewer_canvas,
     };
     use crate::clipboard;
     use crate::viewer::audio_player::ViewerAudioPlayer;
@@ -558,6 +855,7 @@ mod win32 {
         PointerCoalescer, VideoDestRect, ViewerShortcut, build_vela_modifiers,
         match_viewer_shortcut, normalize_wheel_delta, vk_to_mac_keycode,
     };
+    use crate::viewer::renderer::is_hdr_pq_color_space;
     use crate::viewer::renderer::win32::{
         D3d11ViewerRenderer, RemoteCursorCache, decode_image_to_bgra,
     };
@@ -568,7 +866,7 @@ mod win32 {
     use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
     use bytes::Bytes;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::{
         Arc, Mutex,
@@ -610,12 +908,12 @@ mod win32 {
         SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN,
         TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -687,15 +985,6 @@ mod win32 {
     struct ToolbarHitBox {
         rect: RECT,
         action: ToolbarHitAction,
-    }
-
-    #[derive(Clone, Debug)]
-    struct MediaStatsMsg {
-        fps: u32,
-        width: u32,
-        height: u32,
-        codec_label: &'static str,
-        hw_accel: bool,
     }
 
     struct PendingCursorMsg {
@@ -776,11 +1065,8 @@ mod win32 {
                         };
 
                     renderer.clear_black();
-                    let mut frame_count = 0u32;
-                    let mut first_frame_reported = false;
-                    let mut last_stats = Instant::now();
+                    let mut worker_state = MediaWorkerState::new(Instant::now());
                     let mut last_kf_req = Instant::now() - Duration::from_secs(5);
-                    let mut latest_anchor = (0u32, 0u32);
 
                     while let Some(cmd) = queue_rx.recv() {
                         match cmd {
@@ -788,23 +1074,36 @@ mod win32 {
                             ViewerMediaCmd::Resize(w, h) => {
                                 renderer.resize(w, h);
                             }
+                            ViewerMediaCmd::SetColorSpace { is_hdr_pq } => {
+                                worker_state.on_set_color_space(is_hdr_pq);
+                            }
                             ViewerMediaCmd::Reset => {
                                 decoder.hard_reset();
-                                latest_anchor = (0, 0);
-                                frame_count = 0;
-                                first_frame_reported = false;
-                                last_stats = Instant::now();
+                                worker_state.on_reset(Instant::now());
                                 renderer.clear_black();
                             }
                             ViewerMediaCmd::StillFrame { header, payload } => {
-                                if latest_anchor.0 > header.gop_id
-                                    || (latest_anchor.0 == header.gop_id
-                                        && latest_anchor.1 > header.frame_id)
+                                if !worker_state.should_accept_still(header.gop_id, header.frame_id)
                                 {
                                     continue;
                                 }
-                                if let Ok((w, h, bgra)) = decode_image_to_bgra(&payload) {
-                                    let _ = renderer.present_still_bgra(w, h, &bgra);
+                                if let Ok((w, h, bgra)) = decode_image_to_bgra(&payload)
+                                    && renderer.present_still_bgra(w, h, &bgra).is_ok()
+                                    && let Some(msg) =
+                                        worker_state.on_still_presented(w, h, Instant::now())
+                                {
+                                    if let Ok(mut slot) = stats_out.lock() {
+                                        *slot = Some(msg);
+                                    }
+                                    let target = HWND(root_raw as *mut core::ffi::c_void);
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(target),
+                                            WM_VIEWER_MEDIA_STATS,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
                                 }
                             }
                             ViewerMediaCmd::VideoFrame { header, payload } => {
@@ -816,36 +1115,19 @@ mod win32 {
                                             frame.width,
                                             frame.height,
                                             frame.is_p010,
-                                            false,
+                                            worker_state.is_hdr_pq(),
                                         );
-                                        latest_anchor = (header.gop_id, header.frame_id);
-                                        frame_count += 1;
-                                        let elapsed = last_stats.elapsed();
-                                        if !first_frame_reported
-                                            || elapsed >= Duration::from_millis(500)
-                                        {
-                                            let fps = if !first_frame_reported {
-                                                first_frame_reported = true;
-                                                frame_count.max(1)
-                                            } else {
-                                                let secs = elapsed.as_secs_f64().max(0.001);
-                                                ((f64::from(frame_count) / secs).round() as u32)
-                                                    .clamp(1, 240)
-                                            };
-                                            frame_count = 0;
-                                            last_stats = Instant::now();
-                                            let codec_label = match header.codec {
-                                                vela_protocol::VideoCodec::Hevc => "HEVC",
-                                                vela_protocol::VideoCodec::H264 => "H.264",
-                                            };
+                                        if let Some(msg) = worker_state.on_video_presented(
+                                            header.gop_id,
+                                            header.frame_id,
+                                            frame.width,
+                                            frame.height,
+                                            header.codec,
+                                            frame.is_hw_gpu,
+                                            Instant::now(),
+                                        ) {
                                             if let Ok(mut slot) = stats_out.lock() {
-                                                *slot = Some(MediaStatsMsg {
-                                                    fps,
-                                                    width: frame.width,
-                                                    height: frame.height,
-                                                    codec_label,
-                                                    hw_accel: frame.is_hw_gpu,
-                                                });
+                                                *slot = Some(msg);
                                             }
                                             let target = HWND(root_raw as *mut core::ffi::c_void);
                                             unsafe {
@@ -891,6 +1173,10 @@ mod win32 {
             self.queue.send_resize(w, h);
         }
 
+        fn set_color_space(&self, is_hdr_pq: bool) {
+            self.queue.send_color_space(is_hdr_pq);
+        }
+
         fn reset(&self) {
             self.queue.send_reset();
         }
@@ -934,7 +1220,8 @@ mod win32 {
         audio: Arc<ViewerAudioPlayer>,
         cursor_cache: RefCell<RemoteCursorCache>,
         coalescer: RefCell<PointerCoalescer>,
-        held_remote_keys: RefCell<HashSet<u16>>,
+        held_input: RefCell<HeldRemoteInputState>,
+        releasing_capture_internally: Cell<bool>,
 
         clipboard_sync_enabled: RefCell<bool>,
         clipboard_dedup: RefCell<ClipboardDedupRing>,
@@ -1009,14 +1296,31 @@ mod win32 {
             (self.on_slots_changed)(list);
         }
 
-        /// Shows the D3D11 video canvas only when the active slot has both completed `HelloAck`
-        /// handshake AND rendered its first video frame; otherwise keeps `canvas_hwnd` hidden so
-        /// `root_hwnd` paints a clean status / pairing-rejected / reconnect overlay card.
-        fn sync_canvas_visibility(&self) {
-            let show_video = self
-                .pool
+        fn active_remote_scale(&self) -> u8 {
+            self.pool
                 .active_slot()
-                .is_some_and(|s| s.is_connected && s.has_received_first_frame);
+                .map(|s| s.remote_resolved_scale.max(1))
+                .unwrap_or(1)
+        }
+
+        fn reapply_active_cursor_for_scale(&self) {
+            let dpi = self.dpi();
+            let remote_scale = self.active_remote_scale();
+            let cur = self
+                .cursor_cache
+                .borrow_mut()
+                .reapply_for_scale(dpi, remote_scale);
+            unsafe {
+                SetCursor(cur);
+            }
+        }
+
+        /// Shows the D3D11 video canvas only when the active slot has both completed `HelloAck`
+        /// handshake AND rendered its first video/still frame; otherwise keeps `canvas_hwnd` hidden
+        /// so `root_hwnd` paints a clean status / pairing-rejected / reconnect overlay card.
+        fn sync_canvas_visibility(&self) {
+            let active = self.pool.active_slot();
+            let show_video = should_show_viewer_canvas(active.as_ref());
             unsafe {
                 let _ = ShowWindow(self.canvas_hwnd, if show_video { SW_SHOW } else { SW_HIDE });
             }
@@ -1081,29 +1385,48 @@ mod win32 {
             }
         }
 
+        fn release_capture_safe(&self) {
+            self.releasing_capture_internally.set(true);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.releasing_capture_internally.set(false);
+        }
+
+        /// Flushes held remote keys and mouse buttons strictly to `slot_id` (BEFORE any active
+        /// slot mutation or disconnect so outgoing-host releases never leak onto an incoming host).
+        fn release_held_input_to_slot(&self, slot_id: Option<&str>, allow_release_capture: bool) {
+            let slots = self.slots.borrow();
+            let had_capture = flush_held_input_to_outgoing_slot(
+                &mut self.held_input.borrow_mut(),
+                slot_id,
+                |id, ev| {
+                    if let Some(h) = slots.get(id) {
+                        h.send_control(ControlMessage::Input(ev));
+                    }
+                },
+            );
+            drop(slots);
+            if allow_release_capture && had_capture {
+                self.release_capture_safe();
+            }
+        }
+
+        fn release_held_input_to_active_slot(&self, allow_release_capture: bool) {
+            let active_id = self.pool.active_slot_id();
+            self.release_held_input_to_slot(active_id.as_deref(), allow_release_capture);
+        }
+
         fn reset_shared_pipeline(&self) {
             if let Some(ref media) = *self.media.borrow() {
                 media.reset();
             }
+            self.audio.reset_stream();
             self.cursor_cache.borrow_mut().reset();
             self.coalescer.borrow_mut().clear();
-            self.release_locally_held_keys();
-        }
-
-        fn release_locally_held_keys(&self) {
-            let held: Vec<u16> = self.held_remote_keys.borrow_mut().drain().collect();
-            if held.is_empty() {
-                return;
-            }
-            if let Some(h) = self.active_handle() {
-                for mac_code in held {
-                    h.send_control(ControlMessage::Input(InputEvent::Key {
-                        mac_keycode: mac_code,
-                        modifiers: 0,
-                        down: false,
-                    }));
-                }
-            }
+            // Any outgoing-slot releases were already flushed prior to pool mutation; clear any
+            // residual local state without emitting orphan ups to the incoming slot.
+            self.held_input.borrow_mut().clear_without_emitting();
         }
 
         fn apply_local_audio_state(&self) {
@@ -1198,6 +1521,8 @@ mod win32 {
 
         fn connect_host(&self, host: SavedHost) {
             self.bring_to_front();
+            // Flush held keys + mouse buttons to the outgoing active slot BEFORE pool mutation!
+            self.release_held_input_to_active_slot(true);
             let open = self.pool.open_slot(host.clone());
             if open.at_capacity {
                 self.repaint_toolbar();
@@ -1221,6 +1546,9 @@ mod win32 {
         }
 
         fn reconnect_slot(&self, slot_id: &str) {
+            if self.pool.is_slot_active(slot_id) {
+                self.release_held_input_to_slot(Some(slot_id), true);
+            }
             if let Some(prev) = self.slots.borrow_mut().remove(slot_id) {
                 prev.disconnect();
             }
@@ -1421,9 +1749,15 @@ mod win32 {
 
         fn activate_switched_slot(&self, cmds: &[ViewerSlotCommand]) {
             self.reset_shared_pipeline();
+            if let Some(slot) = self.pool.active_slot()
+                && let Some(ref media) = *self.media.borrow()
+            {
+                media.set_color_space(slot.color_is_hdr_pq);
+            }
             self.execute_slot_commands(cmds);
             self.sync_active_kf_handle();
             self.apply_local_audio_state();
+            self.apply_display_target_to_remote(false);
             self.sync_canvas_visibility();
             self.repaint_toolbar();
             self.notify_slots_changed();
@@ -1439,7 +1773,22 @@ mod win32 {
         }
 
         fn switch_slot(&self, target_id: &str) {
+            if self.pool.active_slot_id().as_deref() != Some(target_id)
+                && self.pool.slot(target_id).is_some()
+            {
+                self.release_held_input_to_active_slot(true);
+            }
             let sw = self.pool.switch_to_slot(target_id);
+            if sw.switched {
+                self.activate_switched_slot(&sw.commands);
+            }
+        }
+
+        fn cycle_slot(&self, forward: bool) {
+            if self.pool.slot_order().len() > 1 {
+                self.release_held_input_to_active_slot(true);
+            }
+            let sw = self.pool.cycle_slot(forward);
             if sw.switched {
                 self.activate_switched_slot(&sw.commands);
             }
@@ -1456,6 +1805,9 @@ mod win32 {
         }
 
         fn disconnect_runtime_slot(&self, slot_id: &str) {
+            if self.pool.is_slot_active(slot_id) {
+                self.release_held_input_to_slot(Some(slot_id), true);
+            }
             let closing_host = self.pool.slot(slot_id).map(|s| s.saved_host);
             self.slot_generations.borrow_mut().remove(slot_id);
             if let Some(h) = self.slots.borrow_mut().remove(slot_id) {
@@ -1484,6 +1836,7 @@ mod win32 {
         }
 
         fn disconnect_all(&self) {
+            self.release_held_input_to_active_slot(true);
             let ids = self.pool.clear_all();
             self.slot_generations.borrow_mut().clear();
             let mut slots = self.slots.borrow_mut();
@@ -1551,6 +1904,13 @@ mod win32 {
                     } => {
                         if self.slot_generations.borrow().get(&slot_id).copied() != Some(conn_gen) {
                             continue;
+                        }
+                        if self.pool.is_slot_active(&slot_id) {
+                            let (_, had_capture) =
+                                self.held_input.borrow_mut().drain_release_events();
+                            if had_capture {
+                                self.release_capture_safe();
+                            }
                         }
                         if let Some(h) = self.slots.borrow_mut().remove(&slot_id) {
                             h.disconnect();
@@ -1764,10 +2124,19 @@ mod win32 {
                     width,
                     height,
                     scale,
+                    color_primaries,
+                    color_transfer,
                     ..
                 } => {
+                    let is_hdr_pq = is_hdr_pq_color_space(
+                        color_primaries.as_deref(),
+                        color_transfer.as_deref(),
+                    );
+                    let mut scale_changed = false;
                     self.pool.update_slot(slot_id, |s| {
+                        scale_changed = s.remote_resolved_scale != scale;
                         s.remote_resolved_scale = scale;
+                        s.color_is_hdr_pq = is_hdr_pq;
                         if width > 0 && height > 0 {
                             s.remote_video_size = (u32::from(width), u32::from(height));
                             s.remote_resolution_text = format!("{width}x{height}");
@@ -1775,6 +2144,12 @@ mod win32 {
                     });
                     self.maybe_auto_correct_dpi(slot_id, width, height, scale);
                     if is_active {
+                        if let Some(ref media) = *self.media.borrow() {
+                            media.set_color_space(is_hdr_pq);
+                        }
+                        if scale_changed {
+                            self.reapply_active_cursor_for_scale();
+                        }
                         self.repaint_toolbar();
                     }
                 }
@@ -1898,15 +2273,9 @@ mod win32 {
             let Some(slot) = self.pool.active_slot() else {
                 return;
             };
-            if !slot.is_connected {
-                return;
-            }
-            if slot.supports_display_target_and_pause && slot.active_display_id != "virtual" {
-                return;
-            }
             let target =
                 self.plan_target_for(slot.display_mode, &slot.host_os, slot.is_likely_wan_route);
-            if !force && slot.last_requested_target == Some(target) {
+            if !slot.should_apply_display_target(target, force) {
                 return;
             }
             self.pool.update_slot(&slot.id, |s| {
@@ -3229,7 +3598,8 @@ mod win32 {
             audio: Arc::new(ViewerAudioPlayer::new()),
             cursor_cache: RefCell::new(RemoteCursorCache::new()),
             coalescer: RefCell::new(PointerCoalescer::new(Duration::from_millis(8))),
-            held_remote_keys: RefCell::new(HashSet::new()),
+            held_input: RefCell::new(HeldRemoteInputState::new()),
+            releasing_capture_internally: Cell::new(false),
             clipboard_sync_enabled: RefCell::new(true),
             clipboard_dedup: RefCell::new(ClipboardDedupRing::new(16)),
             is_fullscreen: RefCell::new(false),
@@ -3349,6 +3719,8 @@ mod win32 {
                     .map(|mut q| std::mem::take(&mut *q))
                     .unwrap_or_default();
                 let active_id = state.pool.active_slot_id();
+                let viewer_dpi = state.dpi();
+                let remote_scale = state.active_remote_scale();
                 let mut updated = false;
                 for item in batch {
                     if active_id.as_deref() != Some(item.slot_id.as_str()) {
@@ -3360,6 +3732,8 @@ mod win32 {
                         item.header.hot_x,
                         item.header.hot_y,
                         &item.png,
+                        viewer_dpi,
+                        remote_scale,
                     );
                     updated = true;
                 }
@@ -3385,6 +3759,9 @@ mod win32 {
                 LRESULT(0)
             }
             WM_SIZE | WM_DPICHANGED => {
+                if msg == WM_DPICHANGED {
+                    state.reapply_active_cursor_for_scale();
+                }
                 state.layout_children();
                 unsafe {
                     let _ = SetTimer(Some(hwnd), TIMER_RESIZE_DEBOUNCE, 420, None);
@@ -3504,6 +3881,10 @@ mod win32 {
                 }
                 let dest = state.canvas_dest_rect();
                 let (nx, ny) = dest.normalize_point(px, py);
+                state
+                    .held_input
+                    .borrow_mut()
+                    .on_pointer_move(nx as f32, ny as f32);
                 if let Some((fx, fy)) =
                     state
                         .coalescer
@@ -3532,20 +3913,30 @@ mod win32 {
                     WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
                     _ => MouseButton::Middle,
                 };
+                state.flush_pending_pointer();
+                let px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (x_norm, y_norm) = state.canvas_dest_rect().normalize_point(px, py);
                 if down {
+                    state.held_input.borrow_mut().on_button_down(
+                        button,
+                        x_norm as f32,
+                        y_norm as f32,
+                    );
                     unsafe {
                         let _ = SetFocus(Some(hwnd));
                         let _ = SetCapture(hwnd);
                     }
                 } else {
-                    unsafe {
-                        let _ = ReleaseCapture();
+                    let should_release_capture = state.held_input.borrow_mut().on_button_up(
+                        button,
+                        x_norm as f32,
+                        y_norm as f32,
+                    );
+                    if should_release_capture {
+                        state.release_capture_safe();
                     }
                 }
-                state.flush_pending_pointer();
-                let px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let (x_norm, y_norm) = state.canvas_dest_rect().normalize_point(px, py);
                 if let Some(h) = state.active_handle() {
                     h.send_control(ControlMessage::Input(InputEvent::PointerButton {
                         x_norm: x_norm as f32,
@@ -3606,10 +3997,7 @@ mod win32 {
                                 }
                             }
                             ViewerShortcut::CycleHostTab { forward } => {
-                                let sw = state.pool.cycle_slot(forward);
-                                if sw.switched {
-                                    state.activate_switched_slot(&sw.commands);
-                                }
+                                state.cycle_slot(forward);
                             }
                         }
                         return LRESULT(0);
@@ -3619,9 +4007,9 @@ mod win32 {
                 if let Some(mac_code) = vk_to_mac_keycode(vk_code, is_extended) {
                     let mods = build_vela_modifiers(shift, ctrl, alt, win);
                     if down {
-                        state.held_remote_keys.borrow_mut().insert(mac_code);
+                        state.held_input.borrow_mut().on_key_down(mac_code);
                     } else {
-                        state.held_remote_keys.borrow_mut().remove(&mac_code);
+                        state.held_input.borrow_mut().on_key_up(mac_code);
                     }
                     if let Some(h) = state.active_handle() {
                         h.send_control(ControlMessage::Input(InputEvent::Key {
@@ -3634,7 +4022,13 @@ mod win32 {
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
-                state.release_locally_held_keys();
+                state.release_held_input_to_active_slot(true);
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                if !state.releasing_capture_internally.get() {
+                    state.release_held_input_to_active_slot(false);
+                }
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -4505,5 +4899,225 @@ mod host_tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn outgoing_slot_receives_held_key_and_button_releases_and_release_capture_waits_for_zero_buttons()
+     {
+        use crate::viewer::display_planner::ViewerDisplayMode;
+        use crate::viewer::session_pool::ViewerSessionPool;
+        use std::collections::HashMap;
+
+        fn mk_host(id: &str, fp: &str) -> SavedHost {
+            SavedHost {
+                id: id.into(),
+                name: id.into(),
+                host_os: "macos".into(),
+                lan_ip: "192.168.1.20".into(),
+                tailscale_ip: String::new(),
+                port: 47890,
+                fingerprint: fp.into(),
+                p2p_endpoint_id: String::new(),
+                pairing_token: String::new(),
+                display_mode: ViewerDisplayMode::Auto,
+                preferred_refresh_hz: 60,
+                audio_enabled: true,
+                preferred_display_target: None,
+                last_connected_at: 1,
+            }
+        }
+
+        let pool = ViewerSessionPool::new();
+        let _ = pool.open_slot(mk_host("host-a", &"aa".repeat(32)));
+        let _ = pool.open_slot(mk_host("host-b", &"bb".repeat(32)));
+        let _ = pool.switch_to_slot("host-a");
+        assert_eq!(pool.active_slot_id().as_deref(), Some("host-a"));
+
+        let mut held = HeldRemoteInputState::new();
+        let mut sent: HashMap<String, Vec<InputEvent>> = HashMap::new();
+
+        // 1. Multi-button capture safety: ReleaseCapture fires ONLY when zero buttons remain held.
+        held.on_button_down(MouseButton::Left, 0.25, 0.5);
+        held.on_button_down(MouseButton::Right, 0.25, 0.5);
+        assert!(
+            !held.on_button_up(MouseButton::Left, 0.25, 0.5),
+            "must NOT release capture while Right button is still held"
+        );
+        assert!(
+            held.on_button_up(MouseButton::Right, 0.25, 0.5),
+            "must release capture once last held button goes up"
+        );
+        assert!(
+            !held.on_button_up(MouseButton::Middle, 0.25, 0.5),
+            "no spurious capture release when no capture is active"
+        );
+
+        // Helper simulating Ctrl (59) + Alt (58) + LeftMouse held on current active slot.
+        let press_chord = |h: &mut HeldRemoteInputState| {
+            h.on_key_down(59);
+            h.on_key_down(58);
+            h.on_button_down(MouseButton::Left, 0.4, 0.6);
+        };
+
+        // 2. switch_slot: releases flush exclusively to Host A before switching to Host B.
+        press_chord(&mut held);
+        let outgoing = pool.active_slot_id();
+        let had_cap =
+            flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+                sent.entry(id.to_string()).or_default().push(ev);
+            });
+        assert!(had_cap);
+        assert!(pool.switch_to_slot("host-b").switched);
+        assert_eq!(sent.get("host-a").map(Vec::len), Some(3));
+        assert!(
+            !sent.contains_key("host-b"),
+            "zero orphan releases may reach Host B on switch_slot"
+        );
+
+        // 3. cycle_slot: releases flush exclusively to Host B before cycling back to Host A.
+        sent.clear();
+        press_chord(&mut held);
+        let outgoing = pool.active_slot_id();
+        let _ = flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+            sent.entry(id.to_string()).or_default().push(ev);
+        });
+        assert!(pool.cycle_slot(true).switched);
+        assert_eq!(pool.active_slot_id().as_deref(), Some("host-a"));
+        assert_eq!(sent.get("host-b").map(Vec::len), Some(3));
+        assert!(!sent.contains_key("host-a"));
+
+        // 4. disconnect_runtime_slot: releases flush to Host A BEFORE remove_slot activates Host B.
+        sent.clear();
+        press_chord(&mut held);
+        let outgoing = pool.active_slot_id();
+        let _ = flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+            sent.entry(id.to_string()).or_default().push(ev);
+        });
+        let rem = pool.remove_slot("host-a");
+        assert_eq!(rem.next_active_slot_id.as_deref(), Some("host-b"));
+        assert_eq!(sent.get("host-a").map(Vec::len), Some(3));
+        assert!(!sent.contains_key("host-b"));
+
+        // 5. WM_KILLFOCUS & WM_CAPTURECHANGED flush both held keys and held mouse buttons.
+        for _event_kind in ["WM_KILLFOCUS", "WM_CAPTURECHANGED"] {
+            sent.clear();
+            press_chord(&mut held);
+            let outgoing = pool.active_slot_id();
+            let had_cap =
+                flush_held_input_to_outgoing_slot(&mut held, outgoing.as_deref(), |id, ev| {
+                    sent.entry(id.to_string()).or_default().push(ev);
+                });
+            assert!(had_cap);
+            let evs = sent.get("host-b").expect("releases for active slot");
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                InputEvent::PointerButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    ..
+                }
+            )));
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                InputEvent::Key {
+                    mac_keycode: 59,
+                    down: false,
+                    ..
+                }
+            )));
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                InputEvent::Key {
+                    mac_keycode: 58,
+                    down: false,
+                    ..
+                }
+            )));
+            assert!(!held.any_button_held());
+        }
+    }
+
+    #[test]
+    fn hdr_pq_color_space_plumbing_and_lock_screen_still_frame_show_canvas() {
+        use crate::viewer::display_planner::ViewerDisplayMode;
+        use crate::viewer::renderer::{is_hdr_pq_color_space, select_video_input_is_hdr_pq};
+        use crate::viewer::session_pool::ViewerSessionPool;
+
+        // 1. DisplayChanged(bt2020, pq) -> ViewerMediaQueue -> MediaWorkerState passes is_hdr_pq=true.
+        let q = ViewerMediaQueue::new();
+        let negotiated_hdr = is_hdr_pq_color_space(Some("bt2020"), Some("pq"));
+        assert!(negotiated_hdr);
+        q.send_color_space(negotiated_hdr);
+        assert_eq!(
+            q.push_video(
+                make_video_hdr(1, 1, VIDEO_FLAG_KEYFRAME),
+                Bytes::from_static(b"idr")
+            ),
+            MediaPushOutcome::Queued
+        );
+
+        let t0 = Instant::now();
+        let mut worker = MediaWorkerState::new(t0);
+        match q.recv().unwrap() {
+            ViewerMediaCmd::SetColorSpace { is_hdr_pq } => worker.on_set_color_space(is_hdr_pq),
+            other => panic!("expected SetColorSpace first, got {other:?}"),
+        }
+        assert!(worker.is_hdr_pq());
+        assert!(select_video_input_is_hdr_pq(true, worker.is_hdr_pq()));
+        assert!(matches!(q.recv(), Some(ViewerMediaCmd::VideoFrame { .. })));
+
+        // Reset clears HDR flag and first_frame_reported.
+        q.send_reset();
+        assert!(matches!(q.recv(), Some(ViewerMediaCmd::Reset)));
+        worker.on_reset(t0);
+        assert!(!worker.is_hdr_pq());
+
+        // 2. Lock-screen StillFrame-only sequence emits MediaStatsMsg so canvas_hwnd shows!
+        let pool = ViewerSessionPool::new();
+        let host = SavedHost {
+            id: "locked-win".into(),
+            name: "Locked PC".into(),
+            host_os: "windows".into(),
+            lan_ip: "192.168.1.99".into(),
+            tailscale_ip: String::new(),
+            port: 47890,
+            fingerprint: "ee".repeat(32),
+            p2p_endpoint_id: String::new(),
+            pairing_token: String::new(),
+            display_mode: ViewerDisplayMode::Auto,
+            preferred_refresh_hz: 60,
+            audio_enabled: true,
+            preferred_display_target: None,
+            last_connected_at: 1,
+        };
+        let _ = pool.open_slot(host);
+        let _ = pool.mark_slot_connected("locked-win", "192.168.1.99:47890", false);
+        assert!(
+            !should_show_viewer_canvas(pool.active_slot().as_ref()),
+            "canvas stays hidden before first video or still frame"
+        );
+
+        assert!(worker.should_accept_still(0, 1));
+        let stats = worker
+            .on_still_presented(1920, 1080, t0)
+            .expect("first StillFrame must emit WM_VIEWER_MEDIA_STATS payload");
+        assert_eq!(stats.width, 1920);
+        assert_eq!(stats.height, 1080);
+        assert_eq!(stats.codec_label, "Still");
+
+        pool.mark_slot_media_stats(
+            "locked-win",
+            stats.fps,
+            stats.width,
+            stats.height,
+            stats.codec_label,
+            stats.hw_accel,
+        );
+        let slot = pool.active_slot().unwrap();
+        assert!(slot.has_received_first_frame);
+        assert!(
+            should_show_viewer_canvas(Some(&slot)),
+            "canvas_hwnd must become SW_SHOW after lock-screen StillFrame renders"
+        );
     }
 }

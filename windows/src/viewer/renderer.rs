@@ -2,11 +2,384 @@
 //! NV12/P010 -> BGRA GPU presenter, WIC PNG/WebP StillFrame decoder (for Winlogon lock-screen),
 //! and native Win32 hardware `HCURSOR` LRU cache for Windows Desktop Viewer.
 
+use std::collections::HashMap;
+
+/// Returns `true` when negotiated `DisplayChanged` color metadata describes an HDR10 PQ stream
+/// (`bt2020` + `pq` / `smpte2084`).
+pub fn is_hdr_pq_color_space(color_primaries: Option<&str>, color_transfer: Option<&str>) -> bool {
+    let transfer_is_pq = color_transfer.is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "pq" | "smpte2084" | "st2084" | "hdr10"
+        )
+    });
+    if !transfer_is_pq {
+        return false;
+    }
+    match color_primaries.map(|p| p.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(p) if p.is_empty() => true,
+        Some(p) => matches!(p.as_str(), "bt2020" | "rec2020" | "2020"),
+    }
+}
+
+/// Returns `true` when the D3D11 `ID3D11VideoProcessor` input color space must be configured as
+/// `DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020`.
+#[inline]
+pub fn select_video_input_is_hdr_pq(is_p010: bool, negotiated_hdr_pq: bool) -> bool {
+    is_p010 && negotiated_hdr_pq
+}
+
+/// Rescaled BGRA8 cursor bitmap + hotspot ready for native `HCURSOR` creation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScaledCursorBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub bgra: Vec<u8>,
+}
+
+/// Computes target cursor pixel dimensions and hotspot scaled from remote backing scale to the
+/// local viewer monitor DPI (`scale = (viewer_dpi / 96.0) / remote_resolved_scale`).
+pub fn compute_scaled_cursor_geometry(
+    src_w: u32,
+    src_h: u32,
+    hot_x: u16,
+    hot_y: u16,
+    viewer_dpi: u32,
+    remote_resolved_scale: u8,
+) -> (u32, u32, u16, u16) {
+    let ratio = (f64::from(viewer_dpi.max(96)) / 96.0) / f64::from(remote_resolved_scale.max(1));
+    let target_w = ((f64::from(src_w.max(1)) * ratio).round() as u32).clamp(1, 128);
+    let target_h = ((f64::from(src_h.max(1)) * ratio).round() as u32).clamp(1, 128);
+    let target_hot_x =
+        ((f64::from(hot_x) * ratio).round() as u32).min(target_w.saturating_sub(1)) as u16;
+    let target_hot_y =
+        ((f64::from(hot_y) * ratio).round() as u32).min(target_h.saturating_sub(1)) as u16;
+    (target_w, target_h, target_hot_x, target_hot_y)
+}
+
+/// Rescales a BGRA8 cursor bitmap and its hotspot proportionally for `(viewer_dpi,
+/// remote_resolved_scale)` using premultiplied-alpha bilinear filtering.
+pub fn scale_cursor_bgra(
+    src_w: u32,
+    src_h: u32,
+    hot_x: u16,
+    hot_y: u16,
+    bgra: &[u8],
+    viewer_dpi: u32,
+    remote_resolved_scale: u8,
+) -> ScaledCursorBitmap {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let (tw, th, thx, thy) =
+        compute_scaled_cursor_geometry(sw, sh, hot_x, hot_y, viewer_dpi, remote_resolved_scale);
+    let expected_src = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
+    let expected_dst = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+
+    if bgra.len() < expected_src {
+        return ScaledCursorBitmap {
+            width: tw,
+            height: th,
+            hot_x: thx,
+            hot_y: thy,
+            bgra: vec![0u8; expected_dst],
+        };
+    }
+
+    if tw == sw && th == sh {
+        return ScaledCursorBitmap {
+            width: tw,
+            height: th,
+            hot_x: thx,
+            hot_y: thy,
+            bgra: bgra[..expected_src].to_vec(),
+        };
+    }
+
+    let mut out = vec![0u8; expected_dst];
+    let scale_x = f64::from(sw) / f64::from(tw);
+    let scale_y = f64::from(sh) / f64::from(th);
+
+    for dy in 0..th {
+        let sy = ((f64::from(dy) + 0.5) * scale_y - 0.5).clamp(0.0, f64::from(sh - 1));
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy1 = sy - f64::from(y0);
+        let wy0 = 1.0 - wy1;
+
+        for dx in 0..tw {
+            let sx = ((f64::from(dx) + 0.5) * scale_x - 0.5).clamp(0.0, f64::from(sw - 1));
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx1 = sx - f64::from(x0);
+            let wx0 = 1.0 - wx1;
+
+            let weights = [
+                (x0, y0, wx0 * wy0),
+                (x1, y0, wx1 * wy0),
+                (x0, y1, wx0 * wy1),
+                (x1, y1, wx1 * wy1),
+            ];
+            let mut acc_b = 0.0f64;
+            let mut acc_g = 0.0f64;
+            let mut acc_r = 0.0f64;
+            let mut acc_a = 0.0f64;
+            for (px, py, w) in weights {
+                let off = ((py * sw + px) * 4) as usize;
+                let a = f64::from(bgra[off + 3]) / 255.0;
+                let wa = w * a;
+                acc_b += f64::from(bgra[off]) * wa;
+                acc_g += f64::from(bgra[off + 1]) * wa;
+                acc_r += f64::from(bgra[off + 2]) * wa;
+                acc_a += wa;
+            }
+            let dst_off = ((dy * tw + dx) * 4) as usize;
+            if acc_a > 1e-6 {
+                out[dst_off] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_off + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_off + 2] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_off + 3] = (acc_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    ScaledCursorBitmap {
+        width: tw,
+        height: th,
+        hot_x: thx,
+        hot_y: thy,
+        bgra: out,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RetainedCursorShape {
+    src_w: u32,
+    src_h: u32,
+    hot_x: u16,
+    hot_y: u16,
+    bgra: Vec<u8>,
+}
+
+type CursorCacheKey = (u64, u32, u32);
+
+/// Platform-independent HiDPI-aware cursor LRU cache keyed by `(shape_hash, target_w, target_h)`.
+///
+/// Retains decoded raw BGRA cursor shapes so `WM_DPICHANGED` (dragging between 100% and 200%
+/// monitors) or remote scale changes immediately reapply the properly scaled cursor without
+/// waiting for the remote host to re-send PNG bytes.
+pub struct RemoteCursorCacheCore<H: Copy + PartialEq> {
+    entries: HashMap<CursorCacheKey, H>,
+    order: Vec<CursorCacheKey>,
+    raw_shapes: HashMap<u64, RetainedCursorShape>,
+    raw_order: Vec<u64>,
+    current_hash: u64,
+    current_cursor: H,
+    visible: bool,
+    fallback_arrow: H,
+}
+
+impl<H: Copy + PartialEq> RemoteCursorCacheCore<H> {
+    const MAX_ENTRIES: usize = 64;
+
+    pub fn new(fallback_arrow: H) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            raw_shapes: HashMap::new(),
+            raw_order: Vec::new(),
+            current_hash: 0,
+            current_cursor: fallback_arrow,
+            visible: true,
+            fallback_arrow,
+        }
+    }
+
+    pub fn reset(&mut self, mut destroy: impl FnMut(H)) {
+        for (_, handle) in self.entries.drain() {
+            if handle != self.fallback_arrow {
+                destroy(handle);
+            }
+        }
+        self.order.clear();
+        self.raw_shapes.clear();
+        self.raw_order.clear();
+        self.current_hash = 0;
+        self.current_cursor = self.fallback_arrow;
+        self.visible = true;
+    }
+
+    pub fn current_cursor(&self) -> Option<H> {
+        self.visible.then_some(self.current_cursor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_ops<E>(
+        &mut self,
+        shape_hash: u64,
+        visible: bool,
+        hot_x: u16,
+        hot_y: u16,
+        png: &[u8],
+        viewer_dpi: u32,
+        remote_resolved_scale: u8,
+        decode_png: impl FnOnce(&[u8]) -> Result<(u32, u32, Vec<u8>), E>,
+        mut create_cursor: impl FnMut(&ScaledCursorBitmap) -> Result<H, E>,
+        mut destroy: impl FnMut(H),
+    ) -> Option<H> {
+        self.visible = visible;
+        if !visible {
+            return None;
+        }
+        if shape_hash == 0 {
+            self.current_hash = 0;
+            self.current_cursor = self.fallback_arrow;
+            return Some(self.current_cursor);
+        }
+
+        if !png.is_empty()
+            && !self.raw_shapes.contains_key(&shape_hash)
+            && let Ok((src_w, src_h, bgra)) = decode_png(png)
+        {
+            self.insert_raw_shape(
+                shape_hash,
+                RetainedCursorShape {
+                    src_w,
+                    src_h,
+                    hot_x,
+                    hot_y,
+                    bgra,
+                },
+            );
+        }
+
+        if let Some(raw) = self.raw_shapes.get(&shape_hash).cloned() {
+            let (target_w, target_h, _, _) = compute_scaled_cursor_geometry(
+                raw.src_w,
+                raw.src_h,
+                raw.hot_x,
+                raw.hot_y,
+                viewer_dpi,
+                remote_resolved_scale,
+            );
+            let key = (shape_hash, target_w, target_h);
+            if let Some(&cached) = self.entries.get(&key) {
+                self.touch_key(key);
+                self.current_hash = shape_hash;
+                self.current_cursor = cached;
+                return Some(cached);
+            }
+            let scaled = scale_cursor_bgra(
+                raw.src_w,
+                raw.src_h,
+                raw.hot_x,
+                raw.hot_y,
+                &raw.bgra,
+                viewer_dpi,
+                remote_resolved_scale,
+            );
+            if let Ok(handle) = create_cursor(&scaled) {
+                self.insert_entry(key, handle, &mut destroy);
+                self.current_hash = shape_hash;
+                self.current_cursor = handle;
+                return Some(handle);
+            }
+        }
+
+        Some(self.current_cursor)
+    }
+
+    /// Reapplies the currently active remote cursor at a new `(viewer_dpi, remote_resolved_scale)`
+    /// (e.g. immediately on `WM_DPICHANGED` or `DisplayChanged`).
+    pub fn reapply_for_scale<E>(
+        &mut self,
+        viewer_dpi: u32,
+        remote_resolved_scale: u8,
+        mut create_cursor: impl FnMut(&ScaledCursorBitmap) -> Result<H, E>,
+        mut destroy: impl FnMut(H),
+    ) -> Option<H> {
+        if !self.visible {
+            return None;
+        }
+        if self.current_hash == 0 {
+            self.current_cursor = self.fallback_arrow;
+            return Some(self.current_cursor);
+        }
+        let Some(raw) = self.raw_shapes.get(&self.current_hash).cloned() else {
+            return Some(self.current_cursor);
+        };
+        let (target_w, target_h, _, _) = compute_scaled_cursor_geometry(
+            raw.src_w,
+            raw.src_h,
+            raw.hot_x,
+            raw.hot_y,
+            viewer_dpi,
+            remote_resolved_scale,
+        );
+        let key = (self.current_hash, target_w, target_h);
+        if let Some(&cached) = self.entries.get(&key) {
+            self.touch_key(key);
+            self.current_cursor = cached;
+            return Some(cached);
+        }
+        let scaled = scale_cursor_bgra(
+            raw.src_w,
+            raw.src_h,
+            raw.hot_x,
+            raw.hot_y,
+            &raw.bgra,
+            viewer_dpi,
+            remote_resolved_scale,
+        );
+        if let Ok(handle) = create_cursor(&scaled) {
+            self.insert_entry(key, handle, &mut destroy);
+            self.current_cursor = handle;
+            return Some(handle);
+        }
+        Some(self.current_cursor)
+    }
+
+    fn touch_key(&mut self, key: CursorCacheKey) {
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+            self.order.push(key);
+        }
+    }
+
+    fn insert_raw_shape(&mut self, hash: u64, shape: RetainedCursorShape) {
+        if self.raw_shapes.len() >= Self::MAX_ENTRIES
+            && let Some(evict) = self.raw_order.first().copied()
+        {
+            self.raw_order.remove(0);
+            self.raw_shapes.remove(&evict);
+        }
+        self.raw_shapes.insert(hash, shape);
+        self.raw_order.push(hash);
+    }
+
+    fn insert_entry(&mut self, key: CursorCacheKey, handle: H, destroy: &mut impl FnMut(H)) {
+        if self.entries.len() >= Self::MAX_ENTRIES
+            && let Some(evict) = self.order.first().copied()
+        {
+            self.order.remove(0);
+            if let Some(old) = self.entries.remove(&evict)
+                && old != self.fallback_arrow
+            {
+                destroy(old);
+            }
+        }
+        self.entries.insert(key, handle);
+        self.order.push(key);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win32 {
+    use super::{RemoteCursorCacheCore, ScaledCursorBitmap, select_video_input_is_hdr_pq};
     use crate::viewer::input_map::VideoDestRect;
     use anyhow::{Context, Result, anyhow};
-    use std::collections::HashMap;
     use std::mem::ManuallyDrop;
     use windows::Win32::Foundation::{COLORREF, HWND, RECT};
     use windows::Win32::Graphics::Direct3D::{
@@ -428,7 +801,7 @@ pub(crate) mod win32 {
                     .VideoProcessorSetOutputBackgroundColor(&vp.processor, false, &black);
 
                 if let Ok(vc1) = vp.video_ctx.cast::<ID3D11VideoContext1>() {
-                    let in_cs = if is_p010 && is_hdr_pq {
+                    let in_cs = if select_video_input_is_hdr_pq(is_p010, is_hdr_pq) {
                         DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
                     } else {
                         DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
@@ -703,51 +1076,31 @@ pub(crate) mod win32 {
         }
     }
 
-    /// 64-entry LRU cache of native Win32 hardware `HCURSOR` handles built from remote
-    /// `CursorUpdate` PNG bitmaps + hotspot coordinates.
+    /// 64-entry HiDPI-aware LRU cache of native Win32 hardware `HCURSOR` handles built from remote
+    /// `CursorUpdate` PNG bitmaps + hotspot coordinates, keyed by `(shape_hash, target_w, target_h)`.
     pub struct RemoteCursorCache {
-        entries: HashMap<u64, HCURSOR>,
-        order: Vec<u64>,
-        current_hash: u64,
-        current_cursor: HCURSOR,
-        visible: bool,
-        fallback_arrow: HCURSOR,
+        core: RemoteCursorCacheCore<HCURSOR>,
     }
 
     impl RemoteCursorCache {
-        const MAX_ENTRIES: usize = 64;
-
         pub fn new() -> Self {
             let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
             Self {
-                entries: HashMap::new(),
-                order: Vec::new(),
-                current_hash: 0,
-                current_cursor: arrow,
-                visible: true,
-                fallback_arrow: arrow,
+                core: RemoteCursorCacheCore::new(arrow),
             }
         }
 
         pub fn reset(&mut self) {
-            for (_, hcur) in self.entries.drain() {
-                if !hcur.is_invalid() && hcur != self.fallback_arrow {
-                    unsafe {
-                        let _ = DestroyIcon(HICON(hcur.0));
-                    }
-                }
-            }
-            self.order.clear();
-            self.current_hash = 0;
-            self.current_cursor = self.fallback_arrow;
-            self.visible = true;
+            self.core.reset(destroy_hcursor);
         }
 
         pub fn current_cursor(&self) -> Option<HCURSOR> {
-            self.visible.then_some(self.current_cursor)
+            self.core.current_cursor()
         }
 
-        /// Applies a decoded remote cursor shape (PNG bytes + hotspot) and returns the active cursor.
+        /// Applies a decoded remote cursor shape (PNG bytes + hotspot) scaled for
+        /// `(viewer_dpi, remote_resolved_scale)` and returns the active `HCURSOR`.
+        #[allow(clippy::too_many_arguments)]
         pub fn apply(
             &mut self,
             shape_hash: u64,
@@ -755,49 +1108,36 @@ pub(crate) mod win32 {
             hot_x: u16,
             hot_y: u16,
             png: &[u8],
+            viewer_dpi: u32,
+            remote_resolved_scale: u8,
         ) -> Option<HCURSOR> {
-            self.visible = visible;
-            if !visible {
-                return None;
-            }
-            if shape_hash == 0 {
-                self.current_hash = 0;
-                self.current_cursor = self.fallback_arrow;
-                return Some(self.current_cursor);
-            }
-            if let Some(&cached) = self.entries.get(&shape_hash) {
-                self.current_hash = shape_hash;
-                self.current_cursor = cached;
-                return Some(cached);
-            }
-            if !png.is_empty()
-                && let Ok((w, h, bgra)) = decode_image_to_bgra(png)
-                && let Ok(hcur) = create_hcursor_from_bgra(w, h, hot_x, hot_y, &bgra)
-            {
-                self.insert(shape_hash, hcur);
-                self.current_hash = shape_hash;
-                self.current_cursor = hcur;
-                return Some(hcur);
-            }
-            Some(self.current_cursor)
+            self.core.apply_with_ops(
+                shape_hash,
+                visible,
+                hot_x,
+                hot_y,
+                png,
+                viewer_dpi,
+                remote_resolved_scale,
+                decode_image_to_bgra,
+                create_hcursor_from_scaled,
+                destroy_hcursor,
+            )
         }
 
-        fn insert(&mut self, hash: u64, hcur: HCURSOR) {
-            if self.entries.len() >= Self::MAX_ENTRIES
-                && let Some(evict) = self.order.first().copied()
-            {
-                self.order.remove(0);
-                if let Some(old) = self.entries.remove(&evict)
-                    && !old.is_invalid()
-                    && old != self.fallback_arrow
-                {
-                    unsafe {
-                        let _ = DestroyIcon(HICON(old.0));
-                    }
-                }
-            }
-            self.entries.insert(hash, hcur);
-            self.order.push(hash);
+        /// Immediately rescales and reapplies the current cursor when `WM_DPICHANGED` or remote
+        /// display scale changes.
+        pub fn reapply_for_scale(
+            &mut self,
+            viewer_dpi: u32,
+            remote_resolved_scale: u8,
+        ) -> Option<HCURSOR> {
+            self.core.reapply_for_scale(
+                viewer_dpi,
+                remote_resolved_scale,
+                create_hcursor_from_scaled,
+                destroy_hcursor,
+            )
         }
     }
 
@@ -805,6 +1145,24 @@ pub(crate) mod win32 {
         fn drop(&mut self) {
             self.reset();
         }
+    }
+
+    fn destroy_hcursor(hcur: HCURSOR) {
+        if !hcur.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(HICON(hcur.0));
+            }
+        }
+    }
+
+    fn create_hcursor_from_scaled(scaled: &ScaledCursorBitmap) -> Result<HCURSOR> {
+        create_hcursor_from_bgra(
+            scaled.width,
+            scaled.height,
+            scaled.hot_x,
+            scaled.hot_y,
+            &scaled.bgra,
+        )
     }
 
     fn create_hcursor_from_bgra(
@@ -869,5 +1227,102 @@ pub(crate) mod win32 {
         let _ = COLORREF(0);
         let hicon = icon_res.context("CreateIconIndirect failed")?;
         Ok(HCURSOR(hicon.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_pq_color_space_classifier_handles_bt2020_pq_and_sdr() {
+        assert!(is_hdr_pq_color_space(Some("bt2020"), Some("pq")));
+        assert!(is_hdr_pq_color_space(Some("BT2020"), Some("SMPTE2084")));
+        assert!(is_hdr_pq_color_space(None, Some("pq")));
+        assert!(!is_hdr_pq_color_space(Some("bt709"), Some("srgb")));
+        assert!(!is_hdr_pq_color_space(Some("display_p3"), Some("srgb")));
+        assert!(!is_hdr_pq_color_space(Some("bt2020"), Some("hlg")));
+        assert!(!is_hdr_pq_color_space(None, None));
+
+        assert!(select_video_input_is_hdr_pq(true, true));
+        assert!(!select_video_input_is_hdr_pq(false, true));
+        assert!(!select_video_input_is_hdr_pq(true, false));
+    }
+
+    #[test]
+    fn remote_cursor_cache_rescales_64x64_2x_to_32x32_at_96_dpi_and_reapplies_on_dpi_change() {
+        // 64x64 @2x cursor with opaque white interior and hotspot (10, 12).
+        let mut src_bgra = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                src_bgra[off] = 255;
+                src_bgra[off + 1] = 255;
+                src_bgra[off + 2] = 255;
+                src_bgra[off + 3] = 255;
+            }
+        }
+
+        let mut cache = RemoteCursorCacheCore::<u32>::new(0);
+        let mut created: Vec<(u32, u32, u16, u16)> = Vec::new();
+        let mut destroyed: Vec<u32> = Vec::new();
+        let mut next_handle = 1u32;
+
+        let handle_96 = cache.apply_with_ops::<()>(
+            0xABCD,
+            true,
+            10,
+            12,
+            b"fake-png",
+            96,
+            2,
+            |_| Ok((64, 64, src_bgra.clone())),
+            |scaled| {
+                assert_eq!(scaled.width, 32);
+                assert_eq!(scaled.height, 32);
+                assert_eq!(scaled.hot_x, 5);
+                assert_eq!(scaled.hot_y, 6);
+                assert_eq!(scaled.bgra.len(), 32 * 32 * 4);
+                assert_eq!(scaled.bgra[0..4], [255, 255, 255, 255]);
+                created.push((scaled.width, scaled.height, scaled.hot_x, scaled.hot_y));
+                let h = next_handle;
+                next_handle += 1;
+                Ok(h)
+            },
+            |h| destroyed.push(h),
+        );
+        assert_eq!(handle_96, Some(1));
+        assert_eq!(created, vec![(32, 32, 5, 6)]);
+
+        // Drag window to a 200% (192 DPI) monitor -> WM_DPICHANGED immediately reapplies 64x64!
+        let handle_192 = cache.reapply_for_scale::<()>(
+            192,
+            2,
+            |scaled| {
+                created.push((scaled.width, scaled.height, scaled.hot_x, scaled.hot_y));
+                let h = next_handle;
+                next_handle += 1;
+                Ok(h)
+            },
+            |h| destroyed.push(h),
+        );
+        assert_eq!(handle_192, Some(2));
+        assert_eq!(created, vec![(32, 32, 5, 6), (64, 64, 10, 12)]);
+
+        // Drag back to 100% (96 DPI) monitor -> cache hit on (0xABCD, 32, 32), zero recreations!
+        let handle_96_cached = cache.reapply_for_scale::<()>(
+            96,
+            2,
+            |_| panic!("expected (shape_hash, 32, 32) cache hit"),
+            |h| destroyed.push(h),
+        );
+        assert_eq!(handle_96_cached, Some(1));
+        assert_eq!(cache.current_cursor(), Some(1));
+
+        // Reset destroys both created handles (never the fallback 0).
+        cache.reset(|h| destroyed.push(h));
+        destroyed.sort_unstable();
+        assert_eq!(destroyed, vec![1, 2]);
+        assert_eq!(cache.current_cursor(), Some(0));
     }
 }

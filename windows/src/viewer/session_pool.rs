@@ -57,6 +57,7 @@ pub struct ViewerHostSlotState {
     pub focus_notice_text: Option<String>,
     pub pending_focus_notice_point: (f64, f64),
     pub remote_screen_locked: bool,
+    pub color_is_hdr_pq: bool,
 }
 
 impl ViewerHostSlotState {
@@ -97,7 +98,60 @@ impl ViewerHostSlotState {
             focus_notice_text: None,
             pending_focus_notice_point: (0.5, 0.5),
             remote_screen_locked: false,
+            color_is_hdr_pq: false,
         }
+    }
+
+    pub fn should_apply_display_target(&self, planned: ViewerDisplayTarget, force: bool) -> bool {
+        if !self.is_connected {
+            return false;
+        }
+        if self.supports_display_target_and_pause && self.active_display_id != "virtual" {
+            return false;
+        }
+        force || self.last_requested_target != Some(planned)
+    }
+
+    fn reset_for_reconnect(&mut self, updated_host: Option<SavedHost>, status_text: &str) {
+        if let Some(host) = updated_host {
+            self.saved_host = host;
+            self.host_name = self.saved_host.name.clone();
+            self.host_os = self.saved_host.host_os.clone();
+        }
+        self.audio_enabled = self.saved_host.audio_enabled;
+        self.display_mode = self.saved_host.display_mode;
+        self.preferred_refresh_hz = self.saved_host.preferred_refresh_hz;
+
+        self.is_connecting = true;
+        self.is_connected = false;
+        self.is_disconnected = false;
+        self.is_standby = false;
+        self.has_received_first_frame = false;
+        self.disconnect_kind = None;
+        self.disconnect_reason.clear();
+        self.status_text = status_text.to_string();
+
+        self.supports_display_target_and_pause = false;
+        self.displays.clear();
+        self.active_display_id = self.saved_host.resolved_display_target().to_string();
+        self.virtual_supported = false;
+        self.did_apply_initial_display_target = false;
+
+        self.host_audio_supported = false;
+        self.remote_resolution_text.clear();
+        self.remote_video_size = (0, 0);
+        self.live_fps = 0;
+        self.live_rtt_ms = None;
+        self.remote_bitrate_kbps = 0;
+        self.remote_resolved_scale = 1;
+        self.did_auto_correct_dpi = false;
+        self.is_likely_wan_route = false;
+        self.last_applied_refresh_hz = 0;
+        self.last_requested_target = None;
+        self.focus_notice_text = None;
+        self.pending_focus_notice_point = (0.5, 0.5);
+        self.remote_screen_locked = false;
+        self.color_is_hdr_pq = false;
     }
 }
 
@@ -291,6 +345,8 @@ impl ViewerSessionPool {
         entry.has_received_first_frame = false;
         entry.live_fps = 0;
         entry.live_rtt_ms = None;
+        entry.focus_notice_text = None;
+        entry.remote_screen_locked = false;
         entry.disconnect_kind = Some(kind);
         entry.status_text = match kind {
             DisconnectKind::PairingRejected => {
@@ -308,18 +364,7 @@ impl ViewerSessionPool {
     pub fn mark_slot_reconnecting(&self, slot_id: &str) -> Option<SavedHost> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.slots.get_mut(slot_id)?;
-        entry.is_connecting = true;
-        entry.is_connected = false;
-        entry.is_disconnected = false;
-        entry.is_standby = false;
-        entry.has_received_first_frame = false;
-        entry.live_fps = 0;
-        entry.live_rtt_ms = None;
-        entry.disconnect_kind = None;
-        entry.disconnect_reason.clear();
-        entry.did_apply_initial_display_target = false;
-        entry.did_auto_correct_dpi = false;
-        entry.status_text = "正在重新连接并验证配对权限…".to_string();
+        entry.reset_for_reconnect(None, "正在重新连接并验证配对权限…");
         Some(entry.saved_host.clone())
     }
 
@@ -329,20 +374,7 @@ impl ViewerSessionPool {
             let was_disconnected = g.slots.get(&existing_id).is_some_and(|s| s.is_disconnected);
             let sw = switch_to_slot_locked(&mut g, &existing_id);
             if was_disconnected && let Some(entry) = g.slots.get_mut(&existing_id) {
-                entry.saved_host = host;
-                entry.host_name = entry.saved_host.name.clone();
-                entry.is_connecting = true;
-                entry.is_connected = false;
-                entry.is_disconnected = false;
-                entry.is_standby = false;
-                entry.has_received_first_frame = false;
-                entry.live_fps = 0;
-                entry.live_rtt_ms = None;
-                entry.disconnect_kind = None;
-                entry.disconnect_reason.clear();
-                entry.did_apply_initial_display_target = false;
-                entry.did_auto_correct_dpi = false;
-                entry.status_text = "正在建立连接并验证配对权限…".to_string();
+                entry.reset_for_reconnect(Some(host), "正在建立连接并验证配对权限…");
                 return OpenSlotResult {
                     slot_id: existing_id,
                     did_switch_existing: false,
@@ -479,6 +511,7 @@ impl ViewerSessionPool {
             let desired = entry.saved_host.resolved_display_target().to_string();
             let available = entry.displays.iter().any(|d| d.id == desired);
             if desired != active_display_id && available {
+                entry.active_display_id = desired.clone();
                 cmds.push(ViewerSlotCommand {
                     slot_id: slot_id.to_string(),
                     kind: ViewerSlotCommandKind::DisplayTarget(desired),
@@ -883,5 +916,183 @@ mod tests {
             vec!["draft-temp-uuid".to_string()]
         );
         assert!(pool.find_slot_ids_matching("unrelated-id").is_empty());
+    }
+
+    #[test]
+    fn reconnect_and_reopen_reset_stale_state_refresh_prefs_and_update_active_display_id() {
+        let pool = ViewerSessionPool::new();
+        let fp = "dd".repeat(32);
+        let h1 = sample_host("win-r", &fp);
+        let open = pool.open_slot(h1);
+        assert_eq!(open.slot_id, "win-r");
+        pool.mark_slot_connected("win-r", "192.168.1.50:47890", true);
+
+        // 1. Auto-switch from "virtual" to "primary" optimistically updates active_display_id.
+        let cmds = pool.handle_host_displays_update(
+            "win-r",
+            vec![
+                HostDisplayInfo {
+                    id: "virtual".into(),
+                    name: "Virtual".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale: 1,
+                    is_primary: false,
+                    is_virtual: true,
+                },
+                HostDisplayInfo {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    width: 2560,
+                    height: 1440,
+                    scale: 1,
+                    is_primary: true,
+                    is_virtual: false,
+                },
+            ],
+            "virtual".into(),
+            true,
+        );
+        assert_eq!(
+            cmds,
+            vec![ViewerSlotCommand {
+                slot_id: "win-r".into(),
+                kind: ViewerSlotCommandKind::DisplayTarget("primary".into()),
+            }]
+        );
+        assert_eq!(
+            pool.slot("win-r").unwrap().active_display_id,
+            "primary",
+            "handle_host_displays_update must optimistically update active_display_id"
+        );
+
+        // Pollute runtime slot state before disconnect.
+        pool.update_slot("win-r", |s| {
+            s.remote_screen_locked = true;
+            s.focus_notice_text = Some("Local HID active".into());
+            s.pending_focus_notice_point = (0.2, 0.8);
+            s.host_audio_supported = true;
+            s.remote_resolution_text = "3840x2160 · HEVC HW".into();
+            s.remote_video_size = (3840, 2160);
+            s.remote_bitrate_kbps = 24_000;
+            s.remote_resolved_scale = 2;
+            s.last_applied_refresh_hz = 120;
+            s.color_is_hdr_pq = true;
+            // Simulate saved_host prefs diverging from runtime fields before reconnect.
+            s.saved_host.audio_enabled = false;
+            s.saved_host.display_mode = ViewerDisplayMode::Hd1080p;
+            s.saved_host.preferred_refresh_hz = 60;
+        });
+
+        pool.mark_slot_disconnected("win-r", DisconnectKind::NetworkLost, "timeout".into());
+        let after_disc = pool.slot("win-r").unwrap();
+        assert!(!after_disc.remote_screen_locked);
+        assert!(after_disc.focus_notice_text.is_none());
+
+        // 2. mark_slot_reconnecting resets all stale fields & refreshes SavedHost prefs.
+        pool.update_slot("win-r", |s| {
+            s.remote_screen_locked = true;
+            s.focus_notice_text = Some("stale".into());
+        });
+        assert!(pool.mark_slot_reconnecting("win-r").is_some());
+        let reconnecting = pool.slot("win-r").unwrap();
+        assert!(reconnecting.is_connecting);
+        assert!(!reconnecting.is_connected);
+        assert!(!reconnecting.is_disconnected);
+        assert!(!reconnecting.remote_screen_locked);
+        assert!(reconnecting.focus_notice_text.is_none());
+        assert_eq!(reconnecting.pending_focus_notice_point, (0.5, 0.5));
+        assert!(!reconnecting.supports_display_target_and_pause);
+        assert!(reconnecting.displays.is_empty());
+        assert!(!reconnecting.virtual_supported);
+        assert!(!reconnecting.host_audio_supported);
+        assert!(!reconnecting.did_apply_initial_display_target);
+        assert!(!reconnecting.did_auto_correct_dpi);
+        assert!(!reconnecting.color_is_hdr_pq);
+        assert_eq!(reconnecting.remote_video_size, (0, 0));
+        assert!(reconnecting.remote_resolution_text.is_empty());
+        assert_eq!(reconnecting.remote_resolved_scale, 1);
+        assert_eq!(reconnecting.active_display_id, "primary");
+        assert!(!reconnecting.audio_enabled);
+        assert_eq!(reconnecting.display_mode, ViewerDisplayMode::Hd1080p);
+        assert_eq!(reconnecting.preferred_refresh_hz, 60);
+
+        // 3. open_slot on a disconnected slot resets stale state & adopts updated SavedHost prefs.
+        pool.update_slot("win-r", |s| {
+            s.supports_display_target_and_pause = true;
+            s.host_audio_supported = true;
+            s.remote_screen_locked = true;
+            s.focus_notice_text = Some("stale2".into());
+            s.color_is_hdr_pq = true;
+            s.displays.push(HostDisplayInfo {
+                id: "virtual".into(),
+                name: "V".into(),
+                width: 1280,
+                height: 720,
+                scale: 1,
+                is_primary: false,
+                is_virtual: true,
+            });
+        });
+        pool.mark_slot_disconnected("win-r", DisconnectKind::RemoteClosed, "closed".into());
+
+        let mut updated = sample_host("win-r", &fp);
+        updated.name = "Renamed Studio".into();
+        updated.host_os = "macos".into();
+        updated.audio_enabled = true;
+        updated.display_mode = ViewerDisplayMode::Retina2x;
+        updated.preferred_refresh_hz = 120;
+        updated.preferred_display_target = Some("virtual".into());
+
+        let reopened = pool.open_slot(updated);
+        assert!(reopened.did_reopen_disconnected);
+        let slot = pool.slot("win-r").unwrap();
+        assert_eq!(slot.host_name, "Renamed Studio");
+        assert_eq!(slot.host_os, "macos");
+        assert!(slot.audio_enabled);
+        assert_eq!(slot.display_mode, ViewerDisplayMode::Retina2x);
+        assert_eq!(slot.preferred_refresh_hz, 120);
+        assert_eq!(slot.active_display_id, "virtual");
+        assert!(!slot.remote_screen_locked);
+        assert!(slot.focus_notice_text.is_none());
+        assert!(!slot.supports_display_target_and_pause);
+        assert!(slot.displays.is_empty());
+        assert!(!slot.host_audio_supported);
+        assert!(!slot.color_is_hdr_pq);
+
+        // 4. Standby virtual display resized while inactive triggers adaptive resize on switch back.
+        let mut standby_host = sample_host("mac-standby", &"ee".repeat(32));
+        standby_host.preferred_display_target = Some("virtual".into());
+        let _ = pool.open_slot(standby_host);
+        let _ = pool.mark_slot_connected("mac-standby", "192.168.1.51:47890", false);
+        let old_target = ViewerDisplayTarget {
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            orientation: vela_protocol::Orientation::Landscape,
+        };
+        let resized_target = ViewerDisplayTarget {
+            width: 2560,
+            height: 1440,
+            scale: 2,
+            orientation: vela_protocol::Orientation::Landscape,
+        };
+        pool.update_slot("mac-standby", |s| {
+            s.supports_display_target_and_pause = true;
+            s.active_display_id = "virtual".into();
+            s.last_requested_target = Some(old_target);
+        });
+        assert!(pool.switch_to_slot("win-r").switched);
+        // Switch back to standby host after viewer window resized/went fullscreen.
+        assert!(pool.switch_to_slot("mac-standby").switched);
+        let active = pool.active_slot().unwrap();
+        assert!(
+            !active.should_apply_display_target(old_target, false),
+            "unchanged target should not re-send SetOrientation"
+        );
+        assert!(
+            active.should_apply_display_target(resized_target, false),
+            "resized window while on standby must trigger adaptive resize on activate_switched_slot"
+        );
     }
 }

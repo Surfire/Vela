@@ -87,6 +87,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
     let last_rtt_us = Arc::new(AtomicU64::new(0));
     let min_rtt_us = Arc::new(AtomicU64::new(u64::MAX));
     let pong_count = Arc::new(AtomicU32::new(0));
+    let probe_is_hdr_pq = Arc::new(AtomicBool::new(false));
 
     let connected_c = Arc::clone(&connected);
     let disc_c = Arc::clone(&disconnected_err);
@@ -99,6 +100,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
     let rtt_last_c = Arc::clone(&last_rtt_us);
     let rtt_min_c = Arc::clone(&min_rtt_us);
     let pongs_c = Arc::clone(&pong_count);
+    let probe_hdr_c = Arc::clone(&probe_is_hdr_pq);
     let requested_display = opts.display_target.clone();
     let want_audio = opts.enable_audio;
 
@@ -192,9 +194,18 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
                     width,
                     height,
                     scale,
+                    color_primaries,
+                    color_transfer,
                     ..
                 } => {
-                    println!("probe_viewer: display_changed {width}x{height}@{scale}x");
+                    let is_hdr_pq = crate::viewer::renderer::is_hdr_pq_color_space(
+                        color_primaries.as_deref(),
+                        color_transfer.as_deref(),
+                    );
+                    probe_hdr_c.store(is_hdr_pq, Ordering::Relaxed);
+                    println!(
+                        "probe_viewer: display_changed {width}x{height}@{scale}x hdr_pq={is_hdr_pq}"
+                    );
                 }
                 ControlMessage::Pong { ts_us, rtt_us, .. } => {
                     let now_us = SystemTime::now()
@@ -253,6 +264,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
     let decode_thread = {
         let handle_kf = handle.clone();
         let stop_v = Arc::clone(&probe_stop);
+        let hdr_v = Arc::clone(&probe_is_hdr_pq);
         std::thread::spawn(move || -> (u32, u32, u64, bool, u32, u32) {
             use crate::viewer::renderer::win32::D3d11ViewerRenderer;
             use crate::viewer::video_decoder::win32::{DecodeOutcome, MfVideoDecoder};
@@ -288,6 +300,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
                         any_hw |= frame.is_hw_gpu;
                         last_w = frame.width;
                         last_h = frame.height;
+                        let is_hdr_pq = hdr_v.load(Ordering::Relaxed);
                         if let Some(ref mut r) = renderer
                             && r.present_video_texture(
                                 &frame.texture,
@@ -295,7 +308,7 @@ pub fn run_probe_viewer(opts: ViewerProbeOptions) -> anyhow::Result<()> {
                                 frame.width,
                                 frame.height,
                                 frame.is_p010,
-                                false,
+                                is_hdr_pq,
                             )
                             .is_ok()
                         {
