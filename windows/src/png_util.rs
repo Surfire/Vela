@@ -600,31 +600,55 @@ mod tests {
         assert_eq!(fmt_bad, ThumbnailImageFormat::PngFallback);
         assert_eq!(&encoded_bad[..8], &PNG_SIGNATURE);
 
-        // On Windows, verify real WIC JPEG encoder produces valid compact JPEG << lossless PNG!
+        // On Windows, verify real WIC JPEG encoder honors ImageQuality and produces compact
+        // output << lossless PNG on a realistic continuous-tone + textured desktop image
+        // (note: modulo-wrapping linear gradients have constant PNG Sub-filter deltas and
+        // 255-amplitude sawtooth cliffs, which artificially invert PNG vs JPEG size).
         #[cfg(windows)]
         {
             let (w, h) = (384u32, 240u32);
-            let mut grad = vec![0u8; (w * h * 4) as usize];
+            let mut photo = vec![0u8; (w * h * 4) as usize];
+            let mut rng: u32 = 0x5EED_CAFE;
             for y in 0..h {
+                let fy = (y as f32) / (h as f32);
                 for x in 0..w {
+                    let fx = (x as f32) / (w as f32);
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let jitter = ((rng >> 24) as i32 % 17) - 8; // +-8 photographic grain
+                    let b = (128.0 + 70.0 * (fx * 3.1 + fy * 1.7).sin() + jitter as f32)
+                        .clamp(0.0, 255.0) as u8;
+                    let g = (120.0 + 65.0 * (fx * 2.3 - fy * 2.9).cos() + jitter as f32)
+                        .clamp(0.0, 255.0) as u8;
+                    let r = (135.0 + 60.0 * ((fx + fy) * 2.5).sin() - jitter as f32)
+                        .clamp(0.0, 255.0) as u8;
                     let i = ((y * w + x) * 4) as usize;
-                    grad[i] = ((x * 7 + y * 3) & 0xFF) as u8;
-                    grad[i + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
-                    grad[i + 2] = ((x * 13 + y * 2) & 0xFF) as u8;
-                    grad[i + 3] = 255;
+                    photo[i] = b;
+                    photo[i + 1] = g;
+                    photo[i + 2] = r;
+                    photo[i + 3] = 255;
                 }
             }
-            let png = encode_bgra_to_png(&grad, w, h, (w * 4) as usize, true).unwrap();
+            let png = encode_bgra_to_png(&photo, w, h, (w * 4) as usize, true).unwrap();
             let (jpg, fmt) = encode_bgra_thumbnail(
-                &grad,
+                &photo,
                 w,
                 h,
                 (w * 4) as usize,
                 DISPLAY_THUMBNAIL_JPEG_QUALITY,
             )
             .unwrap();
+            let (jpg_low, fmt_low) =
+                encode_bgra_thumbnail(&photo, w, h, (w * 4) as usize, 0.45).unwrap();
             assert_eq!(fmt, ThumbnailImageFormat::Jpeg);
+            assert_eq!(fmt_low, ThumbnailImageFormat::Jpeg);
             assert!(is_valid_jpeg_bytes(&jpg));
+            assert!(is_valid_jpeg_bytes(&jpg_low));
+            assert!(
+                jpg_low.len() < jpg.len(),
+                "WIC ImageQuality should shrink Q45 ({} B) below Q82 ({} B)",
+                jpg_low.len(),
+                jpg.len()
+            );
             assert!(
                 jpg.len() * 3 < png.len(),
                 "WIC JPEG ({} B) should be much smaller than lossless PNG ({} B)",
