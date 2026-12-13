@@ -311,6 +311,12 @@ pub trait HostPlatform: Send + Sync + 'static {
         false
     }
     fn restore_virtual_display(&self) {}
+    /// Restores virtual display mode/DPI without detaching it from Windows display topology.
+    /// Used during mid-session display target switches (`virtual -> primary`) and immediate
+    /// reconnect handovers so Windows does not violently tear down and re-create the VDD mid-session.
+    fn restore_virtual_display_without_detach(&self) {
+        self.restore_virtual_display();
+    }
 
     // --- T1-B Desktop Interaction Parity ---
     fn query_foreground_app(&self) -> Option<ActiveAppInfo> {
@@ -1082,23 +1088,68 @@ impl Drop for ActiveSessionGuard {
 }
 
 /// Runs the QUIC accept loop for `server` with a shared `SessionControlHandle` so desktop UI /
-/// tray actions can cleanly disconnect an active session.
+/// tray actions can cleanly disconnect an active session and a newly authenticated reconnect
+/// immediately supersedes a stale half-open session instead of waiting 20s for QUIC idle timeout.
 pub async fn run_server_loop_with_control(
     server: Arc<VelaServer>,
     platform: Arc<dyn HostPlatform>,
     status_tx: watch::Sender<SessionStatusSnapshot>,
     control: SessionControlHandle,
 ) {
-    while let Some(session) = server.accept().await {
+    let mut pending_next: Option<VelaSession> = None;
+    let mut came_from_supersede = false;
+    loop {
+        let (session, from_supersede) = match pending_next.take() {
+            Some(s) => {
+                let prev = came_from_supersede;
+                came_from_supersede = false;
+                (s, prev)
+            }
+            None => match server.accept().await {
+                Some(s) => (s, false),
+                None => break,
+            },
+        };
         let session = Arc::new(session);
         control.set_active(Some(Arc::clone(&session)));
         let _active_guard = ActiveSessionGuard {
             control: control.clone(),
             status_tx: status_tx.clone(),
         };
-        let platform_clone = Arc::clone(&platform);
-        let status_clone = status_tx.clone();
-        if let Err(err) = handle_session(session, platform_clone, status_clone).await {
+        let superseded = Arc::new(AtomicBool::new(false));
+        let mut sess_fut = Box::pin(handle_session_with_options(
+            Arc::clone(&session),
+            Arc::clone(&platform),
+            status_tx.clone(),
+            WARM_PAUSE_GRACE_DURATION,
+            Arc::clone(&superseded),
+            from_supersede,
+        ));
+        let res = loop {
+            tokio::select! {
+                biased;
+                done = &mut sess_fut => break done,
+                next = server.accept(), if pending_next.is_none() => {
+                    match next {
+                        Some(new_sess) => {
+                            info!(
+                                "New verified client '{}' arrived while session '{}' was active; superseding stale session immediately",
+                                new_sess.remote_label(),
+                                session.remote_label()
+                            );
+                            superseded.store(true, Ordering::SeqCst);
+                            session.close();
+                            pending_next = Some(new_sess);
+                            came_from_supersede = true;
+                        }
+                        None => {
+                            break sess_fut.await;
+                        }
+                    }
+                }
+            }
+        };
+        if let Err(err) = res {
             warn!("Vela session ended: {err}");
         }
     }
@@ -1118,6 +1169,25 @@ async fn handle_session_with_grace(
     platform: Arc<dyn HostPlatform>,
     status_tx: watch::Sender<SessionStatusSnapshot>,
     warm_pause_grace: Duration,
+) -> Result<()> {
+    handle_session_with_options(
+        session,
+        platform,
+        status_tx,
+        warm_pause_grace,
+        Arc::new(AtomicBool::new(false)),
+        false,
+    )
+    .await
+}
+
+async fn handle_session_with_options(
+    session: Arc<VelaSession>,
+    platform: Arc<dyn HostPlatform>,
+    status_tx: watch::Sender<SessionStatusSnapshot>,
+    warm_pause_grace: Duration,
+    superseded_by_next: Arc<AtomicBool>,
+    came_from_supersede: bool,
 ) -> Result<()> {
     let remote_ip = session.remote_address().ip();
     let remote_addr = session.remote_label();
@@ -1552,6 +1622,16 @@ async fn handle_session_with_grace(
 
                     let (enc_w, enc_h, resolved_scale, resolved_orientation, resolved_dev) =
                         if wants_physical {
+                            // If this session immediately superseded a previous virtual session
+                            // whose VDD was kept attached for fast handover, release/detach it now
+                            // because this client explicitly targets a physical monitor.
+                            if came_from_supersede {
+                                let plat_rel = Arc::clone(&platform);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    plat_rel.restore_virtual_display();
+                                })
+                                .await;
+                            }
                             // Open directly on the saved/configured physical display WITHOUT
                             // creating or flashing a virtual display.
                             let plat_enum = Arc::clone(&platform);
@@ -2637,6 +2717,7 @@ async fn handle_session_with_grace(
                                 );
                             }
                         }
+                        let was_virtual_before = active_target_is_virtual;
                         current_enc_width = enc_w;
                         current_enc_height = enc_h;
                         current_enc_scale = resolved_scale;
@@ -2652,6 +2733,14 @@ async fn handle_session_with_grace(
                             active_device_name.clone(),
                             is_actually_virtual,
                         );
+                        if is_actually_virtual != was_virtual_before {
+                            active_display_id = if is_actually_virtual {
+                                "virtual".to_string()
+                            } else {
+                                let monitors = platform.enumerate_displays();
+                                display_id_for_device(&monitors, active_device_name.as_deref())
+                            };
+                        }
 
                         let effective_color = effective_video_color_mode(
                             current_color_mode,
@@ -2676,6 +2765,21 @@ async fn handle_session_with_grace(
                                 color_transfer,
                             })
                             .await?;
+                        if is_actually_virtual != was_virtual_before {
+                            let displays_msg = build_session_displays_update(
+                                &platform,
+                                &active_display_id,
+                                active_target_is_virtual,
+                                current_req_width,
+                                current_req_height,
+                                current_req_scale,
+                                current_req_orientation,
+                                current_enc_width,
+                                current_enc_height,
+                                current_enc_scale,
+                            );
+                            session.send_control(&displays_msg).await?;
+                        }
 
                         if !is_locked_flag.load(Ordering::Relaxed) {
                             platform.inject_input(&InputEvent::PointerMove {
@@ -2752,9 +2856,10 @@ async fn handle_session_with_grace(
                                 let plat_teardown = Arc::clone(&platform);
                                 let _ = tokio::task::spawn_blocking(move || {
                                     // Evacuate stranded windows off the virtual display asynchronously
-                                    // while VDD bounds are still active, then restore/detach VDD
-                                    // topology strictly BEFORE returning pulled windows so a hung
-                                    // external process can never stall display restore.
+                                    // while VDD bounds are still active, then restore VDD settings
+                                    // WITHOUT detaching it mid-session (disconnect will still detach
+                                    // cleanly) so switching displays never disconnects the virtual
+                                    // display or triggers a disruptive topology reset.
                                     let evacuated =
                                         plat_teardown.evacuate_virtual_display_windows();
                                     if evacuated > 0 {
@@ -2762,7 +2867,7 @@ async fn handle_session_with_grace(
                                             "Evacuated {evacuated} stranded window(s) from virtual display before switching to physical monitor"
                                         );
                                     }
-                                    plat_teardown.restore_virtual_display();
+                                    plat_teardown.restore_virtual_display_without_detach();
                                     plat_teardown.return_all_windows();
                                 })
                                 .await;
@@ -2896,6 +3001,15 @@ async fn handle_session_with_grace(
 
                     if client_cursor_enabled && !video_paused {
                         restart_cursor_pump(&mut cursor_pump_task, &platform, &session);
+                    }
+
+                    // Nudge the newly targeted monitor's cursor when unlocked so an idle display
+                    // immediately presents a fresh frame to clear the client's switch overlay.
+                    if !is_locked_flag.load(Ordering::Relaxed) {
+                        platform.inject_input(&InputEvent::PointerMove {
+                            x_norm: 0.5,
+                            y_norm: 0.5,
+                        });
                     }
 
                     if !video_paused {
@@ -3155,21 +3269,31 @@ async fn handle_session_with_grace(
     platform.set_windows_native_keys(false);
     platform.clear_session_display_target();
     let plat_cleanup = Arc::clone(&platform);
+    let was_superseded = superseded_by_next.load(Ordering::Acquire);
     let _ = tokio::task::spawn_blocking(move || {
         // Evacuate stranded windows off the virtual display asynchronously while VDD bounds are
         // still active, then restore/detach VDD topology strictly BEFORE returning pulled windows
         // so a hung external window can never block display restore past SCM's 3s shutdown budget.
-        info!(
-            "Session disconnected; evacuating virtual display, restoring/detaching VDD, and returning pulled windows"
-        );
-        let evacuated = plat_cleanup.evacuate_virtual_display_windows();
-        if evacuated > 0 {
+        // When superseded by an immediately arriving reconnect, keep the VDD attached for fast
+        // zero-flicker handover instead of detaching and immediately re-attaching it.
+        if was_superseded {
             info!(
-                "Evacuated {evacuated} stranded window(s) from virtual display on session disconnect"
+                "Session superseded by incoming reconnect; restoring VDD settings without detaching for fast handover"
             );
+            plat_cleanup.restore_virtual_display_without_detach();
+        } else {
+            info!(
+                "Session disconnected; evacuating virtual display, restoring/detaching VDD, and returning pulled windows"
+            );
+            let evacuated = plat_cleanup.evacuate_virtual_display_windows();
+            if evacuated > 0 {
+                info!(
+                    "Evacuated {evacuated} stranded window(s) from virtual display on session disconnect"
+                );
+            }
+            plat_cleanup.restore_virtual_display();
+            plat_cleanup.return_all_windows();
         }
-        plat_cleanup.restore_virtual_display();
-        plat_cleanup.return_all_windows();
     })
     .await;
 
@@ -3213,6 +3337,7 @@ mod tests {
         pulled: Mutex<Vec<u32>>,
         returned_all_count: AtomicUsize,
         vdd_restored_count: AtomicUsize,
+        vdd_restored_without_detach_count: AtomicUsize,
         vdd_specs: Mutex<Vec<VirtualDisplaySpec>>,
         vdd_video_stopped_before_call: Mutex<Vec<Option<bool>>>,
         placements: Mutex<Vec<DisplayPlacement>>,
@@ -3282,6 +3407,7 @@ mod tests {
                 pulled: Mutex::new(Vec::new()),
                 returned_all_count: AtomicUsize::new(0),
                 vdd_restored_count: AtomicUsize::new(0),
+                vdd_restored_without_detach_count: AtomicUsize::new(0),
                 vdd_specs: Mutex::new(Vec::new()),
                 vdd_video_stopped_before_call: Mutex::new(Vec::new()),
                 placements: Mutex::new(Vec::new()),
@@ -3677,6 +3803,20 @@ mod tests {
                 .push(format!("restore_vdd(video_stopped={stopped_before:?})"));
             self.monitors.lock().unwrap().retain(|m| !m.is_virtual);
             self.vdd_restored_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn restore_virtual_display_without_detach(&self) {
+            let stopped_before = self
+                .video_control
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.is_stopped());
+            self.call_trace
+                .lock()
+                .unwrap()
+                .push(format!("restore_vdd(video_stopped={stopped_before:?})"));
+            self.vdd_restored_without_detach_count
+                .fetch_add(1, Ordering::SeqCst);
         }
         fn query_foreground_app(&self) -> Option<ActiveAppInfo> {
             self.initial_app.lock().unwrap().clone()
@@ -7161,5 +7301,106 @@ mod tests {
         // Disconnect teardown calls release_all_keys again (count == 2).
         assert_eq!(platform.release_all_keys_count.load(Ordering::SeqCst), 2);
         server.close();
+    }
+
+    #[tokio::test]
+    async fn reconnect_immediately_supersedes_stale_session_without_detaching_vdd() {
+        let server = Arc::new(VelaServer::bind("127.0.0.1:0".parse().unwrap(), None).unwrap());
+        let addr = server.local_addr().unwrap();
+        let fp = server.fingerprint_hex();
+        let platform = Arc::new(MockPlatform::new());
+        let (status_tx, _status_rx) = watch::channel(SessionStatusSnapshot::default());
+        let control = SessionControlHandle::new();
+
+        let srv_bg = Arc::clone(&server);
+        let plat_bg = Arc::clone(&platform);
+        let ctrl_bg = control.clone();
+        let loop_task = tokio::spawn(async move {
+            run_server_loop_with_control(srv_bg, plat_bg, status_tx, ctrl_bg).await;
+        });
+
+        // 1. Client 1 connects and completes Hello on virtual display, then stays open (simulating
+        //    a half-open/dropped tablet whose QUIC idle timeout would otherwise stall reconnects 20s).
+        let (client1, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect client1");
+        client1
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "TabS9Ultra-1".into(),
+                width: 1848,
+                height: 2960,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: Some("tab-s9-ultra".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client1.recv_control().await.unwrap(),
+            ControlMessage::HelloAck { .. }
+        ));
+        for _ in 0..3 {
+            let _ = client1.recv_control().await.unwrap();
+        }
+
+        // 2. Client 2 reconnects immediately WITHOUT client1 sending Disconnect or closing.
+        let t0 = Instant::now();
+        let (client2, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+            .await
+            .expect("connect client2");
+        client2
+            .send_control(&ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "TabS9Ultra-2".into(),
+                width: 1848,
+                height: 2960,
+                scale: 2,
+                orientation: Orientation::Portrait,
+                prefer_codec: VideoCodec::Hevc,
+                pairing_token: None,
+                client_id: Some("tab-s9-ultra".into()),
+            })
+            .await
+            .unwrap();
+        let ack2 = tokio::time::timeout(Duration::from_secs(3), client2.recv_control())
+            .await
+            .expect("client2 HelloAck must not stall behind stale client1")
+            .expect("client2 recv HelloAck");
+        assert!(matches!(ack2, ControlMessage::HelloAck { .. }));
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "reconnect handover must supersede stale session immediately"
+        );
+        for _ in 0..3 {
+            let _ = client2.recv_control().await.unwrap();
+        }
+
+        // Handover preserved the attached virtual display (no mid-handover detach!).
+        assert_eq!(
+            platform
+                .vdd_restored_without_detach_count
+                .load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(platform.vdd_restored_count.load(Ordering::SeqCst), 0);
+
+        // 3. Clean disconnect of client2 MUST trigger full disconnect restore/auto-detach!
+        client2
+            .send_control(&ControlMessage::Disconnect)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while platform.vdd_restored_count.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(platform.vdd_restored_count.load(Ordering::SeqCst), 1);
+
+        client1.close();
+        client2.close();
+        server.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_task).await;
     }
 }

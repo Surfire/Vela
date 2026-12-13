@@ -589,7 +589,11 @@ impl HostPlatform for LiveWindowsPlatform {
             .map(|c| c.auto_detach_virtual_display)
             .unwrap_or(true);
         self.vdd.set_auto_detach_virtual_display(auto_detach);
-        let _ = self.vdd.restore_and_release();
+        let _ = self.vdd.restore_and_release_with_detach(auto_detach);
+    }
+
+    fn restore_virtual_display_without_detach(&self) {
+        let _ = self.vdd.restore_and_release_with_detach(false);
     }
 
     fn inject_input(&self, event: &InputEvent) {

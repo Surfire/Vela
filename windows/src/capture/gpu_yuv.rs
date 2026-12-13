@@ -9,6 +9,107 @@ use vela_protocol::VideoCodec;
 /// MFT encoders (NVENC/AMF/QSV) never read a surface while the next frame is blitting into it.
 pub const YUV_RING_SLOTS: usize = 3;
 
+/// Clockwise rotation required to normalize an unrotated DXGI Desktop Duplication scanout surface
+/// (`IDXGIOutputDuplication::AcquireNextFrame`) into upright desktop coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureRotation {
+    #[default]
+    Identity,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+impl CaptureRotation {
+    /// Parses a raw Win32 `DXGI_MODE_ROTATION` value (`1=Identity`, `2=90`, `3=180`, `4=270`).
+    pub const fn from_dxgi_raw(raw: i32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Identity),
+            2 => Some(Self::Rotate90),
+            3 => Some(Self::Rotate180),
+            4 => Some(Self::Rotate270),
+            _ => None,
+        }
+    }
+
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Identity)
+    }
+
+    pub const fn swaps_axes(self) -> bool {
+        matches!(self, Self::Rotate90 | Self::Rotate270)
+    }
+
+    pub const fn degrees_cw(self) -> u16 {
+        match self {
+            Self::Identity => 0,
+            Self::Rotate90 => 90,
+            Self::Rotate180 => 180,
+            Self::Rotate270 => 270,
+        }
+    }
+
+    /// Returns upright output `(width, height)` for an input scanout surface of `(src_w, src_h)`.
+    pub const fn output_dimensions(self, src_w: u32, src_h: u32) -> (u32, u32) {
+        if self.swaps_axes() {
+            (src_h, src_w)
+        } else {
+            (src_w, src_h)
+        }
+    }
+}
+
+/// Resolves the exact [`CaptureRotation`] to apply to an acquired DXGI Desktop Duplication surface.
+///
+/// Prefers `dupl_rotation_raw` (`DXGI_OUTDUPL_DESC.Rotation`), falling back to `output_rotation_raw`
+/// (`DXGI_OUTPUT_DESC.Rotation`). Guards against double-rotation on any indirect display driver that
+/// already pre-rotates its scanout surface to match `DesktopCoordinates` (`tex_w == mon_w && tex_h == mon_h`).
+pub const fn resolve_dxgi_capture_rotation(
+    dupl_rotation_raw: i32,
+    output_rotation_raw: i32,
+    tex_w: u32,
+    tex_h: u32,
+    mon_w: u32,
+    mon_h: u32,
+) -> CaptureRotation {
+    let raw_rot = match CaptureRotation::from_dxgi_raw(dupl_rotation_raw) {
+        Some(r) => r,
+        None => match CaptureRotation::from_dxgi_raw(output_rotation_raw) {
+            Some(r) => r,
+            None => CaptureRotation::Identity,
+        },
+    };
+    if raw_rot.swaps_axes() && mon_w != mon_h && tex_w == mon_w && tex_h == mon_h {
+        return CaptureRotation::Identity;
+    }
+    raw_rot
+}
+
+/// Exact integer pixel mapping from upright destination `(dst_x, dst_y)` back to unrotated scanout
+/// `(src_x, src_y)` matching `ROTATION_SHADER_HLSL` bit-for-bit across all 4 orientations.
+pub fn map_rotated_pixel_to_source(
+    rotation: CaptureRotation,
+    src_w: u32,
+    src_h: u32,
+    dst_x: u32,
+    dst_y: u32,
+) -> (u32, u32) {
+    let max_x = src_w.saturating_sub(1);
+    let max_y = src_h.saturating_sub(1);
+    match rotation {
+        CaptureRotation::Identity => (dst_x.min(max_x), dst_y.min(max_y)),
+        // DMDO_90 / DXGI_MODE_ROTATION_ROTATE90: desktop bottom (taskbar) lies along scanout right
+        // edge (x = W-1), Start at (W-1, H-1), clock at (W-1, 0) -> rotate 90 deg CW to upright.
+        CaptureRotation::Rotate90 => (dst_y.min(max_x), max_y.saturating_sub(dst_x.min(max_y))),
+        CaptureRotation::Rotate180 => (
+            max_x.saturating_sub(dst_x.min(max_x)),
+            max_y.saturating_sub(dst_y.min(max_y)),
+        ),
+        // DMDO_270 / DXGI_MODE_ROTATION_ROTATE270: rotate 270 deg CW (90 deg CCW) to upright.
+        CaptureRotation::Rotate270 => (max_x.saturating_sub(dst_y.min(max_x)), dst_x.min(max_y)),
+    }
+}
+
 /// Resolved, honest active color & subsampling profile for the Windows capture/encode pipeline.
 ///
 /// Media Foundation's standard hardware NV12/P010 pipeline produces 4:2:0 output; therefore
@@ -306,7 +407,9 @@ pub fn scrgb_linear_to_bt2020_pq_p010(r709: f32, g709: f32, b709: f32) -> (u16, 
 
 #[cfg(windows)]
 pub(crate) mod win32 {
-    use super::{CaptureColorProfile, YUV_RING_SLOTS, plan_video_processor_colors};
+    use super::{
+        CaptureColorProfile, CaptureRotation, YUV_RING_SLOTS, plan_video_processor_colors,
+    };
     use anyhow::{Context, Result, anyhow};
     use std::mem::ManuallyDrop;
     use std::sync::OnceLock;
@@ -502,6 +605,213 @@ float4 ps_sdr_bgra(VsOut i) : SV_Target {
             std::slice::from_raw_parts(ptr, len).to_vec()
         };
         Ok(bytes)
+    }
+
+    const ROTATION_SHADER_HLSL: &str = r#"
+Texture2D<float4> g_src : register(t0);
+
+struct VsOut {
+    float4 pos : SV_Position;
+};
+
+VsOut vs_fullscreen(uint id : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float4 ps_rot90(VsOut i) : SV_Target {
+    uint w, h;
+    g_src.GetDimensions(w, h);
+    int2 p = int2(i.pos.xy);
+    int sx = clamp(p.y, 0, int(w) - 1);
+    int sy = clamp(int(h) - 1 - p.x, 0, int(h) - 1);
+    return g_src.Load(int3(sx, sy, 0));
+}
+
+float4 ps_rot180(VsOut i) : SV_Target {
+    uint w, h;
+    g_src.GetDimensions(w, h);
+    int2 p = int2(i.pos.xy);
+    int sx = clamp(int(w) - 1 - p.x, 0, int(w) - 1);
+    int sy = clamp(int(h) - 1 - p.y, 0, int(h) - 1);
+    return g_src.Load(int3(sx, sy, 0));
+}
+
+float4 ps_rot270(VsOut i) : SV_Target {
+    uint w, h;
+    g_src.GetDimensions(w, h);
+    int2 p = int2(i.pos.xy);
+    int sx = clamp(int(w) - 1 - p.y, 0, int(w) - 1);
+    int sy = clamp(p.x, 0, int(h) - 1);
+    return g_src.Load(int3(sx, sy, 0));
+}
+"#;
+
+    /// Universal 1-pass D3D11 HLSL rotation blitter using exact integer `Texture2D::Load` texel
+    /// fetches so rotated DXGI Desktop Duplication scanout buffers (`DMDO_90` / `180` / `270`,
+    /// both `BGRA8` and `R16G16B16A16_FLOAT` HDR) normalize losslessly into upright textures at the
+    /// capture boundary across NVIDIA, AMD, Intel, and WARP without relying on optional
+    /// `ID3D11VideoProcessor` rotation caps.
+    pub(crate) struct GpuRotationBlitter {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        vs: ID3D11VertexShader,
+        ps_rot90: ID3D11PixelShader,
+        ps_rot180: ID3D11PixelShader,
+        ps_rot270: ID3D11PixelShader,
+        rasterizer: ID3D11RasterizerState,
+        srv_staging: Option<ID3D11Texture2D>,
+    }
+
+    impl GpuRotationBlitter {
+        pub(crate) fn create(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
+            let vs_bc = compile_hlsl(ROTATION_SHADER_HLSL, "vs_fullscreen", "vs_5_0")?;
+            let ps90_bc = compile_hlsl(ROTATION_SHADER_HLSL, "ps_rot90", "ps_5_0")?;
+            let ps180_bc = compile_hlsl(ROTATION_SHADER_HLSL, "ps_rot180", "ps_5_0")?;
+            let ps270_bc = compile_hlsl(ROTATION_SHADER_HLSL, "ps_rot270", "ps_5_0")?;
+
+            let mut vs_opt = None;
+            unsafe { device.CreateVertexShader(&vs_bc, None, Some(&mut vs_opt)) }?;
+            let vs = vs_opt.ok_or_else(|| anyhow!("Rotation CreateVertexShader returned null"))?;
+
+            let make_ps = |bc: &[u8]| -> Result<ID3D11PixelShader> {
+                let mut ps_opt = None;
+                unsafe { device.CreatePixelShader(bc, None, Some(&mut ps_opt)) }?;
+                ps_opt.ok_or_else(|| anyhow!("Rotation CreatePixelShader returned null"))
+            };
+            let ps_rot90 = make_ps(&ps90_bc)?;
+            let ps_rot180 = make_ps(&ps180_bc)?;
+            let ps_rot270 = make_ps(&ps270_bc)?;
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: false.into(),
+                ..Default::default()
+            };
+            let mut rast_opt = None;
+            unsafe { device.CreateRasterizerState(&rast_desc, Some(&mut rast_opt)) }?;
+            let rasterizer =
+                rast_opt.ok_or_else(|| anyhow!("Rotation CreateRasterizerState returned null"))?;
+
+            Ok(Self {
+                device: device.clone(),
+                context: context.clone(),
+                vs,
+                ps_rot90,
+                ps_rot180,
+                ps_rot270,
+                rasterizer,
+                srv_staging: None,
+            })
+        }
+
+        pub(crate) fn rotate_into(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            dst_rtv: &ID3D11RenderTargetView,
+            dst_w: u32,
+            dst_h: u32,
+            rotation: CaptureRotation,
+        ) -> Result<()> {
+            let ps = match rotation {
+                CaptureRotation::Identity => return Ok(()),
+                CaptureRotation::Rotate90 => &self.ps_rot90,
+                CaptureRotation::Rotate180 => &self.ps_rot180,
+                CaptureRotation::Rotate270 => &self.ps_rot270,
+            };
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            let srv_source = if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
+                src_tex.clone()
+            } else {
+                let need_alloc = match self.srv_staging.as_ref() {
+                    None => true,
+                    Some(t) => {
+                        let mut cur = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { t.GetDesc(&mut cur) };
+                        cur.Width != desc.Width
+                            || cur.Height != desc.Height
+                            || cur.Format != desc.Format
+                    }
+                };
+                if need_alloc {
+                    let mut copy_desc = desc;
+                    copy_desc.Usage = D3D11_USAGE_DEFAULT;
+                    copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                    copy_desc.CPUAccessFlags = 0;
+                    copy_desc.MiscFlags = 0;
+                    let mut tmp_opt = None;
+                    unsafe {
+                        self.device
+                            .CreateTexture2D(&copy_desc, None, Some(&mut tmp_opt))
+                    }?;
+                    self.srv_staging = tmp_opt;
+                }
+                let staging = self
+                    .srv_staging
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Rotation SRV staging texture missing"))?
+                    .clone();
+                unsafe { self.context.CopyResource(&staging, src_tex) };
+                staging
+            };
+
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: desc.Format,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let mut srv_opt = None;
+            unsafe {
+                self.device.CreateShaderResourceView(
+                    &srv_source,
+                    Some(&srv_desc),
+                    Some(&mut srv_opt),
+                )
+            }?;
+            let src_srv = srv_opt
+                .ok_or_else(|| anyhow!("Rotation CreateShaderResourceView returned null"))?;
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: dst_w as f32,
+                Height: dst_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let srvs = [Some(src_srv)];
+            let rtvs = [Some(dst_rtv.clone())];
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+
+            unsafe {
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.VSSetShader(&self.vs, None);
+                self.context.RSSetState(&self.rasterizer);
+                self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+                self.context.OMSetDepthStencilState(None, 0);
+                self.context.PSSetShaderResources(0, Some(&srvs));
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.OMSetRenderTargets(Some(&rtvs), None);
+                self.context.PSSetShader(ps, None);
+                self.context.Draw(3, 0);
+                // Strictly unbind SRV + RTV before caller invokes `IDXGIOutputDuplication::ReleaseFrame`.
+                self.context.PSSetShaderResources(0, Some(&empty_srvs));
+                self.context.OMSetRenderTargets(None, None);
+            }
+            Ok(())
+        }
     }
 
     /// Universal D3D11 HLSL GPU converter for `DXGI_FORMAT_R16G16B16A16_FLOAT` (scRGB linear HDR)
@@ -1537,5 +1847,62 @@ mod tests {
         assert_eq!(ymax >> 6, 940);
         assert!((511..=513).contains(&(cbmax >> 6)));
         assert!((511..=513).contains(&(crmax >> 6)));
+    }
+
+    #[test]
+    fn dxgi_capture_rotation_maps_portrait_scanout_corners_and_guards_prerotated_drivers() {
+        // Samsung Galaxy Tab S9 Ultra portrait (1848x2960) on Windows DMDO_90 (DXGI_MODE_ROTATION_ROTATE90 = 2):
+        // IDXGIOutputDuplication returns unrotated 2960x1848 scanout texture.
+        let rot = resolve_dxgi_capture_rotation(2, 2, 2960, 1848, 1848, 2960);
+        assert_eq!(rot, CaptureRotation::Rotate90);
+        assert_eq!(rot.output_dimensions(2960, 1848), (1848, 2960));
+
+        // Verify all 4 corners of upright 1848x2960 portrait map to exact scanout pixels:
+        // - Portrait top-left (0, 0) -> scanout bottom-left (0, 1847)
+        // - Portrait top-right (1847, 0) -> scanout top-left (0, 0)
+        // - Portrait bottom-left (0, 2959) [Windows Start] -> scanout bottom-right (2959, 1847)
+        // - Portrait bottom-right (1847, 2959) [Taskbar Clock] -> scanout top-right (2959, 0)
+        assert_eq!(
+            map_rotated_pixel_to_source(rot, 2960, 1848, 0, 0),
+            (0, 1847)
+        );
+        assert_eq!(
+            map_rotated_pixel_to_source(rot, 2960, 1848, 1847, 0),
+            (0, 0)
+        );
+        assert_eq!(
+            map_rotated_pixel_to_source(rot, 2960, 1848, 0, 2959),
+            (2959, 1847)
+        );
+        assert_eq!(
+            map_rotated_pixel_to_source(rot, 2960, 1848, 1847, 2959),
+            (2959, 0)
+        );
+
+        // 180 and 270 degree rotations map symmetrically without out-of-bounds indices.
+        assert_eq!(
+            map_rotated_pixel_to_source(CaptureRotation::Rotate180, 1920, 1080, 0, 0),
+            (1919, 1079)
+        );
+        assert_eq!(
+            map_rotated_pixel_to_source(CaptureRotation::Rotate270, 2960, 1848, 0, 0),
+            (2959, 0)
+        );
+        assert_eq!(
+            map_rotated_pixel_to_source(CaptureRotation::Rotate270, 2960, 1848, 1847, 2959),
+            (0, 1847)
+        );
+
+        // Fallback to DXGI_OUTPUT_DESC.Rotation when DXGI_OUTDUPL_DESC.Rotation is UNSPECIFIED (0).
+        assert_eq!(
+            resolve_dxgi_capture_rotation(0, 4, 2960, 1848, 1848, 2960),
+            CaptureRotation::Rotate270
+        );
+
+        // Guard against double-rotation if a driver already pre-rotates the acquired texture.
+        assert_eq!(
+            resolve_dxgi_capture_rotation(2, 2, 1848, 2960, 1848, 2960),
+            CaptureRotation::Identity
+        );
     }
 }
