@@ -16,6 +16,10 @@ pub const VELA_UPDATE_SIGNING_PUBKEY_HEX: &str =
 /// Required official GitHub Releases URL prefix for downloadable release binaries.
 pub const GITHUB_RELEASES_URL_PREFIX: &str = "https://github.com/Surfire/Vela/releases/";
 
+/// Required official GitHub raw `update-feed` branch prefix for signed release/prerelease feeds.
+pub const GITHUB_RAW_UPDATE_FEED_PREFIX: &str =
+    "https://raw.githubusercontent.com/Surfire/Vela/update-feed/";
+
 /// jsDelivr CDN base URLs mirroring the Ed25519-signed `update-feed` branch.
 pub const UPDATE_FEED_CDN_BASES: &[&str] = &[
     "https://fastly.jsdelivr.net/gh/Surfire/Vela@update-feed/",
@@ -48,53 +52,54 @@ pub enum ReleaseUrlKind {
     Download,
 }
 
-/// Validates that `url` is strictly HTTPS and pinned to Vela's official GitHub Releases origins:
-/// - `Api`: `https://api.github.com/repos/Surfire/Vela/...`
-/// - `Download`: `https://github.com/Surfire/Vela/releases/...`,
-///   `https://objects.githubusercontent.com/...`, or
-///   `https://release-assets.githubusercontent.com/...`.
-pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), DomainError> {
+fn parse_strict_https_url<'a>(
+    url: &'a str,
+    label: &str,
+) -> Result<(String, &'a str, &'a str), DomainError> {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
     {
-        return Err(DomainError::InvalidReleaseUrl(
-            "URL contains empty, whitespace, control, or backslash characters".into(),
-        ));
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "{label} contains empty, whitespace, control, or backslash characters"
+        )));
     }
 
     let Some(rest) = trimmed.strip_prefix("https://") else {
-        return Err(DomainError::InvalidReleaseUrl(
-            "release URL must use https:// scheme".into(),
-        ));
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "{label} must use https:// scheme"
+        )));
     };
 
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => {
-            return Err(DomainError::InvalidReleaseUrl(
-                "release URL must contain a non-empty path".into(),
-            ));
-        }
+    let Some(slash_idx) = rest.find('/') else {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "{label} must contain a non-empty path"
+        )));
     };
+    let (authority, path_and_query) = (&rest[..slash_idx], &rest[slash_idx..]);
 
     // Reject embedded userinfo (`attacker.com@github.com`), percent-encoding in authority, and non-443 ports.
     if authority.is_empty() || authority.contains('@') || authority.contains('%') {
-        return Err(DomainError::InvalidReleaseUrl(
-            "authority must not contain userinfo or percent-encoding".into(),
-        ));
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "{label} authority must not contain userinfo or percent-encoding"
+        )));
     }
     let host = match authority.split_once(':') {
         Some((h, "443")) => h,
         Some(_) => {
-            return Err(DomainError::InvalidReleaseUrl(
-                "custom ports are not permitted".into(),
-            ));
+            return Err(DomainError::InvalidReleaseUrl(format!(
+                "custom ports are not permitted on {label}"
+            )));
         }
         None => authority,
     };
+    if host.is_empty() {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "{label} missing host"
+        )));
+    }
     let host_lower = host.to_ascii_lowercase();
 
     let path = path_and_query
@@ -102,15 +107,26 @@ pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), Domai
         .next()
         .unwrap_or(path_and_query);
     if path.contains('%') {
-        return Err(DomainError::InvalidReleaseUrl(
-            "percent-encoded characters are not permitted in release URL path".into(),
-        ));
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "percent-encoded characters are not permitted in {label} path"
+        )));
     }
     if path.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(DomainError::InvalidReleaseUrl(
-            "path traversal segments '.' or '..' are not permitted".into(),
-        ));
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "path traversal segments '.' or '..' are not permitted in {label}"
+        )));
     }
+
+    Ok((host_lower, path, path_and_query))
+}
+
+/// Validates that `url` is strictly HTTPS and pinned to Vela's official GitHub Releases origins:
+/// - `Api`: `https://api.github.com/repos/Surfire/Vela/...`
+/// - `Download`: `https://github.com/Surfire/Vela/releases/...`,
+///   `https://objects.githubusercontent.com/...`, or
+///   `https://release-assets.githubusercontent.com/...`.
+pub fn validate_release_url(url: &str, kind: ReleaseUrlKind) -> Result<(), DomainError> {
+    let (host_lower, path, _) = parse_strict_https_url(url, "release URL")?;
 
     let allowed = match kind {
         ReleaseUrlKind::Api => {
@@ -146,68 +162,35 @@ pub fn validate_redirect_url(next_url: &str, kind: ReleaseUrlKind) -> Result<(),
 /// Validates that `url` is strictly HTTPS on an allowlisted jsDelivr CDN host serving Vela's
 /// signed `update-feed` branch (`/gh/Surfire/Vela@update-feed/...`).
 pub fn validate_cdn_feed_url(url: &str) -> Result<(), DomainError> {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
-    {
-        return Err(DomainError::InvalidReleaseUrl(
-            "CDN feed URL contains empty, whitespace, control, or backslash characters".into(),
-        ));
-    }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return Err(DomainError::InvalidReleaseUrl(
-            "CDN feed URL must use https:// scheme".into(),
-        ));
-    };
-    let Some((authority, path_and_query)) = rest.split_once('/') else {
-        return Err(DomainError::InvalidReleaseUrl(
-            "CDN feed URL must include a path".into(),
-        ));
-    };
-    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
-        return Err(DomainError::InvalidReleaseUrl(
-            "CDN feed authority must not contain userinfo or percent-encoding".into(),
-        ));
-    }
-    let host = match authority.split_once(':') {
-        Some((h, "443")) => h,
-        Some(_) => {
-            return Err(DomainError::InvalidReleaseUrl(
-                "custom ports are not permitted on CDN feed URLs".into(),
-            ));
-        }
-        None => authority,
-    };
-    let host_lower = host.to_ascii_lowercase();
+    let (host_lower, path, _) = parse_strict_https_url(url, "CDN feed URL")?;
     if !UPDATE_FEED_CDN_HOSTS.contains(&host_lower.as_str()) {
         return Err(DomainError::InvalidReleaseUrl(format!(
             "CDN feed host not allowlisted: {host_lower}"
         )));
     }
-    let path_only = path_and_query
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(path_and_query);
-    if path_only.contains('%') {
-        return Err(DomainError::InvalidReleaseUrl(
-            "percent-encoded characters are not permitted in CDN feed URL path".into(),
-        ));
-    }
-    if path_only.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(DomainError::InvalidReleaseUrl(
-            "path traversal segments '.' or '..' are not permitted in CDN feed URL".into(),
-        ));
-    }
-    let full_path = format!("/{path_only}");
-    if !full_path
-        .to_ascii_lowercase()
-        .starts_with("/gh/surfire/vela@update-feed/")
-    {
+    let path_lower = path.to_ascii_lowercase();
+    let required_prefix = "/gh/surfire/vela@update-feed/";
+    if !path_lower.starts_with(required_prefix) || path_lower.len() <= required_prefix.len() {
         return Err(DomainError::InvalidReleaseUrl(
             "CDN feed path must stay under /gh/Surfire/Vela@update-feed/".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Validates that `url` is strictly HTTPS on `raw.githubusercontent.com` pinned to Vela's
+/// signed `update-feed` branch (`https://raw.githubusercontent.com/Surfire/Vela/update-feed/<file>`).
+pub fn validate_raw_feed_url(url: &str) -> Result<(), DomainError> {
+    let (host_lower, path, _) = parse_strict_https_url(url, "raw update-feed URL")?;
+    let path_lower = path.to_ascii_lowercase();
+    let required_prefix = "/surfire/vela/update-feed/";
+    if host_lower != "raw.githubusercontent.com"
+        || !path_lower.starts_with(required_prefix)
+        || path_lower.len() <= required_prefix.len()
+    {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "raw update-feed URL must stay under {GITHUB_RAW_UPDATE_FEED_PREFIX}: {host_lower}"
+        )));
     }
     Ok(())
 }
@@ -260,16 +243,13 @@ pub fn validate_mirror_prefix(raw: &str) -> Result<String, DomainError> {
         None => authority,
     };
     let host_lower = host.to_ascii_lowercase();
-    if host_lower.ends_with("..") {
+    if host_lower.ends_with('.') {
         return Err(DomainError::InvalidReleaseUrl(format!(
-            "mirror host has invalid trailing dots: {host_lower}"
+            "mirror host must not have a trailing dot: {host_lower}"
         )));
     }
-    let normalized_host = host_lower.strip_suffix('.').unwrap_or(&host_lower);
-    let unbracketed = normalized_host
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    if !is_valid_public_mirror_host(normalized_host, unbracketed) {
+    let unbracketed = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if !is_valid_public_mirror_host(&host_lower, unbracketed) {
         return Err(DomainError::InvalidReleaseUrl(format!(
             "mirror host must be a public domain name: {host_lower}"
         )));
@@ -279,7 +259,7 @@ pub fn validate_mirror_prefix(raw: &str) -> Result<String, DomainError> {
             "mirror prefix must not contain '.' or '..' traversal segments".into(),
         ));
     }
-    let mut normalized = format!("https://{normalized_host}{path}");
+    let mut normalized = format!("https://{host_lower}{path}");
     if !normalized.ends_with('/') {
         normalized.push('/');
     }
@@ -309,8 +289,11 @@ fn is_valid_public_mirror_host(normalized_host: &str, unbracketed: &str) -> bool
         || normalized_host.len() > 253
         || normalized_host == "localhost"
         || normalized_host.ends_with(".localhost")
+        || normalized_host.ends_with(".local")
+        || normalized_host.ends_with(".internal")
         || !normalized_host.contains('.')
         || normalized_host.starts_with('.')
+        || normalized_host.ends_with('.')
         || normalized_host.contains("..")
     {
         return false;
@@ -379,24 +362,98 @@ pub fn parse_mirrors_manifest(bytes: &[u8]) -> Result<Vec<String>, DomainError> 
     Ok(out)
 }
 
-/// Rewrites an official `https://github.com/Surfire/Vela/releases/...` URL through a validated
-/// HTTPS mirror prefix (`<mirror_prefix>https://github.com/Surfire/Vela/releases/...`).
+/// Rewrites an official `https://github.com/Surfire/Vela/releases/...` or
+/// `https://raw.githubusercontent.com/Surfire/Vela/update-feed/...` URL through a validated
+/// HTTPS mirror prefix (`<mirror_prefix><github_url>`).
 pub fn apply_github_mirror_prefix(
     mirror_prefix: &str,
     github_url: &str,
 ) -> Result<String, DomainError> {
     let prefix = validate_mirror_prefix(mirror_prefix)?;
-    validate_release_url(github_url, ReleaseUrlKind::Download)?;
     let trimmed = github_url.trim();
-    if !trimmed
-        .to_ascii_lowercase()
-        .starts_with(&GITHUB_RELEASES_URL_PREFIX.to_ascii_lowercase())
-    {
-        return Err(DomainError::InvalidReleaseUrl(
-            "only official https://github.com/Surfire/Vela/releases/ URLs may be mirrored".into(),
-        ));
+    let is_official_release = validate_release_url(trimmed, ReleaseUrlKind::Download).is_ok()
+        && trimmed
+            .to_ascii_lowercase()
+            .starts_with(&GITHUB_RELEASES_URL_PREFIX.to_ascii_lowercase());
+    let is_official_raw_feed = validate_raw_feed_url(trimmed).is_ok();
+    if !is_official_release && !is_official_raw_feed {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "only official {GITHUB_RELEASES_URL_PREFIX} or {GITHUB_RAW_UPDATE_FEED_PREFIX} URLs may be mirrored"
+        )));
     }
     Ok(format!("{prefix}{trimmed}"))
+}
+
+/// Validates a Tier-3 mirror initial request or HTTP redirect hop URL against the active public
+/// `mirror_host` and pinned Vela GitHub origins.
+///
+/// Permits ONLY:
+/// - Requests on the validated public `mirror_host` itself (if the path embeds an upstream URL
+///   scheme, it MUST be a pinned `https://github.com/Surfire/Vela/releases/...` URL or, when
+///   `allow_raw_feed` is `true`, a pinned `https://raw.githubusercontent.com/Surfire/Vela/update-feed/...` URL).
+/// - Redirect hops onto pinned GitHub release download origins (`github.com/Surfire/Vela/releases/...`,
+///   `objects.githubusercontent.com/...`, `release-assets.githubusercontent.com/...`).
+/// - Redirect hops onto `raw.githubusercontent.com/Surfire/Vela/update-feed/...` strictly when
+///   `allow_raw_feed` is `true`.
+pub fn validate_mirror_request_url(
+    url: &str,
+    mirror_host: &str,
+    allow_raw_feed: bool,
+) -> Result<(), DomainError> {
+    let expected_host = mirror_host.trim().to_ascii_lowercase();
+    let expected_unbracketed = expected_host.trim_start_matches('[').trim_end_matches(']');
+    if !is_valid_public_mirror_host(&expected_host, expected_unbracketed) {
+        return Err(DomainError::InvalidReleaseUrl(format!(
+            "mirror host is not a valid public domain: {mirror_host}"
+        )));
+    }
+
+    let (host_lower, path, path_and_query) = parse_strict_https_url(url, "mirror request URL")?;
+
+    if host_lower == expected_host {
+        if path.len() <= 1 {
+            return Err(DomainError::InvalidReleaseUrl(
+                "mirror request URL must contain a non-empty path".into(),
+            ));
+        }
+        let path_lower = path.to_ascii_lowercase();
+        if path_lower.contains("://") {
+            let Some(pos) = path_lower.find("https://") else {
+                return Err(DomainError::InvalidReleaseUrl(
+                    "mirror request URL embeds a non-HTTPS upstream scheme".into(),
+                ));
+            };
+            if path_lower[..pos].contains("://") {
+                return Err(DomainError::InvalidReleaseUrl(
+                    "mirror request URL embeds a disallowed upstream scheme".into(),
+                ));
+            }
+            let embedded = &path_and_query[pos..];
+            let is_official_release = validate_release_url(embedded, ReleaseUrlKind::Download)
+                .is_ok()
+                && embedded
+                    .to_ascii_lowercase()
+                    .starts_with(&GITHUB_RELEASES_URL_PREFIX.to_ascii_lowercase());
+            let is_official_raw = allow_raw_feed && validate_raw_feed_url(embedded).is_ok();
+            if !is_official_release && !is_official_raw {
+                return Err(DomainError::InvalidReleaseUrl(
+                    "mirror request URL embeds an unpinned upstream URL".into(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    if validate_release_url(url, ReleaseUrlKind::Download).is_ok() {
+        return Ok(());
+    }
+    if allow_raw_feed && validate_raw_feed_url(url).is_ok() {
+        return Ok(());
+    }
+
+    Err(DomainError::InvalidReleaseUrl(format!(
+        "mirror request URL host/path not allowed: {host_lower}"
+    )))
 }
 
 /// Ed25519 keypair for generating detached update manifest signatures (`ring::signature::Ed25519KeyPair`).
@@ -747,18 +804,18 @@ mod tests {
             );
         }
 
-        // 2. Trailing-dot normalization & non-canonical loopback/private/link-local IP rejection
-        assert_eq!(
-            validate_mirror_prefix("https://gh-proxy.org./").unwrap(),
-            "https://gh-proxy.org/"
-        );
-
+        // 2. Trailing-dot, numeric-TLD & non-canonical loopback/private/link-local IP rejection
+        //    (unified fail-closed across Rust, Swift, Kotlin, and Python CI).
         for bad_mirror in [
+            "https://gh-proxy.org./",
             "https://127.0.0.1./",
             "https://127.0.0.1../",
             "https://localhost./",
             "https://sub.localhost/",
             "https://sub.localhost./",
+            "https://mirror.local/",
+            "https://mirror.internal/",
+            "https://evil.123/",
             "https://0x7f.0.0.1/",
             "https://0x7F.0x00.0x00.0x01/",
             "https://0177.0.0.1/",
@@ -788,5 +845,76 @@ mod tests {
                 "validate_mirror_prefix must reject unsafe mirror: {bad_mirror}"
             );
         }
+    }
+
+    #[test]
+    fn raw_feed_and_mirror_request_url_validation_enforce_pinning() {
+        let raw_win =
+            "https://raw.githubusercontent.com/Surfire/Vela/update-feed/windows-prerelease.json";
+        assert!(validate_raw_feed_url(raw_win).is_ok());
+        assert!(
+            validate_raw_feed_url("https://raw.githubusercontent.com/Surfire/Vela/main/a.json")
+                .is_err()
+        );
+        assert!(
+            validate_raw_feed_url("https://raw.githubusercontent.com/Evil/Vela/update-feed/a.json")
+                .is_err()
+        );
+        assert!(validate_raw_feed_url(GITHUB_RAW_UPDATE_FEED_PREFIX).is_err());
+
+        let mirrored_raw = apply_github_mirror_prefix("https://ghfast.top/", raw_win).unwrap();
+        assert_eq!(mirrored_raw, format!("https://ghfast.top/{raw_win}"));
+        assert!(validate_mirror_request_url(&mirrored_raw, "ghfast.top", true).is_ok());
+        assert!(validate_mirror_request_url(&mirrored_raw, "ghfast.top", false).is_err());
+        assert!(validate_mirror_request_url(raw_win, "ghfast.top", true).is_ok());
+        assert!(validate_mirror_request_url(raw_win, "ghfast.top", false).is_err());
+
+        let mirrored_rel = apply_github_mirror_prefix(
+            "https://ghfast.top/",
+            "https://github.com/Surfire/Vela/releases/download/v0.6.1/Vela-0.6.1-win64-setup.exe",
+        )
+        .unwrap();
+        assert!(validate_mirror_request_url(&mirrored_rel, "ghfast.top", false).is_ok());
+        assert!(
+            validate_mirror_request_url(
+                "https://objects.githubusercontent.com/asset/1?sig=a%2Fb",
+                "ghfast.top",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_mirror_request_url(
+                "https://ghfast.top/https://github.com/EvilOrg/Vela/releases/download/v1/a.exe",
+                "ghfast.top",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mirror_request_url(
+                "https://ghfast.top/http://127.0.0.1/secret",
+                "ghfast.top",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mirror_request_url(
+                "https://github.com/EvilOrg/Vela/releases/download/v1/a.exe",
+                "ghfast.top",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mirror_request_url(
+                "https://ghfast.top:8443/https://github.com/Surfire/Vela/releases/download/v0.6.1/a.exe",
+                "ghfast.top",
+                false
+            )
+            .is_err()
+        );
+        assert!(validate_mirror_request_url(&mirrored_rel, "127.0.0.1", false).is_err());
     }
 }

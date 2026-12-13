@@ -356,6 +356,7 @@ struct VelaServerInner {
     download_dir: Arc<Mutex<Option<PathBuf>>>,
     download_dir_notify: Arc<Notify>,
     barrier: Arc<CallbackBarrier>,
+    cb: CallbackCtx,
     fingerprint: String,
     p2p_endpoint_id: Option<String>,
     port: u16,
@@ -522,12 +523,13 @@ pub unsafe extern "C" fn vela_server_start_ex(
         let sess_slot = active_session.clone();
         let dl_dir_slot = download_dir.clone();
         let dl_notify = download_dir_notify.clone();
+        let accept_cb = cb.clone();
         rt.spawn(async move {
             while let Some(incoming) = srv_clone.accept_incoming().await {
                 let sess_slot = sess_slot.clone();
                 let dl_dir_slot = dl_dir_slot.clone();
                 let dl_notify = dl_notify.clone();
-                let cb = cb.clone();
+                let cb = accept_cb.clone();
                 tokio::spawn(async move {
                     // `incoming.accept()` cryptographically verifies mTLS / P2P peer identity and
                     // enforces `AuthorizedClientsStore` + `Hello.pairing_token` BEFORE returning.
@@ -886,6 +888,7 @@ pub unsafe extern "C" fn vela_server_start_ex(
             download_dir,
             download_dir_notify,
             barrier,
+            cb,
             fingerprint,
             p2p_endpoint_id,
             port,
@@ -1196,27 +1199,35 @@ pub unsafe extern "C" fn vela_server_send_file(
             return false;
         };
 
+        let local_cb = h.cb.clone();
         rt_handle.spawn(async move {
-            let _ = control_tx
-                .send(ControlMessage::FileProgress {
-                    transfer_id,
-                    bytes_done: 0,
-                    total_bytes,
-                    done: false,
-                    error: String::new(),
-                })
-                .await;
+            let start_msg = ControlMessage::FileProgress {
+                transfer_id,
+                bytes_done: 0,
+                total_bytes,
+                done: false,
+                error: String::new(),
+            };
+            let _ = control_tx.send(start_msg.clone()).await;
+            if let Ok(json) = serde_json::to_vec(&start_msg) {
+                local_cb.emit(VELA_EVENT_CONTROL_JSON, &json);
+            }
 
             let progress_tx = control_tx.clone();
+            let progress_cb = local_cb.clone();
             let done_msg = match sess
                 .send_file_stream_with_progress(transfer_id, &path, move |bytes_done, total| {
-                    let _ = progress_tx.try_send(ControlMessage::FileProgress {
+                    let progress_msg = ControlMessage::FileProgress {
                         transfer_id,
                         bytes_done,
                         total_bytes: total,
                         done: false,
                         error: String::new(),
-                    });
+                    };
+                    let _ = progress_tx.try_send(progress_msg.clone());
+                    if let Ok(json) = serde_json::to_vec(&progress_msg) {
+                        progress_cb.emit(VELA_EVENT_CONTROL_JSON, &json);
+                    }
                 })
                 .await
             {
@@ -1235,7 +1246,10 @@ pub unsafe extern "C" fn vela_server_send_file(
                     error: e.to_string(),
                 },
             };
-            let _ = control_tx.send(done_msg).await;
+            let _ = control_tx.send(done_msg.clone()).await;
+            if let Ok(json) = serde_json::to_vec(&done_msg) {
+                local_cb.emit(VELA_EVENT_CONTROL_JSON, &json);
+            }
         });
         true
     })
@@ -4703,6 +4717,225 @@ mod tests {
             assert!(
                 intermediate_bytes.windows(2).all(|w| w[0] < w[1]),
                 "intermediate bytes_done must be strictly monotonic: {intermediate_bytes:?}"
+            );
+
+            client.close();
+        });
+
+        unsafe { vela_server_stop(handle) };
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn ffi_server_send_file_emits_local_file_progress_and_error_events() {
+        struct LocalProgressState {
+            connected: AtomicBool,
+            local_controls: Mutex<Vec<ControlMessage>>,
+        }
+
+        extern "C" fn local_cb(
+            userdata: *mut c_void,
+            event_kind: u32,
+            data: *const u8,
+            len: usize,
+        ) {
+            if userdata.is_null() {
+                return;
+            }
+            let st = unsafe { &*(userdata as *const LocalProgressState) };
+            match event_kind {
+                VELA_EVENT_CLIENT_CONNECTED => {
+                    st.connected.store(true, Ordering::SeqCst);
+                }
+                VELA_EVENT_CONTROL_JSON if !data.is_null() && len > 0 => {
+                    let raw = unsafe { slice::from_raw_parts(data, len) };
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(raw) {
+                        st.local_controls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(msg);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let state = Box::new(LocalProgressState {
+            connected: AtomicBool::new(false),
+            local_controls: Mutex::new(Vec::new()),
+        });
+        let state_ptr = &*state as *const LocalProgressState as *mut c_void;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "vela_ffi_local_file_progress_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let client_dl = temp_root.join("cli_dl");
+        std::fs::create_dir_all(&client_dl).unwrap();
+
+        let large_len = 1_536 * 1024usize;
+        let large_src = temp_root.join("host_outgoing.bin");
+        let large_data = vec![0x5Au8; large_len];
+        std::fs::write(&large_src, &large_data).unwrap();
+
+        let small_src = temp_root.join("host_rejected.bin");
+        std::fs::write(&small_src, b"rejected payload").unwrap();
+
+        let bind = CString::new("127.0.0.1:0").unwrap();
+        let handle = unsafe {
+            vela_server_start(bind.as_ptr(), std::ptr::null(), Some(local_cb), state_ptr)
+        };
+        assert!(!handle.is_null());
+
+        let port = unsafe { vela_server_port(handle) };
+        let mut fp_buf = [0 as c_char; 128];
+        let _ = unsafe { vela_server_fingerprint(handle, fp_buf.as_mut_ptr(), fp_buf.len()) };
+        let fp = unsafe { CStr::from_ptr(fp_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        client_rt.block_on(async {
+            let (client, _, _) = connect_race(&[addr], Some(&fp), Duration::from_secs(3))
+                .await
+                .expect("connect");
+            client
+                .send_control(&ControlMessage::Ping { ts_us: 1 })
+                .await
+                .unwrap();
+
+            for _ in 0..50 {
+                if state.connected.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.connected.load(Ordering::SeqCst));
+
+            // 1. Successful transfer emits local intermediate done=false AND terminal done=true events
+            let large_c = CString::new(large_src.to_str().unwrap()).unwrap();
+            assert!(unsafe { vela_server_send_file(handle, 808, large_c.as_ptr()) });
+            let (xfer_id, _recv_path, recv_bytes, _sha) =
+                client.accept_file_stream(&client_dl).await.unwrap();
+            assert_eq!(xfer_id, 808);
+            assert_eq!(recv_bytes, large_len as u64);
+
+            for _ in 0..100 {
+                let done_seen = state
+                    .local_controls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|m| {
+                        matches!(
+                            m,
+                            ControlMessage::FileProgress {
+                                transfer_id: 808,
+                                done: true,
+                                ..
+                            }
+                        )
+                    });
+                if done_seen {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let progress_808: Vec<(u64, u64, bool, String)> = state
+                .local_controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(|m| match m {
+                    ControlMessage::FileProgress {
+                        transfer_id: 808,
+                        bytes_done,
+                        total_bytes,
+                        done,
+                        error,
+                    } => Some((*bytes_done, *total_bytes, *done, error.clone())),
+                    _ => None,
+                })
+                .collect();
+
+            let intermediate_808: Vec<u64> = progress_808
+                .iter()
+                .filter(|(b, total, done, err)| !done && err.is_empty() && *b > 0 && *b < *total)
+                .map(|(b, _, _, _)| *b)
+                .collect();
+            assert!(
+                intermediate_808.len() >= 2,
+                "expected >= 2 local intermediate done=false FileProgress events, got {progress_808:?}"
+            );
+            assert!(
+                intermediate_808.windows(2).all(|w| w[0] < w[1]),
+                "local intermediate bytes_done must be monotonic: {intermediate_808:?}"
+            );
+            assert!(
+                progress_808.iter().any(|(b, total, done, err)| *done
+                    && err.is_empty()
+                    && *b == large_len as u64
+                    && *total == large_len as u64),
+                "expected local terminal done=true success FileProgress, got {progress_808:?}"
+            );
+
+            // 2. Peer-rejected transfer emits local terminal done=true error FileProgress event
+            client.set_file_transfer_authorizer(|_, _| false);
+            let small_c = CString::new(small_src.to_str().unwrap()).unwrap();
+            assert!(unsafe { vela_server_send_file(handle, 809, small_c.as_ptr()) });
+            let reject_res = client.accept_file_stream(&client_dl).await;
+            assert!(reject_res.is_err(), "unauthorized transfer must be rejected by client");
+
+            for _ in 0..100 {
+                let err_seen = state
+                    .local_controls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|m| {
+                        matches!(
+                            m,
+                            ControlMessage::FileProgress {
+                                transfer_id: 809,
+                                done: true,
+                                error,
+                                ..
+                            } if !error.is_empty()
+                        )
+                    });
+                if err_seen {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let progress_809: Vec<(bool, String)> = state
+                .local_controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(|m| match m {
+                    ControlMessage::FileProgress {
+                        transfer_id: 809,
+                        done,
+                        error,
+                        ..
+                    } => Some((*done, error.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                progress_809.iter().any(|(done, err)| *done && !err.is_empty()),
+                "expected local terminal done=true error FileProgress on peer rejection, got {progress_809:?}"
             );
 
             client.close();
