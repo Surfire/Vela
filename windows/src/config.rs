@@ -429,6 +429,14 @@ pub fn harden_path_dacl(path: &Path, sddl: &str) -> Result<()> {
     }
 }
 
+/// Returns `true` for `%ProgramData%\Vela` direct children that carry a stricter protected DACL
+/// than [`SDDL_PROGRAM_DATA_ROOT`] (`certs`, `service-state.json`, and its atomic staging temp
+/// files `.service-state.json.*`) so root hardening never downgrades them to `Users`-readable.
+pub fn should_skip_program_data_root_child_dacl(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "certs" || lower == "service-state.json" || lower.starts_with(".service-state.json.")
+}
+
 /// Creates `%ProgramData%\Vela` (if absent), verifies no reparse points or untrusted pre-planted
 /// files exist (inspecting all direct children and failing closed if unreadable), transfers Owner
 /// SID to `SYSTEM`/`Administrators`, and enforces its protected DACL (`SYSTEM`+`Administrators`
@@ -445,7 +453,11 @@ pub fn ensure_program_data_hardened() -> Result<PathBuf> {
     // Re-verify after locking the directory DACL to close any pre-lock child-planting TOCTOU.
     #[cfg(windows)]
     windows_security::verify_program_data_dir_before_trust(&dir)?;
-    harden_direct_children_dacl(&dir, SDDL_PROGRAM_DATA_ROOT, Some("certs"))?;
+    harden_direct_children_dacl(
+        &dir,
+        SDDL_PROGRAM_DATA_ROOT,
+        should_skip_program_data_root_child_dacl,
+    )?;
     Ok(dir)
 }
 
@@ -466,25 +478,20 @@ pub fn ensure_program_data_certs_hardened() -> Result<PathBuf> {
     // Re-verify after locking certs DACL so raced untrusted files are rejected before hardening.
     #[cfg(windows)]
     windows_security::verify_program_data_dir_before_trust(&certs)?;
-    harden_direct_children_dacl(&certs, SDDL_PROGRAM_DATA_CERTS, None)?;
+    harden_direct_children_dacl(&certs, SDDL_PROGRAM_DATA_CERTS, |_| false)?;
     Ok(certs)
 }
 
-fn harden_direct_children_dacl(
-    dir: &Path,
-    sddl: &str,
-    skip_subdir_name: Option<&str>,
-) -> Result<()> {
+fn harden_direct_children_dacl<F>(dir: &Path, sddl: &str, should_skip: F) -> Result<()>
+where
+    F: Fn(&str) -> bool,
+{
     let entries = fs::read_dir(dir)
         .with_context(|| format!("failed to enumerate ProgramData dir {}", dir.display()))?;
     for entry in entries {
         let entry = entry.with_context(|| format!("failed reading entry in {}", dir.display()))?;
-        if let Some(skip) = skip_subdir_name
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(skip)
-        {
+        let name = entry.file_name();
+        if should_skip(&name.to_string_lossy()) {
             continue;
         }
         let child = entry.path();
@@ -1805,6 +1812,33 @@ mod tests {
         assert!(
             evaluate_program_data_dir_trust(true, false, false, Some(&[(false, false)])).is_err()
         );
+
+        // Root child DACL hardening MUST skip stricter-ACL entries (`certs`, `service-state.json`,
+        // and atomic staging temps) while still hardening normal root files.
+        assert!(should_skip_program_data_root_child_dacl("certs"));
+        assert!(should_skip_program_data_root_child_dacl("CERTS"));
+        assert!(should_skip_program_data_root_child_dacl(
+            "service-state.json"
+        ));
+        assert!(should_skip_program_data_root_child_dacl(
+            "SERVICE-STATE.JSON"
+        ));
+        let staged_name = generate_hardened_temp_path(Path::new("service-state.json"))
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            should_skip_program_data_root_child_dacl(&staged_name),
+            "staged temp '{staged_name}' must be skipped by root BU-readable hardening"
+        );
+        assert!(!should_skip_program_data_root_child_dacl("config.json"));
+        assert!(!should_skip_program_data_root_child_dacl(
+            "vdd-recovery-snapshot.json"
+        ));
+        assert!(!should_skip_program_data_root_child_dacl(
+            "vela-win-panic.log"
+        ));
     }
 
     #[test]
