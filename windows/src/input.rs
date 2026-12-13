@@ -2466,7 +2466,7 @@ mod tests {
         use crate::windows_mgr::interaction::active_app_from_exe_path;
 
         let wt = active_app_from_exe_path(r"C:\Program Files\WindowsApps\wt.exe").unwrap();
-        let vscode = active_app_from_exe_path(r"C:\Users\dev\Code.exe").unwrap();
+        let vscode = active_app_from_exe_path(r"C:\Program Files\Microsoft VS Code\Code.exe").unwrap();
         let notepad = active_app_from_exe_path(r"C:\Windows\System32\notepad.exe").unwrap();
         assert!(wt.is_terminal);
         assert!(vscode.is_terminal);
