@@ -15,6 +15,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Outline
+import android.hardware.input.InputManager
 import android.media.AudioManager
 import android.media.MediaFormat
 import android.net.ConnectivityManager
@@ -105,7 +106,17 @@ import app.vela.android.audio.VelaAudioPlayer
 import app.vela.android.audio.VelaMicCapture
 import app.vela.android.clipboard.VelaClipboardBridge
 import app.vela.android.input.CoalescedInputEvent
+import app.vela.android.input.GAMEPAD_MAX_SLOTS
+import app.vela.android.input.GamepadDeviceDescriptor
+import app.vela.android.input.GamepadEmulationMode
+import app.vela.android.input.GamepadRumbleCommand
+import app.vela.android.input.GamepadRumbleConfig
+import app.vela.android.input.GamepadRumbleEngine
+import app.vela.android.input.GamepadSnapshot
+import app.vela.android.input.GamepadTargetKind
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.HardwareGamepadBridge
+import app.vela.android.input.HardwareGamepadConfig
 import app.vela.android.input.HardwareInputMapper
 import app.vela.android.input.MappedRemoteAction
 import app.vela.android.input.RemoteDesktopGestureAction
@@ -132,6 +143,7 @@ import app.vela.android.session.BackgroundResumeProbeTracker
 import app.vela.android.session.BiometricAutoUnlockCoordinator
 import app.vela.android.session.BiometricTriggerDecision
 import app.vela.android.session.BoundedThumbnailCache
+import app.vela.android.session.ConnectedGamepadUiItem
 import app.vela.android.session.ControlMessageRouter
 import app.vela.android.session.DisplaySwitchConfirmation
 import app.vela.android.session.FocusBorrowNotice
@@ -170,6 +182,7 @@ import app.vela.android.transport.VelaNativeClient
 import app.vela.android.transport.VelaRfbCallback
 import app.vela.android.transport.VelaRfbClient
 import app.vela.android.ui.DockHandleAnchor
+import app.vela.android.ui.GamepadSettingsSheetContent
 import app.vela.android.ui.GestureSettingsSheetContent
 import app.vela.android.ui.ImmersiveOledSheet
 import app.vela.android.ui.SessionBottomDockBar
@@ -185,6 +198,9 @@ import app.vela.android.ui.VelaIcons
 import app.vela.android.ui.VelaLockUnlockOverlay
 import app.vela.android.ui.VelaShortcutEditorSheetContent
 import app.vela.android.ui.VelaTheme
+import app.vela.android.ui.VirtualGamepadConfig
+import app.vela.android.ui.VirtualGamepadFrame
+import app.vela.android.ui.VirtualGamepadOverlay
 import app.vela.android.ui.applyVelaImmersiveFullscreen
 import app.vela.android.ui.shouldDisplayConnectedLockOverlay
 import app.vela.android.video.FrameSurfacePresenter
@@ -878,6 +894,26 @@ internal fun syncPreferencesAfterHelloAck(
     sendDisplayPlacement(displayPlacement)
 }
 
+internal const val VIRTUAL_GAMEPAD_WIRE_NAME: String = "Vela Virtual Gamepad"
+
+/**
+ * Pure JVM-testable deterministic virtual gamepad slot allocator: picks the lowest free slot
+ * in `0..3` not currently occupied by any connected physical hardware gamepad.
+ */
+internal fun resolveVirtualGamepadSlot(occupiedHardwareSlots: Set<Int>): Int? =
+    (0 until GAMEPAD_MAX_SLOTS).firstOrNull { it !in occupiedHardwareSlots }
+
+/**
+ * Pure JVM-testable host target resolver for the on-screen virtual gamepad:
+ * `AUTO` picks `Xbox360` while explicit `XBOX_360` / `DUALSHOCK_4` overrides apply live.
+ */
+internal fun resolveVirtualGamepadTargetKind(mode: GamepadEmulationMode): GamepadTargetKind =
+    when (mode) {
+        GamepadEmulationMode.DUALSHOCK_4 -> GamepadTargetKind.DUALSHOCK_4
+        GamepadEmulationMode.AUTO,
+        GamepadEmulationMode.XBOX_360 -> GamepadTargetKind.XBOX_360
+    }
+
 class SessionActivity : FragmentActivity() {
     companion object {
         const val EXTRA_EPHEMERAL_LAN_HINTS = "ephemeral_lan_hints"
@@ -1006,6 +1042,26 @@ class SessionActivity : FragmentActivity() {
     private var pendingMicPermissionStart: Boolean = false
     private var clipboardBridge: VelaClipboardBridge? = null
     private var gestureEngine: TouchpadGestureEngine? = null
+    private var inputManager: InputManager? = null
+    private var inputDeviceListenerRegistered = false
+    private var hardwareGamepadBridge: HardwareGamepadBridge? = null
+    private var gamepadRumbleEngine: GamepadRumbleEngine? = null
+    @Volatile
+    private var activeVirtualGamepadSlot: Int? = null
+    private val announcedHostGamepadSlots = LinkedHashSet<Int>()
+    private val gamepadInputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            handleHardwareGamepadAdded(deviceId)
+        }
+
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            handleHardwareGamepadRemoved(deviceId)
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {
+            syncHardwareGamepads(sendProtocolUpdates = sessionStore.current.isConnected)
+        }
+    }
     private var imeProxyView: VelaImeProxyView? = null
     private var speechRecognizer: SpeechRecognizer? = null
 
@@ -1286,6 +1342,13 @@ class SessionActivity : FragmentActivity() {
         val initialTouchpadConfig = VelaAppPrefs.loadTouchpadTuningConfig(this)
         val initialAutoImeLocked = !VelaAppPrefs.loadAutoShowKeyboard(this)
         val initialKeepaliveHealth = VelaSessionService.inspectKeepaliveHealth(this)
+        val initialGamepadEmulationMode = VelaAppPrefs.getGamepadEmulationMode(this)
+        val initialGamepadDeadzone = VelaAppPrefs.getGamepadStickDeadzone(this)
+        val initialGamepadSwapNintendo = VelaAppPrefs.isGamepadSwapNintendoButtonsEnabled(this)
+        val initialGamepadRumbleEnabled = VelaAppPrefs.isGamepadRumbleEnabled(this)
+        val initialGamepadRumbleIntensity = VelaAppPrefs.getGamepadRumbleIntensity(this)
+        val initialGamepadPhoneRumbleFallback = VelaAppPrefs.isGamepadPhoneRumbleFallbackEnabled(this)
+        val initialVirtualGamepadConfig = VelaAppPrefs.loadVirtualGamepadConfig(this)
         val initialPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
         connectHostId = intent.getStringExtra("host_id").orEmpty().trim()
@@ -1356,9 +1419,37 @@ class SessionActivity : FragmentActivity() {
             isPortrait = initialPortrait,
             touchpadConfig = initialTouchpadConfig,
             autoImeLocked = initialAutoImeLocked,
-            keepaliveHealth = initialKeepaliveHealth
+            keepaliveHealth = initialKeepaliveHealth,
+            virtualGamepadConfig = initialVirtualGamepadConfig,
+            gamepadEmulationMode = initialGamepadEmulationMode,
+            gamepadStickDeadzone = initialGamepadDeadzone,
+            gamepadSwapNintendoButtons = initialGamepadSwapNintendo,
+            gamepadRumbleEnabled = initialGamepadRumbleEnabled,
+            gamepadRumbleIntensity = initialGamepadRumbleIntensity,
+            gamepadPhoneRumbleFallback = initialGamepadPhoneRumbleFallback
         )
         refreshHostSummaries()
+
+        hardwareGamepadBridge = HardwareGamepadBridge(
+            initialConfig = HardwareGamepadConfig(
+                stickDeadzone = initialGamepadDeadzone,
+                swapNintendoFaceButtons = initialGamepadSwapNintendo
+            ),
+            onSnapshot = { emitted ->
+                dispatchGamepadSnapshot(emitted.snapshot, emitted.reliableEdge)
+            }
+        )
+        gamepadRumbleEngine = GamepadRumbleEngine(
+            context = this,
+            deviceIdProvider = { slot -> hardwareGamepadBridge?.deviceIdForSlot(slot) },
+            initialConfig = GamepadRumbleConfig(
+                enabled = initialGamepadRumbleEnabled,
+                intensity = initialGamepadRumbleIntensity,
+                phoneFallbackEnabled = initialGamepadPhoneRumbleFallback,
+                virtualGamepadUsePhoneRumble = initialGamepadPhoneRumbleFallback
+            )
+        )
+        inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
 
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         inputDispatcher = VsyncInputDispatcher { ev -> dispatchCoalescedInput(ev) }
@@ -1419,6 +1510,8 @@ class SessionActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         acquireLowLatencyWifiLock()
+        registerGamepadInputDeviceListener()
+        syncHardwareGamepads(sendProtocolUpdates = sessionStore.current.isConnected)
     }
 
     override fun onResume() {
@@ -1426,6 +1519,9 @@ class SessionActivity : FragmentActivity() {
         applyPreferredWindowRefreshRate(effectiveTargetRefreshHz())
         updateForegroundServiceNotification()
         refreshKeepaliveHealth()
+        if (sessionStore.current.isConnected) {
+            syncAllActiveGamepadsToHost(client)
+        }
 
         val activeSlot = sessionHub.activeSlot
         val nowMs = SystemClock.uptimeMillis()
@@ -1466,11 +1562,20 @@ class SessionActivity : FragmentActivity() {
         maybeTriggerAutoBiometricUnlock()
     }
 
+    override fun onPause() {
+        gamepadRumbleEngine?.stopAll()
+        disconnectAllActiveGamepads(sendDisconnectControl = sessionStore.current.isConnected)
+        super.onPause()
+    }
+
     override fun onStop() {
         val nowMs = SystemClock.uptimeMillis()
         cancelResumeProbeTimeout()
         backgroundResumeProbe.onEnterBackground(nowMs)
         rfbSocketLiveness.onActivityStoppedWhileRfbOpen(rfbConnected, rfbPaused)
+        gamepadRumbleEngine?.stopAll()
+        disconnectAllActiveGamepads(sendDisconnectControl = sessionStore.current.isConnected)
+        unregisterGamepadInputDeviceListener()
         flushActiveHostInputBeforeTransition()
         stopClientMicCapture(notifyHost = sessionStore.current.isConnected)
         releaseMousePointerCapture()
@@ -1501,10 +1606,12 @@ class SessionActivity : FragmentActivity() {
                 showWindowsPasswordDialog = showWindowsPasswordDialog,
                 showShortcutEditorSheet = snap.showShortcutEditorSheet,
                 showGestureSettingsSheet = snap.showGestureSettingsSheet,
+                showGamepadSettingsSheet = snap.showGamepadSettingsSheet,
                 showMoreSheet = snap.showMoreSheet,
                 showWindowsSheet = snap.showWindowsSheet,
                 hasVoiceCapsule = snap.voiceCapsuleText != null,
                 hasFocusNotice = snap.focusNotice != null,
+                virtualGamepadEditMode = snap.virtualGamepadEditMode,
                 isConnected = snap.isConnected,
                 isReconnecting = snap.isReconnecting
             ),
@@ -1522,6 +1629,10 @@ class SessionActivity : FragmentActivity() {
             }
             SessionBackGuard.Action.DISMISS_GESTURE_SETTINGS_SHEET -> {
                 sessionStore.setShowGestureSettingsSheet(false)
+                lastBackPressMs = 0L
+            }
+            SessionBackGuard.Action.DISMISS_GAMEPAD_SETTINGS_SHEET -> {
+                sessionStore.setShowGamepadSettingsSheet(false)
                 lastBackPressMs = 0L
             }
             SessionBackGuard.Action.DISMISS_MORE_DRAWER -> {
@@ -1542,6 +1653,10 @@ class SessionActivity : FragmentActivity() {
                 sessionStore.setFocusNotice(null)
                 lastBackPressMs = 0L
             }
+            SessionBackGuard.Action.EXIT_VIRTUAL_GAMEPAD_EDIT_MODE -> {
+                sessionStore.setVirtualGamepadEditMode(false)
+                lastBackPressMs = 0L
+            }
             SessionBackGuard.Action.WARN_PRESS_BACK_AGAIN -> {
                 lastBackPressMs = nowMs
                 showToast("再按一次返回将断开连接", SessionBackGuard.DOUBLE_BACK_WINDOW_MS)
@@ -1556,6 +1671,8 @@ class SessionActivity : FragmentActivity() {
     private fun markIntentionalDisconnect() {
         val alreadyMarked = intentionalDisconnect
         intentionalDisconnect = true
+        gamepadRumbleEngine?.stopAll()
+        disconnectAllActiveGamepads(sendDisconnectControl = !alreadyMarked && sessionStore.current.isConnected)
         stopClientMicCapture(notifyHost = !alreadyMarked && sessionStore.current.isConnected)
         stopTelemetryPingLoop()
         stopStandbyKeepaliveLoop()
@@ -1879,6 +1996,365 @@ class SessionActivity : FragmentActivity() {
         VelaAppPrefs.saveTouchpadTuningConfig(this, clean)
     }
 
+    // ── Gamepad Hardware, Virtual Overlay & Rumble Lifecycle ──────────────────────────────────
+
+    private fun registerGamepadInputDeviceListener() {
+        if (inputDeviceListenerRegistered) return
+        val im = inputManager ?: return
+        runCatching {
+            im.registerInputDeviceListener(gamepadInputDeviceListener, mainHandler)
+            inputDeviceListenerRegistered = true
+        }
+    }
+
+    private fun unregisterGamepadInputDeviceListener() {
+        if (!inputDeviceListenerRegistered) return
+        inputDeviceListenerRegistered = false
+        runCatching {
+            inputManager?.unregisterInputDeviceListener(gamepadInputDeviceListener)
+        }
+    }
+
+    private fun currentHardwareSlotMap(): LinkedHashMap<Int, GamepadDeviceDescriptor> {
+        val bridge = hardwareGamepadBridge ?: return LinkedHashMap()
+        val out = LinkedHashMap<Int, GamepadDeviceDescriptor>(GAMEPAD_MAX_SLOTS)
+        for (slot in 0 until GAMEPAD_MAX_SLOTS) {
+            bridge.descriptorForSlot(slot)?.let { out[slot] = it }
+        }
+        return out
+    }
+
+    private fun dispatchGamepadSnapshot(snapshot: GamepadSnapshot, reliableEdge: Boolean) {
+        if (!sessionStore.current.isConnected || isSwitchTransitionBlockingInput()) return
+        markRemoteInputActivity()
+        client.sendFastGamepadState(snapshot, reliableEdge)
+    }
+
+    private fun handleVirtualGamepadFrame(frame: VirtualGamepadFrame) {
+        val slot = activeVirtualGamepadSlot ?: return
+        val snapshot = GamepadSnapshot(
+            slot = slot,
+            buttons = frame.buttons,
+            lx = frame.lx,
+            ly = frame.ly,
+            rx = frame.rx,
+            ry = frame.ry,
+            lt = frame.lt,
+            rt = frame.rt
+        )
+        dispatchGamepadSnapshot(snapshot, frame.reliableEdge)
+    }
+
+    private fun syncHardwareGamepads(sendProtocolUpdates: Boolean) {
+        val bridge = hardwareGamepadBridge ?: return
+        val previousSlots = currentHardwareSlotMap()
+        bridge.syncConnectedDevices()
+        val currentSlots = currentHardwareSlotMap()
+        sessionStore.setConnectedHardwareGamepads(
+            currentSlots.entries.map { (slot, desc) -> ConnectedGamepadUiItem(slot, desc) }
+        )
+
+        for (removedSlot in previousSlots.keys) {
+            if (removedSlot !in currentSlots) {
+                gamepadRumbleEngine?.apply(GamepadRumbleCommand(removedSlot, 0, 0, 0))
+                if (sendProtocolUpdates && announcedHostGamepadSlots.remove(removedSlot)) {
+                    client.sendGamepadDisconnect(removedSlot)
+                }
+            }
+        }
+
+        reconcileVirtualGamepadSlotLocked(
+            occupiedHardwareSlots = currentSlots.keys,
+            sendProtocolUpdates = sendProtocolUpdates
+        )
+
+        if (sendProtocolUpdates) {
+            val mode = sessionStore.current.gamepadEmulationMode
+            for ((slot, desc) in currentSlots) {
+                if (slot !in announcedHostGamepadSlots || previousSlots[slot] != desc) {
+                    client.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
+                    announcedHostGamepadSlots.add(slot)
+                }
+            }
+        }
+    }
+
+    private fun handleHardwareGamepadAdded(deviceId: Int) {
+        val bridge = hardwareGamepadBridge ?: return
+        val slot = bridge.onInputDeviceAdded(deviceId) ?: return
+        val desc = bridge.descriptorForSlot(slot) ?: return
+        val occupied = currentHardwareSlotMap()
+        sessionStore.setConnectedHardwareGamepads(
+            occupied.entries.map { (s, d) -> ConnectedGamepadUiItem(s, d) }
+        )
+        val connected = sessionStore.current.isConnected
+        if (activeVirtualGamepadSlot == slot) {
+            gamepadRumbleEngine?.apply(GamepadRumbleCommand(slot, 0, 0, 0))
+            if (connected) {
+                client.sendFastGamepadState(GamepadSnapshot.neutral(slot), reliableEdge = true)
+            }
+            reconcileVirtualGamepadSlotLocked(
+                occupiedHardwareSlots = occupied.keys,
+                sendProtocolUpdates = connected
+            )
+        }
+        if (connected) {
+            val mode = sessionStore.current.gamepadEmulationMode
+            client.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
+            announcedHostGamepadSlots.add(slot)
+        }
+        showToast("已连接手柄：${desc.name}", 1800L)
+    }
+
+    private fun handleHardwareGamepadRemoved(deviceId: Int) {
+        val bridge = hardwareGamepadBridge ?: return
+        val removedSlot = bridge.activeSlotForDevice(deviceId)
+        val removedName = bridge.descriptorForDevice(deviceId)?.name
+        // Bridge automatically invokes `onSnapshot(neutral, reliableEdge = true)` on removal.
+        bridge.onInputDeviceRemoved(deviceId)
+        val occupied = currentHardwareSlotMap()
+        sessionStore.setConnectedHardwareGamepads(
+            occupied.entries.map { (s, d) -> ConnectedGamepadUiItem(s, d) }
+        )
+        val connected = sessionStore.current.isConnected
+        if (removedSlot != null) {
+            gamepadRumbleEngine?.apply(GamepadRumbleCommand(removedSlot, 0, 0, 0))
+            if (connected && announcedHostGamepadSlots.remove(removedSlot)) {
+                client.sendGamepadDisconnect(removedSlot)
+            }
+            if (!removedName.isNullOrBlank()) {
+                showToast("手柄已断开：$removedName", 1600L)
+            }
+        }
+        if (sessionStore.current.virtualGamepadVisible && activeVirtualGamepadSlot == null) {
+            reconcileVirtualGamepadSlotLocked(
+                occupiedHardwareSlots = occupied.keys,
+                sendProtocolUpdates = connected
+            )
+        }
+    }
+
+    private fun ensureDiscoveredHardwareGamepadAnnounced(deviceId: Int, previousKnownSlot: Int?) {
+        if (previousKnownSlot != null) return
+        val bridge = hardwareGamepadBridge ?: return
+        val newSlot = bridge.activeSlotForDevice(deviceId) ?: return
+        val desc = bridge.descriptorForSlot(newSlot) ?: return
+        val occupied = currentHardwareSlotMap()
+        sessionStore.setConnectedHardwareGamepads(
+            occupied.entries.map { (s, d) -> ConnectedGamepadUiItem(s, d) }
+        )
+        val connected = sessionStore.current.isConnected
+        if (activeVirtualGamepadSlot == newSlot) {
+            reconcileVirtualGamepadSlotLocked(
+                occupiedHardwareSlots = occupied.keys,
+                sendProtocolUpdates = connected
+            )
+        }
+        if (connected && newSlot !in announcedHostGamepadSlots) {
+            client.sendGamepadConnect(
+                newSlot,
+                desc.defaultTargetKind(sessionStore.current.gamepadEmulationMode),
+                desc.name
+            )
+            announcedHostGamepadSlots.add(newSlot)
+        }
+    }
+
+    private fun reconcileVirtualGamepadSlotLocked(
+        occupiedHardwareSlots: Set<Int>,
+        sendProtocolUpdates: Boolean,
+        targetClient: VelaNativeClient = client
+    ) {
+        if (!sessionStore.current.virtualGamepadVisible) {
+            activeVirtualGamepadSlot = null
+            sessionStore.setVirtualGamepadSlot(null)
+            return
+        }
+        val currentVpadSlot = activeVirtualGamepadSlot
+        if (currentVpadSlot != null && currentVpadSlot !in occupiedHardwareSlots) {
+            sessionStore.setVirtualGamepadSlot(currentVpadSlot)
+            return
+        }
+        val nextSlot = resolveVirtualGamepadSlot(occupiedHardwareSlots)
+        activeVirtualGamepadSlot = nextSlot
+        sessionStore.setVirtualGamepadSlot(nextSlot)
+        if (nextSlot != null) {
+            if (sendProtocolUpdates) {
+                val kind = resolveVirtualGamepadTargetKind(sessionStore.current.gamepadEmulationMode)
+                targetClient.sendGamepadConnect(nextSlot, kind, VIRTUAL_GAMEPAD_WIRE_NAME)
+                announcedHostGamepadSlots.add(nextSlot)
+            }
+        } else {
+            showToast("4 个实体手柄槽位已满，虚拟手柄已暂停", 2000L)
+        }
+    }
+
+    private fun syncAllActiveGamepadsToHost(targetClient: VelaNativeClient = client) {
+        val bridge = hardwareGamepadBridge ?: return
+        bridge.syncConnectedDevices()
+        val currentSlots = currentHardwareSlotMap()
+        sessionStore.setConnectedHardwareGamepads(
+            currentSlots.entries.map { (slot, desc) -> ConnectedGamepadUiItem(slot, desc) }
+        )
+        announcedHostGamepadSlots.clear()
+        val mode = sessionStore.current.gamepadEmulationMode
+        for ((slot, desc) in currentSlots) {
+            targetClient.sendGamepadConnect(slot, desc.defaultTargetKind(mode), desc.name)
+            announcedHostGamepadSlots.add(slot)
+        }
+        if (sessionStore.current.virtualGamepadVisible) {
+            val vpadSlot = resolveVirtualGamepadSlot(currentSlots.keys)
+            activeVirtualGamepadSlot = vpadSlot
+            sessionStore.setVirtualGamepadSlot(vpadSlot)
+            if (vpadSlot != null) {
+                targetClient.sendGamepadConnect(
+                    vpadSlot,
+                    resolveVirtualGamepadTargetKind(mode),
+                    VIRTUAL_GAMEPAD_WIRE_NAME
+                )
+                announcedHostGamepadSlots.add(vpadSlot)
+            }
+        }
+    }
+
+    private fun disconnectAllActiveGamepads(
+        targetClient: VelaNativeClient = client,
+        sendDisconnectControl: Boolean = true
+    ) {
+        gamepadRumbleEngine?.stopAll()
+        if (sendDisconnectControl) {
+            val resetSnapshots = hardwareGamepadBridge?.resetAllSlots().orEmpty()
+            val alreadyNeutralSlots = resetSnapshots.mapTo(HashSet()) { it.snapshot.slot }
+            val slotsToDisconnect = announcedHostGamepadSlots.toList()
+            announcedHostGamepadSlots.clear()
+            for (slot in slotsToDisconnect) {
+                if (slot !in alreadyNeutralSlots) {
+                    targetClient.sendFastGamepadState(GamepadSnapshot.neutral(slot), reliableEdge = true)
+                }
+                targetClient.sendGamepadDisconnect(slot)
+            }
+        } else {
+            hardwareGamepadBridge?.resetAllSlots()
+            announcedHostGamepadSlots.clear()
+        }
+    }
+
+    private fun setVirtualGamepadVisible(enabled: Boolean) {
+        if (enabled) {
+            val occupied = currentHardwareSlotMap().keys
+            val slot = resolveVirtualGamepadSlot(occupied)
+            if (slot == null) {
+                showToast("4 个手柄槽位均已由实体手柄占用", 2000L)
+                sessionStore.setVirtualGamepadVisible(false, assignedSlot = null)
+                activeVirtualGamepadSlot = null
+                return
+            }
+            activeVirtualGamepadSlot = slot
+            gestureEngine?.cancelActiveGestures()
+            modifierAnchorActive = false
+            releaseMousePointerCapture()
+            sessionStore.setVirtualGamepadVisible(true, assignedSlot = slot)
+            if (sessionStore.current.isConnected) {
+                val kind = resolveVirtualGamepadTargetKind(sessionStore.current.gamepadEmulationMode)
+                client.sendGamepadConnect(slot, kind, VIRTUAL_GAMEPAD_WIRE_NAME)
+                announcedHostGamepadSlots.add(slot)
+            }
+        } else {
+            val oldSlot = activeVirtualGamepadSlot
+            activeVirtualGamepadSlot = null
+            sessionStore.setVirtualGamepadVisible(false, assignedSlot = null)
+            if (oldSlot != null) {
+                gamepadRumbleEngine?.apply(GamepadRumbleCommand(oldSlot, 0, 0, 0))
+                if (sessionStore.current.isConnected) {
+                    client.sendFastGamepadState(GamepadSnapshot.neutral(oldSlot), reliableEdge = true)
+                    if (announcedHostGamepadSlots.remove(oldSlot)) {
+                        client.sendGamepadDisconnect(oldSlot)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateVirtualGamepadConfig(newConfig: VirtualGamepadConfig) {
+        val clean = newConfig.sanitized()
+        sessionStore.setVirtualGamepadConfig(clean)
+        VelaAppPrefs.saveVirtualGamepadConfig(this, clean)
+    }
+
+    private fun updateGamepadEmulationMode(newMode: GamepadEmulationMode) {
+        sessionStore.setGamepadEmulationMode(newMode)
+        VelaAppPrefs.setGamepadEmulationMode(this, newMode)
+        if (!sessionStore.current.isConnected) return
+        val currentSlots = currentHardwareSlotMap()
+        for ((slot, desc) in currentSlots) {
+            client.sendGamepadConnect(slot, desc.defaultTargetKind(newMode), desc.name)
+            announcedHostGamepadSlots.add(slot)
+        }
+        val vpadSlot = activeVirtualGamepadSlot
+        if (sessionStore.current.virtualGamepadVisible && vpadSlot != null) {
+            client.sendGamepadConnect(
+                vpadSlot,
+                resolveVirtualGamepadTargetKind(newMode),
+                VIRTUAL_GAMEPAD_WIRE_NAME
+            )
+            announcedHostGamepadSlots.add(vpadSlot)
+        }
+    }
+
+    private fun updateGamepadStickDeadzone(deadzone: Float) {
+        val clean = VelaAppPrefs.sanitizeGamepadStickDeadzone(deadzone)
+        sessionStore.setGamepadStickDeadzone(clean)
+        VelaAppPrefs.setGamepadStickDeadzone(this, clean)
+        hardwareGamepadBridge?.setStickDeadzone(clean)
+    }
+
+    private fun updateGamepadSwapNintendoButtons(enabled: Boolean) {
+        sessionStore.setGamepadSwapNintendoButtons(enabled)
+        VelaAppPrefs.setGamepadSwapNintendoButtonsEnabled(this, enabled)
+        hardwareGamepadBridge?.setSwapNintendoFaceButtons(enabled)
+    }
+
+    private fun applyRumbleConfigFromStore() {
+        val snap = sessionStore.current
+        gamepadRumbleEngine?.updateConfig(
+            GamepadRumbleConfig(
+                enabled = snap.gamepadRumbleEnabled,
+                intensity = snap.gamepadRumbleIntensity,
+                phoneFallbackEnabled = snap.gamepadPhoneRumbleFallback,
+                virtualGamepadUsePhoneRumble = snap.gamepadPhoneRumbleFallback
+            )
+        )
+    }
+
+    private fun updateGamepadRumbleEnabled(enabled: Boolean) {
+        sessionStore.setGamepadRumbleEnabled(enabled)
+        VelaAppPrefs.setGamepadRumbleEnabled(this, enabled)
+        applyRumbleConfigFromStore()
+    }
+
+    private fun updateGamepadRumbleIntensity(intensity: Float) {
+        val clean = VelaAppPrefs.sanitizeGamepadRumbleIntensity(intensity)
+        sessionStore.setGamepadRumbleIntensity(clean)
+        VelaAppPrefs.setGamepadRumbleIntensity(this, clean)
+        applyRumbleConfigFromStore()
+    }
+
+    private fun updateGamepadPhoneRumbleFallback(enabled: Boolean) {
+        sessionStore.setGamepadPhoneRumbleFallback(enabled)
+        VelaAppPrefs.setGamepadPhoneRumbleFallbackEnabled(this, enabled)
+        applyRumbleConfigFromStore()
+    }
+
+    private fun resetGamepadSettingsToDefaults() {
+        updateGamepadEmulationMode(VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE)
+        updateGamepadStickDeadzone(VelaAppPrefs.DEFAULT_GAMEPAD_STICK_DEADZONE)
+        updateGamepadSwapNintendoButtons(VelaAppPrefs.DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS)
+        updateGamepadRumbleEnabled(VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED)
+        updateGamepadRumbleIntensity(VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY)
+        updateGamepadPhoneRumbleFallback(VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK)
+        showToast("已恢复默认手柄设置", 1600L)
+    }
+
     private fun dispatchRemoteGestureAction(action: RemoteDesktopGestureAction) {
         if (!sessionStore.current.isConnected || isSwitchTransitionBlockingInput()) return
         inputDispatcher?.flushNow()
@@ -2074,6 +2550,7 @@ class SessionActivity : FragmentActivity() {
     private fun flushActiveHostInputBeforeTransition(targetClient: VelaNativeClient = client) {
         gestureEngine?.cancelActiveGestures()
         modifierAnchorActive = false
+        hardwareGamepadBridge?.resetAllSlots()
         heldHardwareInput.flushAll(
             cursorXNorm = trackedCursorXNorm,
             cursorYNorm = trackedCursorYNorm,
@@ -2085,6 +2562,8 @@ class SessionActivity : FragmentActivity() {
     }
 
     private fun prepareOutgoingActiveHostForSwitch() {
+        gamepadRumbleEngine?.stopAll()
+        disconnectAllActiveGamepads(targetClient = client, sendDisconnectControl = sessionStore.current.isConnected)
         flushActiveHostInputBeforeTransition()
         releaseMousePointerCapture()
         cancelFirstFrameWatchdog()
@@ -2245,6 +2724,7 @@ class SessionActivity : FragmentActivity() {
             )
             startTelemetryPingLoopIfNeeded()
             syncVirtualOrientationForSlotIfNeeded(incoming.hostId)
+            incoming.nativeClient?.let { syncAllActiveGamepadsToHost(it) }
             incoming.nativeClient?.requestWindows()
         } else {
             clipboardBridge?.stop()
@@ -2406,6 +2886,7 @@ class SessionActivity : FragmentActivity() {
                 }
                 startTelemetryPingLoopIfNeeded()
                 syncVirtualOrientationForSlotIfNeeded(nextActive.hostId)
+                nextActive.nativeClient?.let { syncAllActiveGamepadsToHost(it) }
                 nextActive.nativeClient?.requestWindows()
             } else if (nextActive.canAttachSurface && liveSurface != null) {
                 finalizeSwitchedActiveVideoSurface(
@@ -2595,6 +3076,7 @@ class SessionActivity : FragmentActivity() {
             applyVelaImmersiveFullscreen()
             maybeTriggerAutoBiometricUnlock()
         } else {
+            gamepadRumbleEngine?.stopAll()
             flushActiveHostInputBeforeTransition()
             releaseMousePointerCapture()
         }
@@ -4545,6 +5027,28 @@ class SessionActivity : FragmentActivity() {
             }
         }
 
+        // On-screen OLED Liquid Glass Virtual Gamepad Overlay (above video/touchpad, below modal sheets)
+        if (uiState.virtualGamepadVisible &&
+            !showRfbUnlockUi &&
+            !recoveryLockDecision.showWindowsUserModeCard
+        ) {
+            VirtualGamepadOverlay(
+                config = uiState.virtualGamepadConfig,
+                isLandscape = !uiState.isPortrait,
+                editMode = uiState.virtualGamepadEditMode,
+                onFrame = { frame -> handleVirtualGamepadFrame(frame) },
+                onConfigChange = { updated -> updateVirtualGamepadConfig(updated) },
+                onToggleEditMode = { edit -> sessionStore.setVirtualGamepadEditMode(edit) },
+                onOpenSettings = {
+                    sessionStore.setVirtualGamepadEditMode(false)
+                    hardwareGamepadBridge?.resetAllSlots()
+                    sessionStore.setShowGamepadSettingsSheet(true)
+                },
+                onCloseOverlay = { setVirtualGamepadVisible(false) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         SessionStatusAndNoticesOverlay(
             uiState = uiState,
             targetRefreshHz = effectiveTargetRefreshHz(),
@@ -4676,6 +5180,7 @@ class SessionActivity : FragmentActivity() {
             },
             onOpenMoreSheet = {
                 releaseMousePointerCapture()
+                hardwareGamepadBridge?.resetAllSlots()
                 refreshKeepaliveHealth()
                 val cur = sessionStore.current
                 if (cur.isConnected && (cur.lastPongAtMs <= 0L || SystemClock.uptimeMillis() - cur.lastPongAtMs > 2_000L)) {
@@ -4914,7 +5419,17 @@ class SessionActivity : FragmentActivity() {
                 },
                 onOpenGestureSettings = {
                     sessionStore.setShowMoreSheet(false)
+                    hardwareGamepadBridge?.resetAllSlots()
                     sessionStore.setShowGestureSettingsSheet(true)
+                },
+                onOpenGamepadSettings = {
+                    sessionStore.setShowMoreSheet(false)
+                    hardwareGamepadBridge?.resetAllSlots()
+                    sessionStore.setShowGamepadSettingsSheet(true)
+                },
+                onToggleVirtualGamepad = { enabled ->
+                    sessionStore.setShowMoreSheet(false)
+                    setVirtualGamepadVisible(enabled)
                 },
                 onFixKeepaliveHealth = {
                     handleFixKeepaliveHealthAction()
@@ -5041,6 +5556,43 @@ class SessionActivity : FragmentActivity() {
                     updateTouchpadConfig(TouchpadTuningConfig.DEFAULT)
                     showToast("已恢复默认触控板与手势设置", 1600L)
                 }
+            )
+        }
+
+        // Gamepad & Rumble Settings In-Window OLED Sheet (zero system bar flash)
+        ImmersiveOledSheet(
+            visible = uiState.showGamepadSettingsSheet,
+            maxWidth = 540.dp,
+            onDismiss = { sessionStore.setShowGamepadSettingsSheet(false) }
+        ) {
+            GamepadSettingsSheetContent(
+                hostOs = uiState.hostOs,
+                connectedDevices = uiState.connectedHardwareGamepads,
+                driverReady = uiState.gamepadDriverReady,
+                statusMessage = uiState.gamepadStatusMessage,
+                virtualGamepadVisible = uiState.virtualGamepadVisible,
+                virtualGamepadSlot = uiState.virtualGamepadSlot,
+                emulationMode = uiState.gamepadEmulationMode,
+                stickDeadzone = uiState.gamepadStickDeadzone,
+                swapNintendoButtons = uiState.gamepadSwapNintendoButtons,
+                rumbleEnabled = uiState.gamepadRumbleEnabled,
+                rumbleIntensity = uiState.gamepadRumbleIntensity,
+                phoneRumbleFallback = uiState.gamepadPhoneRumbleFallback,
+                onToggleVirtualGamepad = { enabled -> setVirtualGamepadVisible(enabled) },
+                onCustomizeVirtualLayout = {
+                    setVirtualGamepadVisible(true)
+                    if (sessionStore.current.virtualGamepadVisible) {
+                        sessionStore.setVirtualGamepadEditMode(true)
+                        sessionStore.setShowGamepadSettingsSheet(false)
+                    }
+                },
+                onSelectEmulationMode = { mode -> updateGamepadEmulationMode(mode) },
+                onSwapNintendoButtonsChange = { enabled -> updateGamepadSwapNintendoButtons(enabled) },
+                onStickDeadzoneChange = { dz -> updateGamepadStickDeadzone(dz) },
+                onRumbleEnabledChange = { enabled -> updateGamepadRumbleEnabled(enabled) },
+                onRumbleIntensityChange = { intensity -> updateGamepadRumbleIntensity(intensity) },
+                onPhoneRumbleFallbackChange = { enabled -> updateGamepadPhoneRumbleFallback(enabled) },
+                onResetDefaults = { resetGamepadSettingsToDefaults() }
             )
         }
 
@@ -5820,6 +6372,13 @@ class SessionActivity : FragmentActivity() {
             }
             if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
                 handleUncapturedMouseTouch(root, ev)
+            } else if (sessionStore.current.virtualGamepadVisible && !sessionStore.current.showGamepadSettingsSheet) {
+                // Game-mode Anti-Misclick: pause desktop TouchpadGestureEngine while the virtual
+                // gamepad overlay is active so multi-finger gameplay never fires desktop clicks,
+                // 2-finger scroll, or Mission Control.
+                engine.cancelActiveGestures()
+                modifierAnchorActive = false
+                true
             } else {
                 engine.onTouchEvent(ev)
             }
@@ -5862,7 +6421,8 @@ class SessionActivity : FragmentActivity() {
             !snap.showWindowsSheet &&
             !snap.showMoreSheet &&
             !snap.showShortcutEditorSheet &&
-            !snap.showGestureSettingsSheet
+            !snap.showGestureSettingsSheet &&
+            !snap.showGamepadSettingsSheet
     }
 
     private fun isHardwareKeyboardEvent(event: KeyEvent): Boolean {
@@ -5992,6 +6552,20 @@ class SessionActivity : FragmentActivity() {
 
     @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val eventSources = event.source or (event.device?.sources ?: 0)
+        if (HardwareGamepadBridge.isGamepadSource(eventSources) &&
+            !HardwareGamepadBridge.isIgnoredSystemKey(event.keyCode) &&
+            isRemoteHardwareInputActive()
+        ) {
+            val bridge = hardwareGamepadBridge
+            if (bridge != null) {
+                val knownSlot = bridge.activeSlotForDevice(event.deviceId)
+                if (bridge.onKeyEvent(event)) {
+                    ensureDiscoveredHardwareGamepadAnnounced(event.deviceId, knownSlot)
+                    return true
+                }
+            }
+        }
         if (isHardwareKeyboardEvent(event)) {
             // Allow hardware keyboard typing directly on the live Mac RFB Lock-Screen overlay.
             if (showRfbUnlockUi && rfbConnected) {
@@ -6063,6 +6637,17 @@ class SessionActivity : FragmentActivity() {
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val eventSources = event.source or (event.device?.sources ?: 0)
+        if (HardwareGamepadBridge.isGamepadSource(eventSources) && isRemoteHardwareInputActive()) {
+            val bridge = hardwareGamepadBridge
+            if (bridge != null) {
+                val knownSlot = bridge.activeSlotForDevice(event.deviceId)
+                if (bridge.onGenericMotionEvent(event)) {
+                    ensureDiscoveredHardwareGamepadAnnounced(event.deviceId, knownSlot)
+                    return true
+                }
+            }
+        }
         val root = videoRootContainer
         if (isRemoteHardwareInputActive() && root != null) {
             val viewport = activeVideoViewport(root)
@@ -6428,6 +7013,8 @@ class SessionActivity : FragmentActivity() {
                 heldHardwareInput.clear()
                 gestureEngine?.cancelActiveGestures()
                 modifierAnchorActive = false
+                gamepadRumbleEngine?.stopAll()
+                disconnectAllActiveGamepads(sendDisconnectControl = false)
                 cancelResumeProbeTimeout()
                 backgroundResumeProbe.reset()
                 audioPlayer?.resetStream()
@@ -6512,6 +7099,8 @@ class SessionActivity : FragmentActivity() {
                 heldHardwareInput.clear()
                 gestureEngine?.cancelActiveGestures()
                 modifierAnchorActive = false
+                gamepadRumbleEngine?.stopAll()
+                disconnectAllActiveGamepads(sendDisconnectControl = false)
                 cancelResumeProbeTimeout()
                 backgroundResumeProbe.reset()
                 audioPlayer?.resetStream()
@@ -6824,6 +7413,7 @@ class SessionActivity : FragmentActivity() {
                                 }
                             }
                             startTelemetryPingLoopIfNeeded()
+                            syncAllActiveGamepadsToHost(slotClient)
                             showToast(ackResult.connectedLabel, 1800L)
                             val pathKind = ConnectionPathClassifier.classify(slot.connectedAddr)
                             mainHandler.postDelayed({
@@ -7040,6 +7630,20 @@ class SessionActivity : FragmentActivity() {
                         } else {
                             showToast("当前位置未检测到可读取的语义节点", 1600L)
                         }
+                    }
+                    root.has("GamepadStatus") -> {
+                        if (!isActive) return
+                        val payload = SessionControlParser.parseGamepadStatus(root.getJSONObject("GamepadStatus"))
+                        sessionStore.onGamepadStatusReceived(payload)
+                        VelaDiagnosticLog.i(
+                            "Gamepad",
+                            "GamepadStatus host=$hostId slot=${payload.slot} connected=${payload.connected} driverReady=${payload.driverReady} kind=${payload.kind.wireValue} msg=${payload.message}"
+                        )
+                    }
+                    root.has("GamepadRumble") -> {
+                        if (!isActive) return
+                        val payload = SessionControlParser.parseGamepadRumble(root.getJSONObject("GamepadRumble"))
+                        gamepadRumbleEngine?.apply(payload.toCommand())
                     }
                     root.has("ClipboardPush") -> {
                         if (!isActive) return
@@ -8891,6 +9495,9 @@ class SessionActivity : FragmentActivity() {
         }
         imeGlobalLayoutListener = null
         stopClientMicCapture(notifyHost = false)
+        gamepadRumbleEngine?.stopAll()
+        disconnectAllActiveGamepads(sendDisconnectControl = false)
+        unregisterGamepadInputDeviceListener()
         stopTelemetryPingLoop()
         stopStandbyKeepaliveLoop()
         stopNdkTelemetryPolling()

@@ -947,6 +947,8 @@ fun SessionMoreSheetContent(
     onToggleOrientationLock: () -> Unit,
     onReturnAllWindows: () -> Unit,
     onOpenGestureSettings: () -> Unit = {},
+    onOpenGamepadSettings: () -> Unit = {},
+    onToggleVirtualGamepad: (Boolean) -> Unit = {},
     onFixKeepaliveHealth: () -> Unit = {},
     onDisconnect: () -> Unit
 ) {
@@ -1386,7 +1388,130 @@ fun SessionMoreSheetContent(
             }
         }
 
-        // 4c. Background Keepalive Health status row
+        // 4c. Gamepad & Virtual Controller entry card + 1-tap virtual pad toggle
+        val gamepadSummary = remember(
+            uiState.connectedHardwareGamepads,
+            uiState.virtualGamepadVisible,
+            uiState.gamepadEmulationMode
+        ) {
+            formatGamepadMoreSheetSummary(
+                connectedDevices = uiState.connectedHardwareGamepads,
+                virtualGamepadVisible = uiState.virtualGamepadVisible,
+                emulationMode = uiState.gamepadEmulationMode
+            )
+        }
+        val gamepadActive = uiState.virtualGamepadVisible || uiState.connectedHardwareGamepads.isNotEmpty()
+        Surface(
+            color = VelaColors.CardSurface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(
+                1.dp,
+                if (gamepadActive) VelaColors.AccentCyan.copy(alpha = 0.45f) else VelaColors.Hairline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(onClick = onOpenGamepadSettings)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = GamepadVectorIcon,
+                    contentDescription = null,
+                    tint = if (gamepadActive) VelaColors.AccentCyan else VelaColors.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "游戏手柄",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = VelaColors.TextPrimary
+                        )
+                        if (uiState.connectedHardwareGamepads.isNotEmpty()) {
+                            Surface(
+                                color = VelaColors.ConnectedGreen.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, VelaColors.ConnectedGreen.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "${uiState.connectedHardwareGamepads.size} 实体",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.ConnectedGreen,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        } else if (uiState.gamepadDriverReady == false &&
+                            WindowsLockUnlockPolicy.isWindowsHost(uiState.hostOs)
+                        ) {
+                            Surface(
+                                color = VelaColors.WarningAmber.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, VelaColors.WarningAmber.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "未装驱动",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VelaColors.WarningAmber,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = gamepadSummary,
+                        fontSize = 11.5.sp,
+                        color = VelaColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    color = if (uiState.virtualGamepadVisible) {
+                        VelaColors.AccentCyan
+                    } else {
+                        VelaColors.ElevatedSurface
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        width = 0.75.dp,
+                        color = if (uiState.virtualGamepadVisible) {
+                            VelaColors.AccentCyan
+                        } else {
+                            VelaColors.HairlineStrong
+                        }
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onToggleVirtualGamepad(!uiState.virtualGamepadVisible) }
+                ) {
+                    Text(
+                        text = if (uiState.virtualGamepadVisible) "关闭虚拟" else "虚拟手柄",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (uiState.virtualGamepadVisible) VelaColors.OnAccent else VelaColors.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
+                Icon(
+                    imageVector = VelaIcons.ChevronRight,
+                    contentDescription = "打开手柄设置",
+                    tint = VelaColors.TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // 4d. Background Keepalive Health status row
         val keepalive = uiState.keepaliveHealth
         val keepaliveDotColor = if (keepalive.isOptimal) VelaColors.ConnectedGreen else VelaColors.WarningAmber
         Surface(

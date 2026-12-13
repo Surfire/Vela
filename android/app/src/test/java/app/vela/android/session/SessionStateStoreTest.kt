@@ -1,9 +1,16 @@
 package app.vela.android.session
 
 import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GamepadDeviceDescriptor
+import app.vela.android.input.GamepadEmulationMode
+import app.vela.android.input.GamepadHardwareProfile
+import app.vela.android.input.GamepadTargetKind
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.HardwareGamepadConfig
 import app.vela.android.input.TouchpadTuningConfig
 import app.vela.android.service.KeepaliveHealthStatus
+import app.vela.android.ui.VirtualGamepadConfig
+import app.vela.android.ui.VirtualGamepadGlyphStyle
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -821,5 +828,129 @@ class SessionStateStoreTest {
         assertEquals(GesturePreset.CHORDED_MODIFIER, store.current.touchpadConfig.preset)
         assertFalse(store.current.autoImeLocked)
         assertEquals(healthyKeepalive, store.current.keepaliveHealth)
+    }
+
+    @Test
+    fun gamepadControlParsersAndSessionStoreStateLifecycleStayConsistent() {
+        // Parse canonical & legacy GamepadStatus
+        val canonicalStatus = SessionControlParser.parseGamepadStatus(
+            JSONObject()
+                .put("slot", 1)
+                .put("connected", true)
+                .put("driver_ready", true)
+                .put("kind", "dual_shock4")
+                .put("message", "ViGEmBus ready")
+        )
+        assertEquals(1, canonicalStatus.slot)
+        assertTrue(canonicalStatus.connected)
+        assertTrue(canonicalStatus.driverReady)
+        assertEquals(GamepadTargetKind.DUALSHOCK_4, canonicalStatus.kind)
+        assertEquals("ViGEmBus ready", canonicalStatus.message)
+
+        val legacyStatus = SessionControlParser.parseGamepadStatus(
+            JSONObject().put("slot", 0).put("connected", false)
+        )
+        assertEquals(0, legacyStatus.slot)
+        assertFalse(legacyStatus.connected)
+        assertFalse(legacyStatus.driverReady)
+        assertEquals(GamepadTargetKind.XBOX_360, legacyStatus.kind)
+        assertEquals("", legacyStatus.message)
+
+        // Parse canonical & legacy GamepadRumble with out-of-range clamping
+        val rumble = SessionControlParser.parseGamepadRumble(
+            JSONObject()
+                .put("slot", 5)
+                .put("large_motor", 300)
+                .put("small_motor", -10)
+                .put("duration_ms", 250)
+        )
+        assertEquals(3, rumble.slot)
+        assertEquals(255, rumble.largeMotor)
+        assertEquals(0, rumble.smallMotor)
+        assertEquals(250, rumble.durationMs)
+
+        val legacyRumble = SessionControlParser.parseGamepadRumble(
+            JSONObject()
+                .put("slot", 0)
+                .put("large_motor", 180)
+                .put("small_motor", 64)
+        )
+        assertEquals(0, legacyRumble.durationMs)
+
+        // Store state & cross-host driver status isolation
+        val store = SessionStateStore()
+        store.onConnected("192.168.1.50:47890", "已连接")
+        store.onGamepadStatusReceived(canonicalStatus)
+        assertEquals(true, store.current.gamepadDriverReady)
+        assertEquals("ViGEmBus ready", store.current.gamepadStatusMessage)
+
+        val ps5 = GamepadDeviceDescriptor.from(
+            deviceId = 7,
+            name = "DualSense Wireless Controller",
+            vendorId = GamepadDeviceDescriptor.VENDOR_SONY,
+            productId = GamepadDeviceDescriptor.PID_DUALSENSE,
+            hasVibrator = true
+        )
+        store.setConnectedHardwareGamepads(listOf(ConnectedGamepadUiItem(slot = 0, descriptor = ps5)))
+        assertEquals(1, store.current.connectedHardwareGamepads.size)
+        assertEquals(GamepadHardwareProfile.PLAYSTATION_DUALSENSE, store.current.connectedHardwareGamepads[0].profile)
+
+        // Virtual gamepad edit mode forces visibility, hiding clears edit mode & slot
+        store.setVirtualGamepadVisible(true, assignedSlot = 1)
+        assertTrue(store.current.virtualGamepadVisible)
+        assertEquals(1, store.current.virtualGamepadSlot)
+        store.setVirtualGamepadEditMode(true)
+        assertTrue(store.current.virtualGamepadEditMode)
+        store.setVirtualGamepadVisible(false)
+        assertFalse(store.current.virtualGamepadVisible)
+        assertFalse(store.current.virtualGamepadEditMode)
+        assertNull(store.current.virtualGamepadSlot)
+
+        // Settings clamping
+        store.setGamepadEmulationMode(GamepadEmulationMode.DUALSHOCK_4)
+        store.setGamepadStickDeadzone(0.5f)
+        store.setGamepadRumbleIntensity(1.5f)
+        store.setGamepadSwapNintendoButtons(false)
+        store.setGamepadRumbleEnabled(false)
+        store.setGamepadPhoneRumbleFallback(false)
+        store.setVirtualGamepadConfig(VirtualGamepadConfig(glyphStyle = VirtualGamepadGlyphStyle.PLAYSTATION))
+        assertEquals(GamepadEmulationMode.DUALSHOCK_4, store.current.gamepadEmulationMode)
+        assertEquals(HardwareGamepadConfig.MAX_STICK_DEADZONE, store.current.gamepadStickDeadzone, 0.0001f)
+        assertEquals(1.0f, store.current.gamepadRumbleIntensity, 0.0001f)
+        assertFalse(store.current.gamepadSwapNintendoButtons)
+        assertFalse(store.current.gamepadRumbleEnabled)
+        assertFalse(store.current.gamepadPhoneRumbleFallback)
+        assertEquals(VirtualGamepadGlyphStyle.PLAYSTATION, store.current.virtualGamepadConfig.glyphStyle)
+
+        // Switching hosts resets host-specific gamepad driver readiness (no stale Windows status on macOS)
+        store.projectActiveHostSnapshot(
+            hostId = "mac-1",
+            hostName = "MacBook Pro",
+            hostOs = "macos",
+            statusText = "已连接",
+            lastError = "",
+            connectedAddr = "192.168.1.42:47890",
+            isConnected = true,
+            hasFirstFrame = true,
+            isReconnecting = false,
+            reconnectExhausted = false,
+            authRejected = false,
+            hostAudioSupported = true,
+            hostP2pEndpointId = "",
+            hostFileTransferSupported = true,
+            hostDisplays = emptyList(),
+            activeDisplayId = "virtual",
+            hostSupportsDisplaySwitch = true,
+            hostVirtualDisplaySupported = true,
+            activeAppBundleId = "",
+            activeAppName = "",
+            activeAppIsTerminal = false,
+            negotiatedColorPrimaries = null,
+            negotiatedColorTransfer = null,
+            remoteAudioEnabled = true,
+            rttMs = 3.0f
+        )
+        assertNull(store.current.gamepadDriverReady)
+        assertNull(store.current.gamepadStatusMessage)
     }
 }

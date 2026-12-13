@@ -1,7 +1,10 @@
 package app.vela.android.session
 
+import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.prefs.VelaAppPrefs
 import app.vela.android.service.KeepaliveHealthStatus
+import app.vela.android.ui.VirtualGamepadConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -82,7 +85,14 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
             notificationsGranted = true,
             ignoringBatteryOptimizations = true,
             fgsRunning = false
-        )
+        ),
+        virtualGamepadConfig: VirtualGamepadConfig = VirtualGamepadConfig.DEFAULT,
+        gamepadEmulationMode: GamepadEmulationMode = VelaAppPrefs.DEFAULT_GAMEPAD_EMULATION_MODE,
+        gamepadStickDeadzone: Float = VelaAppPrefs.DEFAULT_GAMEPAD_STICK_DEADZONE,
+        gamepadSwapNintendoButtons: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS,
+        gamepadRumbleEnabled: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_ENABLED,
+        gamepadRumbleIntensity: Float = VelaAppPrefs.DEFAULT_GAMEPAD_RUMBLE_INTENSITY,
+        gamepadPhoneRumbleFallback: Boolean = VelaAppPrefs.DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK
     ) {
         rttWindow.reset()
         _state.update {
@@ -102,7 +112,14 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isPortrait = isPortrait,
                 touchpadConfig = touchpadConfig.sanitized(),
                 autoImeLocked = autoImeLocked,
-                keepaliveHealth = keepaliveHealth
+                keepaliveHealth = keepaliveHealth,
+                virtualGamepadConfig = virtualGamepadConfig.sanitized(),
+                gamepadEmulationMode = gamepadEmulationMode,
+                gamepadStickDeadzone = VelaAppPrefs.sanitizeGamepadStickDeadzone(gamepadStickDeadzone),
+                gamepadSwapNintendoButtons = gamepadSwapNintendoButtons,
+                gamepadRumbleEnabled = gamepadRumbleEnabled,
+                gamepadRumbleIntensity = VelaAppPrefs.sanitizeGamepadRumbleIntensity(gamepadRumbleIntensity),
+                gamepadPhoneRumbleFallback = gamepadPhoneRumbleFallback
             )
         }
     }
@@ -179,6 +196,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 hasReceivedFpsSample = false,
                 negotiatedColorPrimaries = null,
                 negotiatedColorTransfer = null,
+                gamepadDriverReady = null,
+                gamepadStatusMessage = null,
                 lastPongAtMs = 0L,
                 lastRemoteInputAtMs = 0L,
                 telemetry = it.telemetry.copy(
@@ -258,6 +277,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
+                gamepadDriverReady = null,
+                gamepadStatusMessage = null,
                 lastPongAtMs = 0L,
                 lastRemoteInputAtMs = 0L
             )
@@ -281,6 +302,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
+                gamepadDriverReady = null,
+                gamepadStatusMessage = null,
                 lastPongAtMs = 0L,
                 lastRemoteInputAtMs = 0L,
                 statusText = if (!it.isReconnecting) "连接错误: $error" else it.statusText
@@ -308,6 +331,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
+                gamepadDriverReady = null,
+                gamepadStatusMessage = null,
                 lastPongAtMs = 0L,
                 lastRemoteInputAtMs = 0L,
                 statusText = message
@@ -687,6 +712,106 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
         }
     }
 
+    fun onGamepadStatusReceived(payload: GamepadStatusPayload) {
+        _state.update {
+            val nextMessage = payload.message.takeIf { msg -> msg.isNotBlank() }
+            if (it.gamepadDriverReady == payload.driverReady && it.gamepadStatusMessage == nextMessage) {
+                it
+            } else {
+                it.copy(
+                    gamepadDriverReady = payload.driverReady,
+                    gamepadStatusMessage = nextMessage
+                )
+            }
+        }
+    }
+
+    fun setConnectedHardwareGamepads(devices: List<ConnectedGamepadUiItem>) {
+        _state.update {
+            if (it.connectedHardwareGamepads == devices) it else it.copy(connectedHardwareGamepads = devices)
+        }
+    }
+
+    fun setVirtualGamepadVisible(visible: Boolean, assignedSlot: Int? = if (visible) current.virtualGamepadSlot else null) {
+        _state.update {
+            it.copy(
+                virtualGamepadVisible = visible,
+                virtualGamepadSlot = if (visible) assignedSlot else null,
+                virtualGamepadEditMode = if (!visible) false else it.virtualGamepadEditMode
+            )
+        }
+    }
+
+    fun setVirtualGamepadSlot(slot: Int?) {
+        _state.update {
+            if (it.virtualGamepadSlot == slot) it else it.copy(virtualGamepadSlot = slot)
+        }
+    }
+
+    fun setVirtualGamepadEditMode(editMode: Boolean) {
+        _state.update {
+            if (it.virtualGamepadEditMode == editMode && (!editMode || it.virtualGamepadVisible)) {
+                it
+            } else {
+                it.copy(
+                    virtualGamepadVisible = if (editMode) true else it.virtualGamepadVisible,
+                    virtualGamepadEditMode = editMode
+                )
+            }
+        }
+    }
+
+    fun setShowGamepadSettingsSheet(show: Boolean) {
+        _state.update {
+            if (it.showGamepadSettingsSheet == show) it else it.copy(showGamepadSettingsSheet = show)
+        }
+    }
+
+    fun setVirtualGamepadConfig(config: VirtualGamepadConfig) {
+        val clean = config.sanitized()
+        _state.update {
+            if (it.virtualGamepadConfig == clean) it else it.copy(virtualGamepadConfig = clean)
+        }
+    }
+
+    fun setGamepadEmulationMode(mode: GamepadEmulationMode) {
+        _state.update {
+            if (it.gamepadEmulationMode == mode) it else it.copy(gamepadEmulationMode = mode)
+        }
+    }
+
+    fun setGamepadStickDeadzone(deadzone: Float) {
+        val clean = VelaAppPrefs.sanitizeGamepadStickDeadzone(deadzone)
+        _state.update {
+            if (it.gamepadStickDeadzone == clean) it else it.copy(gamepadStickDeadzone = clean)
+        }
+    }
+
+    fun setGamepadSwapNintendoButtons(enabled: Boolean) {
+        _state.update {
+            if (it.gamepadSwapNintendoButtons == enabled) it else it.copy(gamepadSwapNintendoButtons = enabled)
+        }
+    }
+
+    fun setGamepadRumbleEnabled(enabled: Boolean) {
+        _state.update {
+            if (it.gamepadRumbleEnabled == enabled) it else it.copy(gamepadRumbleEnabled = enabled)
+        }
+    }
+
+    fun setGamepadRumbleIntensity(intensity: Float) {
+        val clean = VelaAppPrefs.sanitizeGamepadRumbleIntensity(intensity)
+        _state.update {
+            if (it.gamepadRumbleIntensity == clean) it else it.copy(gamepadRumbleIntensity = clean)
+        }
+    }
+
+    fun setGamepadPhoneRumbleFallback(enabled: Boolean) {
+        _state.update {
+            if (it.gamepadPhoneRumbleFallback == enabled) it else it.copy(gamepadPhoneRumbleFallback = enabled)
+        }
+    }
+
     fun setVoiceCapsuleText(text: String?) {
         _state.update { it.copy(voiceCapsuleText = text) }
     }
@@ -781,6 +906,8 @@ class SessionStateStore(initialState: SessionUiState = SessionUiState()) {
                 isListeningVoice = false,
                 focusNotice = null,
                 axInspectSnapshot = null,
+                gamepadDriverReady = null,
+                gamepadStatusMessage = null,
                 hostAudioSupported = hostAudioSupported,
                 hostP2pEndpointId = hostP2pEndpointId,
                 hostFileTransferSupported = hostFileTransferSupported,

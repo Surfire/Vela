@@ -234,14 +234,15 @@ fun BoxScope.SessionBottomDockBar(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled or IME is open)
+            // Empty Virtual Desktop Smart Prompt (auto-hides once any window is pulled or IME/virtual pad is open)
             AnimatedVisibility(
                 visible = uiState.isConnected &&
                     windowsList.isNotEmpty() &&
                     windowsList.none { it.onVirtual } &&
                     uiState.dockExpanded &&
                     !uiState.showShortcutStrip &&
-                    !imeVisible,
+                    !imeVisible &&
+                    !uiState.virtualGamepadVisible,
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
@@ -264,7 +265,7 @@ fun BoxScope.SessionBottomDockBar(
                 )
             }
             AnimatedVisibility(
-                visible = uiState.dockExpanded && uiState.showShortcutStrip && !imeVisible,
+                visible = uiState.dockExpanded && uiState.showShortcutStrip && !imeVisible && !uiState.virtualGamepadVisible,
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
@@ -344,7 +345,7 @@ fun BoxScope.SessionBottomDockBar(
             // Main Liquid Glass Pill + Detached Collapse Circle
             // Supports tap (buttons), horizontal swipe (Spaces), AND upward swipe (Mission Control CoverFlow Switcher)
             AnimatedVisibility(
-                visible = uiState.dockExpanded && !imeVisible,
+                visible = uiState.dockExpanded && !imeVisible && !uiState.virtualGamepadVisible,
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
@@ -689,7 +690,7 @@ fun BoxScope.SessionBottomDockBar(
 
     // Redesigned Collapsed Handle: Auto-Dim + Draggable Edge Snap + Swipe-Space + Mission Control CoverFlow Switcher
     CollapsedDockHandleLayer(
-        visible = !uiState.dockExpanded && !imeVisible,
+        visible = !uiState.dockExpanded && !imeVisible && !uiState.virtualGamepadVisible,
         anchor = collapsedHandleAnchor,
         switcherItems = quickSwitcherItems,
         previewThumbnails = previewThumbnails,

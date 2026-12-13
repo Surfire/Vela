@@ -89,4 +89,51 @@ class SessionBackGuardTest {
             SessionBackGuard.decide(State(isConnected = false, isReconnecting = false), nowMs = 5_000L, lastBackPressMs = 0L)
         )
     }
+
+    @Test
+    fun dismissesGamepadSettingsSheetAndExitsVirtualGamepadEditModeBeforeDisconnecting() {
+        // Gamepad settings sheet dismisses before More drawer & before edit mode
+        assertEquals(
+            Action.DISMISS_GAMEPAD_SETTINGS_SHEET,
+            SessionBackGuard.decide(
+                State(showGamepadSettingsSheet = true, showMoreSheet = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        assertEquals(
+            Action.DISMISS_GAMEPAD_SETTINGS_SHEET,
+            SessionBackGuard.decide(
+                State(showGamepadSettingsSheet = true, virtualGamepadEditMode = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        // Existing priority preserved: Gesture settings sheet & Shortcut editor still take precedence if both set
+        assertEquals(
+            Action.DISMISS_GESTURE_SETTINGS_SHEET,
+            SessionBackGuard.decide(
+                State(showGestureSettingsSheet = true, showGamepadSettingsSheet = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        // Virtual gamepad edit mode exits cleanly instead of triggering double-back disconnect
+        assertEquals(
+            Action.EXIT_VIRTUAL_GAMEPAD_EDIT_MODE,
+            SessionBackGuard.decide(
+                State(virtualGamepadEditMode = true, isConnected = true),
+                nowMs = 10_000L,
+                lastBackPressMs = 9_500L
+            )
+        )
+        assertEquals(
+            Action.EXIT_VIRTUAL_GAMEPAD_EDIT_MODE,
+            SessionBackGuard.decide(
+                State(virtualGamepadEditMode = true, isConnected = false),
+                nowMs = 10_000L,
+                lastBackPressMs = 0L
+            )
+        )
+    }
 }

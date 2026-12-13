@@ -3,9 +3,12 @@ package app.vela.android.prefs
 import android.content.Context
 import android.content.SharedPreferences
 import app.vela.android.input.ChordedSecondaryRole
+import app.vela.android.input.GamepadEmulationMode
 import app.vela.android.input.GesturePreset
+import app.vela.android.input.HardwareGamepadConfig
 import app.vela.android.input.ThreeFingerRole
 import app.vela.android.input.TouchpadTuningConfig
+import app.vela.android.ui.VirtualGamepadConfig
 
 /**
  * Immutable snapshot of all Home-visible preferences loaded in a single off-main-thread read
@@ -65,6 +68,13 @@ object VelaAppPrefs {
     private const val KEY_TOUCHPAD_THREE_FINGER_ROLE = "touchpad_three_finger_role"
     private const val KEY_TOUCHPAD_CHORDED_SECONDARY_ROLE = "touchpad_chorded_secondary_role"
     private const val KEY_HAS_PROMPTED_NOTIFICATIONS = "has_prompted_notifications"
+    private const val KEY_GAMEPAD_EMULATION_MODE = "gamepad_emulation_mode"
+    private const val KEY_GAMEPAD_STICK_DEADZONE = "gamepad_stick_deadzone"
+    private const val KEY_GAMEPAD_SWAP_NINTENDO_BUTTONS = "gamepad_swap_nintendo_buttons"
+    private const val KEY_GAMEPAD_RUMBLE_ENABLED = "gamepad_rumble_enabled"
+    private const val KEY_GAMEPAD_RUMBLE_INTENSITY = "gamepad_rumble_intensity"
+    private const val KEY_GAMEPAD_PHONE_RUMBLE_FALLBACK = "gamepad_phone_rumble_fallback"
+    private const val KEY_VIRTUAL_GAMEPAD_CONFIG = "virtual_gamepad_config"
     const val DEFAULT_REMOTE_AUDIO_ENABLED: Boolean = true
     const val DEFAULT_CLIPBOARD_SYNC_ENABLED: Boolean = true
     const val DEFAULT_P2P_ENABLED: Boolean = true
@@ -77,6 +87,12 @@ object VelaAppPrefs {
     const val DEFAULT_SWAP_CTRL_CMD: Boolean = false
     const val DEFAULT_AUTO_ACCEPT_FILES: Boolean = false
     const val DEFAULT_TELEMETRY_HUD_ENABLED: Boolean = false
+    val DEFAULT_GAMEPAD_EMULATION_MODE: GamepadEmulationMode = GamepadEmulationMode.AUTO
+    const val DEFAULT_GAMEPAD_STICK_DEADZONE: Float = HardwareGamepadConfig.DEFAULT_STICK_DEADZONE
+    const val DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS: Boolean = true
+    const val DEFAULT_GAMEPAD_RUMBLE_ENABLED: Boolean = true
+    const val DEFAULT_GAMEPAD_RUMBLE_INTENSITY: Float = 0.85f
+    const val DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK: Boolean = true
     const val UPDATE_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
 
     fun loadDisplayZoomPreset(context: Context): DisplayZoomPreset {
@@ -408,6 +424,109 @@ object VelaAppPrefs {
             edgeKeyName,
             ratio
         )
+
+    fun sanitizeGamepadStickDeadzone(value: Float): Float =
+        HardwareGamepadConfig.sanitizeStickDeadzone(value)
+
+    fun sanitizeGamepadRumbleIntensity(value: Float): Float =
+        if (value.isFinite()) value.coerceIn(0f, 1f) else DEFAULT_GAMEPAD_RUMBLE_INTENSITY
+
+    internal fun getGamepadEmulationMode(prefs: SharedPreferences): GamepadEmulationMode =
+        GamepadEmulationMode.fromPrefKey(
+            prefs.getString(KEY_GAMEPAD_EMULATION_MODE, DEFAULT_GAMEPAD_EMULATION_MODE.prefKey)
+        )
+
+    internal fun setGamepadEmulationMode(prefs: SharedPreferences, mode: GamepadEmulationMode) {
+        prefs.edit().putString(KEY_GAMEPAD_EMULATION_MODE, mode.prefKey).apply()
+    }
+
+    fun getGamepadEmulationMode(context: Context): GamepadEmulationMode =
+        getGamepadEmulationMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setGamepadEmulationMode(context: Context, mode: GamepadEmulationMode) =
+        setGamepadEmulationMode(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), mode)
+
+    internal fun getGamepadStickDeadzone(prefs: SharedPreferences): Float =
+        sanitizeGamepadStickDeadzone(
+            prefs.getFloat(KEY_GAMEPAD_STICK_DEADZONE, DEFAULT_GAMEPAD_STICK_DEADZONE)
+        )
+
+    internal fun setGamepadStickDeadzone(prefs: SharedPreferences, deadzone: Float) {
+        prefs.edit().putFloat(KEY_GAMEPAD_STICK_DEADZONE, sanitizeGamepadStickDeadzone(deadzone)).apply()
+    }
+
+    fun getGamepadStickDeadzone(context: Context): Float =
+        getGamepadStickDeadzone(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setGamepadStickDeadzone(context: Context, deadzone: Float) =
+        setGamepadStickDeadzone(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), deadzone)
+
+    internal fun isGamepadSwapNintendoButtonsEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_GAMEPAD_SWAP_NINTENDO_BUTTONS, DEFAULT_GAMEPAD_SWAP_NINTENDO_BUTTONS)
+
+    internal fun setGamepadSwapNintendoButtonsEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GAMEPAD_SWAP_NINTENDO_BUTTONS, enabled).apply()
+    }
+
+    fun isGamepadSwapNintendoButtonsEnabled(context: Context): Boolean =
+        isGamepadSwapNintendoButtonsEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setGamepadSwapNintendoButtonsEnabled(context: Context, enabled: Boolean) =
+        setGamepadSwapNintendoButtonsEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun isGamepadRumbleEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_GAMEPAD_RUMBLE_ENABLED, DEFAULT_GAMEPAD_RUMBLE_ENABLED)
+
+    internal fun setGamepadRumbleEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GAMEPAD_RUMBLE_ENABLED, enabled).apply()
+    }
+
+    fun isGamepadRumbleEnabled(context: Context): Boolean =
+        isGamepadRumbleEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setGamepadRumbleEnabled(context: Context, enabled: Boolean) =
+        setGamepadRumbleEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun getGamepadRumbleIntensity(prefs: SharedPreferences): Float =
+        sanitizeGamepadRumbleIntensity(
+            prefs.getFloat(KEY_GAMEPAD_RUMBLE_INTENSITY, DEFAULT_GAMEPAD_RUMBLE_INTENSITY)
+        )
+
+    internal fun setGamepadRumbleIntensity(prefs: SharedPreferences, intensity: Float) {
+        prefs.edit().putFloat(KEY_GAMEPAD_RUMBLE_INTENSITY, sanitizeGamepadRumbleIntensity(intensity)).apply()
+    }
+
+    fun getGamepadRumbleIntensity(context: Context): Float =
+        getGamepadRumbleIntensity(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setGamepadRumbleIntensity(context: Context, intensity: Float) =
+        setGamepadRumbleIntensity(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), intensity)
+
+    internal fun isGamepadPhoneRumbleFallbackEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_GAMEPAD_PHONE_RUMBLE_FALLBACK, DEFAULT_GAMEPAD_PHONE_RUMBLE_FALLBACK)
+
+    internal fun setGamepadPhoneRumbleFallbackEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GAMEPAD_PHONE_RUMBLE_FALLBACK, enabled).apply()
+    }
+
+    fun isGamepadPhoneRumbleFallbackEnabled(context: Context): Boolean =
+        isGamepadPhoneRumbleFallbackEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun setGamepadPhoneRumbleFallbackEnabled(context: Context, enabled: Boolean) =
+        setGamepadPhoneRumbleFallbackEnabled(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), enabled)
+
+    internal fun loadVirtualGamepadConfig(prefs: SharedPreferences): VirtualGamepadConfig =
+        VirtualGamepadConfig.fromJson(prefs.getString(KEY_VIRTUAL_GAMEPAD_CONFIG, null))
+
+    internal fun saveVirtualGamepadConfig(prefs: SharedPreferences, config: VirtualGamepadConfig) {
+        prefs.edit().putString(KEY_VIRTUAL_GAMEPAD_CONFIG, config.sanitized().toJsonString()).apply()
+    }
+
+    fun loadVirtualGamepadConfig(context: Context): VirtualGamepadConfig =
+        loadVirtualGamepadConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    fun saveVirtualGamepadConfig(context: Context, config: VirtualGamepadConfig) =
+        saveVirtualGamepadConfig(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE), config)
 
     internal fun loadHomeSnapshot(prefs: SharedPreferences): HomePreferencesSnapshot =
         HomePreferencesSnapshot(

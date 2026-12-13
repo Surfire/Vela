@@ -1,6 +1,9 @@
 package app.vela.android.transport
 
 import android.view.Surface
+import app.vela.android.input.GamepadButtons
+import app.vela.android.input.GamepadSnapshot
+import app.vela.android.input.GamepadTargetKind
 import app.vela.android.session.SessionControlParser
 import app.vela.android.session.SessionStateStore
 import org.json.JSONObject
@@ -17,8 +20,8 @@ import java.io.File
 /**
  * Cross-language protocol lockstep test verifying Android Kotlin (`VelaNativeClient` &
  * `SessionControlParser`) stays 100% aligned with Rust's frozen control vectors in
- * `core/vela-protocol/tests/golden_control_vectors.json` across all 43 `ControlMessage`
- * discriminants (`0..42`) and all 8 `InputEvent` variants.
+ * `core/vela-protocol/tests/golden_control_vectors.json` across all 47 `ControlMessage`
+ * discriminants (`0..46`) and all 8 `InputEvent` variants.
  */
 class GoldenControlVectorsTest {
 
@@ -66,7 +69,11 @@ class GoldenControlVectorsTest {
             "DisplayTargetControl" to 39,
             "VideoStreamControl" to 40,
             "DisplayThumbnailsRequest" to 41,
-            "DisplayThumbnailsResponse" to 42
+            "DisplayThumbnailsResponse" to 42,
+            "GamepadConnect" to 43,
+            "GamepadDisconnect" to 44,
+            "GamepadStatus" to 45,
+            "GamepadRumble" to 46
         )
 
         private val ALL_8_INPUT_VARIANTS: Set<String> = setOf(
@@ -81,8 +88,20 @@ class GoldenControlVectorsTest {
         )
     }
 
+    private data class FastInputCall(
+        val op: Int,
+        val flags: Int,
+        val aux: Int,
+        val f0: Float,
+        val f1: Float,
+        val f2: Float,
+        val f3: Float,
+        val f4: Float
+    )
+
     private class CapturingBridge : VelaNativeBridge {
         var lastJson: String = ""
+        var lastFastInput: FastInputCall? = null
         override fun connect(
             endpoints: Array<String>,
             pinnedFingerprint: String,
@@ -111,7 +130,10 @@ class GoldenControlVectorsTest {
             f2: Float,
             f3: Float,
             f4: Float
-        ): Boolean = true
+        ): Boolean {
+            lastFastInput = FastInputCall(op, flags, aux, f0, f1, f2, f3, f4)
+            return true
+        }
 
         override fun rebindNetwork(handle: Long): Boolean = true
         override fun pollNdkTelemetry(handle: Long): LongArray? = null
@@ -664,6 +686,74 @@ class GoldenControlVectorsTest {
                     assertEquals(first.getString("jpeg_base64"), parsed[0].jpegBase64)
                 }
             }
+            "GamepadConnect" -> {
+                val exp = payloadObj!!
+                val kind = GamepadTargetKind.fromWire(exp.getString("kind"))
+                assertEquals(exp.getString("kind"), kind.wireValue)
+                if (legacyRaw != null) {
+                    val legacy = JSONObject(legacyRaw).getJSONObject("GamepadConnect")
+                    assertEquals(exp.getInt("slot"), legacy.getInt("slot"))
+                    assertEquals(GamepadTargetKind.XBOX_360, GamepadTargetKind.fromWire(legacy.optNullableString("kind")))
+                    assertEquals("", legacy.optString("name", ""))
+                }
+                assertTrue(
+                    client.sendGamepadConnect(
+                        slot = exp.getInt("slot"),
+                        kind = kind,
+                        name = exp.getString("name")
+                    )
+                )
+                val act = JSONObject(bridge.lastJson).getJSONObject("GamepadConnect")
+                assertEquals(exp.getInt("slot"), act.getInt("slot"))
+                assertEquals(exp.getString("kind"), act.getString("kind"))
+                assertEquals(exp.getString("name"), act.getString("name"))
+            }
+            "GamepadDisconnect" -> {
+                val exp = payloadObj!!
+                assertTrue(client.sendGamepadDisconnect(exp.getInt("slot")))
+                val act = JSONObject(bridge.lastJson).getJSONObject("GamepadDisconnect")
+                assertEquals(exp.getInt("slot"), act.getInt("slot"))
+            }
+            "GamepadStatus" -> {
+                val exp = payloadObj!!
+                val parsedCanonical = SessionControlParser.parseGamepadStatus(exp)
+                assertEquals(exp.getInt("slot"), parsedCanonical.slot)
+                assertEquals(exp.getBoolean("connected"), parsedCanonical.connected)
+                assertEquals(exp.getBoolean("driver_ready"), parsedCanonical.driverReady)
+                assertEquals(GamepadTargetKind.fromWire(exp.getString("kind")), parsedCanonical.kind)
+                assertEquals(exp.getString("message"), parsedCanonical.message)
+                if (legacyRaw != null) {
+                    val parsedLegacy = SessionControlParser.parseGamepadStatus(
+                        JSONObject(legacyRaw).getJSONObject("GamepadStatus")
+                    )
+                    assertEquals(parsedCanonical, parsedLegacy)
+                }
+                store.onGamepadStatusReceived(parsedCanonical)
+                assertEquals(parsedCanonical.driverReady, store.current.gamepadDriverReady)
+                assertEquals(
+                    parsedCanonical.message.takeIf { it.isNotBlank() },
+                    store.current.gamepadStatusMessage
+                )
+            }
+            "GamepadRumble" -> {
+                val exp = payloadObj!!
+                val parsedCanonical = SessionControlParser.parseGamepadRumble(exp)
+                assertEquals(exp.getInt("slot"), parsedCanonical.slot)
+                assertEquals(exp.getInt("large_motor"), parsedCanonical.largeMotor)
+                assertEquals(exp.getInt("small_motor"), parsedCanonical.smallMotor)
+                assertEquals(exp.getInt("duration_ms"), parsedCanonical.durationMs)
+                if (legacyRaw != null) {
+                    val parsedLegacy = SessionControlParser.parseGamepadRumble(
+                        JSONObject(legacyRaw).getJSONObject("GamepadRumble")
+                    )
+                    assertEquals(parsedCanonical, parsedLegacy)
+                }
+                val cmd = parsedCanonical.toCommand()
+                assertEquals(parsedCanonical.slot, cmd.slot)
+                assertEquals(parsedCanonical.largeMotor, cmd.largeMotor)
+                assertEquals(parsedCanonical.smallMotor, cmd.smallMotor)
+                assertEquals(parsedCanonical.durationMs, cmd.durationMs)
+            }
             else -> fail("Unhandled ControlMessage variant '$variantName' in vector '$name'")
         }
     }
@@ -672,12 +762,9 @@ class GoldenControlVectorsTest {
     fun allGoldenControlVectorsDynamicallyMatchKotlinClientAndHostSchemas() {
         val doc = loadGoldenJson()
         val schemaVersion = doc.getString("schema_version")
-        assertTrue(
-            "Expected golden schema_version 0.5.0 or 0.6.0, got $schemaVersion",
-            schemaVersion == "0.5.0" || schemaVersion == "0.6.0"
-        )
+        assertEquals("Expected golden schema_version 0.7.0", "0.7.0", schemaVersion)
         val vectors = doc.getJSONArray("vectors")
-        assertTrue("Expected at least 39 golden vectors, got ${vectors.length()}", vectors.length() >= 39)
+        assertTrue("Expected at least 47 golden vectors, got ${vectors.length()}", vectors.length() >= 47)
 
         val bridge = CapturingBridge()
         val client = VelaNativeClient(bridge)
@@ -712,17 +799,22 @@ class GoldenControlVectorsTest {
             )
         }
 
-        // When upgraded to schema_version 0.6.0, assert 100% coverage of all 43 discriminants & all 8 InputEvents
-        if (schemaVersion == "0.6.0") {
-            assertEquals("0.6.0 golden file must cover all 43 ControlMessage discriminants (0..42)", (0..42).toSet(), seenDiscriminants)
-            assertEquals("0.6.0 golden file must cover all 8 InputEvent variants", ALL_8_INPUT_VARIANTS, seenInputVariants)
-        }
+        assertEquals(
+            "0.7.0 golden file must cover all 47 ControlMessage discriminants (0..46)",
+            (0..46).toSet(),
+            seenDiscriminants
+        )
+        assertEquals(
+            "0.7.0 golden file must cover all 8 InputEvent variants",
+            ALL_8_INPUT_VARIANTS,
+            seenInputVariants
+        )
 
         client.disconnect()
     }
 
     @Test
-    fun all43ControlDiscriminantsAnd8InputEventsVerifiedAgainstKotlinClientAndParsers() {
+    fun all47ControlDiscriminantsAnd8InputEventsVerifiedAgainstKotlinClientAndParsers() {
         val doc = loadGoldenJson()
         val vectors = doc.getJSONArray("vectors")
         val bridge = CapturingBridge()
@@ -750,41 +842,68 @@ class GoldenControlVectorsTest {
             )
         }
 
-        // Supplemental coverage for the 9 ControlMessage discriminants & 6 InputEvent variants
-        // so Kotlin's full 43-discriminant + 8-InputEvent contract is enforced both pre-merge & post-merge.
-        val supplemental = listOf(
-            Triple("pull_window", """{"PullWindow":{"window_id":42}}""", 10),
-            Triple("return_window", """{"ReturnWindow":{"window_id":42}}""", 11),
-            Triple("ax_inspect_request", """{"AxInspectRequest":{"x_norm":0.35,"y_norm":0.65}}""", 12),
-            Triple("return_all_windows", "\"ReturnAllWindows\"", 18),
-            Triple("focus_window", """{"FocusWindow":{"window_id":42}}""", 19),
-            Triple("app_icons_response", """{"AppIconsResponse":{"icons":[{"bundle_id":"com.apple.Terminal","png_base64":"iVBORw0KGgo="}]}}""", 20),
-            Triple("text_input_focus", """{"TextInputFocus":{"active":true,"y_norm":0.42}}""", 21),
-            Triple("window_thumbnails_request", """{"WindowThumbnailsRequest":{"max_width":360,"max_height":260}}""", 22),
-            Triple("window_thumbnails_response", """{"WindowThumbnailsResponse":{"thumbnails":[{"window_id":42,"width":320,"height":200,"jpeg_base64":"/9j/4AAQ"}]}}""", 23),
-            Triple("input_pointer_move", """{"Input":{"PointerMove":{"x_norm":0.25,"y_norm":0.75}}}""", 4),
-            Triple("input_pointer_delta", """{"Input":{"PointerDelta":{"dx":12.5,"dy":-4.25}}}""", 4),
-            Triple("input_scroll", """{"Input":{"Scroll":{"x_norm":0.5,"y_norm":0.5,"dx":0.0,"dy":-18.0,"phase":"Changed"}}}""", 4),
-            Triple("input_key", """{"Input":{"Key":{"mac_keycode":36,"modifiers":1048576,"down":true}}}""", 4),
-            Triple("input_semantic_tap", """{"Input":{"SemanticTap":{"x_norm":0.4,"y_norm":0.6}}}""", 4),
-            Triple("input_confirm_focus_borrow", """{"Input":{"ConfirmFocusBorrow":{"x_norm":0.4,"y_norm":0.6,"button":"Left"}}}""", 4)
-        )
-        for ((name, raw, disc) in supplemental) {
-            verifyControlVector(
-                name = name,
-                canonicalRaw = raw,
-                legacyRaw = null,
-                expectedDiscriminant = disc,
-                client = client,
-                bridge = bridge,
-                store = store,
-                seenDiscriminants = seenDiscriminants,
-                seenInputVariants = seenInputVariants
-            )
-        }
-
-        assertEquals("All 43 ControlMessage discriminants (0..42) must be verified", (0..42).toSet(), seenDiscriminants)
+        assertEquals("All 47 ControlMessage discriminants (0..46) must be verified", (0..46).toSet(), seenDiscriminants)
         assertEquals("All 8 InputEvent variants must be verified", ALL_8_INPUT_VARIANTS, seenInputVariants)
+        client.disconnect()
+    }
+
+    @Test
+    fun sendFastGamepadStatePacksOpFlagsButtonsAxesAndTriggersMatchingRustWireFormat() {
+        val bridge = CapturingBridge()
+        val client = VelaNativeClient(bridge)
+        assertTrue(client.connect(listOf("127.0.0.1:47890"), "", noopCallback))
+
+        val snapshot = GamepadSnapshot(
+            slot = 2,
+            buttons = GamepadButtons.SOUTH or GamepadButtons.RIGHT_SHOULDER or GamepadButtons.TOUCHPAD,
+            lx = -0.5f,
+            ly = 0.75f,
+            rx = 0.25f,
+            ry = -1.0f,
+            lt = 192,
+            rt = 255
+        )
+        assertTrue(client.sendFastGamepadState(snapshot, reliableEdge = true))
+        val edgeCall = bridge.lastFastInput
+        assertNotNull(edgeCall)
+        assertEquals(VelaNativeClient.FAST_INPUT_OP_GAMEPAD_STATE, edgeCall!!.op)
+        assertEquals(5, edgeCall.op)
+        assertEquals(0x12, edgeCall.flags)
+        assertEquals(snapshot.buttons, edgeCall.aux)
+        assertEquals(-0.5f, edgeCall.f0, 0.0001f)
+        assertEquals(0.75f, edgeCall.f1, 0.0001f)
+        assertEquals(0.25f, edgeCall.f2, 0.0001f)
+        assertEquals(-1.0f, edgeCall.f3, 0.0001f)
+        assertEquals((((192 shl 8) or 255)).toFloat(), edgeCall.f4, 0.0001f)
+
+        // Analog non-edge frame clears reliable-edge flag bit 0x10 and sanitizes dirty values
+        val dirty = GamepadSnapshot(
+            slot = 99,
+            buttons = 0x1_FFFF,
+            lx = Float.NaN,
+            ly = 2.5f,
+            rx = -3.0f,
+            ry = Float.POSITIVE_INFINITY,
+            lt = 300,
+            rt = -5
+        )
+        assertTrue(client.sendFastGamepadState(dirty, reliableEdge = false))
+        val analogCall = bridge.lastFastInput!!
+        assertEquals(5, analogCall.op)
+        assertEquals(3, analogCall.flags)
+        assertEquals(0xFFFF, analogCall.aux)
+        assertEquals(0f, analogCall.f0, 0.0001f)
+        assertEquals(1f, analogCall.f1, 0.0001f)
+        assertEquals(-1f, analogCall.f2, 0.0001f)
+        assertEquals(0f, analogCall.f3, 0.0001f)
+        assertEquals((255 shl 8).toFloat(), analogCall.f4, 0.0001f)
+
+        // Control JSON slot clamping
+        assertTrue(client.sendGamepadConnect(slot = 99, kind = GamepadTargetKind.DUALSHOCK_4, name = "PS5"))
+        assertEquals(3, JSONObject(bridge.lastJson).getJSONObject("GamepadConnect").getInt("slot"))
+        assertTrue(client.sendGamepadDisconnect(slot = -4))
+        assertEquals(0, JSONObject(bridge.lastJson).getJSONObject("GamepadDisconnect").getInt("slot"))
+
         client.disconnect()
     }
 }
